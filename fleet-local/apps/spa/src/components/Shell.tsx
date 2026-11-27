@@ -6,12 +6,14 @@ import { OffboardWizard } from './OffboardWizard';
 import { Thread } from '../assistant-ui/Thread';
 import { Costs } from './Costs';
 import { Credentials } from './Credentials';
+import { BundleWizard } from './BundleWizard';
 
-type Tab = 'onboard' | 'chat' | 'costs' | 'credentials' | 'offboard';
+type Tab = 'onboard' | 'chat' | 'bundle' | 'costs' | 'credentials' | 'offboard';
 
 const TAB_LABEL: Record<Tab, string> = {
   onboard: 'Onboarding',
   chat: 'Chat',
+  bundle: 'Bundles',
   costs: 'Costs',
   credentials: 'Credentials',
   offboard: 'Offboarding',
@@ -98,6 +100,9 @@ export function Shell({
 
   const tabs: Tab[] = ['onboard', 'chat', 'costs'];
   const owner = activeOrg?.role === 'owner';
+  // Bundles change what an organisation can spend (a Cloud Build job per selection),
+  // so they are owner-only, and a tenant being removed has nowhere to apply one.
+  if (owner && activeOrg && activeOrg.status === 'active') tabs.push('bundle');
   if (owner && activeOrg?.status !== 'offboarding') tabs.push('credentials');
   if (owner || activeOrg?.status === 'offboarding') tabs.push('offboard');
 
@@ -210,6 +215,7 @@ export function Shell({
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'chat' ? <Thread key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'bundle' ? <BundleWizard key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (
