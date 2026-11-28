@@ -35,8 +35,10 @@ type Turn struct {
 	ContinuationID string
 	InputResponse  InputResponse
 	// PermissionMode is the per-turn override parsed from the request message;
-	// empty means the runtime's own default. Only harnesses whose native CLI
-	// has an equivalent mode honour it.
+	// empty means the runtime's own default. Only harnesses whose native CLI has
+	// an equivalent mode honour it, and a driver that rebuilds its Turn from a
+	// durable pending record when a parked turn resumes loses the value: the
+	// continuation, not the request, owns that segment.
 	PermissionMode string
 }
 
