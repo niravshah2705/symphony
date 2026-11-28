@@ -19,7 +19,7 @@ import { UI_CUSTOM_EVENT, GenerativeUI } from './GenerativeUI';
 import { Suggestions } from './Suggestions';
 import { SOURCES_CUSTOM_EVENT, Sources } from './Sources';
 import { AutoReadToggle, DictationPreview, MicButton, ReadAloud } from './Voice';
-import { ArrowDownIcon, SendIcon, StopIcon } from './icons';
+import { ArrowDownIcon, SendIcon, ShieldCheckIcon, ShieldOffIcon, StopIcon } from './icons';
 
 // The chat in the library's shape. Every element carries the `.aui-*` class that
 // @assistant-ui/react-ui's standalone stylesheet paints, on the primitives of the
@@ -49,9 +49,14 @@ export interface ThreadViewProps {
   onFork?: (text: string) => void;
   /** Prefill the composer on mount — the fork seed the previous surface handed up. */
   composerSeed?: string;
+  /** Run the next turn with the harness's permission checks off. Per conversation. */
+  fullAccess: boolean;
+  /** False when the selected model's harness ignores a per-run permission mode. */
+  fullAccessEnabled: boolean;
+  onFullAccess: (next: boolean) => void;
 }
 
-export function ThreadView({ welcome, placeholder, sendDisabled, run, onAnswerError, onFork, composerSeed }: ThreadViewProps) {
+export function ThreadView({ welcome, placeholder, sendDisabled, run, onAnswerError, onFork, composerSeed, fullAccess, fullAccessEnabled, onFullAccess }: ThreadViewProps) {
   return (
     <ThreadPrimitive.Root className="aui-root aui-thread-root">
       <ThreadPrimitive.Viewport className="aui-thread-viewport">
@@ -92,7 +97,15 @@ export function ThreadView({ welcome, placeholder, sendDisabled, run, onAnswerEr
               prose; the card sits above the composer, which stays the free-text
               answer path for a plain input-required. */}
           <HitlCard onAnswerError={onAnswerError} />
-          <Composer placeholder={placeholder} disabled={sendDisabled} onAnswerError={onAnswerError} seed={composerSeed} />
+          <Composer
+            placeholder={placeholder}
+            disabled={sendDisabled}
+            onAnswerError={onAnswerError}
+            seed={composerSeed}
+            fullAccess={fullAccess}
+            fullAccessEnabled={fullAccessEnabled}
+            onFullAccess={onFullAccess}
+          />
         </ThreadPrimitive.ViewportFooter>
       </ThreadPrimitive.Viewport>
     </ThreadPrimitive.Root>
@@ -231,11 +244,17 @@ function Composer({
   disabled,
   onAnswerError,
   seed,
+  fullAccess,
+  fullAccessEnabled,
+  onFullAccess,
 }: {
   placeholder: string;
   disabled: boolean;
   onAnswerError?: (message: string) => void;
   seed?: string;
+  fullAccess: boolean;
+  fullAccessEnabled: boolean;
+  onFullAccess: (next: boolean) => void;
 }) {
   const aui = useAui();
   const text = useAuiState((s) => s.composer.text);
@@ -315,11 +334,42 @@ function Composer({
           <StopIcon />
         </ComposerPrimitive.Cancel>
       </AuiIf>
-      {/* Last in the row, and outside the running branches: it is a preference,
-          armed once and left on, not a control for this particular turn. */}
+      {/* Last in the row, and outside the running branches: both are preferences
+          that apply to what is sent next, not to the run already going. */}
+      <FullAccessToggle enabled={fullAccessEnabled} on={fullAccess} onChange={onFullAccess} />
       <AutoReadToggle />
       {/* What the browser heard that is not yet committed to the textarea. */}
       <DictationPreview />
     </ComposerPrimitive.Root>
   );
 }
+
+// The permission switch for this conversation. It is spelled in words, not only
+// as an icon, because it is the one composer control that takes a capability away
+// from the human: they must be able to read what is armed, not guess it.
+//
+// It says "runs tools without asking" and NOT "shows you every tool call" — the
+// harness this offers it on streams plain stdout, so its tool use never appears in
+// the transcript at all (go/harness/qoder/internal/driver/driver.go).
+const FullAccessToggle: FC<{ enabled: boolean; on: boolean; onChange: (next: boolean) => void }> = ({ enabled, on, onChange }) => {
+  const Icon = on ? ShieldOffIcon : ShieldCheckIcon;
+  const title = !enabled
+    ? 'This model runs on a harness that takes no per-run permission mode'
+    : on
+      ? 'Full access is on: Qoder writes files and runs commands without asking. It still shows no tool steps in this transcript. Click to ask again.'
+      : 'Full access: let Qoder run tools without asking, for this conversation only';
+  return (
+    <button
+      type="button"
+      className={`aui-button aui-button-outline aui-full-access${on ? ' is-on' : ''}`}
+      aria-pressed={on}
+      aria-label="Full access — Qoder runs tools without asking"
+      disabled={!enabled}
+      title={title}
+      onClick={() => onChange(!on)}
+    >
+      <Icon />
+      <span>Full access</span>
+    </button>
+  );
+};

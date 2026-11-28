@@ -7,6 +7,8 @@ import {
   A2A_VERSION_HEADER,
   HITL_EXTENSION_URI,
   MODEL_METADATA_KEY,
+  PERMISSIONS_EXTENSION_URI,
+  PERMISSION_MODE_BYPASS,
   REASONING_ARTIFACT_ID,
   REASONING_ARTIFACT_NAME,
   THOUGHT_PART_KEY,
@@ -14,6 +16,7 @@ import {
   a2aFacadeBase,
   isThoughtPart,
   parseStructuredOutputPart,
+  permissionsEnvelope,
   sourcesFromToolResult,
 } from '../src/index.ts';
 
@@ -30,6 +33,16 @@ test('the wire vocabulary is spelled exactly once', () => {
   assert.equal(REASONING_ARTIFACT_NAME, 'Reasoning');
   assert.equal(HITL_EXTENSION_URI, 'https://kagent.dev/extensions/hitl/v1');
   assert.equal(TOOL_APPROVAL_RESPONSE_TYPE, 'tool_approval_response');
+  assert.equal(PERMISSIONS_EXTENSION_URI, 'https://fleet.dev/extensions/permissions/v1');
+  assert.equal(PERMISSION_MODE_BYPASS, 'bypass_permissions');
+});
+
+test('permissions travel as a declared extension, and off travels as nothing', () => {
+  assert.deepEqual(permissionsEnvelope(PERMISSION_MODE_BYPASS), {
+    metadata: { [PERMISSIONS_EXTENSION_URI]: { permission_mode: 'bypass_permissions' } },
+    extensions: [PERMISSIONS_EXTENSION_URI],
+  });
+  assert.deepEqual(permissionsEnvelope(''), {});
 });
 
 test('the facade base carries the project scope in the path', () => {

@@ -9,11 +9,20 @@ import type { ModelCatalogEntry } from '@fleet-local/shared';
 
 // The picker's rows. An experimental entry is rendered in the tenant but not
 // offered: selecting it would fail the turn instead of degrading the others, and
-// the runtime is deliberately never sent to the browser.
+// the runtime is deliberately never sent to the browser — only what the browser
+// may ask of it. `full_access` is that rule for the permission toggle: today only
+// the qoder harness reads a per-turn mode, so the switch is offered nowhere else
+// rather than offered and inert.
 export function chatModels(catalog: readonly ModelCatalogEntry[]) {
   return catalog
     .filter((m) => !m.experimental)
-    .map((m) => ({ id: m.id, label: m.label, model: m.model, default: m.default === true }));
+    .map((m) => ({
+      id: m.id,
+      label: m.label,
+      model: m.model,
+      default: m.default === true,
+      full_access: m.runtime === 'qoder',
+    }));
 }
 
 export async function chatRoutes(app: FastifyInstance): Promise<void> {

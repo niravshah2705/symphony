@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AGUI_MODEL_PROP,
+  AGUI_PERMISSIONS_PROP,
   FILE_CUSTOM_EVENT,
   INTERRUPT_AUTH_REQUIRED,
   INTERRUPT_INPUT_REQUIRED,
   MODEL_METADATA_KEY,
+  PERMISSIONS_EXTENSION_URI,
   SOURCES_CUSTOM_EVENT,
   UI_CUSTOM_EVENT,
   aguiRunPath,
@@ -17,6 +19,10 @@ test('the AG-UI vocabulary is spelled exactly once', () => {
   // silence — an approval prompt that never renders, not an error.
   assert.equal(AGUI_MODEL_PROP, MODEL_METADATA_KEY);
   assert.equal(AGUI_MODEL_PROP, 'fleet.dev/model');
+  // The permission mode is one choice across two legs, so the AG-UI prop IS the
+  // A2A extension URI: a second spelling would be a second thing to keep equal.
+  assert.equal(AGUI_PERMISSIONS_PROP, PERMISSIONS_EXTENSION_URI);
+  assert.equal(AGUI_PERMISSIONS_PROP, 'https://fleet.dev/extensions/permissions/v1');
   assert.equal(INTERRUPT_INPUT_REQUIRED, 'input-required');
   assert.equal(INTERRUPT_AUTH_REQUIRED, 'auth-required');
   assert.equal(FILE_CUSTOM_EVENT, 'fleet.dev/file');

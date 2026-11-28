@@ -36,6 +36,12 @@ export interface ModelOption {
   label: string;
   model: string;
   default: boolean;
+  /**
+   * The harness behind this row accepts a per-run permission mode, so the
+   * composer's full-access switch is offered. A capability the BFF decides, never
+   * a name the browser guesses: the runtime itself stays server-side.
+   */
+  full_access?: boolean;
 }
 
 // Mirrors Outcome in apps/control-plane/src/a2a/contract.ts and the sessions

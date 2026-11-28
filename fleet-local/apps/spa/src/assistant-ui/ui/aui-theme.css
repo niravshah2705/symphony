@@ -517,6 +517,27 @@
   color: hsl(var(--aui-primary));
 }
 
+/* The permission switch carries a word, not only a glyph, and its armed state is
+   destructive-toned rather than primary-toned: the blue controls in this row are
+   additions (listening, reading aloud), while this one removes a guard. */
+.aui-full-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.aui-full-access.is-on {
+  border-color: hsl(var(--aui-destructive) / 0.7);
+  background: hsl(var(--aui-destructive) / 0.12);
+  color: hsl(var(--aui-destructive));
+}
+
+.aui-full-access:disabled {
+  opacity: 0.45;
+}
+
 @keyframes aui-voice-pulse {
   50% {
     opacity: 0.55;

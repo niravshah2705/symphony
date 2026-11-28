@@ -15,6 +15,12 @@ export interface FleetAgUiOptions {
    */
   threadId: string;
   model: string;
+  /**
+   * Run this conversation's turns with the harness's bypass-permissions mode.
+   * Per conversation, never global: a run that was allowed to act unattended
+   * should not make the next chat unattended by accident.
+   */
+  fullAccess: boolean;
   onError: (error: Error) => void;
 }
 
@@ -52,11 +58,19 @@ export function useFleetAgUi(options: FleetAgUiOptions): AgUiAssistantRuntime {
   // would silently be the start of a different conversation.
   const modelRef = useRef(options.model);
   modelRef.current = options.model;
+  const permissionsRef = useRef(options.fullAccess);
+  permissionsRef.current = options.fullAccess;
   const onErrorRef = useRef(options.onError);
   onErrorRef.current = options.onError;
 
   const [agent] = useState(
-    () => new FleetAgUiAgent({ orgId, projectId, threadId, model: () => modelRef.current || undefined }),
+    () => new FleetAgUiAgent({
+      orgId,
+      projectId,
+      threadId,
+      model: () => modelRef.current || undefined,
+      permissions: () => permissionsRef.current,
+    }),
   );
 
   return useAgUiRuntime({

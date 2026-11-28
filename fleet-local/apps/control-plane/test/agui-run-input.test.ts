@@ -239,3 +239,54 @@ test('content that is neither text nor parts says so', () => {
   const refused = refuse(input({ messages: [{ id: 'm1', role: 'user', content: 7 }] }));
   assert.equal(refused.reason, 'bad_content');
 });
+
+const PERMISSIONS_URI = 'https://fleet.dev/extensions/permissions/v1';
+const BYPASS = { permission_mode: 'bypass_permissions' };
+
+test('a full-access run declares the permissions extension on its message', () => {
+  const { turn } = turnFromRunAgentInput(input({ forwardedProps: { [PERMISSIONS_URI]: BYPASS } }));
+  assert.deepEqual(turn.message.metadata, { [PERMISSIONS_URI]: BYPASS });
+  assert.deepEqual(turn.message.extensions, [PERMISSIONS_URI]);
+});
+
+test('an ordinary run sends the shape that predates the extension', () => {
+  for (const forwardedProps of [{}, { [PERMISSIONS_URI]: { permission_mode: '' } }, { [PERMISSIONS_URI]: null }]) {
+    const { turn } = turnFromRunAgentInput(input({ forwardedProps }));
+    assert.equal(turn.message.metadata, undefined, `${JSON.stringify(forwardedProps)} must send no metadata`);
+    assert.equal(turn.message.extensions, undefined, `${JSON.stringify(forwardedProps)} must declare no extension`);
+  }
+});
+
+test('both answers a paused task can take keep the mode alongside the HITL payload', () => {
+  const approval = { type: 'tool_approval_response', approvals: [{ id: 'call-1', approved: true }] };
+  const structured = turnFromRunAgentInput(
+    input({ messages: [], forwardedProps: { [PERMISSIONS_URI]: BYPASS }, resume: [{ interruptId: 'task-9', status: 'resolved', payload: approval }] }),
+  ).turn;
+  assert.deepEqual(structured.message.extensions, ['https://kagent.dev/extensions/hitl/v1', PERMISSIONS_URI]);
+  assert.deepEqual(structured.message.metadata?.['https://kagent.dev/extensions/hitl/v1'], approval, 'the answer is not displaced');
+  assert.deepEqual(structured.message.metadata?.[PERMISSIONS_URI], BYPASS);
+
+  const text = turnFromRunAgentInput(
+    input({ messages: [], forwardedProps: { [PERMISSIONS_URI]: BYPASS }, resume: [{ interruptId: 'task-9', status: 'resolved', payload: 'go ahead' }] }),
+  ).turn;
+  assert.deepEqual(text.message.metadata, { [PERMISSIONS_URI]: BYPASS }, 'a text answer declares only permissions');
+  assert.deepEqual(text.message.extensions, [PERMISSIONS_URI]);
+});
+
+test('abandoning an answer grants nothing', () => {
+  const { turn } = turnFromRunAgentInput(
+    input({
+      messages: [],
+      forwardedProps: { [PERMISSIONS_URI]: BYPASS },
+      resume: [{ interruptId: 'task-9', status: 'cancelled' }],
+    }),
+  );
+  assert.equal(turn.cancelTaskId, 'task-9');
+  assert.equal(turn.message.metadata, undefined, 'a cancelled task runs no turn, so it needs no mode');
+});
+
+test('a permission mode that is not the one supported is refused, not dropped', () => {
+  assert.equal(refuse(input({ forwardedProps: { [PERMISSIONS_URI]: { permission_mode: 'accept_edits' } } })).reason, 'permission_mode_unsupported');
+  assert.equal(refuse(input({ forwardedProps: { [PERMISSIONS_URI]: 'bypass_permissions' } })).reason, 'permission_mode_invalid');
+  assert.equal(refuse(input({ forwardedProps: { [PERMISSIONS_URI]: { permission_mode: 1 } } })).reason, 'permission_mode_invalid', 'a non-string mode is not silently the default');
+});

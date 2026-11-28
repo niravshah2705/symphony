@@ -64,11 +64,19 @@ interface ChatSurfaceProps {
 function ChatSurface(props: ChatSurfaceProps) {
   const { orgId, projectId, projects, models, model, ready, orgStatus, sessions, active, threadId, started, branches, onFork, onSwitchBranch, composerSeed } = props;
   const [runError, setRunError] = useState('');
+  // Full access is a property of THIS conversation, and this component is mounted
+  // per thread, so a new chat, a fork, or a branch switch starts it back off for
+  // free — no reset call to forget in the parent.
+  const [fullAccess, setFullAccess] = useState(false);
+  // Only a row whose harness reads a per-turn mode may offer the switch; a toggle
+  // that does nothing is worse than one that is absent.
+  const canFullAccess = models.find((m) => m.id === model)?.full_access === true;
   const runtime = useFleetAgUi({
     orgId,
     projectId,
     threadId,
     model,
+    fullAccess: fullAccess && canFullAccess,
     onError: (err) => setRunError(err.message),
   });
   // The facade keeps a conversation on the agent its first turn picked, so the
@@ -130,6 +138,9 @@ function ChatSurface(props: ChatSurfaceProps) {
             onAnswerError={(message) => setRunError(message)}
             onFork={onFork}
             composerSeed={composerSeed}
+            fullAccess={fullAccess && canFullAccess}
+            fullAccessEnabled={canFullAccess}
+            onFullAccess={setFullAccess}
           />
         </div>
 

@@ -181,6 +181,10 @@ test('the agent step waits only for non-experimental agents', () => {
 
 test('the chat picker hides experimental models and sends no runtime', () => {
   const rows = chatModels(gatingCatalog);
-  assert.deepEqual(rows, [{ id: 'mock', label: 'Mock GPT (offline)', model: 'mock-gpt', default: true }]);
+  assert.deepEqual(rows, [{ id: 'mock', label: 'Mock GPT (offline)', model: 'mock-gpt', default: true, full_access: false }]);
   assert.equal('runtime' in (rows[0] as object), false);
+  // The picker learns only whether a row takes a per-run permission mode, never
+  // which harness that row is — the same rule that keeps `runtime` out.
+  const offered = chatModels(gatingCatalog.map((m) => ({ ...m, experimental: false })));
+  assert.deepEqual(offered.map((m) => [m.id, m.full_access]), [['mock', false], ['qoder', true]]);
 });

@@ -6,6 +6,11 @@ import { HttpAgent, type RunAgentInput, type RunAgentParameters } from '@ag-ui/c
 // uses the catalog default instead of failing loudly.
 const MODEL_PROP = 'fleet.dev/model';
 
+// Mirrors AGUI_PERMISSIONS_PROP, which is the A2A permissions extension URI
+// itself: one choice, one key, so the run endpoint needs no translation table.
+const PERMISSIONS_PROP = 'https://fleet.dev/extensions/permissions/v1';
+const PERMISSIONS_BYPASS = { permission_mode: 'bypass_permissions' };
+
 // Mirrors aguiRunPath() in packages/shared/src/agui.ts. The project scope lives
 // inside the URL so that identity never comes from a handle the client chose.
 export function aguiRunUrl(orgId: string, projectId: string): string {
@@ -19,6 +24,8 @@ export interface FleetAgentOptions {
   threadId: string;
   /** Read at run time, so changing the model selector never rebuilds the agent. */
   model: () => string | undefined;
+  /** Read at run time, for the same reason: a toggle must not rebuild a live run. */
+  permissions: () => boolean;
 }
 
 // The adapter assembles `forwardedProps` from the model context alone
@@ -30,6 +37,7 @@ export interface FleetAgentOptions {
 // without touching the library.
 export class FleetAgUiAgent extends HttpAgent {
   private readonly readModel: () => string | undefined;
+  private readonly readPermissions: () => boolean;
 
   constructor(options: FleetAgentOptions) {
     super({
@@ -39,12 +47,23 @@ export class FleetAgUiAgent extends HttpAgent {
       threadId: options.threadId,
     });
     this.readModel = options.model;
+    this.readPermissions = options.permissions;
   }
 
   override prepareRunAgentInput(parameters?: RunAgentParameters): RunAgentInput {
     const input = super.prepareRunAgentInput(parameters);
     const model = this.readModel();
-    if (!model) return input;
-    return { ...input, forwardedProps: { ...input.forwardedProps, [MODEL_PROP]: model } };
+    // The off state sends no key at all, which is the wire shape from before this
+    // extension existed; an explicit "default" would be a second meaning to parse.
+    const permissions = this.readPermissions() ? PERMISSIONS_BYPASS : undefined;
+    if (!model && !permissions) return input;
+    return {
+      ...input,
+      forwardedProps: {
+        ...input.forwardedProps,
+        ...(model ? { [MODEL_PROP]: model } : {}),
+        ...(permissions ? { [PERMISSIONS_PROP]: permissions } : {}),
+      },
+    };
   }
 }

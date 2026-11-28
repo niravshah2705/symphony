@@ -11,7 +11,16 @@
 // LAST user message as this turn's input, and forward nothing else.
 
 import { randomUUID } from 'node:crypto';
-import { AGUI_MODEL_PROP, HITL_EXTENSION_URI, HITL_TYPE_ASK_USER_RESPONSE, HITL_TYPE_TOOL_APPROVAL_RESPONSE } from '@fleet-local/shared';
+import {
+  AGUI_MODEL_PROP,
+  AGUI_PERMISSIONS_PROP,
+  HITL_EXTENSION_URI,
+  HITL_TYPE_ASK_USER_RESPONSE,
+  HITL_TYPE_TOOL_APPROVAL_RESPONSE,
+  PERMISSIONS_EXTENSION_URI,
+  PERMISSION_MODE_BYPASS,
+  permissionsEnvelope,
+} from '@fleet-local/shared';
 import type { RestTurn } from '../a2a/translate.ts';
 import type { HitlAskUserResponse, HitlToolApprovalResponse } from '@fleet-local/shared';
 import type { A2APart } from '../kagent/a2a.ts';
@@ -55,6 +64,35 @@ function modelIdOf(body: Obj): string | undefined {
   const props = body.forwardedProps;
   if (!isObj(props)) return undefined;
   return str(props[AGUI_MODEL_PROP]);
+}
+
+// The permission mode is the other per-run choice, and it has one legal value.
+// Anything else at that key is refused instead of being dropped: a "full access"
+// control that quietly fell back to the default is indistinguishable from one
+// that worked, which is the opposite of what an operator is trusting.
+function permissionModeOf(body: Obj): string {
+  const props = body.forwardedProps;
+  if (!isObj(props)) return '';
+  const raw = props[AGUI_PERMISSIONS_PROP];
+  if (raw === undefined || raw === null) return '';
+  if (!isObj(raw)) {
+    throw new A2ARequestError(400, 'the permissions prop must be an object with a permission_mode', {
+      reason: 'permission_mode_invalid',
+    });
+  }
+  const value = raw.permission_mode;
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') {
+    throw new A2ARequestError(400, 'the permissions prop must be an object with a permission_mode', {
+      reason: 'permission_mode_invalid',
+    });
+  }
+  if (value !== PERMISSION_MODE_BYPASS) {
+    throw new A2ARequestError(400, `permission mode must be "${PERMISSION_MODE_BYPASS}"`, {
+      reason: 'permission_mode_unsupported',
+    });
+  }
+  return value;
 }
 
 function lastUserMessage(messages: unknown): Obj | undefined {
@@ -176,7 +214,7 @@ function structuredResume(payload: Obj): { metadataPayload: Obj; summary: string
   return undefined;
 }
 
-function resumeTurn(resume: unknown, run: ParsedRun): RestTurn {
+function resumeTurn(resume: unknown, run: ParsedRun, permissionMode: string): RestTurn {
   if (!Array.isArray(resume) || resume.length === 0) {
     throw new A2ARequestError(400, 'resume must be a non-empty array', { reason: 'empty_resume' });
   }
@@ -190,6 +228,7 @@ function resumeTurn(resume: unknown, run: ParsedRun): RestTurn {
   if (str(entry.status) === 'cancelled') {
     // The message is never sent — server.ts answers this turn with CancelTask —
     // but the task handle rides on it so openTurn resolves the paused session.
+    // No permissions envelope either: a cancelled task runs nothing.
     return {
       message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [], taskId: interruptId },
       cancelTaskId: interruptId,
@@ -197,6 +236,7 @@ function resumeTurn(resume: unknown, run: ParsedRun): RestTurn {
       pushConfigRequested: false,
     };
   }
+  const envelope = permissionsEnvelope(permissionMode);
   const payload = entry.payload;
   if (typeof payload === 'string') {
     if (payload === '') {
@@ -206,7 +246,13 @@ function resumeTurn(resume: unknown, run: ParsedRun): RestTurn {
       });
     }
     return {
-      message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text: payload }], taskId: interruptId },
+      message: {
+        messageId: randomUUID(),
+        role: 'ROLE_USER',
+        parts: [{ text: payload }],
+        taskId: interruptId,
+        ...envelope,
+      },
       threadId: run.threadId,
       pushConfigRequested: false,
     };
@@ -224,8 +270,10 @@ function resumeTurn(resume: unknown, run: ParsedRun): RestTurn {
       role: 'ROLE_USER',
       parts: [{ text: structured.summary }],
       taskId: interruptId,
-      metadata: { [HITL_EXTENSION_URI]: structured.metadataPayload },
-      extensions: [HITL_EXTENSION_URI],
+      // Two extensions on one message: the answer the paused task is waiting for,
+      // and the mode the resumed segment should run under.
+      metadata: { ...(envelope.metadata ?? {}), [HITL_EXTENSION_URI]: structured.metadataPayload },
+      extensions: [HITL_EXTENSION_URI, ...(envelope.extensions ?? [])],
     },
     threadId: run.threadId,
     pushConfigRequested: false,
@@ -236,9 +284,10 @@ export function turnFromRunAgentInput(body: unknown): { run: ParsedRun; turn: Re
   if (!isObj(body)) throw new A2ARequestError(400, 'request body must be an object', { reason: 'bad_run_input' });
   const run = parseRunHeader(body);
   const modelId = modelIdOf(body);
+  const permissionMode = permissionModeOf(body);
 
   if (body.resume !== undefined) {
-    const turn = resumeTurn(body.resume, run);
+    const turn = resumeTurn(body.resume, run, permissionMode);
     if (modelId) turn.modelId = modelId;
     return { run, turn };
   }
@@ -249,7 +298,7 @@ export function turnFromRunAgentInput(body: unknown): { run: ParsedRun; turn: Re
   return {
     run,
     turn: {
-      message: { messageId: randomUUID(), role: 'ROLE_USER', parts },
+      message: { messageId: randomUUID(), role: 'ROLE_USER', parts, ...permissionsEnvelope(permissionMode) },
       modelId,
       threadId: run.threadId,
       pushConfigRequested: false,

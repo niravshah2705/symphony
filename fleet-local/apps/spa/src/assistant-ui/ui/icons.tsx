@@ -85,3 +85,19 @@ export const SpeakerOffIcon: FC<SVGProps<SVGSVGElement>> = (props) => (
     <path d="m22 9-5 6" />
   </svg>
 );
+
+// Permission state of the next run: a shield means the harness still asks before
+// it acts; a broken shield means the operator turned those checks off.
+export const ShieldCheckIcon: FC<SVGProps<SVGSVGElement>> = (props) => (
+  <svg {...svg(props)}>
+    <path d="M12 3l7 3v5c0 4.4-3 8.2-7 10-4-1.8-7-5.6-7-10V6z" />
+    <path d="m9 12 2 2 4-4" />
+  </svg>
+);
+
+export const ShieldOffIcon: FC<SVGProps<SVGSVGElement>> = (props) => (
+  <svg {...svg(props)}>
+    <path d="M12 3l7 3v5c0 4.4-3 8.2-7 10-4-1.8-7-5.6-7-10V6z" />
+    <path d="m4 4 16 16" />
+  </svg>
+);

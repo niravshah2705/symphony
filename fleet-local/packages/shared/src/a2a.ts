@@ -34,6 +34,28 @@ export const HITL_TYPE_TOOL_APPROVAL_RESPONSE = 'tool_approval_response';
 export const HITL_TYPE_ASK_USER_RESPONSE = 'ask_user_response';
 export const TOOL_APPROVAL_RESPONSE_TYPE = HITL_TYPE_TOOL_APPROVAL_RESPONSE;
 
+// Which permission mode a run uses is a per-turn choice, so it travels as Message
+// extension metadata rather than as harness config: one Harness CR is shared by
+// every run of an org's qoder agent, and a baked-in mode cannot be off for one
+// conversation and on for the next. Byte-identical to the Go constant in
+// go/api/a2a/permissions.go.
+export const PERMISSIONS_EXTENSION_URI = 'https://fleet.dev/extensions/permissions/v1';
+export const PERMISSION_MODE_BYPASS = 'bypass_permissions';
+
+// permissionsEnvelope returns the metadata + extensions fields one message needs
+// to request a mode. An empty mode returns nothing at all: the off state must be
+// the wire shape that predates this extension, or a harness that ignores it and a
+// harness that honours the default look different in the request.
+export function permissionsEnvelope(
+  mode: string,
+): { metadata: Record<string, unknown>; extensions: string[] } | Record<string, never> {
+  if (!mode) return {};
+  return {
+    metadata: { [PERMISSIONS_EXTENSION_URI]: { permission_mode: mode } },
+    extensions: [PERMISSIONS_EXTENSION_URI],
+  };
+}
+
 // kagent's tool-activity convention (go/api/a2a/tool_activity.go): a DATA part
 // whose metadata names the part-type. Byte-identical spellings, or the parse
 // silently stops matching — the same drift the thought marker above warns about.
