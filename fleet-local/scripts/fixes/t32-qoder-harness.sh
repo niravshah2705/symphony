@@ -135,10 +135,14 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
   #     The BFF runs the exchange (it holds the cluster and DB access this needs) and
   #     prints only the action, never a token. QODER_TOKEN=<pat> above is what makes
   #     this succeed on a fresh tenant; without a PAT the mint is a no-op skip.
+  # `|| true` on the assignment, not on the echo: a PAT that no longer exchanges makes
+  # node exit non-zero, and under pipefail that killed the run before the helm upgrade —
+  # so a dead credential blocked the image re-point, which the WARN below already says is
+  # the rotation loop's job to retry.
   mint=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e \
     "const m = await import('/app/apps/control-plane/dist/credentials/qoderTokens.js');
      const r = await m.mintQoderToken({ namespace: process.argv[1], secretName: process.argv[2], orgId: process.argv[3] });
-     console.log(r.action + (r.reason ? ':' + r.reason : ''));" "$ns" "$secret" "$orgId" 2>&1 </dev/null | tail -1)
+     console.log(r.action + (r.reason ? ':' + r.reason : ''));" "$ns" "$secret" "$orgId" 2>&1 </dev/null | tail -1) || true
   case "$mint" in
     exchanged|refreshed|fresh) echo "  mint: $mint ($TOKENKEY is a live jt-* in the Secret)" ;;
     *) echo "  WARN: mint reported \"$mint\" — the rotation loop will retry; the first turn may be refused" ;;
