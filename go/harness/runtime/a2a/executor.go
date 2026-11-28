@@ -818,8 +818,11 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if reqCtx.Message.Role != a2atype.MessageRoleUser {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts only user messages")
 	}
-	// A resume carries the mode of the run it continues, so every turn shape
-	// reads it here rather than only the first prompt of a conversation.
+	// Read on every turn shape, not only a first prompt, so an unsupported value
+	// is refused before the run starts instead of silently ignored. A parked
+	// turn's continuation rebuilds its input from the driver's pending record, so
+	// the mode on a resume validates the request without re-arming the segment —
+	// see Turn.PermissionMode.
 	permissionMode, err := apia2a.ParsePermissions(reqCtx.Message)
 	if err != nil {
 		return runtime.Turn{}, err
