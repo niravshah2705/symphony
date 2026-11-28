@@ -17,6 +17,7 @@ import (
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/qoder/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
+	"github.com/niravshah2705/symphony/go/pkg/logging"
 )
 
 // Config is the constructed driver input.
@@ -57,14 +58,22 @@ func (d *Driver) Validate(ctx context.Context) error {
 
 // Args renders the CLI invocation for one turn. The prompt travels on stdin so
 // large compiled instructions stay out of argv.
-func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+2)
+func (d *Driver) Args(turn runtime.Turn) []string {
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+3)
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	if sp := strings.TrimSpace(d.runtime.SystemPrompt); sp != "" {
 		args = append(args, "--system-prompt", sp)
+	}
+	// qodercli's --permission-mode accepts the same names as its
+	// --dangerously-skip-permissions switch, so the bypass mode is spelled as a
+	// mode rather than as the legacy flag. a2a.validateRequest rejects any other
+	// value, so this case list is bounded by the wire whitelist.
+	switch turn.PermissionMode {
+	case runtime.PermissionModeBypassPermissions:
+		args = append(args, "--permission-mode", turn.PermissionMode)
 	}
 	return args
 }
@@ -88,7 +97,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, err
 	}
 
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args(turn)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
 	cmd.Env = d.environment
@@ -106,6 +115,11 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	if err := cmd.Start(); err != nil {
 		return runtime.Outcome{}, fmt.Errorf("start qoder: %w", err)
 	}
+	// One line per run records the mode the CLI was launched with, so a
+	// full-access turn is provable from the Actor's log rather than inferred
+	// from the UI's toggle state.
+	logging.FromContext(ctx).InfoContext(ctx, "started qoder cli",
+		"executable", d.runtime.Executable, "permission_mode", turn.PermissionMode)
 	go func() {
 		_, _ = io.WriteString(stdin, turn.Prompt)
 		_ = stdin.Close()

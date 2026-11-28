@@ -818,6 +818,12 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if reqCtx.Message.Role != a2atype.MessageRoleUser {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts only user messages")
 	}
+	// A resume carries the mode of the run it continues, so every turn shape
+	// reads it here rather than only the first prompt of a conversation.
+	permissionMode, err := apia2a.ParsePermissions(reqCtx.Message)
+	if err != nil {
+		return runtime.Turn{}, err
+	}
 	if reqCtx.StoredTask != nil && requiresInput(reqCtx.StoredTask.Status.State) {
 		approvalRequest, err := apia2a.ParseToolApprovalRequest(reqCtx.StoredTask.Status.Message)
 		if err != nil {
@@ -837,7 +843,7 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 			decision := response.Approvals[0]
 			return runtime.Turn{InputResponse: &runtime.ApprovalDecision{
 				ID: decision.ID, Approved: decision.Approved, RejectionReason: decision.RejectionReason,
-			}}, nil
+			}, PermissionMode: permissionMode}, nil
 		}
 		askRequest, err := apia2a.ParseAskUserRequest(reqCtx.StoredTask.Status.Message)
 		if err != nil {
@@ -857,7 +863,7 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 		for index, answer := range response.Answers {
 			answers[index] = append([]string(nil), answer.Answer...)
 		}
-		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}}, nil
+		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}, PermissionMode: permissionMode}, nil
 	}
 	if len(reqCtx.Message.Parts) != 1 || reqCtx.Message.Parts[0] == nil {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts exactly one user text part")
@@ -866,7 +872,7 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if text == "" {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts a non-empty text part")
 	}
-	return runtime.Turn{Prompt: text}, nil
+	return runtime.Turn{Prompt: text, PermissionMode: permissionMode}, nil
 }
 
 func requiresInput(state a2atype.TaskState) bool {

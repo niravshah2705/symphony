@@ -20,6 +20,12 @@ func (e *CancellationError) Error() string {
 }
 func (e *CancellationError) Unwrap() error { return e.Err }
 
+// PermissionModeBypassPermissions asks the runtime to act without asking a
+// human before each side effecting tool call. It is the CLI-native
+// "bypass_permissions" spelling, not a symphony invention, so a harness that
+// has no such mode must ignore the value rather than approximate it.
+const PermissionModeBypassPermissions = "bypass_permissions"
+
 // Turn is one invocation of an Actor's root conversation.
 type Turn struct {
 	TaskID         string
@@ -28,6 +34,10 @@ type Turn struct {
 	Prompt         string
 	ContinuationID string
 	InputResponse  InputResponse
+	// PermissionMode is the per-turn override parsed from the request message;
+	// empty means the runtime's own default. Only harnesses whose native CLI
+	// has an equivalent mode honour it.
+	PermissionMode string
 }
 
 // InputResponse is one structured response to a parked native turn.
