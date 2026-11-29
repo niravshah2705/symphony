@@ -100,7 +100,11 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
   #    .data.key authenticates against LiteLLM, which this agent no longer dials, so it
   #    is never copied into either Qoder key: a run that leaves that value in place
   #    produces an agent that boots and is refused on the first turn.
-  have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" 2>/dev/null | tr -d '\n')
+  # `|| true`, for the same reason as the mint below: an org that was never
+  # provisioned has no Secret at all, and under `set -euo pipefail` the failed read
+  # would abort the whole run instead of falling through to the SKIP below — which
+  # silently withheld the re-point from every tenant ordered after it.
+  have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" 2>/dev/null | tr -d '\n' || true)
   if [ -n "${QODER_TOKEN:-}" ]; then
     printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN" | base64 | tr -d '\n')" \
       | k -n "$ns" patch secret "$secret" --type merge --patch-file=/dev/stdin >/dev/null
