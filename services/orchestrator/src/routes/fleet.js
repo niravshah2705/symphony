@@ -9,10 +9,10 @@
  * authentication + requireOrganizationContext + reverse proxy unchanged; these
  * handlers never re-derive tenancy from raw headers.
  *
- *   GET /agents         configured agent profiles (workspace store)
- *   GET /actors         live substrate actors (control-plane read)
- *   GET /actors/usage   per-actor compute sessions (billing ledger rows)
- *   GET /tokens/usage   per-run LLM token / credit usage (billing ledger rows)
+ *   GET /agents          configured agent profiles (workspace store)
+ *   GET /actors          live substrate actors (control-plane read)
+ *   GET /usage/actors    per-actor compute sessions (billing ledger rows)
+ *   GET /usage/token     per-run LLM token / credit usage (billing ledger rows)
  */
 
 const express = require('express');
@@ -71,10 +71,10 @@ router.get(
   })
 );
 
-// GET /api/agent/fleet/actors/usage — actor-compute sessions for the tenant.
+// GET /api/agent/fleet/usage/actors — actor-compute sessions for the tenant.
 // `?status=RUNNING|CLOSED` optionally narrows the ledger rows.
 router.get(
-  '/actors/usage',
+  '/usage/actors',
   asyncHandler(async (req, res) => {
     const scope = scopeOf(req);
     const status = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
@@ -90,11 +90,11 @@ router.get(
   })
 );
 
-// GET /api/agent/fleet/tokens/usage — per-run LLM token/credit usage rows for
+// GET /api/agent/fleet/usage/token — per-run LLM token/credit usage rows for
 // the tenant. Optional `?since=<ISO>` and `?limit=<n>` window the newest-first
 // rows; `totals` aggregates across the (possibly windowed) set.
 router.get(
-  '/tokens/usage',
+  '/usage/token',
   asyncHandler(async (req, res) => {
     const scope = scopeOf(req);
     let rows = listUsageRecords().filter((r) => inScope(r, scope));

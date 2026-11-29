@@ -73,8 +73,8 @@ describe('swagger API docs gating', () => {
     const fleetPaths = [
       '/api/agent/fleet/agents',
       '/api/agent/fleet/actors',
-      '/api/agent/fleet/actors/usage',
-      '/api/agent/fleet/tokens/usage',
+      '/api/agent/fleet/usage/actors',
+      '/api/agent/fleet/usage/token',
     ];
     it('declares a Fleet tag', () => {
       assert.ok((swaggerDocument.tags || []).some((t) => t.name === 'Fleet'));

@@ -92,15 +92,15 @@ test('actor usage is scoped by organization, then narrowed by project when selec
   store.listActorSessions = () => ACTOR_SESSIONS.slice();
   const router = loadFleet({});
 
-  const orgOnly = await call(routeHandler(router, '/actors/usage'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: {} });
+  const orgOnly = await call(routeHandler(router, '/usage/actors'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: {} });
   assert.deepEqual(orgOnly.body.actorUsage.map((s) => s.id), ['as1', 'as2']);
   assert.deepEqual(orgOnly.body.totals, { sessions: 2, running: 1, seconds: 90 });
 
-  const scoped = await call(routeHandler(router, '/actors/usage'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: {} });
+  const scoped = await call(routeHandler(router, '/usage/actors'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: {} });
   assert.deepEqual(scoped.body.actorUsage.map((s) => s.id), ['as1']);
   assert.deepEqual(scoped.body.totals, { sessions: 1, running: 1, seconds: 30 });
 
-  const running = await call(routeHandler(router, '/actors/usage'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: { status: 'RUNNING' } });
+  const running = await call(routeHandler(router, '/usage/actors'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: { status: 'RUNNING' } });
   assert.deepEqual(running.body.actorUsage.map((s) => s.id), ['as1']);
 });
 
@@ -110,14 +110,14 @@ test('token usage aggregates over the scope and hides other orgs', async (t) => 
   store.listUsageRecords = () => USAGE_RECORDS.slice();
   const router = loadFleet({});
 
-  const orgOnly = await call(routeHandler(router, '/tokens/usage'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: {} });
+  const orgOnly = await call(routeHandler(router, '/usage/token'), { fleetContext: { organizationId: 'orgA', projectId: '' }, query: {} });
   assert.deepEqual(orgOnly.body.tokenUsage.map((r) => r.id), ['u1', 'u2', 'u4']);
   assert.equal(orgOnly.body.totals.inputTokens, 340);
   assert.equal(orgOnly.body.totals.outputTokens, 150);
   assert.equal(orgOnly.body.totals.totalTokens, 490);
   assert.equal(orgOnly.body.totals.costTokenCredits, 9);
 
-  const scoped = await call(routeHandler(router, '/tokens/usage'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: {} });
+  const scoped = await call(routeHandler(router, '/usage/token'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: {} });
   assert.deepEqual(scoped.body.tokenUsage.map((r) => r.id), ['u1']);
   assert.equal(scoped.body.totals.totalTokens, 150);
 });
@@ -132,10 +132,10 @@ test('token usage honors since and limit', async (t) => {
   store.listUsageRecords = () => dated.slice();
   const router = loadFleet({});
 
-  const since = await call(routeHandler(router, '/tokens/usage'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: { since: '2026-01-02T00:00:00Z' } });
+  const since = await call(routeHandler(router, '/usage/token'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: { since: '2026-01-02T00:00:00Z' } });
   assert.deepEqual(since.body.tokenUsage.map((r) => r.id), ['u1']);
 
-  const limited = await call(routeHandler(router, '/tokens/usage'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: { limit: '1' } });
+  const limited = await call(routeHandler(router, '/usage/token'), { fleetContext: { organizationId: 'orgA', projectId: 'p1' }, query: { limit: '1' } });
   assert.equal(limited.body.tokenUsage.length, 1);
   assert.equal(limited.body.totals.records, 2, 'totals aggregate the full scope, limit windows only the returned rows');
 });
@@ -147,8 +147,8 @@ test('no organization header (trusted local profile) lists every row', async (t)
   store.listUsageRecords = () => USAGE_RECORDS.slice();
   const router = loadFleet({});
 
-  const actors = await call(routeHandler(router, '/actors/usage'), { fleetContext: {}, query: {} });
+  const actors = await call(routeHandler(router, '/usage/actors'), { fleetContext: {}, query: {} });
   assert.deepEqual(actors.body.actorUsage.map((s) => s.id), ['as1', 'as2', 'as3']);
-  const tokens = await call(routeHandler(router, '/tokens/usage'), { fleetContext: {}, query: {} });
+  const tokens = await call(routeHandler(router, '/usage/token'), { fleetContext: {}, query: {} });
   assert.deepEqual(tokens.body.tokenUsage.map((r) => r.id), ['u1', 'u2', 'u3', 'u4']);
 });
