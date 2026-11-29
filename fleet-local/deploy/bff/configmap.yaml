@@ -41,14 +41,20 @@ data:
       "model":"qwen3.8-flash","runtime":"qoder"}]
   # Qoder BYO harness image. Empty = no qoder objects are rendered for anyone.
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
-  # config.ts refuses to boot on one. This is the index digest that
-  # .github/workflows/build-runtime-images.yml published for
-  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.92 AFTER the ADK-boot fix
-  # (#362, go/harness/qoder/config.Load); the pre-fix build cannot start under a
-  # BYO bundle. Verified locally: booting the arm64 manifest of this digest with
-  # an ADK bundle logs `loaded harness configuration source=adk`. Existing
+  # config.ts refuses to boot on one.
+  # LOCAL DEV BUILD, not a CI artifact: this digest came from
+  # `docker build -f go/harness/qoder/Dockerfile -t …:perms-dev go` and carries the
+  # per-turn permission mode plus the 90s CLI-validation budget. It supersedes the
+  # 1.1.92 build that .github/workflows/build-runtime-images.yml published after the
+  # ADK-boot fix (#362, go/harness/qoder/config.Load), which cannot boot at all here:
+  # `qodercli --version` takes ~27s inside the Actor, past the 15s the old binary
+  # allowed, so executor.New was killed before it could serve /readyz. After merge,
+  # replace with the CI-published digest from
+  # `gh workflow run build-runtime-images.yml -f runtime=qoder -f rebuild=all`.
+  # Verified locally: booting the arm64 manifest of this digest with an ADK bundle
+  # logs `loaded harness configuration source=adk` and reaches Ready. Existing
   # tenants were synced with scripts/fixes/t32-qoder-harness.sh.
-  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:96ddf42d51a47d7ed4253466cb470abc270f3027d1977a79d69f31b82d560ae7"
+  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:d94c93c192f1574f78e12c68d5b22c8568dccd57c175bb12c876b402b856f50d"
   # The image ENTRYPOINT, and the Secret key the tenant's Qoder token lives under.
   # The latter is an env name WE author (it is the EgressPolicy's secretRef key and
   # the BYOK envKey we configure the CLI with) — qodercli has no built-in
