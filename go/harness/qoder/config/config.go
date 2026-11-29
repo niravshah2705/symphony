@@ -23,6 +23,12 @@ const (
 	PinnedQoderVersion = "1.1.92"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "QODER_DISABLE_AUTO_UPDATE"
+	// ValidateTimeout bounds the boot-time `qodercli --version` check. A single warm
+	// invocation of this CLI takes ~10s, so the 15s budget the other harnesses use is
+	// exceeded on a contended Actor: the check is killed and surfaces as
+	// "validate qodercli install: signal: killed", which aborts the golden build and
+	// never serves /readyz.
+	ValidateTimeout = 90 * time.Second
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for

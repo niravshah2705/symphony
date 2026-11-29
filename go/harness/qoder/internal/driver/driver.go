@@ -10,7 +10,6 @@ import (
 	"io"
 	"os/exec"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -41,7 +40,7 @@ func New(cfg Config) *Driver {
 
 // Validate confirms the native CLI is installed and, when strict, at the pinned version.
 func (d *Driver) Validate(ctx context.Context) error {
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, config.ValidateTimeout)
 	defer cancel()
 	checkCmd := exec.CommandContext(checkCtx, d.runtime.Executable, "--version")
 	checkCmd.Env = d.environment

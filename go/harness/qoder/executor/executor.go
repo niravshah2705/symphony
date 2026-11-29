@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
@@ -39,7 +38,7 @@ func New(ctx context.Context, cfg Config) (a2asrv.AgentExecutor, io.Closer, erro
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Qoder Harness: %w", err)
 	}
-	validateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	validateCtx, cancel := context.WithTimeout(ctx, config.ValidateTimeout)
 	defer cancel()
 	if err := runner.Validate(validateCtx); err != nil {
 		_ = runner.Close()
