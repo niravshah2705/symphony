@@ -676,6 +676,7 @@ jobs:
             -var="spa_origin=${{ vars.SPA_ORIGIN || 'https://storage.googleapis.com' }}"
             -var="api_base_url=${GATEWAY_URL}"
             -var="firebase_allowed_domain=${{ vars.FIREBASE_ALLOWED_DOMAIN }}"
+            -var="firebase_auth_domain=${{ vars.FIREBASE_AUTH_DOMAIN }}"
             -var="custom_domain=${CUSTOM_DOMAIN_ARG}"
             -var="marketing_custom_domain=${{ vars.MARKETING_CUSTOM_DOMAIN || 'www.archagentix.com' }}"
             -var="auth_admin_emails=${{ vars.AUTH_ADMIN_EMAILS }}"

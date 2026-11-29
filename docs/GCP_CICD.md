@@ -226,6 +226,14 @@ gh variable set TF_STATE_BUCKET  --repo niravshah2705/symphony --body "adlc-9e72
 # FIREBASE_API_KEY is NOT needed — Terraform reads it from the managed Firebase
 # web app (data.google_firebase_web_app_config) and injects it into the gateway.
 # Optional: gh variable set FIREBASE_ALLOWED_DOMAIN --repo niravshah2705/symphony --body "yourco.com"
+# Optional: gh variable set FIREBASE_AUTH_DOMAIN --repo niravshah2705/symphony --body "platform.archagentix.com"
+#   The host the Google/Microsoft sign-in popup runs on, and the label Google shows in
+#   "Choose an account to continue to ...". Empty = <project>.firebaseapp.com. Set it only
+#   after (a) the domain is attached to the Hosting site AND enabled as the Firebase Auth
+#   custom domain (Authentication -> Settings -> Custom domain), and (b) the Azure redirect
+#   URI is https://<that-domain>/__/auth/handler (docs/MICROSOFT_LOGIN_SETUP.md) — otherwise
+#   Microsoft sign-in fails with AADSTS50011. One Tap ignores this host: it keys on the OAuth
+#   client's Authorized JavaScript origins (GOOGLE_ONE_TAP_CLIENT_ID).
 # Optional RBAC bootstrap: gh variable set AUTH_ADMIN_EMAILS --repo niravshah2705/symphony --body "you@corp.com"
 #   (admins at sign-in) and AUTH_DEFAULT_ROLE (default "viewer"). Other roles are
 #   assigned as Firebase custom claims via services/gateway/scripts/set-user-role.js.
