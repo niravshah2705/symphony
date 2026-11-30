@@ -7,7 +7,16 @@
 import { FLEET_HEADERS, type ModelCatalogEntry } from '@fleet-local/shared';
 import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
 
-export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
+// OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
+// collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
+// the collector's HTTP listener.
+//
+// The name is the FQDN. CoreDNS serves the cluster.local zone only, so
+// opentelemetry-collector.otel-system.svc resolves purely because a pod's
+// /etc/resolv.conf appends cluster.local as a search domain — and an Actor asks its
+// own resolver, which appends nothing, so the short form is NXDOMAIN even when the
+// EgressPolicy grants it.
+export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc.cluster.local:4318';
 
 // What the qodercli inside the Actor is given: a job-token envelope whose token is
 // inert. Verified against the published 1.1.92 bundle —
@@ -188,6 +197,10 @@ export function buildTenantValues(input: TenantValuesInput) {
                 },
               })),
               ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
+              // An Actor reaches only what this list names, so the OTLP endpoint needs
+              // its own grant. No `authentication` — the collector wants no credential,
+              // and a header rewrite on a path that sends none is a 400.
+              { origin: ACTOR_OTLP },
             ],
           },
         ]

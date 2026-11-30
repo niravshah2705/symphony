@@ -51,6 +51,21 @@ fi
 if kc -n ate-system get secret kagent-rustfs-credentials >/dev/null 2>&1; then
   bash scripts/20-langfuse.sh
   bash scripts/30-litellm.sh
+
+  # Langfuse ingest for Actor traces: the collector's otlphttp/langfuse exporter reads
+  # LANGFUSE_OTLP_BASIC (base64 of the project key pair) from its env. The pair stays out
+  # of the Collector ConfigMap because a ConfigMap is a plain `get`-able object, and the
+  # public key is the same one scripts/30-litellm.sh seeds. The `envFrom` ref is optional,
+  # so a cluster without Langfuse still boots the collector and only logs a 401 there.
+  if kc -n langfuse get secret langfuse-stores >/dev/null 2>&1; then
+    LFSK=$(kc -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
+    kc -n otel-system create secret generic langfuse-otlp-keys \
+      --from-literal=LANGFUSE_OTLP_BASIC="$(printf 'pk-lf-fleet-local:%s' "$LFSK" | base64 | tr -d '\n')" \
+      --dry-run=client -o yaml | kc apply -f -
+    kc -n otel-system rollout restart deploy/opentelemetry-collector
+    kc -n otel-system rollout status deploy/opentelemetry-collector --timeout=600s
+    say "STEP5 — collector now exports Actor traces to Langfuse (otel-system/langfuse-otlp-keys)"
+  fi
 else
   warn "substrate/RustFS + the langfuse stores (step 8's 00-prereqs) not in place yet — skipping Langfuse + the litellm langfuse half."
   warn "setup-env.sh re-runs this step as 5b after step 8; manually: bash fleet-local/scripts/setup/s05-observability.sh"

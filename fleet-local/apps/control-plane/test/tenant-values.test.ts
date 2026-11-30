@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_MODEL_CATALOG, QODER_CATALOG_ENTRY, type ModelCatalogEntry } from '@fleet-local/shared';
-import { buildTenantValues, harnessName, qoderJobTokenPlaceholder, QODER_TOKEN_PLACEHOLDER, QODER_TOKEN_PLACEHOLDER_ENV, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
+import { ACTOR_OTLP, buildTenantValues, harnessName, qoderJobTokenPlaceholder, QODER_TOKEN_PLACEHOLDER, QODER_TOKEN_PLACEHOLDER_ENV, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'a'.repeat(64)}`;
 const claudeDigest = `ghcr.io/niravshah2705/symphony/claude-runtime@sha256:${'b'.repeat(64)}`;
@@ -73,6 +73,9 @@ test('the credential is substituted at the gateway, never written into the relea
     { origin: 'https://openapi.qoder.sh', authentication: auth('QODER_API_KEY') },
     { origin: 'https://center.qoder.sh', authentication: auth('QODER_API_KEY') },
     { origin: 'https://*.qoder.sh' },
+    // OTLP rides the same policy: the harness env sets the endpoint on every runtime,
+    // and the gateway will not resolve a name no destination grants.
+    { origin: ACTOR_OTLP },
   ]);
   assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.join(','), 'qoder');
 
@@ -102,8 +105,18 @@ test('a bearer origin that is also in the grant list is authenticated once', () 
   });
   assert.deepEqual(
     v.egress[0].destinations.map((d) => d.origin),
-    ['https://openapi.qoder.sh', 'https://*.qoder.sh'],
+    ['https://openapi.qoder.sh', 'https://*.qoder.sh', ACTOR_OTLP],
   );
+});
+
+// The gateway matches the granted origin against the Host the exporter sends, so the
+// env value and the policy entry must be the same string — a port or a trailing
+// label drifting apart reads as NXDOMAIN inside the Actor, not as a denial.
+test('the OTLP endpoint the Actor is given is the origin the policy grants', () => {
+  const v = input();
+  const env = v.harnesses.find((h) => h.name === 'qoder')?.env ?? [];
+  assert.equal(env.find((e) => e.name === 'OTEL_EXPORTER_OTLP_ENDPOINT')?.value, ACTOR_OTLP);
+  assert.ok(v.egress[0].destinations.some((d) => d.origin === ACTOR_OTLP && !d.authentication));
 });
 
 test('a qoder catalog entry with no image renders no qoder objects', () => {
