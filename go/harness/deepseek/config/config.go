@@ -32,16 +32,16 @@ func OwnsEnvironment(name string) bool {
 }
 
 type Config struct {
-	MaxContentLength *int64                 `json:"max_content_length,omitempty"`
-	ControlPlaneURL  string                 `json:"control_plane_url"`
-	LogLevel         string                 `json:"log_level,omitempty"`
-	Version          int                    `json:"version"`
-	Executable       string                 `json:"executable"`
-	ExpectedVersion  string                 `json:"expected_version"`
-	StrictVersion    bool                   `json:"strict_version"`
-	Model            string                 `json:"model,omitempty"`
-	SystemPrompt     string                 `json:"system_prompt,omitempty"`
-	ExtraArgs        []string               `json:"extra_args,omitempty"`
+	MaxContentLength *int64   `json:"max_content_length,omitempty"`
+	ControlPlaneURL  string   `json:"control_plane_url"`
+	LogLevel         string   `json:"log_level,omitempty"`
+	Version          int      `json:"version"`
+	Executable       string   `json:"executable"`
+	ExpectedVersion  string   `json:"expected_version"`
+	StrictVersion    bool     `json:"strict_version"`
+	Model            string   `json:"model,omitempty"`
+	SystemPrompt     string   `json:"system_prompt,omitempty"`
+	ExtraArgs        []string `json:"extra_args,omitempty"`
 	// RuntimeTelemetry carries the compiler-owned span identity and content
 	// capture policy. It is absent for standalone runs.
 	RuntimeTelemetry     tracing.RuntimeTelemetry `json:"runtime_telemetry,omitzero"`
@@ -92,6 +92,9 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Executable) == "" {
 		return fmt.Errorf("executable is required")
+	}
+	if strings.TrimSpace(c.SystemPrompt) != "" {
+		return fmt.Errorf("system_prompt is not supported: the dsh headless profile has no such option, so instructions belong to the dsh profile")
 	}
 	if c.StrictVersion && strings.TrimSpace(c.ExpectedVersion) == "" {
 		return fmt.Errorf("expected_version is required when strict_version is enabled")

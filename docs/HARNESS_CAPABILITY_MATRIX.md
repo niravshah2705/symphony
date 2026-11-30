@@ -13,8 +13,9 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | Status | Meaning | Verified how |
 |---|---|---|
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
-| `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent`, `go/harness/deepseek` (`driver.go` NOTE) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline, driver is a bounded stdout→TextDelta passthrough — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key → **cannot run in-cluster yet**. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator, no durable HITL, no resume. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
+| `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key → **cannot run in-cluster yet**. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -22,14 +23,14 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 |---|---|---|---|
 | Claude Code | `claude` | `native-full` | `go/harness/claude` — **already present, no code change** |
 | Codex CLI | `codex` | `native-full` | `go/harness/codex` — **already present, no code change** |
-| DeepAgent | `deepagent` | `passthrough-bounded` | `go/harness/deepagent` |
-| DeepSeek | `deepseek` | `passthrough-bounded` | `go/harness/deepseek` |
-| OpenCode | `opencode` | `scaffold-experimental` | `go/harness/opencode` (new) |
-| Gemini CLI | `gemini` | `scaffold-experimental` | `go/harness/gemini` (new) |
-| Pi | `pi` | `scaffold-experimental` | `go/harness/pi` (new) |
-| Qoder | `qoder` | `scaffold-experimental` | `go/harness/qoder` (new) |
-| Kilo | `kilo` | `scaffold-experimental` | `go/harness/kilo` (new) |
-| Goose | `goose` | `scaffold-experimental` | `go/harness/goose` (new) |
+| DeepAgent | `deepagent` | `passthrough-bounded` + `scaffold-experimental` | `go/harness/deepagent` |
+| DeepSeek | `deepseek` | `stream-mapped` + `scaffold-experimental` | `go/harness/deepseek` |
+| OpenCode | `opencode` | `stream-mapped` + `scaffold-experimental` | `go/harness/opencode` (new) |
+| Gemini CLI | `gemini` | `stream-mapped` + `scaffold-experimental` | `go/harness/gemini` (new) |
+| Pi | `pi` | `stream-mapped` + `scaffold-experimental` | `go/harness/pi` (new) |
+| Qoder | `qoder` | `stream-mapped` + `scaffold-experimental` | `go/harness/qoder` (new) |
+| Kilo | `kilo` | `stream-mapped` + `scaffold-experimental` | `go/harness/kilo` (new) |
+| Goose | `goose` | `stream-mapped` + `scaffold-experimental` | `go/harness/goose` (new) |
 
 Design-time selectable harness names live in `HARNESS_OPTIONS`
 (`packages/shared-core/src/workflow/model.js:13`, mirrored in
@@ -40,37 +41,51 @@ bottom).
 
 ## 1. Capability matrix
 
-`✅` supported · `◑` partial / limited · `⛔` not supported · `❓` unconfirmed by an event protocol
-(scaffold only maps stdout text).
+`✅` supported · `◑` partial / limited · `⛔` not supported · `❓` the driver maps no event for it,
+and the CLI's contract for it is unconfirmed.
 
-| Capability | Claude Code | Codex | DeepAgent | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
-|---|---|---|---|---|---|---|---|---|---|
-| Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Tool-call events | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Tool-result events | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Session / continuation resume | ✅ | ✅ | ◑ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Task cancellation | ✅ | ✅ | ◑ (proc group) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Skills | ✅ (+ plugin skills) | ✅ (plugin-selected) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Built-in tools | ✅ | ✅ | ◑ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Capability | Claude Code | Codex | DeepAgent | DeepSeek | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ◑ (per message) | ◑ (per part) | ◑ (per message) | ✅ | ✅ | ◑ (per part) | ◑ (per message) |
+| Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Session / continuation resume | ✅ | ✅ | ◑ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
+| Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Skills | ✅ (+ plugin skills) | ✅ (plugin-selected) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
+| In-cluster kagent execution | ✅ | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 
 Notes:
+- The `stream-mapped` cells come from the pinned-CLI fixtures in
+  `go/harness/internal/agentstream`, not from each vendor's docs: every dialect was captured
+  from a live run of the image this repo pins, and each parser's test uses those bytes.
+  Text is incremental (`◑`) wherever the CLI commits a whole message or part per event rather
+  than a token delta — pi and the Claude Code dialects are the only ones that stream deltas.
+- `Per-call token usage` is `◑ (once per run)` where the CLI reports totals only in its terminal
+  event: those become a usage-only `ModelCall` (counters, no `chat` span and no timing), which is
+  what gemini and goose do. opencode/kilo report per `step_finish`, and no opencode/kilo/dsh event
+  ever names the model, so the executor labels those calls with the configured model.
+- `⛔` on resume and HITL is structural, not missing polish: these drivers start a fresh process per
+  turn, bind their own continuation id (`agentstream.OwnSessionSink`), and never hand a tool call
+  back for approval — the CLI runs it unattended inside the sandbox instead.
 - Claude `✅`/`◑` cells come from the checked lists in `go/harness/claude/README.md:21-31,99-104`
   (streaming over A2A, built-in tools, shared local subagents, standalone+plugin skills, HTTP/SSE
   MCP whole-server, HITL MCP approval; **not yet**: per-tool MCP selection, dedicated/nested subagents).
 - Codex cells from `go/harness/codex/README.md:28-45` (Streamable-HTTP MCP with allowed-tools, native
   shared agents, per-server MCP approval, plugin-selected skills; **explicitly not advertised**:
   `tokenPassthrough`, custom TLS, legacy SSE MCP, dedicated agents, checkpoint/fork).
-- Every `❓` for the 6 new runtimes means: the scaffold's driver maps **stdout text only** and does
-  **not** claim a tool/subagent/MCP event contract. That is a deliberate honesty stance — the real
-  event protocol must be confirmed per CLI before any of these cells become `✅`/`⛔`.
+- The `❓` cells for the `stream-mapped` runtimes now mean something narrower than before: the
+  driver has a confirmed event protocol, but it maps no subagent/skill/plugin/MCP *configuration*
+  from the compiled spec. Those become `✅`/`⛔` per runtime once the harness passes the equivalent
+  of what `go/harness/claude/internal/adapter` writes for Claude.
 - `qoder` is the one scaffold with a generic in-cluster door: its image accepts the
   ADK bootstrap document a kagent **`byo`** Harness hands it, so it needs no
   `spec.qoder` CRD key — see `docs/RUNTIME_IMAGES.md` and
