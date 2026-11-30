@@ -811,6 +811,7 @@ function createPipelineAdmission({
       title: typeof title === 'function' ? title(body) : 'Pipeline run',
       orgId: context.organizationId,
       nativeProjectId: context.projectId,
+      pipelineRunId: runId,
     });
     const conversationId = String(conversation && conversation.id || runId);
     let start;

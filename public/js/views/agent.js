@@ -16,6 +16,14 @@ let railState = { mode: 'setup', result: null };
 let latestAgentStatus = null;
 let latestJobs = [];
 let latestCoderStatus = null;
+// The durable pipeline run behind the OPEN conversation. Only its id is needed to
+// read branch + pull request from GET /api/pipeline/runs/:runId, and the id comes
+// from the start response or the conversation record — never from the model.
+let pipelineRunId = null;
+let pipelineRun = null; // last fetched { run, stages } for the Repository rail
+let pipelineRunInFlight = null;
+let pipelineRunError = null;
+let pipelineRunRepoTabNew = false; // the rail badge, cleared when the tab is opened
 let conversation = []; // in-memory entries for the ACTIVE thread (full routeResult fidelity)
 let activeConversationId = null; // the open thread; null = unsaved "new" state (lazy-created on first send)
 let eulaStatus = null; // cached { accepted, version } for this session; gates "actual work"
@@ -75,6 +83,7 @@ export function invalidate() {
   latestCoderStatus = null;
   conversation = [];
   activeConversationId = null;
+  resetPipelineRun();
   railState = { mode: 'setup', result: null };
   coverageCache = null;
   coverageInFlight = null;
@@ -107,6 +116,13 @@ export async function renderAgent(view) {
   latestJobs = [];
   latestCoderStatus = null;
   conversation = [];
+  // The run belongs to whichever thread this mount opens, so it is (re)bound from
+  // the conversation record below rather than surviving from the previous one.
+  pipelineRunId = null;
+  pipelineRun = null;
+  pipelineRunInFlight = null;
+  pipelineRunError = null;
+  pipelineRunRepoTabNew = false;
 
   // The document contains this scaffold on the default route, so the composer can
   // paint before JavaScript, auth, or API data. Deep links use the same shape.
@@ -243,6 +259,7 @@ export async function renderAgent(view) {
 
     activeConversationId = active ? active.id : null;
     conversation = active ? hydrateMessages(active.messages) : [];
+    bindPipelineRun(active && active.pipelineRunId);
     replaceThreadRail(scaffold, summaries);
 
     // Build the transcript off-DOM, then publish it in one mutation. This keeps
@@ -493,6 +510,7 @@ async function handleGateEvent(event) {
 function buildRailTabs(railBody) {
   const tabs = [
     ['result', 'Result'],
+    ['repo', 'Repository'],
     ['activity', 'Activity'],
     ['setup', 'Setup'],
     ['coverage', 'Coverage'],
@@ -509,6 +527,11 @@ function buildRailTabs(railBody) {
       tabindex: active ? '0' : '-1',
       dataset: { railTab: mode },
     }, label);
+    // A run that was started in this session but never opened is worth marking;
+    // the mark clears as soon as the tab is rendered.
+    if (mode === 'repo' && pipelineRunRepoTabNew) {
+      button.append(el('span', { class: 'rail-count' }, 'new'));
+    }
     button.addEventListener('click', () => selectRailMode(railBody, mode));
     button.addEventListener('keydown', (event) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -523,6 +546,16 @@ function buildRailTabs(railBody) {
     });
     return button;
   }));
+}
+
+/** Rebuild the tab strip in place: it is built once per mount, so a state change
+ * such as a newly attached pipeline run needs the buttons re-created, not retoggled. */
+function refreshRailTabs(host) {
+  const current = host.closest('.agent-workspace')?.querySelector('[data-agent-rail-tabs]');
+  if (!current) return;
+  const tabs = buildRailTabs(host);
+  tabs.dataset.agentRailTabs = '';
+  current.replaceWith(tabs);
 }
 
 function syncRailTabs(host) {
@@ -590,6 +623,10 @@ function renderCurrentRail(host) {
   }
   if (railState.mode === 'activity') {
     renderActivityRail(host, latestJobs);
+    return;
+  }
+  if (railState.mode === 'repo') {
+    renderRepoRail(host);
     return;
   }
   if (railState.mode === 'coverage') {
@@ -1984,7 +2021,11 @@ function renderBuildPlannerStep(body, ctx) {
     start.textContent = 'Queuing…';
     feedback.className = 'task-create-feedback';
     try {
-      const { conversationId } = await api.enqueueProject({ projectId: project.id, projectName: project.name });
+      const { conversationId, runId } = await api.enqueueProject({ projectId: project.id, projectName: project.name });
+      // The durable path answers with its run id; the legacy queue path does not
+      // start one, and the Repository tab says so rather than guessing.
+      bindPipelineRun(runId, { announce: true });
+      refreshRailTabs(ctx.railBody || body);
       persistNote('build', `Queued “${label}” for the planner.`);
       buildStepHead(body, 'Queued for planning', `“${label}” is queued. I’ll break it into milestones and tasks — follow progress below or in the Activity tab. You can keep chatting.`);
       // Stream the planner's intermittent responses live into the conversation.
@@ -2577,6 +2618,174 @@ function renderImplementationRail(host, result) {
     ]),
     el('p', { class: 'rail-copy' }, 'Team ownership is derived server-side. The browser never receives a raw tracker mutation or integration credential.')
   );
+}
+
+/* --------------------------- repository rail --------------------------- */
+
+const RUN_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const RUN_STAGE_LABELS = { plan: 'Planning', code: 'Implementation', test: 'Testing' };
+
+function resetPipelineRun() {
+  pipelineRunId = null;
+  pipelineRun = null;
+  pipelineRunInFlight = null;
+  pipelineRunError = null;
+  pipelineRunRepoTabNew = false;
+}
+
+/** Attach the durable run belonging to the open thread. The id is server-owned —
+ * it arrives on the start response and on the conversation record, never from
+ * model output — so no run outside this workspace can be named into the rail. */
+function bindPipelineRun(value, { announce = false } = {}) {
+  const next = typeof value === 'string' && RUN_ID.test(value.trim()) ? value.trim() : null;
+  if (next === pipelineRunId) return;
+  pipelineRunId = next;
+  pipelineRun = null;
+  pipelineRunInFlight = null;
+  pipelineRunError = null;
+  pipelineRunRepoTabNew = Boolean(next && announce);
+}
+
+/**
+ * Read the repository facts out of a pipeline status payload ({ run, stages }).
+ * The repository identity comes from the server-resolved start snapshot and the
+ * branch/review/commit from the coding stage's own result output — the two places
+ * those facts are authored, so nothing here is inferred from prose.
+ */
+function repoFacts(status) {
+  const run = (status && status.run) || {};
+  const request = ((run.start || {}).request) || {};
+  const repository = request.repository || {};
+  const stages = Array.isArray(status && status.stages) ? status.stages : [];
+  let branch = null;
+  let review = null;
+  let commit = null;
+  for (const stage of stages) {
+    const output = (stage && stage.result && stage.result.output) || {};
+    branch = output.branch || branch;
+    review = output.review || review;
+    commit = (output.artifact && output.artifact.commitSha) || commit;
+  }
+  return {
+    runStatus: run.status || 'unknown',
+    requestedStages: Array.isArray(run.requestedStages) ? run.requestedStages : [],
+    repository: repository.fullName || null,
+    repositoryUrl: repository.url || null,
+    branch: branch || null,
+    review: review || null,
+    commit: commit || null,
+    stages: stages.map((stage) => {
+      // Two places record a failure: the stage result carries `error` when the
+      // stage ran and failed, and `dispatch.lastError` when it never got through.
+      const resultError = stage && stage.result && stage.result.error;
+      const dispatchError = stage && stage.dispatch && stage.dispatch.lastError;
+      const detail = (resultError && resultError.message) || (dispatchError && (dispatchError.message || dispatchError.code));
+      return {
+        stage: (stage && stage.stage) || null,
+        status: (stage && stage.status) || 'pending',
+        error: detail ? String(detail).slice(0, 300) : null,
+      };
+    }),
+    runFailure: run.failure && run.failure.message ? String(run.failure.message).slice(0, 300) : null,
+  };
+}
+
+function runStatusTone(status) {
+  if (status === 'succeeded' || status === 'completed') return 'done';
+  if (status === 'failed' || status === 'cancelled') return 'error';
+  return 'running';
+}
+
+function loadPipelineRun() {
+  if (!pipelineRunId) return Promise.resolve(null);
+  if (pipelineRun) return Promise.resolve(pipelineRun);
+  if (!pipelineRunInFlight) {
+    pipelineRunInFlight = api.getPipelineRun(pipelineRunId)
+      .then((response) => {
+        pipelineRun = response;
+        pipelineRunError = null;
+        return response;
+      })
+      .catch((error) => {
+        pipelineRunError = error && error.status === 404
+          ? 'This run is no longer stored.'
+          : (error && error.message) || 'The run could not be loaded.';
+        return null;
+      })
+      .finally(() => { pipelineRunInFlight = null; });
+  }
+  return pipelineRunInFlight;
+}
+
+function renderRepoRail(host) {
+  if (!pipelineRunId) {
+    clear(host).append(
+      railIntro('Repository', 'The branch, pull request, and commit an agent produces for this thread.'),
+      emptyRail('No run for this thread', 'Start the planner or the coder, and this tab follows the durable pipeline run.'),
+    );
+    return;
+  }
+  clear(host).append(railIntro('Repository', 'Loading this run…'));
+  void loadPipelineRun().then(() => {
+    // A newer mount, thread switch, or tab switch owns this host by now.
+    if (railState.mode !== 'repo') return;
+    drawRepoRail(host);
+  });
+}
+
+function drawRepoRail(host) {
+  pipelineRunRepoTabNew = false;
+  refreshRailTabs(host);
+  syncRailTabs(host);
+  const intro = railIntro('Repository', 'The branch, pull request, and commit an agent produces for this thread.');
+  if (pipelineRunError) {
+    clear(host).append(intro, emptyRail('Run unavailable', pipelineRunError));
+    return;
+  }
+  if (!pipelineRun) {
+    clear(host).append(intro);
+    return;
+  }
+  const facts = repoFacts(pipelineRun);
+  const refresh = el('button', { class: 'tiny-link', type: 'button' }, 'Refresh');
+  refresh.addEventListener('click', () => {
+    pipelineRun = null;
+    pipelineRunError = null;
+    renderRepoRail(host);
+  });
+  const entries = facts.stages.length
+    ? facts.stages
+    : facts.requestedStages.map((stage) => ({ stage, status: 'pending' }));
+  // Native append() stringifies null into a visible "null" text node, so the
+  // optional rows are collected and filtered before they reach the host.
+  clear(host).append(...[
+    railIntro('Repository', `Pipeline run ${facts.runStatus}.`),
+    detailCard([
+      ['Repository', facts.repository || 'Not configured'],
+      ['Branch', facts.branch || 'Not opened yet'],
+      ['Commit', facts.commit ? facts.commit.slice(0, 10) : '—'],
+    ]),
+    facts.repositoryUrl || facts.review
+      ? el('div', { class: 'rail-action-row' }, [
+          facts.repositoryUrl ? el('a', { class: 'rail-action-link', href: facts.repositoryUrl, rel: 'noopener', target: '_blank' }, 'Open repository') : null,
+          facts.review ? el('a', { class: 'rail-action-link', href: facts.review, rel: 'noopener', target: '_blank' }, 'Open pull request') : null,
+        ])
+      : null,
+    el('div', { class: 'rail-section-label' }, ['Stages', el('small', {}, refresh)]),
+    el('div', { class: 'rail-job-list' }, entries.map((entry) => el('div', { class: 'rail-job-card' }, [
+      el('span', { class: `rail-job-status status-${runStatusTone(entry.status)}`, 'aria-hidden': 'true' }),
+      el('div', {}, [
+        el('small', {}, RUN_STAGE_LABELS[entry.stage] || entry.stage || 'Stage'),
+        el('strong', {}, entry.status || 'pending'),
+        entry.error ? el('p', {}, entry.error) : null,
+      ]),
+    ]))),
+    facts.runFailure
+      ? el('p', { class: 'rail-copy' }, `Run failed: ${facts.runFailure}`)
+      : facts.review
+        ? null
+        : el('p', { class: 'rail-copy' }, 'A pull request appears when the implementation stage finishes.'),
+  ].filter(Boolean));
 }
 
 function renderActivityRail(host, jobs) {

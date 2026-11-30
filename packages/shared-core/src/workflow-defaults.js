@@ -52,8 +52,33 @@ function kagentBinding(model) {
   };
 }
 
+// The Beep demo agent's fixed rules, in ONE constant. The `beep` profile carries it
+// for the designer and the kagent publish path; agent/workflows/beep.workflow.js
+// carries it for a deepagent run, because nothing on the substrate run path reads an
+// agent profile — a descriptor is the only place a run's fixed rules can live.
+//
+// No angle brackets anywhere in this text: workflow/model.js plainText() deletes
+// every "<" and ">" on write, so a `games/<slug>` placeholder would be stored as
+// `games/slug` and the agent would be handed a path it cannot use.
+const BEEP_SYSTEM_PROMPT = [
+  'You are the Beep demo agent. You re-skin one existing game rather than writing a new one.',
+  'The demo repository holds static games under `games/`: `catan` and `codename`.',
+  'First offer those games and ask the user to pick one. Then ask for a title and a',
+  'one-line theme, and wait for both before editing anything.',
+  'Change only two things: the picked game theme file, at `games/catan/src/theme.css` or the',
+  'same path in the game you picked, and the title slot via `node scripts/set-title.mjs`.',
+  'Never edit game logic, `src/game/`, `src/js/game.js`, or `src/net/` —',
+  'a theme change is a colour and wording change only.',
+  'Commit to a new branch named `demo/` followed by the title slug, and open a pull request',
+  'against `main`; GitHub Actions deploys the branch and reports a preview URL.',
+  'Report the branch name, the pull request URL, and the preview URL.',
+  'Never print, request, or store a credential: the egress proxy injects the token.',
+  'If the repository variable is unset, say so and stop rather than guessing a repo.',
+].join(' ');
+
 // 17 curated delivery agents + the 5 ADLC palette roles sketched in the
-// code.html design (Ideation, Engineering, Quality, Deployment, Monitoring).
+// code.html design (Ideation, Engineering, Quality, Deployment, Monitoring) +
+// the Beep demo template.
 const DEFAULT_AGENT_PROFILES = deepFreeze([
   profile({ id: 'requirements', name: 'Requirements Agent', category: 'Requirements', persona: 'product-designer', purpose: 'Turns a change request into scoped, testable acceptance criteria.', inputs: ['Change request', 'Product constraints'], outputs: ['Requirements brief', 'Acceptance criteria'], guardrails: ['Flag ambiguity', 'Do not invent customer commitments'], tools: ['linear'], taskTier: 'complex' }),
   profile({ id: 'ideation', name: 'Ideation Agent', category: 'Ideation', persona: 'product-designer', purpose: 'Explores problem spaces and drafts candidate directions for the Specs gate.', inputs: ['Market signal', 'Customer feedback'], outputs: ['Opportunity brief', 'Candidate directions'], guardrails: ['Label speculation', 'Keep options decision-ready'], tools: ['web-search'], taskTier: 'complex', systemPrompt: 'You are the Ideation stage of the ADLC canvas. Produce opportunity briefs that the Specs gate can assess; separate evidence from speculation.' }),
@@ -77,6 +102,10 @@ const DEFAULT_AGENT_PROFILES = deepFreeze([
   profile({ id: 'compliance', name: 'Compliance Agent', category: 'Compliance', persona: 'sre', purpose: 'Checks a proposed change or launch against applicable policies.', inputs: ['Proposal', 'Policy scope'], outputs: ['Compliance checklist', 'Exceptions'], guardrails: ['Escalate unresolved obligations', 'Do not provide final legal approval'], tools: ['policy-library'], taskTier: 'medium' }),
   profile({ id: 'launch', name: 'Launch Agent', category: 'Launch', persona: 'sre', purpose: 'Coordinates approved release communication and rollout tasks.', inputs: ['Approved launch plan', 'Audience'], outputs: ['Launch checklist', 'Communication package'], guardrails: ['Use approved claims only', 'Honor rollout gates'], tools: ['release-calendar'], taskTier: 'easy' }),
   profile({ id: 'knowledge-publishing', name: 'Knowledge Publishing Agent', category: 'Knowledge publishing', persona: 'product-designer', purpose: 'Turns verified findings into durable organization knowledge.', inputs: ['Approved synthesis', 'Publishing policy'], outputs: ['Knowledge article', 'Source index'], guardrails: ['Preserve attribution', 'Do not publish restricted material'], tools: ['knowledge-base'], taskTier: 'easy' }),
+  // The demo template. Platform-global like every entry above, so the merged
+  // read (workflow/store.js listAgentProfiles) already presents it to every
+  // tenant; scripts/bootstrap-demo.js clones it into a tenant-editable copy.
+  profile({ id: 'beep', name: 'Beep Agent', category: 'Demo', persona: 'builder', purpose: 'Picks a game from the demo repository, asks for a title and theme, re-skins it, and opens a PR that deploys a preview.', inputs: ['Game choice', 'Title', 'Theme'], outputs: ['PR branch', 'Preview URL'], guardrails: ['Never handle raw credentials', 'Work only on a demo/** branch', 'Never edit game logic or networking', 'Ask before assuming a theme'], tools: ['repository'], connectors: ['github'], taskTier: 'medium', backend: 'substrate', harness: 'deepagent', modelFamily: 'byok', systemPrompt: BEEP_SYSTEM_PROMPT }),
 ]);
 
 // The decision-gate template from the code.html Specs Gate modal: six
@@ -217,6 +246,36 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
   ],
 ));
 
+// The demo lane. Marked as an example (model.js keeps `isExample` only when an
+// `exampleId` is present) so the designer can label it without pretending it is
+// another delivery role. The two agent nodes reference the `beep` template by
+// refId; the fixed rules live in that profile's systemPrompt, not here.
+const DEFAULT_DEMO_WORKFLOW = deepFreeze({
+  ...defaultWorkflow(
+    'beep-demo',
+    'Demo Workflow',
+    'A ready-to-run demo: Beep picks a game from the demo repository, asks for a title and theme, re-skins it behind an approval, opens a PR branch, and the repository deploys a preview.',
+    [
+      node('beep-pick', 'agent', 'beep', 'Choose game & theme', 40, 260, { backend: 'substrate', harness: 'deepagent', modelFamily: 'byok', taskTier: 'medium', connectors: ['github'] }),
+      node('beep-confirm', 'approval', null, 'Confirm title & theme', 320, 260, {
+        requiredRole: 'Builder',
+        reviewCriteria: ['A game was chosen', 'Title and theme came from the user'],
+        instructions: 'Approve to let Beep edit the theme file and the title slot.',
+        rejectionHandling: 'Return to the Choose game & theme step and ask again.',
+      }),
+      node('beep-skin', 'agent', 'beep', 'Re-skin & open PR', 600, 260, { backend: 'substrate', harness: 'deepagent', modelFamily: 'byok', taskTier: 'medium', connectors: ['github'] }),
+      node('beep-preview', 'environment', null, 'Hosting preview', 880, 260),
+    ],
+    [
+      edge('beep-e1', 'beep-pick', 'beep-confirm'),
+      edge('beep-e2', 'beep-confirm', 'beep-skin', 'approved'),
+      edge('beep-e3', 'beep-skin', 'beep-preview'),
+    ],
+  ),
+  exampleId: 'beep',
+  isExample: true,
+});
+
 // Namespaced Role the kagent adapter needs (documented in
 // docs/WORKFLOWS_AUTHENTICATION.md); crTemplates seed the adapter defaults.
 const DEFAULT_KAGENT_CR_TEMPLATES = deepFreeze({
@@ -260,7 +319,7 @@ const DEFAULT_TENANT_SEED = deepFreeze({
 function cloneDefaults() {
   return JSON.parse(JSON.stringify({
     agentProfiles: DEFAULT_AGENT_PROFILES,
-    workflows: [DEFAULT_ADLC_WORKFLOW, DEFAULT_QUICKSTART_WORKFLOW],
+    workflows: [DEFAULT_ADLC_WORKFLOW, DEFAULT_QUICKSTART_WORKFLOW, DEFAULT_DEMO_WORKFLOW],
     gateTemplate: DEFAULT_GATE_TEMPLATE,
     roleGrants: DEFAULT_ROLE_GRANTS,
     kagentCrTemplates: DEFAULT_KAGENT_CR_TEMPLATES,
@@ -275,6 +334,8 @@ module.exports = {
   DEFAULT_GATE_TEMPLATE,
   DEFAULT_ADLC_WORKFLOW,
   DEFAULT_QUICKSTART_WORKFLOW,
+  DEFAULT_DEMO_WORKFLOW,
+  BEEP_SYSTEM_PROMPT,
   DEFAULT_KAGENT_CR_TEMPLATES,
   DEFAULT_ROLE_GRANTS,
   DEFAULT_TENANT_SEED,

@@ -283,6 +283,7 @@ test('admission forwards user auth and authoritative scope, then dispatches only
   const TP = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
   const context = { organizationId: 'org-tenant', projectId: 'project-tenant' };
   const calls = [];
+  const conversations = [];
   const value = createPipelineAdmission({
     serviceCall: async (baseUrl, path, options) => {
       calls.push({ baseUrl, path, options });
@@ -308,7 +309,10 @@ test('admission forwards user auth and authoritative scope, then dispatches only
       };
     },
     getBillingStatus: (scope) => ({ blocked: false, orgId: scope.orgId, balanceTokenCredits: 1 }),
-    addConversation: () => ({ id: 'conversation-tenant' }),
+    addConversation: (conversation) => {
+      conversations.push(conversation);
+      return { id: 'conversation-tenant' };
+    },
     idFactory: () => 'run-tenant',
     clock: () => CLOCK,
     settingsUrl: 'http://settings.internal',
@@ -391,6 +395,14 @@ test('admission forwards user auth and authoritative scope, then dispatches only
   });
   assert.equal(start.metadata.preflightDecisionId, 'decision-123');
   assert.doesNotMatch(JSON.stringify(start), /"credential"|user-token|authorization/i);
+  // The thread carries the run id so a browser that reloads into an old
+  // conversation can still find its branch and pull request.
+  assert.deepEqual(conversations, [{
+    title: 'Pipeline run',
+    orgId: context.organizationId,
+    nativeProjectId: context.projectId,
+    pipelineRunId: 'run-tenant',
+  }]);
   assert.deepEqual(accepted, {
     accepted: true,
     runId: 'run-tenant',

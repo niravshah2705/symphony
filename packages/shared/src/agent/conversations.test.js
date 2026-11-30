@@ -108,3 +108,11 @@ test('summarizeConversation omits messages and counts them', () => {
   assert.deepEqual(summary, { id: 'conv_1', title: 'T', createdAt: 'a', updatedAt: 'b', messageCount: 2 });
   assert.equal(summary.messages, undefined);
 });
+
+test('summarizeConversation carries the pipeline run id, and only when there is one', () => {
+  assert.equal(
+    summarizeConversation({ id: 'conv_1', messages: [], pipelineRunId: 'run-1' }).pipelineRunId,
+    'run-1',
+  );
+  assert.equal('pipelineRunId' in summarizeConversation({ id: 'conv_1', messages: [] }), false);
+});

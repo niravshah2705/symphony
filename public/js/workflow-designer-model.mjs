@@ -44,9 +44,11 @@ export const PERSONA_LABELS = Object.freeze({
   'org-admin': 'Org Admin',
 });
 export const DEFAULT_PERSONA_GRANTS = deepFreeze({
-  'product-designer': ['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing'],
-  builder: ['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality'],
-  sre: ['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support'],
+  // Mirrors packages/shared-core/src/workflow/model.js — 'Demo' is granted to
+  // every persona so the demo agent is never hidden from the palette.
+  'product-designer': ['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing', 'Demo'],
+  builder: ['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality', 'Demo'],
+  sre: ['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support', 'Demo'],
   'org-admin': null,
 });
 
@@ -226,6 +228,9 @@ export const CURATED_AGENT_CATALOG = deepFreeze([
   agent('quality', 'Quality Review Agent', 'Quality', 'Reviews change sets for correctness, maintainability, and gate readiness.', ['Change set', 'Quality bar'], ['Review verdict', 'Actionable findings'], ['Block on security regressions', 'One reviewer cannot approve own work'], ['repository'], []),
   agent('deployment', 'Deploy Agent', 'Deployment', 'Runs the release pipeline: artifact promotion, rollout, and rollback drills.', ['Approved release', 'Environment matrix'], ['Rollout record', 'Rollback plan'], ['Never deploy without gate approval', 'Honor canary thresholds'], ['deployment-runner'], []),
   agent('monitoring', 'Monitoring Agent', 'Monitoring', 'Maintains telemetry listeners, scheduled health checks, and alerting.', ['Service inventory', 'Alert policy'], ['Health report', 'Paged incident'], ['Do not silence alerts autonomously', 'Escalate uncertain severity'], ['metrics', 'alerts'], []),
+  // The Beep demo template. Mirrors the `beep` entry in
+  // packages/shared-core/src/workflow-defaults.js DEFAULT_AGENT_PROFILES.
+  agent('beep', 'Beep Agent', 'Demo', 'Picks a game from the demo repository, asks for a title and theme, re-skins it, and opens a PR that deploys a preview.', ['Game choice', 'Title', 'Theme'], ['PR branch', 'Preview URL'], ['Never handle raw credentials', 'Work only on a demo/** branch', 'Never edit game logic or networking', 'Ask before assuming a theme'], ['repository'], []),
 ]);
 
 export const BUILT_IN_CONTEXT_CATALOG = deepFreeze([

@@ -80,6 +80,9 @@ services:
     environment:
       AGENT_SERVICE_PORT: "8080"
       EGRESS_PROXY_URL: "http://127.0.0.1:4030"
+      # Non-secret "owner/name" pointer for the Beep demo agent. Empty means the
+      # demo refuses to run rather than guess a repository.
+      DEMO_GITHUB_REPO: "${DEMO_GITHUB_REPO:-}"
       # NOTE: deliberately NO provider secrets here — the proxy injects them.
     depends_on:
       proxy:

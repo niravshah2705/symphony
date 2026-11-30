@@ -493,10 +493,12 @@ const PERSONA_LABELS = Object.freeze({
 });
 // Role -> allowed agent categories. Org Admin sees everything. Categories match
 // CURATED_AGENT_CATALOG entries plus the code.html ADLC palette families.
+// 'Demo' is granted to every persona: the demo agent exists to be opened by
+// whoever signs in first, and a category missing here hides it from the palette.
 const DEFAULT_PERSONA_GRANTS = Object.freeze({
-  'product-designer': Object.freeze(['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing']),
-  builder: Object.freeze(['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality']),
-  sre: Object.freeze(['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support']),
+  'product-designer': Object.freeze(['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing', 'Demo']),
+  builder: Object.freeze(['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality', 'Demo']),
+  sre: Object.freeze(['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support', 'Demo']),
   'org-admin': null,
 });
 

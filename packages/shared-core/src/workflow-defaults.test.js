@@ -7,7 +7,7 @@ const defaults = require('./workflow-defaults.js');
 const model = require('./workflow/model.js');
 
 test('every default workflow is a valid v2 graph', () => {
-  for (const workflow of [defaults.DEFAULT_ADLC_WORKFLOW, defaults.DEFAULT_QUICKSTART_WORKFLOW]) {
+  for (const workflow of [defaults.DEFAULT_ADLC_WORKFLOW, defaults.DEFAULT_QUICKSTART_WORKFLOW, defaults.DEFAULT_DEMO_WORKFLOW]) {
     const result = model.validateWorkflowGraphV2(workflow);
     assert.equal(result.ok, true, `${workflow.id}: ${result.errors.join('; ')}`);
     assert.equal(result.errors.length, 0);
@@ -60,7 +60,7 @@ test('defaults are frozen and cloneDefaults returns an isolated mutable copy', (
   copy.agentProfiles[0].name = 'Mutated';
   assert.equal(defaults.DEFAULT_AGENT_PROFILES[0].name !== 'Mutated', true);
   assert.equal(JSON.stringify(defaults.DEFAULT_AGENT_PROFILES), snapshot);
-  assert.equal(copy.workflows.length, 2);
+  assert.equal(copy.workflows.length, 3);
   assert.equal(copy.tenant.defaultPersona, 'builder');
   assert.equal(copy.kagentCrTemplates.group, 'api.kagent.dev');
 });
@@ -70,4 +70,60 @@ test('role grants mirror the shared persona table', () => {
     assert.deepEqual(grant.allowedCategories, model.DEFAULT_PERSONA_GRANTS[grant.persona]);
   }
   assert.equal(defaults.DEFAULT_ROLE_GRANTS.length, model.PERSONAS.length);
+});
+
+test('the beep demo profile is a deepagent carrying its fixed rules', () => {
+  const beep = defaults.DEFAULT_AGENT_PROFILES.find((profile) => profile.id === 'beep');
+  assert.ok(beep, 'the beep template must ship as a platform default');
+  assert.equal(beep.name, 'Beep Agent');
+  assert.equal(beep.harness, 'deepagent');
+  assert.equal(beep.backend, 'substrate');
+  assert.deepEqual(beep.connectors, ['github']);
+  assert.ok(model.personaAllowsCategory(beep.persona, beep.category), 'Demo must be grantable to its own persona');
+  // The rules are the point of the demo: an empty prompt would leave the agent
+  // with no instruction to ask for a game, title, and theme before editing.
+  assert.equal(beep.systemPrompt, defaults.BEEP_SYSTEM_PROMPT);
+  assert.ok(beep.systemPrompt.length > 100);
+  for (const phrase of ['theme.css', 'set-title.mjs', 'demo/', 'egress proxy']) {
+    assert.ok(beep.systemPrompt.includes(phrase), `the fixed rules must mention ${phrase}`);
+  }
+});
+
+test('the demo workflow is a marked example wired to the beep template', () => {
+  const demo = defaults.DEFAULT_DEMO_WORKFLOW;
+  assert.equal(demo.name, 'Demo Workflow');
+  // model.js drops isExample unless exampleId is present.
+  assert.equal(demo.exampleId, 'beep');
+  assert.equal(demo.isExample, true);
+  const agentNodes = demo.nodes.filter((node) => node.kind === 'agent');
+  assert.ok(agentNodes.length >= 1);
+  for (const node of agentNodes) {
+    assert.equal(node.refId, 'beep', `agent node ${node.id} must reference the beep template`);
+  }
+  assert.ok(demo.nodes.some((node) => node.kind === 'approval'), 'the theme change needs a user confirmation step');
+});
+
+// workflow/model.js plainText() deletes every "<" and ">" on write (model.js:50), so
+// a placeholder like `games/slug` survives but `games/<slug>` is silently stored as
+// `games/slug` — a path the agent cannot use. The sanitizer is the store's injection
+// defence and stays; the fixtures have to be written inside it.
+test('no default fixture text is altered by the store sanitizer', () => {
+  for (const profile of defaults.DEFAULT_AGENT_PROFILES) {
+    const fields = [profile.name, profile.purpose, profile.systemPrompt,
+      ...profile.inputs, ...profile.outputs, ...profile.guardrails].filter(Boolean);
+    for (const text of fields) {
+      assert.equal(model.plainText(text, 100000), text.trim(), `profile "${profile.id}" is not sanitizer-stable: ${text.slice(0, 60)}`);
+    }
+  }
+});
+
+// bootstrap-demo compares a stored graph against `validate()`-ing the default, so
+// validation must be a fixed point — otherwise a second run reports false drift.
+test('graph defaults are stable under a second validation', () => {
+  for (const graph of [defaults.DEFAULT_ADLC_WORKFLOW, defaults.DEFAULT_QUICKSTART_WORKFLOW, defaults.DEFAULT_DEMO_WORKFLOW]) {
+    const once = model.validateWorkflowGraphV2(graph).workflow;
+    const twice = model.validateWorkflowGraphV2(once).workflow;
+    assert.deepEqual(twice.nodes, once.nodes, `graph "${graph.id}" nodes are not validation-stable`);
+    assert.deepEqual(twice.edges, once.edges, `graph "${graph.id}" edges are not validation-stable`);
+  }
 });

@@ -454,7 +454,12 @@ test('reset re-copies the platform defaults over tenant edits', async () => {
     await call(url, 'POST', '/api/workflows', { body: graph() });
     const reset = await call(url, 'POST', '/api/workflows/reset');
     assert.equal(reset.status, 200);
-    assert.deepEqual(reset.body.workflows.map((w) => w.id).sort(), ['default-adlc', 'default-quickstart']);
+    // Derived from the defaults module rather than a literal list: this asserts that
+    // reset re-copies EVERY platform default, which a hardcoded pair of ids would
+    // silently stop testing the moment a third example shipped.
+    const expectedDefaults = require('@software-factory/shared-core/workflow-defaults')
+      .cloneDefaults().workflows.map((workflow) => workflow.id).sort();
+    assert.deepEqual(reset.body.workflows.map((w) => w.id).sort(), expectedDefaults);
     assert.equal(wfStore.getWorkflow('gw-flow'), null);
   } finally { server.close(); }
 });

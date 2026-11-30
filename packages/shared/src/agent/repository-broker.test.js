@@ -322,6 +322,8 @@ test('safe shell environment allowlists operational values and drops all ambient
         TECHSYMPHONY_BROKER_GIT_TOKEN: 'broker-secret',
         AWS_SECRET_ACCESS_KEY: 'cloud-secret',
         OTHER: 'not-allowlisted',
+        DEMO_GITHUB_REPO: 'archagentix-dev/games-demo',
+        DEMO_GITHUB_TOKEN: 'demo-secret',
       },
       root
     );
@@ -329,6 +331,8 @@ test('safe shell environment allowlists operational values and drops all ambient
     assert.equal(env.PATH, '/usr/bin:/bin');
     assert.equal(env.LANG, 'en_US.UTF-8');
     assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+    // The demo repo pointer is allowlisted precisely because it is not a secret.
+    assert.equal(env.DEMO_GITHUB_REPO, 'archagentix-dev/games-demo');
     assert.notEqual(env.HOME, '/Users/operator');
     assert.ok(env.HOME.startsWith(path.join(os.tmpdir(), 'techsymphony-agent-home')));
     for (const key of [
@@ -337,6 +341,8 @@ test('safe shell environment allowlists operational values and drops all ambient
       'TECHSYMPHONY_BROKER_GIT_TOKEN',
       'AWS_SECRET_ACCESS_KEY',
       'OTHER',
+      // A credential-shaped neighbour of an allowlisted key must still be dropped.
+      'DEMO_GITHUB_TOKEN',
     ]) {
       assert.equal(env[key], undefined, `${key} must not reach LocalShellBackend`);
     }
