@@ -1,0 +1,84 @@
+# Qoder (qodercli) native harness runtime — developer-toolchain variant.
+# Same runtime as go/harness/qoder/Dockerfile, plus python, golang, rust, jq,
+# ripgrep, nodejs, the gcloud CLI, and code-review-graph preinstalled.
+# Build context is the module root:  docker build -f go/harness/qoder/Dockerfile.dev go
+#   --build-arg RUNTIME_VERSION=1.1.92
+# QODER_PERSONAL_ACCESS_TOKEN; CANNOT run under egress proxy (fail closed).
+ARG BASE_IMAGE_REGISTRY=cgr.dev
+ARG BUILDPLATFORM
+FROM --platform=$BUILDPLATFORM ${BASE_IMAGE_REGISTRY}/chainguard/go:latest AS builder
+ARG TARGETARCH
+ARG TARGETOS
+
+WORKDIR /workspace
+COPY go.mod go.sum ./
+COPY api/ api/
+COPY adk/ adk/
+COPY core/ core/
+COPY harness/ harness/
+COPY pkg/ pkg/
+RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
+    --mount=type=cache,target=/root/.cache/go-build,rw \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -trimpath -o /qoder-runtime ./harness/qoder/cmd
+
+# Full rust toolchain (rustc + cargo + shims) copied into the runtime image.
+FROM rust:1-slim AS rust
+
+FROM node:22-slim
+ARG RUNTIME_VERSION=1.1.92
+ARG GO_VERSION=1.24.8
+ARG CRG_VERSION=2.3.9
+
+ENV GOROOT=/usr/local/go \
+    CLOUDSDK_INSTALL_DIR=/usr/local
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates git curl unzip \
+        python3 python3-pip python3-venv \
+        jq ripgrep \
+    # Go toolchain (official tarball; apt's golang package lags too far behind).
+    && case "$(dpkg --print-architecture)" in \
+         amd64) GOARCH=amd64 ;; arm64) GOARCH=arm64 ;; \
+         *) echo "unsupported architecture" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GOARCH}.tar.gz" \
+         | tar -xz -C /usr/local \
+    # gcloud CLI (rapid channel, prompts disabled; usage reporting off —
+    # the modern component-manager config property no longer exists).
+    && curl -fsSL https://sdk.cloud.google.com | bash -s -- --disable-prompts \
+    && /usr/local/google-cloud-sdk/bin/gcloud config set core/disable_usage_reporting true \
+    # code-review-graph: same pin + igraph dep as scripts/gen-code-docs.sh,
+    # in a dedicated venv (bookworm's pipx 1.1.0 lacks the --with flag).
+    # Build tooling is only needed if igraph has no wheel for this python/arch.
+    && apt-get install -y --no-install-recommends python3-dev build-essential \
+    && python3 -m venv /opt/crg \
+    && /opt/crg/bin/pip install --no-cache-dir igraph "code-review-graph==${CRG_VERSION}" \
+    && ln -s /opt/crg/bin/code-review-graph /usr/local/bin/code-review-graph \
+    && apt-get purge -y --auto-remove python3-dev build-essential \
+    && rm -rf /var/lib/apt/lists/* ~/.cache/pip \
+    && groupadd --system -g 65532 runtime \
+    && useradd --system --uid 65532 --gid runtime --home-dir /data --shell /usr/sbin/nologin runtime \
+    && mkdir -p /data/adapter /data/qoder /data/workspace \
+    && chown -R 65532:65532 /data
+
+COPY --from=builder /qoder-runtime /usr/local/bin/qoder-runtime
+# Writable so the non-root user can `rustup`/`cargo` (registry cache lives here).
+COPY --from=rust --chmod=a+rX /usr/local/cargo /usr/local/cargo
+COPY --from=rust --chmod=a+rX /usr/local/rustup /usr/local/rustup
+RUN chmod -R a+w /usr/local/cargo /usr/local/rustup
+
+ENV PATH="/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/google-cloud-sdk/bin:${PATH}" \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup
+
+USER 65532:65532
+WORKDIR /data
+EXPOSE 80 8081
+
+LABEL org.opencontainers.image.source="https://github.com/niravshah2705/symphony"
+LABEL org.opencontainers.image.description="Software Factory Qoder (qodercli) harness runtime with python/go/rust/jq/ripgrep/nodejs/gcloud + code-review-graph"
+LABEL org.opencontainers.image.version="${RUNTIME_VERSION}"
+
+ENTRYPOINT ["/usr/local/bin/qoder-runtime"]
