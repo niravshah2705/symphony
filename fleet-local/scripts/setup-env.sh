@@ -17,7 +17,7 @@
 # user-supplied credentials arrive via exported env vars (see each step header).
 #
 # Usage:
-#   scripts/setup-env.sh                 # run all steps 1..11 (10 is docs, skipped)
+#   scripts/setup-env.sh                 # run all steps 1..12 (10 is docs, skipped; 12 is optional claude-mem)
 #   scripts/setup-env.sh --from 6        # resume at step 6 (substrate)
 #   scripts/setup-env.sh --step 3        # only step 3 (litellm)
 #   scripts/setup-env.sh --list
@@ -43,6 +43,7 @@ STEPS=(
   "9:setup/s09-services.sh:oauth2-proxy + Ingresses + BFF/SPA + Flexprice seed (existing scripts)"
   "10::auth configuration is DOCUMENTATION: see docs/AUTH-CONFIGURATION.md"
   "11:setup/s11-verify.sh:e2e gate (verify-e2e.sh 12 points + headless wake recipe)"
+  "12:setup/s12-claude-mem.sh:claude-mem memory MCP service (local only) + PVC + tenant binding (optional)"
 )
 
 FROM=1; ONLY=""

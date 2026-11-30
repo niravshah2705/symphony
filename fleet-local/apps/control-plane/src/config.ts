@@ -46,6 +46,22 @@ export const config = {
   sessionCookie: '_fleet_sess',
   sessionTtlSeconds: 60 * 60 * 12,
 
+  // claude-mem (fleet-local only): the in-cluster memory service. Empty disables
+  // the whole feature — no A2A context injection, no turn ingest, and the tenant
+  // chart renders no claude-mem RemoteMCPServer — so an unset flag leaves the wire
+  // byte-identical to before. When set, it is the streamable-HTTP MCP endpoint of
+  // the claude-mem service (see deploy/claude-mem/claude-mem.yaml), including the
+  // /mcp path, e.g. http://claude-mem.claude-mem.svc.cluster.local:3123/mcp. The
+  // BFF speaks the same MCP the harnesses bind (session_start_context / save_memory),
+  // so one URL serves both the observer seam and the agent-side recall tools.
+  claudeMemUrl: opt('CLAUDE_MEM_URL', ''),
+  // Best-effort budget for one memory call; a dead/slow worker must never add
+  // latency to a chat turn, so every memory request is bounded and swallowed.
+  claudeMemTimeoutMs: Number(opt('CLAUDE_MEM_TIMEOUT_MS', '5000')),
+  // Per-project memory scoping. One org's memory must never surface in another's,
+  // so the claude-mem project key is namespaced by the tenant's own ids.
+  claudeMemProjectPrefix: opt('CLAUDE_MEM_PROJECT_PREFIX', 'fleet'),
+
   // kagent controller (trusted-proxy auth; NetworkPolicy on :8083 is load-bearing).
   kagentControllerUrl: opt('KAGENT_CONTROLLER_URL', 'http://kagent-controller.kagent.svc.cluster.local:8083'),
 

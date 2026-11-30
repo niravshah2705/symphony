@@ -44,7 +44,7 @@ export async function aguiRun(
   body: unknown,
 ): Promise<void> {
   const { run, turn } = turnFromRunAgentInput(body);
-  const { session, message, agent } = await openTurn(ctx, turn);
+  const { session, message, agent, memory } = await openTurn(ctx, turn);
 
   // The thread handle is the client's own, so the events name what it sent; the
   // run id is this turn's, which is what makes the message ids unique per turn.
@@ -102,6 +102,7 @@ export async function aguiRun(
       // stream, or kagent keeps running a turn nobody is watching.
       onCancel: (taskId) => cancelTask(agent.namespace, agent.agent, headers, taskId).then(() => undefined),
       log: ctx.log,
+      memory,
     });
     // An abort means the reader is gone: the terminal event would go nowhere, and
     // pumpTurn has already settled the row, so there is nothing left to report.

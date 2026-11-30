@@ -32,6 +32,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,
       customClaudeImage: config.customClaudeImage,
+      claudeMemUrl: config.claudeMemUrl,
     },
   });
 

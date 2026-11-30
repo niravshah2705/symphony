@@ -15,6 +15,7 @@ const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   customClaudeImage: claudeDigest,
+  claudeMemUrl: '',
   ...over,
 });
 const catalog: ModelCatalogEntry[] = [...DEFAULT_MODEL_CATALOG, { ...QODER_CATALOG_ENTRY }];
@@ -147,3 +148,31 @@ test('the other runtimes render exactly as before', () => {
   assert.equal(v.namespace, 'org-demo');
   assert.deepEqual(v.commonLabels, { 'fleet.local/org-id': 'org-uuid', 'fleet.local/project-id': 'proj-uuid' });
 });
+
+// An unset CLAUDE_MEM_URL must leave every tenant release byte-identical, so the
+// memory server is absent from both the RemoteMCPServer list and every template's
+// binding. This is the disable-check the plan asks for on the render side.
+test('no claude-mem server or binding renders when the URL is empty', () => {
+  const v = input({ cfg: cfg({ claudeMemUrl: '' }) });
+  assert.deepEqual(v.mcp, [{ name: 'webfetch', description: 'Web page fetch (public internet only)', url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp' }]);
+  for (const t of v.templates) {
+    assert.deepEqual(t.mcp, ['webfetch'], `template ${t.name} must not bind claude-mem`);
+  }
+});
+
+// The flag is the single switch shared with the BFF observer: when the URL is set,
+// the operator's full MCP endpoint becomes the RemoteMCPServer url and claude-mem is
+// bound on EVERY harness/template, exactly like webfetch.
+test('a claude-mem URL binds the server on every template', () => {
+  const url = 'http://claude-mem.claude-mem.svc.cluster.local:3123/mcp';
+  const v = input({ cfg: cfg({ claudeMemUrl: url }) });
+  const mem = v.mcp.find((m) => m.name === 'claude-mem');
+  assert.ok(mem, 'claude-mem RemoteMCPServer missing');
+  assert.equal(mem.url, url);
+  assert.equal(v.mcp[0].name, 'webfetch', 'webfetch stays first');
+  assert.ok(v.templates.length > 0, 'expected templates to assert against');
+  for (const t of v.templates) {
+    assert.deepEqual(t.mcp, ['webfetch', 'claude-mem'], `template ${t.name} must bind claude-mem`);
+  }
+});
+

@@ -1,0 +1,164 @@
+# claude-mem memory MCP service (fleet-local, LOCAL ONLY).
+#
+# Built + kind-loaded by scripts/fixes/t33-claude-mem.sh (imagePullPolicy: Never —
+# the image exists only inside kind). Modeled on deploy/webfetch: one Deployment +
+# Service fronting the claude-mem stdio MCP server as streamable-HTTP, plus a PVC
+# for the SQLite DB.
+#
+# The tenant chart renders one RemoteMCPServer CR (name: claude-mem) per org
+# pointing at the Service below, bound on every harness/template — the same seam
+# webfetch uses. The BFF A2A facade (CLAUDE_MEM_URL) dials the identical endpoint.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: claude-mem
+  labels:
+    app.kubernetes.io/part-of: fleet-local
+---
+# One small volume holds claude-mem.db (+ its -wal/-shm). ReadWriteOnce is enough:
+# single replica, and a memory DB is not designed for concurrent writers anyway.
+# It survives a pod restart so memory is genuinely cross-session — the whole point.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: claude-mem-data
+  namespace: claude-mem
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: claude-mem
+  namespace: claude-mem
+  labels:
+    app: claude-mem
+    app.kubernetes.io/part-of: fleet-local
+spec:
+  # One replica on purpose: the SQLite runtime is single-writer. Scaling this out
+  # would need the upstream Postgres/Valkey server-beta stack, which fleet-local
+  # deliberately does not deploy.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: claude-mem
+  template:
+    metadata:
+      labels:
+        app: claude-mem
+    spec:
+      # The image runs as 10001; fsGroup makes the PVC group-writable so the DB
+      # under /data can be created/updated by that uid without a privileged init.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: claude-mem
+          image: fleet-claude-mem:0.1.0
+          imagePullPolicy: Never
+          ports:
+            - name: mcp
+              containerPort: 3123
+          env:
+            # Local-only: data lives on the PVC, no cloud account, SQLite runtime.
+            # These are re-stated from the image ENV so an operator can see the
+            # whole posture in the manifest; the Dockerfile remains the default.
+            - name: CLAUDE_MEM_DATA_DIR
+              value: /data
+            - name: CLAUDE_MEM_ONLINE_OPTIN
+              value: "false"
+            - name: CLAUDE_MEM_RUNTIME
+              value: sqlite
+            - name: CLAUDE_MEM_CHROMA_ENABLED
+              value: "false"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          # TCP on the MCP port is the honest readiness signal: it flips once
+          # supergateway is listening. The real functional gate (initialize ->
+          # tools/list) runs in t33 from the BFF pod, which is where a broken or
+          # renamed MCP tool actually has to be caught.
+          readinessProbe:
+            tcpSocket: { port: mcp }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: mcp }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            # SQLite needs to create -wal/-shm files on the mount, so the PVC
+            # volume may not be read-only; the rootfs stays read-only.
+            readOnlyRootFilesystem: false
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: claude-mem-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: claude-mem
+  namespace: claude-mem
+  labels:
+    app: claude-mem
+spec:
+  selector:
+    app: claude-mem
+  ports:
+    - name: mcp
+      port: 3123
+      targetPort: mcp
+---
+# Egress posture: the MCP server is self-contained — it only reads/writes the
+# SQLite DB on the PVC (search, save_memory, session_start_context). Vector recall
+# uses an in-process CPU embedder baked into the image, and CLAUDE_MEM_ONLINE_OPTIN
+# is false, so there is NO reason for this pod to reach the public internet,
+# LiteLLM, Flexprice, the substrate router or the K8s API. Deny all egress except
+# cluster DNS (harmless, lets a future debug tool resolve); a compromised or
+# prompt-driven memory write cannot pivot outward from here.
+#
+# Ingress is intentionally unrestricted, exactly like deploy/webfetch: the only
+# policy selecting these pods is this Egress one, so the ingress side stays at the
+# cluster default-open posture. The MCP clients are dynamic — the BFF in
+# fleet-system plus worker pods in per-tenant org-* namespaces and the substrate
+# actors — and pinning an ingress allowlist here would silently break the agent
+# recall path the moment a tenant namespace is not enumerated. The load-bearing
+# boundary is egress (above); the pod holds no credential, so admitting cluster
+# clients to a memory service scoped by tenant project-key is the accepted local
+# posture.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: claude-mem-egress-dns-only
+  namespace: claude-mem
+spec:
+  podSelector:
+    matchLabels:
+      app: claude-mem
+  policyTypes:
+    - Egress
+  egress:
+    # DNS only, to any namespace (kube-dns). No data-plane egress to any IP.
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

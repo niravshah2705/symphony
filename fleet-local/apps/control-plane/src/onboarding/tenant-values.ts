@@ -36,6 +36,15 @@ export const WEBFETCH_MCP = {
 export const CLAUDE_HARNESS_IMAGE =
   'ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4';
 
+// claude-mem (fleet-local): the shared memory MCP server (deploy/claude-mem), bound
+// on EVERY template exactly like webfetch — streamable-HTTP is the only MCP
+// transport all harnesses speak. An agent can then recall/save memory mid-session
+// (search / timeline / get_observations / save_memory) on any runtime. The URL is
+// operator-supplied (CLAUDE_MEM_URL) so it tracks the service, not a hardcoded host;
+// an empty URL renders no server. The name is fixed because it is the RemoteMCPServer
+// CR identity and the template binding key.
+export const CLAUDE_MEM_MCP_NAME = 'claude-mem';
+
 const OTEL_ENV = [
   { name: 'OTEL_PROPAGATORS', value: 'tracecontext,baggage' },
   { name: 'OTEL_EXPORTER_OTLP_ENDPOINT', value: ACTOR_OTLP },
@@ -55,6 +64,10 @@ export interface TenantValuesConfig {
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
   customClaudeImage: string;
+  // Full streamable-HTTP MCP endpoint of the claude-mem service (…/mcp). Empty =
+  // the feature is off and no claude-mem RemoteMCPServer or template binding is
+  // rendered, so an unset CLAUDE_MEM_URL leaves every tenant release unchanged.
+  claudeMemUrl: string;
 }
 
 export interface TenantValuesInput {
@@ -82,6 +95,10 @@ export function buildTenantValues(input: TenantValuesInput) {
   const hasCodex = catalog.some((m) => m.runtime === 'codex');
   const hasQoder = catalog.some((m) => m.runtime === 'qoder');
   const orgEnv = [...OTEL_ENV, fleetOrgAttr(orgId)];
+  // claude-mem is opt-in via the URL, so a disabled deployment renders nothing.
+  const memoryMcp = cfg.claudeMemUrl
+    ? { name: CLAUDE_MEM_MCP_NAME, description: 'claude-mem session memory (recall + save)', url: cfg.claudeMemUrl }
+    : undefined;
 
   return {
     namespace: ns,
@@ -192,13 +209,13 @@ export function buildTenantValues(input: TenantValuesInput) {
           },
         ]
       : [],
-    mcp: [WEBFETCH_MCP],
+    mcp: [WEBFETCH_MCP, ...(memoryMcp ? [memoryMcp] : [])],
     templates: catalog.map((m) => ({
       name: `${m.id}-coding`,
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
       systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
-      mcp: [WEBFETCH_MCP.name],
+      mcp: [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,
