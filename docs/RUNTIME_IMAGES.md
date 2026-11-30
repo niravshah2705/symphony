@@ -20,16 +20,22 @@ intentional. Integrating them behind `substratePlannerImage` /
 > @qoder-ai/qodercli, @kilocode/cli, goose) and asserts it at runtime (`StrictVersion: true`). What they
 > still do **not** have is the in-cluster path: no upstream kagent CRD `spec.<runtime>` key and no controller
 > translator, and their drivers are bounded stdout→TextDelta passthroughs. So the images build and run
-> standalone, but the fleet cannot dispatch a turn to them through kagent yet. `qoder` additionally fails
-> closed under the egress proxy (see `docs/HARNESS_CAPABILITY_MATRIX.md`).
+> standalone, and — except through the `byo` door below — the fleet cannot dispatch a turn to them
+> through kagent yet. `qoder` additionally fails closed under the egress proxy (see
+> `docs/HARNESS_CAPABILITY_MATRIX.md`).
 >
-> **One of them has a generic door.** `qoder-runtime` reads either configuration author: the compiler's
-> strict document, or the ADK document a kagent `byo` Harness hands an unmanaged runtime
-> (`harness/qoder/config.Load`). So it can be mounted in-cluster as a `byo` Harness with
-> `workload.image` + `workload.command`, without waiting for a `spec.qoder` CRD key or a controller
-> translator. On that path `strict_version` is off — a BYO bundle cannot assert the image's CLI pin — and
-> no translator exists, so nothing validates the Agent↔Harness wiring for it. `fleet-local` renders it
-> that way (catalog runtime `qoder`).
+> **Three of them share a generic door.** `qoder-runtime`, `deepagent-runtime` and
+> `deepseek-runtime` read either configuration author: the compiler's strict document, or
+> the ADK document a kagent `byo` Harness hands an unmanaged runtime
+> (`harness/<runtime>/config.Load`). So each can be mounted in-cluster as a `byo` Harness
+> with `workload.image` + `workload.command`, without waiting for a `spec.<runtime>` CRD
+> key or a controller translator. On that path `strict_version` is off — a BYO bundle
+> cannot assert the image's CLI pin — and no translator exists, so nothing validates the
+> Agent↔Harness wiring for it. `fleet-local` renders all three that way (catalog runtimes
+> `qoder`, `deepagent`, `deepseek`); the latter two are `experimental` because no tenant
+> has canaried a turn through them yet, and because they are OpenAI-compatible CLIs they
+> dial the tenant's LiteLLM with the virtual key substituted by an `EgressPolicy` rather
+> than a credential anyone compiles.
 
 ## Layout
 

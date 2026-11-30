@@ -2,7 +2,7 @@
 // k8s Secrets in deploy/bff); nothing secret is baked into the repo. Defaults
 // point at the in-cluster service DNS of the kind cluster `flexprice-local`.
 
-import { DIGEST_PIN, parseModelCatalog, withQoderCatalog } from '@fleet-local/shared';
+import { DIGEST_PIN, parseModelCatalog, withByoCatalog } from '@fleet-local/shared';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -21,14 +21,21 @@ function splitList(value: string): string[] {
     .filter((s) => s !== '');
 }
 
-// Qoder runtime. Empty image ⇒ no qoder harness/agent is rendered anywhere, so
-// a deployment without the digest-pinned image cannot produce a dead agent. The
-// CRD rejects a tag with a worse error, after onboarding has mutated the tenant,
-// so validate the pin here.
-const qoderRuntimeImage = opt('QODER_RUNTIME_IMAGE', '');
-if (qoderRuntimeImage && !DIGEST_PIN.test(qoderRuntimeImage)) {
-  throw new Error('QODER_RUNTIME_IMAGE must be pinned by @sha256 digest — the kagent Harness CRD rejects tags');
+// BYO runtime images. Empty image ⇒ no harness/agent is rendered for that
+// runtime anywhere, so a deployment without the digest-pinned image cannot
+// produce a dead agent. The CRD rejects a tag with a worse error, after
+// onboarding has mutated the tenant, so validate the pin here.
+function byoImage(env: string): string {
+  const image = opt(env, '');
+  if (image && !DIGEST_PIN.test(image)) {
+    throw new Error(`${env} must be pinned by @sha256 digest — the kagent Harness CRD rejects tags`);
+  }
+  return image;
 }
+
+const qoderRuntimeImage = byoImage('QODER_RUNTIME_IMAGE');
+const deepagentRuntimeImage = byoImage('DEEPAGENT_RUNTIME_IMAGE');
+const deepseekRuntimeImage = byoImage('DEEPSEEK_RUNTIME_IMAGE');
 
 export const config = {
   port: Number(opt('PORT', '8080')),
@@ -87,9 +94,28 @@ export const config = {
   budgetDuration: opt('DEFAULT_BUDGET_DURATION', '30d'),
   sweeperIntervalSeconds: Number(opt('SWEEPER_INTERVAL_SECONDS', '60')),
   // P6 model catalog (id/label/litellm model per chat-selectable model).
-  // Qoder appends itself only when its runtime image is configured.
+  // Each BYO runtime appends itself only when its runtime image is configured.
   qoderRuntimeImage,
   qoderAdapterCommand: opt('QODER_ADAPTER_COMMAND', '/usr/local/bin/qoder-runtime'),
+  // DeepAgent / DeepSeek BYO harnesses. Their images publish with the adapter at
+  // the path below (the Dockerfile ENTRYPOINT), and the CLI reaches the model from
+  // its own environment, so these name the env vars the pinned CLI reads. Verify
+  // each pair against the installed bundle before enabling the image: a name the
+  // CLI ignores fails as an auth error from the vendor, not from LiteLLM.
+  deepagentRuntimeImage,
+  deepagentAdapterCommand: opt('DEEPAGENT_ADAPTER_COMMAND', '/usr/local/bin/deepagent-runtime'),
+  deepagentModelKeyEnv: opt('DEEPAGENT_MODEL_KEY_ENV', 'OPENAI_API_KEY'),
+  deepagentModelBaseUrlEnv: opt('DEEPAGENT_MODEL_BASE_URL_ENV', 'OPENAI_BASE_URL'),
+  deepseekRuntimeImage,
+  deepseekAdapterCommand: opt('DEEPSEEK_ADAPTER_COMMAND', '/usr/local/bin/deepseek-runtime'),
+  // The env name (and tenant Secret key) each BYO CLI reads for the model
+  // endpoint. Nothing here is verified against an installed bundle: the adapter
+  // compiles no model config for a byo image (it passes the container env through),
+  // so the name must be the one the pinned CLI honours. Both default to the OpenAI
+  // convention; confirm per runtime before setting its image, because a name the CLI
+  // ignores fails as an auth error rather than a render error.
+  deepseekModelKeyEnv: opt('DEEPSEEK_MODEL_KEY_ENV', 'OPENAI_API_KEY'),
+  deepseekModelBaseUrlEnv: opt('DEEPSEEK_MODEL_BASE_URL_ENV', 'OPENAI_BASE_URL'),
   // Env name (and tenant Secret key) carrying the org's Qoder token, which the
   // EgressPolicy substitutes into the Authorization header on each call. It is a
   // name we author, not a qodercli built-in; it is NOT the LiteLLM virtual key.
@@ -121,7 +147,11 @@ export const config = {
   // expired token; the interval only has to be well under the 24h lifetime.
   qoderTokenSkewSeconds: Number(opt('QODER_TOKEN_SKEW_SECONDS', '21600')),
   qoderTokenIntervalSeconds: Number(opt('QODER_TOKEN_INTERVAL_SECONDS', '300')),
-  modelCatalog: withQoderCatalog(parseModelCatalog(process.env.FLEET_MODELS), qoderRuntimeImage),
+  modelCatalog: withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), {
+    qoder: qoderRuntimeImage,
+    deepagent: deepagentRuntimeImage,
+    deepseek: deepseekRuntimeImage,
+  }),
 } as const;
 
 export type Config = typeof config;
