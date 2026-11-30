@@ -806,11 +806,14 @@ function renderGuestBanner() {
   }
   host.hidden = false;
   host.replaceChildren(
-    el('p', { class: 'guest-banner-copy' }, [
+    el('p', {
+      class: 'guest-banner-copy',
+      dataset: { i18n: 'guestBannerBody', i18nAttr: 'title' },
+      title: t('guestBannerBody', 'This workspace is read-only and nothing is saved: the Agent answers without an organization behind it. Sign in to run work in your own organizations and projects.'),
+    }, [
+      el('span', { class: 'guest-banner-dot', 'aria-hidden': 'true' }),
       el('strong', { dataset: { i18n: 'guestBannerTitle' } }, t('guestBannerTitle', "You're browsing as a guest")),
-      el('span', {
-        dataset: { i18n: 'guestBannerBody' },
-      }, t('guestBannerBody', 'This workspace is read-only and nothing is saved: the Agent answers without an organization behind it. Sign in to run work in your own organizations and projects.')),
+      el('span', { class: 'guest-banner-short', dataset: { i18n: 'guestBannerShort' } }, t('guestBannerShort', 'read-only, nothing is saved')),
     ]),
     el('div', { class: 'guest-banner-actions' }, [
       ...authProviderButtons({ primary: true }),
