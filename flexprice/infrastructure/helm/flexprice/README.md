@@ -216,6 +216,44 @@ clickhouse:
   database: flexprice
 ```
 
+### ClickHouse self-monitoring tables (standalone mode)
+
+`clickhouse.mode: standalone` renders a `config.d` override bounding the server's own
+`system.*_log` tables. By default the image leaves all of them on, collects
+`metric_log` every second, flushes every 7.5 s, and gives none of them a TTL, with
+`PARTITION BY toYYYYMM(event_date)`. Every flush is a new part in one ever-growing
+monthly partition, so the background merge pool compacts telemetry indefinitely — a pod
+can sit at its CPU limit with no user query in `system.processes`.
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `clickhouse.standalone.systemLogs.enabled` | `true` | `false` renders no override: exactly the pre-1.11 behaviour |
+| `...backgroundPoolSize` | `2` | merge/mutation threads. The image sizes this from the **node's** cores, not `limits.cpu` |
+| `...mergesMutationsRatio` | `1` | mutation tasks per background thread |
+| `...retentionDays` | `7` | TTL for the metric/async-metric/text/part logs; `0` omits the TTL clause |
+| `...metricsIntervalMs` | `60000` | collect + flush interval (image defaults: 1000 ms collect, 7500 ms flush) |
+| `...textLogLevel` | `warning` | the image writes at `trace`, so the merge pipeline logs its own Debug output into a table it must then merge |
+| `...querySampling` | `false` | `false` removes `trace_log` and `query_thread_log` from the config entirely |
+
+Two constraints worth knowing before overriding:
+
+- `backgroundPoolSize * mergesMutationsRatio` must be >= each of the three
+  `number_of_free_entries_in_pool_to_*` merge_tree settings (image defaults 20, 8, 25)
+  or the server exits at startup with `BAD_ARGUMENTS`. The chart emits that clamp, so
+  changing the thread count is safe on its own.
+- `retentionDays` and the daily partition only reach tables created after the change;
+  ClickHouse reuses an existing `system.*_log` table as-is. Clear the old ones once —
+  they hold server telemetry, not billing data:
+
+  ```sql
+  TRUNCATE TABLE system.asynchronous_metric_log;
+  TRUNCATE TABLE system.text_log;
+  TRUNCATE TABLE system.metric_log;
+  TRUNCATE TABLE system.part_log;
+  ```
+
+Rendering is covered by `bash templates/tests/clickhouse-syslogs.test.sh`.
+
 ### Temporal (e.g. Temporal Cloud)
 
 ```yaml
