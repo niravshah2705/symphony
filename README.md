@@ -610,5 +610,5 @@ license, and outside contributors may be asked to sign a CLA.
 
 ## License
 
-Software Factory is licensed under the MIT License. Bundled third-party
+Software Factory is licensed under the [MIT License](./LICENSE). Bundled third-party
 components remain under their own licenses (see the dependency manifests).
