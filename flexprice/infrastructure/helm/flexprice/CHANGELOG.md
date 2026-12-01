@@ -9,6 +9,62 @@ Chart versions are independent of the application (`appVersion`) version —
 `Chart.yaml#version` bumps on every chart change, `appVersion` follows the
 FlexPrice app release.
 
+## [1.11.0] - 2026-12-01
+
+### Added
+- **`clickhouse.standalone.systemLogs`** — the standalone StatefulSet now renders a
+  `config.d` override for ClickHouse's own `system.*_log` tables and mounts it into
+  the pod. Keys: `enabled`, `backgroundPoolSize`, `mergesMutationsRatio`,
+  `retentionDays`, `metricsIntervalMs`, `textLogLevel`, `querySampling`.
+  - Until now `clickhouse.mode: standalone` (the default, and what most installs run)
+    rendered a StatefulSet with no config beyond the image's own — every system log
+    enabled, `metric_log` collected every 1000 ms, all of them flushed every 7500 ms,
+    no TTL, `PARTITION BY toYYYYMM(event_date)`. Each flush is a new part inside one
+    ever-growing monthly partition, so the background merge pool compacts telemetry
+    forever. Measured on a 10-day-old install holding ~940 `meter_usage` rows:
+    445M rows in `asynchronous_metric_log`, 74M in `text_log`, and 100% of a 2 CPU
+    limit held by `MergeMutate` threads with no user query in `system.processes`.
+  - `background_pool_size` is sized from the NODE's core count, not the container's
+    CPU limit: 16 merge threads inside `limits.cpu: 2` on an 8-core node.
+
+### Fixed
+- **A small `background_pool_size` crashed the server.** Shrinking the pool is not
+  sufficient on its own: `MergeTreeSettings::sanityCheck` refuses startup unless
+  `number_of_free_entries_in_pool_to_execute_mutation` (20),
+  `..._to_lower_max_size_of_merge` (8) and
+  `..._to_execute_optimize_entire_partition` (25) are each
+  `<= background_pool_size * background_merges_mutations_concurrency_ratio`. The
+  chart now emits that clamp next to the pool size, in both modes, so a low thread
+  count cannot produce a CrashLooping pod.
+- **`clickhouse.altinity.backgroundPoolSize: 8` was unbootable.** 8 x the default
+  ratio of 2 = 16, which is below the 20 and 25 thresholds above — the server exits
+  with `BAD_ARGUMENTS ... mutations cannot work with these settings`. `backgroundPoolRatio`
+  is now an explicit value and the clamp is derived from the product, so 8/2 renders a
+  valid config.
+- **`<trace_log>` / `<query_thread_log>` were never actually disabled in altinity
+  mode.** `SystemLog` starts a table when its config element exists and reads no
+  `enabled` child, so `<trace_log><enabled>0</enabled></trace_log>` was inert and
+  `trace_log` ran anyway. Both branches now use `remove="1"`, which deletes the
+  merged node and is what actually stops the table.
+
+### Migration
+NOT inert by design: `mode: standalone` renders one new ConfigMap, a pod-template
+checksum annotation, and a new volumeMount. Upgrade `flexprice` to this chart and
+restart the StatefulSet, then clear the pre-existing tables once — `SystemLog`
+reuses an existing table as-is (its "Will use existing table" branch), so
+`partition_by` and `ttl` only reach tables created after the change:
+
+```sql
+TRUNCATE TABLE system.asynchronous_metric_log;
+TRUNCATE TABLE system.text_log;
+TRUNCATE TABLE system.metric_log;
+TRUNCATE TABLE system.part_log;
+```
+
+These hold server telemetry only, not billing data. Set
+`clickhouse.standalone.systemLogs.enabled=false` to render exactly what 1.10.0
+rendered.
+
 ## [1.7.0] - 2026-10-01
 
 ### Added

@@ -120,6 +120,12 @@ clickhouse:
 Other modes:
 - `standalone` — single-replica StatefulSet rendered by the chart. Works
   out of the box, no operator. Fine for single-node prod, awkward for HA.
+  It also renders `clickhouse.standalone.systemLogs`, a `config.d` override that
+  bounds ClickHouse's own `system.*_log` tables and caps the background merge pool
+  at the container's CPU limit instead of the node's core count. Without it the
+  image merges its own telemetry forever and the pod can pin its CPU quota while
+  serving no queries. See the chart README for the keys and the one-time
+  `TRUNCATE` an existing install needs.
 - `altinity` — `ClickHouseInstallation` CRD; needs the
   [Altinity operator](https://github.com/Altinity/clickhouse-operator)
   installed cluster-wide before `helm install`.
