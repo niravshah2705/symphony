@@ -150,6 +150,14 @@
           "mountPath": "/conf",
           "name": "config"
          }
+        ],
+        "envFrom": [
+         {
+          "secretRef": {
+           "name": "langfuse-otlp-keys",
+           "optional": true
+          }
+         }
         ]
        }
       ],

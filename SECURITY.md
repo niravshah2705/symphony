@@ -18,13 +18,11 @@ Only the latest `1.0.x` release line receives security fixes.
 **Please do not open a public GitHub issue, pull request, or discussion for a
 security vulnerability, and do not disclose it publicly until it has been fixed.**
 
-Report privately through either channel:
+Report privately through this channel:
 
-1. **GitHub private security advisory** (preferred) — on this repository, open the
-   **Security** tab → **Report a vulnerability**. This creates a private advisory that
-   only the maintainers can see.
-2. **Email** — `nirav.s@uipath.com`. Encrypt if you can; otherwise send a plain-text
-   report and we will follow up.
+- **GitHub private security advisory** — on this repository, open the
+  **Security** tab → **Report a vulnerability**. This creates a private advisory that
+  only the maintainers can see, and we will follow up there.
 
 Please include:
 

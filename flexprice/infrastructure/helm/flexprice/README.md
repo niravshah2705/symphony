@@ -216,6 +216,94 @@ clickhouse:
   database: flexprice
 ```
 
+### ClickHouse self-monitoring tables (standalone and altinity modes)
+
+`clickhouse.mode: standalone` renders a `config.d` override bounding the server's own
+`system.*_log` tables. By default the image leaves all of them on, collects
+`metric_log` every second, flushes every 7.5 s, and gives none of them a TTL, with
+`PARTITION BY toYYYYMM(event_date)`. Every flush is a new part in one ever-growing
+monthly partition, so the background merge pool compacts telemetry indefinitely — a pod
+can sit at its CPU limit with no user query in `system.processes`.
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `clickhouse.standalone.systemLogs.enabled` | `true` | `false` renders no override: exactly the pre-1.11 behaviour |
+| `...backgroundPoolSize` | `2` | merge/mutation threads. The image sizes this from the **node's** cores, not `limits.cpu` |
+| `...mergesMutationsRatio` | `1` | mutation tasks per background thread |
+| `...retentionDays` | `7` | TTL for the metric/async-metric/text/part/query logs; `0` omits the TTL clause |
+| `...diagnosticsRetentionDays` | `30` | TTL for the error/processors-profile/async-insert/opentelemetry-span logs; `0` omits the TTL clause |
+| `...metricsIntervalMs` | `60000` | collect + flush interval for the metric logs, and the `query_log` flush (image defaults: 1000 ms collect, 7500 ms flush) |
+| `...textLogLevel` | `warning` | the image writes at `trace`, so the merge pipeline logs its own Debug output into a table it must then merge |
+| `...querySampling` | `false` | `false` removes `trace_log` and `query_thread_log` from the config entirely |
+
+Two constraints worth knowing before overriding:
+
+- `backgroundPoolSize * mergesMutationsRatio` must be >= each of the three
+  `number_of_free_entries_in_pool_to_*` merge_tree settings (image defaults 20, 8, 25)
+  or the server exits at startup with `BAD_ARGUMENTS`. The chart emits that clamp, so
+  changing the thread count is safe on its own.
+- `retentionDays` / `diagnosticsRetentionDays` and the daily partition only reach tables
+  created after the change.
+  ClickHouse does not rewrite an existing `system.*_log` table: on a mismatched
+  definition it renames the old one to `<name>_0` and creates a fresh table under the
+  canonical name. The renamed table is no longer written to, but it keeps its monthly
+  partition and stays in the merge queue, so the clamped threads spend their whole
+  budget compacting dead telemetry. Drop the orphans once — they hold server telemetry,
+  not billing data. Do not drop the plain `<name>` tables; those are the live ones.
+
+  ```sql
+  DROP TABLE IF EXISTS system.asynchronous_metric_log_0;
+  DROP TABLE IF EXISTS system.text_log_0;
+  DROP TABLE IF EXISTS system.metric_log_0;
+  DROP TABLE IF EXISTS system.part_log_0;
+  DROP TABLE IF EXISTS system.query_log_0;
+  -- the four diagnostics logs, bounded in 1.12.0:
+  DROP TABLE IF EXISTS system.error_log_0;
+  DROP TABLE IF EXISTS system.processors_profile_log_0;
+  DROP TABLE IF EXISTS system.asynchronous_insert_log_0;
+  DROP TABLE IF EXISTS system.opentelemetry_span_log_0;
+  -- querySampling=false stops writing these but leaves them on disk:
+  DROP TABLE IF EXISTS system.trace_log;
+  DROP TABLE IF EXISTS system.query_thread_log;
+  ```
+
+  `TRUNCATE` is not the remedy: it empties the old table but leaves its
+  `PARTITION BY toYYYYMM` in place, so new parts land in one wide partition again.
+- **`opentelemetry_span_log` must be bounded inside `<engine>`, never with a sibling
+  `partition_by`/`ttl`.** It is the only system log the image declares an engine for
+  (`/etc/clickhouse-server/config.xml:1226` in `24.9-alpine`), and for a table that has one,
+  ClickHouse rejects a separate `partition_by` setting at metadata load:
+  `Code: 36 (BAD_ARGUMENTS)`, the server exits about 45 s after starting and CrashLoops.
+  The chart therefore overrides the whole clause and copies the image's
+  `ORDER BY (finish_date, finish_time_us, trace_id)` unchanged. If you add a system log to
+  this override, check whether the image gives it an engine before choosing the shape.
+
+The nine bounded tables split into two groups on purpose. `metric_log`,
+`asynchronous_metric_log`, `text_log`, `part_log` and `query_log` are per-second samplers
+and a traffic ledger: a month of them is worth nothing and they are the ones that grew, so
+they get `retentionDays` plus a slowed flush. `error_log`, `processors_profile_log`,
+`asynchronous_insert_log` and `opentelemetry_span_log` are what you read *after* something
+broke, so they keep a month and their image flush intervals stay untouched — delaying a
+failure's entry to save merge work would remove the only reason to have the row.
+`opentelemetry_span_log` keys on `finish_date`, not `event_date`: it is the one table of the
+nine whose SystemLog timestamp column is the span's own end.
+
+Two tests cover this override, and only one of them proves the server accepts it:
+
+```bash
+npm run billing:flexprice:syslogs:check  # helm-template assertions on the rendered XML
+npm run billing:flexprice:syslogs:live   # boots clickhouse-server:24.9 with that XML
+```
+
+The first proves we *asked* for the right thing. It cannot tell that a `partition_by` next to
+an image-declared `<engine>` is a startup failure, nor that ClickHouse silently keeps an
+existing table's old definition when only the columns match — 1.12.0 shipped through 24 green
+render assertions and then CrashLooped a working database on exit 36. The live test boots a
+real server, fails if it will not come up, and reads `PARTITION BY`/`TTL` back out of
+`system.tables` after `SYSTEM FLUSH LOGS`. It needs docker and skips cleanly when no daemon is
+reachable, so it is not part of `npm test`; run it after changing
+`templates/infra/_clickhouse-syslogs.tpl` or the altinity `server_settings.xml` block.
+
 ### Temporal (e.g. Temporal Cloud)
 
 ```yaml
@@ -228,6 +316,40 @@ temporal:
   tls: true
   apiKey: yourapikey
 ```
+
+---
+
+## Infrastructure probe windows
+
+`timeoutSeconds` and `failureThreshold` for the four bundled databases are values, not
+literals:
+
+```yaml
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }   # defaults = the old literals
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    clickhouse:
+      liveness: { timeoutSeconds: 0, failureThreshold: 5 }    # 0 omits timeoutSeconds
+```
+
+Only those two fields. Commands, ports, `periodSeconds` and `initialDelaySeconds` stay in
+the templates, and `templates/infra/temporal.yaml` still hardcodes its own.
+
+Widen them here rather than patching the running StatefulSets. A `kubectl patch` of a probe
+makes the deployed pod template differ from the chart's render, so the next `helm upgrade`
+rewrites four pod templates in the same second and cold-starts postgres, kafka, redis and
+ClickHouse simultaneously; on a single-node cluster that is an OOM, not a slow rollout. It is
+also the reason to be conservative in the other direction: `pg_isready` and
+`kafka-metadata-quorum` are **exec** probes, and one that is CPU-throttled does not return
+inside its timeout — the kubelet then kills a healthy database mid-migration. Keep the CPU
+limit high enough to answer the probe (`values-prod.example.yaml` and the local values file
+both document hitting exactly this).
+
+`templates/tests/infra-probes.test.sh` asserts the defaults still equal the literals they
+replaced, that a per-service override reaches only its own probe, and that a bad or unknown
+key fails the render with the reason.
 
 ---
 

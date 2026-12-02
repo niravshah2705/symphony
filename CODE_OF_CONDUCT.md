@@ -59,8 +59,9 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-**nirav.s@uipath.com**.
+reported to the community leaders responsible for enforcement by opening a
+private issue or GitHub security advisory on this repository, which reaches
+the project maintainers directly.
 
 All complaints will be reviewed and investigated promptly and fairly.
 

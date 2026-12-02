@@ -36,7 +36,7 @@ in-cluster Secrets / `deploy/flexprice/.env`, never printed).
 | 2 | Flexprice | `setup/s02-flexprice.sh` → repo root `npm run billing:flexprice:helm -- --verbose` | the 9-phase kind install (`deploy/flexprice/helm/values-kind.yaml`, pinned checkout chart, locally built image + `kind load`), then `billing:flexprice:provision` mints this cluster's API keys into `.env`. The fleet meter/plan **seed runs in step 9** (`seed-flexprice.sh` reads the key from the `litellm-fleet-secrets` Secret). Ends by applying `deploy/ingress/flexprice-api.yaml` (`api.flexprice.local` over nginx — the old cluster had it only ad-hoc; no flexprice.local UI host exists because the pinned chart ships no frontend, the fleet SPA is the UI). |
 | 3 | LiteLLM | `setup/s03-litellm.sh` | **helm** `oci://ghcr.io/berriai/litellm-helm:1.109.1` with `deploy/litellm/values-base.yaml` — the live release shape with every plaintext key **removed**: postgres creds copied inline from `flexprice-postgresql`; `litellm-masterkey` generated once; `litellm-fleet-secrets` (OpenRouter + Flexprice keys) via `environmentSecrets`; `masterkeySecretName` points the chart at the generated Secret. Also applies `llm-mock` + the `litellm-callback` ConfigMap (flexprice_callback, fleet_metadata, fleet_identity). Baseline callbacks = flexprice + fleet hook only; a **re-run** on a cluster that already has Langfuse re-applies `values-patch.yaml` (the langfuse half) automatically — `values-base.yaml` is a full values set and would otherwise switch tracing off again, see T-20. |
 | 4 | metrics-server | `setup/s04-metrics.sh` | **helm** metrics-server 3.14.0 with `--kubelet-insecure-tls --kubelet-preferred-address-types=InternalIP` (kind kubelet cert/name — without these, no metrics, ever). |
-| 5 | observability | `setup/s05-observability.sh` | `otel-system` ns + the two billing-contract ConfigMaps from `../../deploy/flexprice/kind` (verified by `scripts/kind-metrics-install.sh` — their count-connector/scrape filters decide whether `fleet.actor_compute` data exists) + `deploy/observability/otel-system.json` (digest-pinned collector 0.163.2, Jaeger 2.22, Prometheus v3.15.1; **ClusterIP only — no Ingress by design**, use `scripts/port-forwards.sh`). Then **Langfuse** (`20-langfuse.sh`) + the litellm langfuse half (`30-litellm.sh`) — but Langfuse needs the `langfuse` postgres/ClickHouse dbs + RustFS bucket that step 8 creates, so on a fresh cluster this part defers to **5b** (the orchestrator re-runs s05 after step 8; the first pass skips it with a warning when the stores are absent). |
+| 5 | observability | `setup/s05-observability.sh` | `otel-system` ns + the two billing-contract ConfigMaps from `../../deploy/flexprice/kind` (verified by `scripts/kind-metrics-install.sh` — their count-connector/scrape filters decide whether `fleet.actor_compute` data exists) + `deploy/observability/otel-system.json` (digest-pinned collector 0.163.2, Jaeger 2.22, Prometheus v3.15.1; **ClusterIP only — no Ingress by design**, use `scripts/port-forwards.sh`; **`OTEL_REPLICAS=0`** installs the three workloads at zero replicas instead of deleting them, which is the durable way to reclaim their ~1 GiB on a small node — an imperative `kubectl scale` is undone by the next run of this step, and while it is off the guard reports the stack disabled rather than the contract broken (see T-12). Then **Langfuse** (`20-langfuse.sh`) + the litellm langfuse half (`30-litellm.sh`) — but Langfuse needs the `langfuse` postgres/ClickHouse dbs + RustFS bucket that step 8 creates, so on a fresh cluster this part defers to **5b** (the orchestrator re-runs s05 after step 8; the first pass skips it with a warning when the stores are absent). |
 | 6 | Substrate | `setup/s06-substrate.sh` | runs the canonical installer `../../flexprice/docs/install-substrate-local.sh`: substrate-crds **helm**, the `ate-setup` bootstrap (signer CA pools + podcertificate-controller + actor-id pools + postgres + agentgateway egress mitm), DB roles/secrets, substrate chart. Then the fleet overlay `deploy/substrate/values-kind.yaml` via `helm upgrade --reuse-values --force-conflicts`: bootstrapOwners = kagent-controller SA, router ingress allowlist, `namespacePolicies` for kagent, `preview: [PerTemplateSnapshotLocation, GoldenEgressPolicy]`. Tenant `org-*` policy entries are appended per-org by BFF onboarding — never pre-added here. |
 | 7 | kagent | `setup/s07-kagent.sh` | **helm** kagent-crds 1.0.1 + kagent 1.0.0 with `deploy/kagent/values-base.yaml` (trusted-proxy auth + `userIdClaim: email`, substrate apiEndpoint/router + client cert, `substrateWorkerPool` gVisor image, UI forwarded-header allowlist). Before the install it bootstraps the kagent database on the shared substrate postgres (setup.sql under `kagent_*` names + the two podcert DSN Secrets), re-asserts two things `ate-setup` owns outside helm (signer `--postgres-client` allowlist for the kagent SA, and the `kagent_*_user` pg_hba line — hot-reloaded by the postgres tls-reloader), applies `deploy/networkpolicy/postgres-kagent.yaml` (opens :5432 — the chart-owned postgres policy admits ate-api-server only), labels the ns `ate.dev/api-access=true` (substrate :443 gate), and labels the `kagent-api` RemoteMCPServer `kagent.dev/discovery=disabled` (trusted-proxy gives controller self-discovery no token). After: `deploy/networkpolicy/kagent-controller.yaml` — **load-bearing** and now including the T-08 entry (ate-system + app=atenet-egress on :8083, or every actor golden-build dies on the bootstrap call). Full defect trail: TROUBLESHOOTING T-15 items 8-15. |
 | 8 | certificates | `setup/s08-certificates.sh` → `00-prereqs.sh` | `fleet-system/google-oauth` Secret, mkcert TLS Secret `fleet-local-tls` (app.fleet.dev + kagent.fleet.dev), `/etc/hosts`, `fleet_control` + `langfuse` postgres dbs, ClickHouse `langfuse` db, RustFS `langfuse` bucket. |
@@ -92,6 +92,21 @@ in `QODER_JOB_TOKEN` (`{"token":"kagent-egress-placeholder","expireTime":<far fu
 it and logs in without calling `/api/v1/jobToken/exchange` at all, which is the property that lets the
 gateway substitute the value. `src/config.ts` names the env; `_helpers.tpl` rejects a literal that
 carries a real `jt-`/`jrt-`/`pt-` token.
+
+**`deepagent` and `deepseek` mount on the same `byo` door, and reach LiteLLM instead of a vendor.**
+Set `DEEPAGENT_RUNTIME_IMAGE` / `DEEPSEEK_RUNTIME_IMAGE` (both empty by default, both
+`@sha256`-pinned) and `src/config.ts` appends the catalog entry; `tenant-values.ts` then renders a `byo`
+Harness per runtime with `workload.command` = `DEEP{AGENT,SEEK}_ADAPTER_COMMAND`, plus one shared
+**`litellm`** `EgressPolicy`: the ADK document carries a model id and headers but **no key**, and no
+translator compiles one for a `byo` image, so the Actor is handed the inert `kagent-egress-placeholder`
+in `DEEP*_MODEL_KEY_ENV` (default `OPENAI_API_KEY`) and the LiteLLM root in
+`DEEP*_MODEL_BASE_URL_ENV` (default `OPENAI_BASE_URL`), and the gateway substitutes the tenant's own
+virtual key — Secret key `key` — on the exact in-cluster origin (`new URL(LITELLM_URL).origin`). `_helpers.tpl`
+allows `key` on that origin alone, so the same Secret key can never be handed to a third-party host;
+`values.yaml`'s credential-name list passes the inert value through and rejects any real one. Both
+entries stay `"experimental": true`: their images publish and their adapters read a BYO bundle, but no
+tenant has canaried a turn through either, and that flag is what keeps onboarding from waiting on an
+agent that may never go `Ready`.
 
 Two keys live in the tenant Secret and only one of them is long-lived. The operator seeds
 **`QODER_PAT`** (`scripts/fixes/t32-qoder-harness.sh`, Secret → stdin, never argv). The control plane —
@@ -169,10 +184,10 @@ snippets from `scripts/fixes/t08-egress-np-fix.sh` + docs/NEXT-ACTIONS.md ("Head
 wake verified 10:12 UTC").
 
 **P7/P8 headless harness probe** — `bash scripts/fixes/t28-claude-harness-probe.sh [agent]`
-(default `test-agent-nemotron-claude-worker` in `org-test`; `EXPECT=<token> WIRE=<messages|responses>`
+(default `test-agent-nemotron-claude-worker` in `org-test`, which has since been offboarded — pass
+`NS=<slug>` and an agent from a live tenant; `EXPECT=<token> WIRE=<messages|responses>`
 picks the reply token and the LiteLLM route to grep — use `WIRE=responses` for codex agents) does the
-whole thing headlessly
-over the A2A JSON-RPC contract (`POST /agents/{ns}/{name}`, `SendStreamingMessage`,
+whole thing headlesslyover the A2A JSON-RPC contract (`POST /agents/{ns}/{name}`, `SendStreamingMessage`,
 `A2A-Version: 1.0`): port-forwards the controller, mints the self-signed JWT, streams the
 reply, and greps the LiteLLM logs. Expected: reply `P7-CLAUDE-HARNESS-OK` (duplicated text
 is normal — artifact arrives both incrementally and on the final task) and a

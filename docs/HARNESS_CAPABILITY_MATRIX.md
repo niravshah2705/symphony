@@ -61,7 +61,7 @@ and the CLI's contract for it is unconfirmed.
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
 | Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| In-cluster kagent execution | ✅ | ✅ | ◑ (`byo` Harness, uncanaried) | ◑ (`byo` Harness, uncanaried) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
 
 Notes:
 - The `stream-mapped` cells come from the pinned-CLI fixtures in
@@ -86,12 +86,19 @@ Notes:
   driver has a confirmed event protocol, but it maps no subagent/skill/plugin/MCP *configuration*
   from the compiled spec. Those become `✅`/`⛔` per runtime once the harness passes the equivalent
   of what `go/harness/claude/internal/adapter` writes for Claude.
-- `qoder` is the one scaffold with a generic in-cluster door: its image accepts the
-  ADK bootstrap document a kagent **`byo`** Harness hands it, so it needs no
-  `spec.qoder` CRD key — see `docs/RUNTIME_IMAGES.md` and
-  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The cell above stays
-  `⛔` until a rebuilt image is canaried in a tenant, because the published build still
-  exits on an ADK bundle.
+- Three scaffolds share the generic in-cluster door: `qoder`, `deepagent` and
+  `deepseek`. The Harness CRD has exactly one key per adapter it knows
+  (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>` key or a
+  controller translator — each image accepts the ADK bootstrap document a kagent
+  **`byo`** Harness hands it (`config.Load` in each package), and the tenant renders
+  it as `workload.image` + `workload.command`. See `docs/RUNTIME_IMAGES.md` and
+  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The door is not
+  the same as parity: a `byo` run has no translator, so its model credential arrives
+  by EgressPolicy header substitution (for qoder, on Qoder's own bearer origins; for
+  deepagent/deepseek, the tenant virtual key on the in-cluster LiteLLM origin) and the
+  Actor is handed an inert placeholder. `qoder` is `✅` because a tenant turn has run
+  through it; `deepagent` and `deepseek` are `◑` because that turn has not been
+  canaried for either, which is also why their catalog entries stay `experimental`.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
@@ -159,6 +166,7 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 | Claude | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, `GOOGLE_APPLICATION_CREDENTIALS`, `KAGENT_CLAUDE_GOOGLE_CREDENTIALS_JSON`, `KAGENT_CLAUDE_MCP_CREDENTIAL_*`, `CLAUDE_CONFIG_DIR`, `DISABLE_UPDATES`, `CLAUDE_CODE_MAX_RETRIES`, `IS_SANDBOX`, `CLAUDE_CODE_ENABLE_TELEMETRY` | `go/harness/claude/config/config.go:25-56` (`OwnsEnvironment`) |
 | Codex | `CODEX_HOME`, `KAGENT_BOOTSTRAP_JSON`, `AWS_BEARER_TOKEN_BEDROCK`; `CODEX_OPENAI_BASE_URL`→`/openai`, `CODEX_CHATGPT_BASE_URL`→`/codex`, `CODEX_BACKEND`, `CODEX_OPENAI_MODEL`, `CODEX_CLIENT_VERSION` | `go/harness/codex/` + `packages/shared-core/src/config.js:281-324` |
 | DeepAgent | `DEEPAGENTS_DISABLE_UPDATES`, executable `deepagents-code`; `HOME`/`XDG_*` sandboxed | `go/harness/deepagent/config/config.go:15-31` |
+| DeepSeek | `DSH_DISABLE_UPDATES`, executable `dsh` | `go/harness/deepseek/config/config.go:19-37` |
 | Qoder (JS) | `QODER_PERSONAL_ACCESS_TOKEN`, `QODERCLI_PATH`, `QODER_MODEL` | `packages/shared-core/src/config.js:483-493`, `store.js:717` |
 | Common agent env | `EGRESS_PROXY_URL`, `STREAM_TOKEN_SERVICE_URL`, `LANGFUSE_*` (basic-pair), `LLM_GATEWAY_FLAG` | `packages/shared/src/config.js`, `egress.js` |
 

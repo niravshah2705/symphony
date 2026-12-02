@@ -1,0 +1,48 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "Archagentix Software Factory",
+    "documentationUrl": "https://platform.archagentix.com/llms.txt",
+    "logoUrl": "https://platform.archagentix.com/brand/archagentix-mark.svg"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:archagentix.com:platform:model-benchmarks",
+      "displayName": "Archagentix model registry and benchmarks",
+      "type": "application/ai-registry+json",
+      "url": "https://platform.archagentix.com/data/benchmarks/catalog-scored.json",
+      "description": "Public registry of large language models with agentic-capability flags (tool use, function calling, computer use, reasoning-effort control), context and output limits, per-million-token cloud inference pricing across providers, coding and reasoning benchmark results, and a composite score with rank and recommended cloud. No authentication required.",
+      "tags": ["models", "benchmarks", "pricing", "agentic-development", "public-data"],
+      "capabilities": [
+        "ModelRegistry",
+        "AgenticCapabilityLookup",
+        "InferenceCostComparison",
+        "ContextWindowLookup",
+        "BenchmarkRanking"
+      ],
+      "representativeQueries": [
+        "Which LLMs support tool use and computer control?",
+        "Compare Claude, GPT and Gemini agent inference pricing per million tokens.",
+        "Which models have at least a 200k token context window?",
+        "Which model ranks highest for agentic software development?"
+      ],
+      "version": "2026.11",
+      "updatedAt": "2026-11-03T15:47:32Z"
+    },
+    {
+      "identifier": "urn:air:archagentix.com:platform:ai-catalog",
+      "displayName": "Archagentix platform AI resource catalog",
+      "type": "application/ai-catalog+json",
+      "url": "https://platform.archagentix.com/ai-catalog.json",
+      "description": "Root Agentic Resource Discovery catalog for platform.archagentix.com. Lists the machine-readable resources this host serves without an authenticated session; workspace data and /api routes require a signed-in organization and are intentionally absent.",
+      "tags": ["ard", "discovery", "catalog"],
+      "capabilities": ["ResourceDiscovery"],
+      "representativeQueries": [
+        "What machine-readable resources does Archagentix publish?",
+        "List the Archagentix AI catalog for this host."
+      ],
+      "version": "1.0",
+      "updatedAt": "2026-11-20T12:27:10Z"
+    }
+  ]
+}

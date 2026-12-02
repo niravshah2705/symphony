@@ -9,6 +9,7 @@
       "ignore": ["firebase.json", "**/.*", "**/node_modules/**", "sitemap.xml"],
       "rewrites": [
         { "source": "/sitemap.xml", "destination": "/sitemap-platform.xml" },
+        { "source": "/.well-known/ai-catalog.json", "destination": "/ai-catalog.json" },
         { "source": "**", "destination": "/index.html" }
       ],
       "headers": [
@@ -47,6 +48,14 @@
         {
           "source": "/archagentix/**/*.@(css|js)",
           "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
+        },
+        {
+          "source": "/brand/**",
+          "headers": [{ "key": "Cache-Control", "value": "public, max-age=604800" }]
+        },
+        {
+          "source": "/icons/**",
+          "headers": [{ "key": "Cache-Control", "value": "public, max-age=604800" }]
         },
         {
           "source": "/js/**",
