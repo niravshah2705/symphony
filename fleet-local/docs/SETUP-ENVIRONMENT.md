@@ -169,10 +169,10 @@ snippets from `scripts/fixes/t08-egress-np-fix.sh` + docs/NEXT-ACTIONS.md ("Head
 wake verified 10:12 UTC").
 
 **P7/P8 headless harness probe** — `bash scripts/fixes/t28-claude-harness-probe.sh [agent]`
-(default `test-agent-nemotron-claude-worker` in `org-test`; `EXPECT=<token> WIRE=<messages|responses>`
+(default `test-agent-nemotron-claude-worker` in `org-test`, which has since been offboarded — pass
+`NS=<slug>` and an agent from a live tenant; `EXPECT=<token> WIRE=<messages|responses>`
 picks the reply token and the LiteLLM route to grep — use `WIRE=responses` for codex agents) does the
-whole thing headlessly
-over the A2A JSON-RPC contract (`POST /agents/{ns}/{name}`, `SendStreamingMessage`,
+whole thing headlesslyover the A2A JSON-RPC contract (`POST /agents/{ns}/{name}`, `SendStreamingMessage`,
 `A2A-Version: 1.0`): port-forwards the controller, mints the self-signed JWT, streams the
 reply, and greps the LiteLLM logs. Expected: reply `P7-CLAUDE-HARNESS-OK` (duplicated text
 is normal — artifact arrives both incrementally and on the final task) and a
