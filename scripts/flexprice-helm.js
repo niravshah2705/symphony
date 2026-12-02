@@ -622,17 +622,22 @@ async function verify(env) {
   // reported Terminating as not-ready and failed a healthy install, which sent the next
   // operator to the logs of a pod that was already gone. Reported, not ignored: a pod stuck
   // in Terminating is visible here, and a pod that never came up still fails the check.
-  const rows = run('kubectl', ['get', 'pods', '-n', NAMESPACE, '-o',
-    'jsonpath={range .items[*]}{.metadata.name}|{.status.phase}|{.metadata.deletionTimestamp}{"\n"}{end}'],
-    { allowFail: true }).stdout.split('\n').filter(Boolean);
+  // An empty list is a FAILURE, not a pass — allowFail here is for a namespace that cannot
+  // be read at all, and a check that reports "0 pods" verified nothing.
+  const pods = run('kubectl', ['get', 'pods', '-n', NAMESPACE, '-o',
+    'jsonpath={range .items[*]}{.metadata.name}|{.status.phase}|{.metadata.deletionTimestamp}{"\\n"}{end}'],
+    { allowFail: true });
+  const rows = pods.stdout.split('\n').filter(Boolean);
   const draining = rows.filter((l) => l.split('|')[2]).map((l) => l.split('|')[0]);
   const notReady = rows.filter((l) => {
     const [name, status, del] = l.split('|');
     return !del && status !== 'Running' && status !== 'Succeeded' && status !== 'Completed'
       ? `${name} ${status}` : false;
   });
-  note('all pods Running/Completed', notReady.length === 0,
-    notReady.length ? notReady.join(' | ')
+  note('all pods Running/Completed', !pods.failed && rows.length > 0 && notReady.length === 0,
+    pods.failed ? `kubectl get pods -n ${NAMESPACE} failed (exit ${pods.status}) — re-run with --verbose`
+      : rows.length === 0 ? 'no pods in the namespace'
+      : notReady.length ? notReady.join(' | ')
       : `${rows.length} pods${draining.length ? ` (${draining.length} draining: ${draining.join(' ')})` : ''}`);
 
   return { ok: verdicts.every((v) => v.startsWith('OK')), verdicts };
