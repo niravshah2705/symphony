@@ -1161,6 +1161,13 @@ kafkaConfig:
       size: 20Gi
       storageClass: ""  # Use default storage class if empty
     resources: {}
+    # JVM heap, passed to the cp-kafka image as KAFKA_HEAP_OPTS. Empty means the image
+    # default, which is -Xmx1G -Xms1G — a *committed* 1 GiB, so on a small node it exceeds
+    # a request sized from observed RSS and the container becomes the eviction candidate.
+    # Keep it comfortably below resources.limits.memory: cgroup peak is a floor on faulted
+    # memory, not a ceiling on configured heap, and the gap between the two is what pays for
+    # metaspace, off-heap buffers, thread stacks and the page cache Kafka reads through.
+    heapOpts: ""
     service:
       type: ClusterIP
       internalPort: 9092

@@ -205,19 +205,25 @@ postgres:
     resources:
       # The CPU limit here is not a fairness knob, it is a survival one. The probe is
       # `pg_isready` — an exec probe, and an exec probe that is CPU-throttled does not
-      # return in time whatever its timeout says (this file widens the window to 20/6
-      # under `infra.probes`, but a 500m throttle cannot answer in 20 s either). At the
-      # 500m default
-      # the container was killed mid-migration on this node (load average 57, swap
-      # full), which reset dbmate's connection
+      # return in time whatever its timeout says (this file widens the window to 20/6 under
+      # `infra.probes`, but a container throttled to 500m cannot answer in 20 s either). At
+      # that limit the container was killed mid-migration on this node (load average 57,
+      # swap full), which reset dbmate's connection
       # (`read tcp …:5432: connection reset by peer`) and — with
       # migration.backoffLimit: 0 — failed the whole hook. Postgres has to be able
       # to answer the probe while it is also doing the work.
       requests:
         cpu: 250m
-        memory: 256Mi
+        # Measured, not guessed: cgroup memory.peak on this pod was 267Mi, so the 256Mi this
+        # file used to ask for sat BELOW the working set — which makes the billing database
+        # the kubelet's first eviction candidate on a node whose limits are oversubscribed.
+        # 384Mi is the configuration floor, not the peak: shared_buffers is 128MiB and
+        # Postgres mmaps the pool, so a peak below it is faulted memory rather than a bound.
+        memory: 384Mi
       limits:
         cpu: 2
+        # 1Gi leaves room above 384Mi of request for work_mem x max_connections (4MiB x 100)
+        # on top of the buffer pool.
         memory: 1Gi
 
 # ── ClickHouse (hand-rolled standalone) ────────────────────────────────────────
@@ -244,10 +250,16 @@ clickhouse:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        # 1Gi was ~4x the steady footprint: RSS sat near 286Mi with the system logs unbounded,
+        # and a request that large on a node with 12 GiB allocatable is reservation nobody
+        # uses. 512Mi still clears the 390Mi this pod measures after the system-log fix.
+        memory: 512Mi
       limits:
         cpu: 2
-        memory: 2Gi
+        # 1536Mi, down from 2Gi, and deliberately still above maxMemoryUsageGB: 1: the
+        # per-query bound only means something if the server can enforce it before the
+        # container is OOM-killed. Below ~1280Mi it stops being a bound at all.
+        memory: 1536Mi
 
 # ── Kafka (hand-rolled KRaft, single broker) ───────────────────────────────────
 kafkaConfig:
@@ -267,6 +279,13 @@ kafkaConfig:
       enabled: true
       size: 5Gi
       storageClass: "standard"
+    # The image's own default is -Xmx1G -Xms1G, and nothing in the chart overrode it, so a
+    # full gigabyte of *committed* heap sat inside a 768Mi request: the container was the
+    # eviction candidate whenever the node came under pressure, whatever its RSS looked like.
+    # 512Mi is ample for a single-broker KRaft stack locally, and it restores the ~500Mi that
+    # the limit has to leave for metaspace, off-heap buffers, thread stacks and — the part
+    # Kafka actually depends on — the page cache.
+    heapOpts: "-Xmx512m -Xms512m"
     resources:
       # Same reason as postgres: cp-kafka's readiness exec runs
       # `kafka-metadata-quorum … describe --status` with timeoutSeconds 10, and a
@@ -277,7 +296,10 @@ kafkaConfig:
         memory: 768Mi
       limits:
         cpu: 1500m
-        memory: 1536Mi
+        # 1Gi, down from 1536Mi. It must stay above heapOpts rather than near it: the 652Mi
+        # cgroup peak is a floor on faulted memory, not the ceiling a committed 1GiB heap
+        # plus off-heap will reach under load.
+        memory: 1Gi
 
 # ── Redis (hand-rolled, single node, no auth) ─────────────────────────────────
 redisConfig:

@@ -66,6 +66,11 @@ spec:
               containerPort: 9093
               protocol: TCP
           env:
+            {{- with .Values.kafkaConfig.internal.heapOpts }}
+            # Unset renders nothing, which leaves the image default in force: -Xmx1G -Xms1G.
+            - name: KAFKA_HEAP_OPTS
+              value: {{ . | quote }}
+            {{- end }}
             - name: CLUSTER_ID
               value: {{ .Values.kafkaConfig.internal.clusterId | quote }}
             - name: KAFKA_BROKER_ID
