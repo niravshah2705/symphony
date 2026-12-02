@@ -93,6 +93,21 @@ it and logs in without calling `/api/v1/jobToken/exchange` at all, which is the 
 gateway substitute the value. `src/config.ts` names the env; `_helpers.tpl` rejects a literal that
 carries a real `jt-`/`jrt-`/`pt-` token.
 
+**`deepagent` and `deepseek` mount on the same `byo` door, and reach LiteLLM instead of a vendor.**
+Set `DEEPAGENT_RUNTIME_IMAGE` / `DEEPSEEK_RUNTIME_IMAGE` (both empty by default, both
+`@sha256`-pinned) and `src/config.ts` appends the catalog entry; `tenant-values.ts` then renders a `byo`
+Harness per runtime with `workload.command` = `DEEP{AGENT,SEEK}_ADAPTER_COMMAND`, plus one shared
+**`litellm`** `EgressPolicy`: the ADK document carries a model id and headers but **no key**, and no
+translator compiles one for a `byo` image, so the Actor is handed the inert `kagent-egress-placeholder`
+in `DEEP*_MODEL_KEY_ENV` (default `OPENAI_API_KEY`) and the LiteLLM root in
+`DEEP*_MODEL_BASE_URL_ENV` (default `OPENAI_BASE_URL`), and the gateway substitutes the tenant's own
+virtual key — Secret key `key` — on the exact in-cluster origin (`new URL(LITELLM_URL).origin`). `_helpers.tpl`
+allows `key` on that origin alone, so the same Secret key can never be handed to a third-party host;
+`values.yaml`'s credential-name list passes the inert value through and rejects any real one. Both
+entries stay `"experimental": true`: their images publish and their adapters read a BYO bundle, but no
+tenant has canaried a turn through either, and that flag is what keeps onboarding from waiting on an
+agent that may never go `Ready`.
+
 Two keys live in the tenant Secret and only one of them is long-lived. The operator seeds
 **`QODER_PAT`** (`scripts/fixes/t32-qoder-harness.sh`, Secret → stdin, never argv). The control plane —
 never the Actor — exchanges that PAT for a 24h job token and writes the result into **`QODER_API_KEY`**

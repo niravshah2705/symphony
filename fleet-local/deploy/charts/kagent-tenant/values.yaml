@@ -95,8 +95,12 @@ harnesses:
     # LiteLLM: OTEL_PROPAGATORS=tracecontext,baggage plus an OTLP endpoint.
     # spec.env has no valueFrom, so every value here is plaintext in the release:
     # a byo Harness may not set a known credential name (QODER_API_KEY,
-    # ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY, LITELLM_API_KEY) unless it
-    # also sets allowLiteralKey: true, which acknowledges the plaintext.
+    # ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY, LITELLM_API_KEY,
+    # DEEPSEEK_API_KEY) unless it also sets allowLiteralKey: true, which
+    # acknowledges the plaintext. The one exception is the inert value
+    # `kagent-egress-placeholder`: an OpenAI-compatible byo runtime (deepagent,
+    # deepseek) needs *a* key to satisfy its own client, and the EgressPolicy
+    # rewrites the header at the gateway, so nothing secret is ever rendered here.
     env: []
     # byo only, and only to opt in to the credential-env exception above.
     allowLiteralKey: false
@@ -137,6 +141,12 @@ egress: []
   #         prefix: "Bearer "
   #         secretRef: { name: litellm-acme-default, key: QODER_API_KEY }
   #     - origin: https://*.qoder.sh         # model hosts: granted, no credential
+  # - name: litellm                          # an OpenAI-compatible byo runtime
+  #   destinations:                          # (deepagent, deepseek) dials the tenant's
+  #     - origin: http://litellm.litellm.svc.cluster.local:4000   # LiteLLM, so this is
+  #       authentication:                    # the one place Secret key "key" may be
+  #         prefix: "Bearer "               # substituted — on its own origin.
+  #         secretRef: { name: litellm-acme-default, key: key }
 
 # AgentTemplate objects: what an agent does. `modelConfig` is an unprefixed
 # name from `models` above; every other key below is passed through verbatim to

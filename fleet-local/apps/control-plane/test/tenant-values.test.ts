@@ -1,10 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_MODEL_CATALOG, QODER_CATALOG_ENTRY, type ModelCatalogEntry } from '@fleet-local/shared';
-import { buildTenantValues, harnessName, qoderJobTokenPlaceholder, QODER_TOKEN_PLACEHOLDER, QODER_TOKEN_PLACEHOLDER_ENV, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
+import {
+  DEFAULT_MODEL_CATALOG,
+  DEEPAGENT_CATALOG_ENTRY,
+  DEEPSEEK_CATALOG_ENTRY,
+  QODER_CATALOG_ENTRY,
+  type ModelCatalogEntry,
+} from '@fleet-local/shared';
+import {
+  buildTenantValues,
+  EGRESS_KEY_PLACEHOLDER,
+  harnessName,
+  qoderJobTokenPlaceholder,
+  QODER_TOKEN_PLACEHOLDER,
+  QODER_TOKEN_PLACEHOLDER_ENV,
+  type TenantValuesConfig,
+} from '../src/onboarding/tenant-values.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'a'.repeat(64)}`;
 const claudeDigest = `ghcr.io/niravshah2705/symphony/claude-runtime@sha256:${'b'.repeat(64)}`;
+const deepagentDigest = `ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:${'c'.repeat(64)}`;
+const deepseekDigest = `ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:${'d'.repeat(64)}`;
 const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   snapshotRoot: 's3://ate-snapshots',
   litellmUrl: 'http://litellm.litellm.svc.cluster.local:4000',
@@ -15,9 +31,22 @@ const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   customClaudeImage: claudeDigest,
+  deepagentRuntimeImage: deepagentDigest,
+  deepagentAdapterCommand: '/usr/local/bin/deepagent-runtime',
+  deepagentModelKeyEnv: 'OPENAI_API_KEY',
+  deepagentModelBaseUrlEnv: 'OPENAI_BASE_URL',
+  deepseekRuntimeImage: deepseekDigest,
+  deepseekAdapterCommand: '/usr/local/bin/deepseek-runtime',
+  deepseekModelKeyEnv: 'DEEPSEEK_API_KEY',
+  deepseekModelBaseUrlEnv: 'DEEPSEEK_BASE_URL',
   ...over,
 });
 const catalog: ModelCatalogEntry[] = [...DEFAULT_MODEL_CATALOG, { ...QODER_CATALOG_ENTRY }];
+const byoCatalog: ModelCatalogEntry[] = [
+  ...catalog,
+  { ...DEEPAGENT_CATALOG_ENTRY },
+  { ...DEEPSEEK_CATALOG_ENTRY },
+];
 const input = (over: Partial<Parameters<typeof buildTenantValues>[0]> = {}) =>
   buildTenantValues({
     orgId: 'org-uuid',
@@ -146,4 +175,83 @@ test('the other runtimes render exactly as before', () => {
   assert.equal(v.tenant.snapshotRoot, 's3://ate-snapshots/demo');
   assert.equal(v.namespace, 'org-demo');
   assert.deepEqual(v.commonLabels, { 'fleet.local/org-id': 'org-uuid', 'fleet.local/project-id': 'proj-uuid' });
+});
+
+// deepagent and deepseek have no spec.<runtime> CRD key, so their published images
+// mount exactly the way qoder's does: workload.image + workload.command on a byo
+// Harness, with the adapter reading the ADK bundle.
+test('deepagent and deepseek bind a byo harness on their pinned images', () => {
+  const v = input({ catalog: byoCatalog });
+  const cases = [
+    ['deepagent', deepagentDigest, '/usr/local/bin/deepagent-runtime'],
+    ['deepseek', deepseekDigest, '/usr/local/bin/deepseek-runtime'],
+  ] as const;
+  for (const [name, image, command] of cases) {
+    const harness = v.harnesses.find((h) => h.name === name);
+    assert.ok(harness, `${name} harness missing`);
+    assert.equal(harness.type, 'byo');
+    assert.equal(harness.image, image);
+    assert.deepEqual(harness.command, [command]);
+    assert.equal(harnessName(name), name);
+    const agent = v.agents.find((a) => a.name === `${name}-worker`);
+    assert.equal(agent?.harness, name);
+    assert.equal(agent?.egress?.join(','), 'litellm');
+  }
+});
+
+// spec.env has no valueFrom, so what lands in the release is the inert placeholder
+// plus a base URL that is not a secret. The live key is substituted at the gateway.
+test('the byo harness env carries the inert key and the LiteLLM base url', () => {
+  const v = input({ catalog: byoCatalog });
+  const env = (name: string) =>
+    ((v.harnesses.find((h) => h.name === name)?.env ?? []) as { name: string; value: string }[]);
+  assert.deepEqual(
+    env('deepagent').filter((e) => e.name.startsWith('OPENAI_')),
+    [
+      { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },
+      { name: 'OPENAI_BASE_URL', value: 'http://litellm.litellm.svc.cluster.local:4000/v1' },
+    ],
+  );
+  assert.deepEqual(
+    env('deepseek').filter((e) => e.name.startsWith('DEEPSEEK_')),
+    [
+      { name: 'DEEPSEEK_API_KEY', value: EGRESS_KEY_PLACEHOLDER },
+      { name: 'DEEPSEEK_BASE_URL', value: 'http://litellm.litellm.svc.cluster.local:4000/v1' },
+    ],
+  );
+});
+
+test('the litellm policy substitutes the tenant virtual key on the in-cluster origin only', () => {
+  const v = input({ catalog: byoCatalog });
+  const policy = v.egress.find((e) => e.name === 'litellm');
+  assert.deepEqual(policy?.destinations, [
+    {
+      origin: 'http://litellm.litellm.svc.cluster.local:4000',
+      authentication: {
+        header: 'authorization',
+        prefix: 'Bearer ',
+        secretRef: { name: 'litellm-demo-default', key: 'key' },
+      },
+    },
+  ]);
+});
+
+test('a byo runtime with no image renders no harness, agent, or egress grant', () => {
+  const v = input({ catalog: byoCatalog, cfg: cfg({ deepagentRuntimeImage: '', deepseekRuntimeImage: '' }) });
+  assert.equal(v.harnesses.map((h) => h.name).join(','), 'app,claude,codex,custom-claude,qoder');
+  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder');
+  assert.equal(v.agents.some((a) => /deepagent|deepseek/.test(a.name)), false);
+  assert.equal(v.models.some((m) => /deepagent|deepseek/.test(m.name)), false);
+});
+
+test('the byo models inherit the tenant LiteLLM endpoint', () => {
+  const v = input({ catalog: byoCatalog });
+  const model = v.models.find((m) => m.name === 'deepagent');
+  assert.equal(model?.provider, 'OpenAI');
+  assert.equal(model?.apiFormat, 'chatCompletions');
+  assert.equal(model?.stream, true);
+  // No per-model overrides: litellm.baseUrl / apiKeySecret carry it.
+  assert.equal(model?.baseUrl, undefined);
+  assert.equal(model?.apiKeySecret, undefined);
+  assert.equal(model?.defaultHeaders?.['x-fleet-org-id'], 'org-uuid');
 });

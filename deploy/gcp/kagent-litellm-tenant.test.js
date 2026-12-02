@@ -74,11 +74,14 @@ test('the Agent references an in-namespace Harness that selects a published runt
   assert.equal(scalarAt(agentLines, 'name', 4), harnessName,
     'Agent.spec.harnessRef.name must point at the Harness declared here');
 
-  // claude/codex/deepagent/deepseek are the runtimes with a published image today.
-  const published = ['claude', 'codex', 'deepagent', 'deepseek'];
+  // The Harness CRD has exactly four adapter keys: kagent | codex | claude | byo.
+  // deepagent/deepseek have a published image but no key of their own — they mount
+  // as `byo` (see fleet-local/apps/control-plane/src/onboarding/tenant-values.ts), so
+  // this sample must still select one of the two managed keys it actually owns.
+  const published = ['claude', 'codex'];
   const selected = published.filter((r) => harnessLines.some((l) => new RegExp(`^ {2}${r}:\\s*\\{\\}`).test(l)));
   assert.equal(selected.length, 1,
-    'the sample Harness must select exactly one published runtime (not an experimental scaffold)');
+    'the sample Harness must select exactly one managed runtime key (claude|codex)');
 
   const joined = harnessLines.join('\n');
   assert.match(joined, /^ {6}name:\s*\S+/m, 'substrate.workerPoolRef.name is required');
