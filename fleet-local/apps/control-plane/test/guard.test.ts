@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { enforceRpcMessage, mintGuardToken, PROJECT_TOOLS, startGuard, verifyGuardToken } from '../../../deploy/claude-mem/guard.mjs';
 import { config } from '../src/config.ts';
 import { memoryProjectKey, mintGuardToken as mintBffToken } from '../src/memory/claudeMem.ts';
@@ -152,4 +157,29 @@ test('the guard refuses to start without a verification key', () => {
   assert.equal(process.exitCode, 1);
   assert.equal(startGuard({ ...base, secret: 'too-short-to-use' }), undefined, 'a short key is as unusable as none');
   process.exitCode = prev;
+});
+// The pod runs `node /guard/guard.mjs`, and a ConfigMap mount is a symlink farm: the file
+// at that path resolves to /guard/..2026_<ts>/guard.mjs, so comparing import.meta.url
+// against argv[1] does not match and the module loads as a library — the container exits 0
+// and never listens. Spawn the deployed layout to keep that from coming back.
+test('run through a ConfigMap-style symlink mount, the guard listens', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '..2026_01_01'));
+  copyFileSync(fileURLToPath(new URL('../../../deploy/claude-mem/guard.mjs', import.meta.url)), join(dir, '..2026_01_01', 'guard.mjs'));
+  symlinkSync(join('..2026_01_01', 'guard.mjs'), join(dir, 'guard.mjs'));
+
+  const port = 41000 + (process.pid % 9000);
+  const child = spawn(process.execPath, [join(dir, 'guard.mjs')], {
+    stdio: 'ignore',
+    env: { ...process.env, GUARD_PORT: String(port), GUARD_UPSTREAM: 'http://127.0.0.1:1/mcp', CLAUDE_MEM_GUARD_SECRET: SECRET },
+  });
+  t.after(() => child.kill());
+
+  let listening = false;
+  for (let attempt = 0; attempt < 40 && !listening; attempt += 1) {
+    listening = await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false);
+    if (!listening) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(listening, `guard did not bind :${port} when invoked through a symlinked path`);
 });

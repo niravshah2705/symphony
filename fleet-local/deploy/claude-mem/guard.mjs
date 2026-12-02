@@ -41,6 +41,8 @@
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const GUARD_ISSUER = 'fleet-local-claude-mem';
 export const GUARD_AUDIENCE = 'claude-mem-mcp';
@@ -308,4 +310,12 @@ export function startGuard(cfg = guardConfigFromEnv()) {
   return server;
 }
 
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) startGuard();
+// Start when run as the program, not when imported (test/guard.test.ts and t33's
+// minting both import these exports). Compare basenames rather than the URL and
+// argv[1]: a ConfigMap mount is a symlink farm, so inside the pod import.meta.url is
+// file:///guard/..2026_.../guard.mjs while argv[1] is /guard/guard.mjs — an exact
+// comparison silently exits 0 and the pod never listens.
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  basename(process.argv[1]) === basename(fileURLToPath(import.meta.url));
+if (invokedDirectly) startGuard();

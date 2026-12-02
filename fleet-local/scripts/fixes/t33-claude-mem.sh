@@ -66,6 +66,21 @@ k -n "$NS_SVC" delete networkpolicy claude-mem-egress-dns-only --ignore-not-foun
 # imagePullPolicy=Never + a mutable local tag: restart so a rebuilt image is picked up.
 k -n "$NS_SVC" rollout restart deploy/claude-mem
 k -n "$NS_SVC" rollout status deploy/claude-mem --timeout=300s
+# rollout status is not enough: under strategy Recreate it can report success while the
+# replacement pod is still starting, and supergateway needs seconds to boot the MCP server.
+# Wait for both ports to actually answer, from the pod that will dial them (the BFF), so the
+# probe below fails on a guard bug rather than on a cold start.
+for i in $(seq 1 60); do
+  if k -n fleet-system exec -i deploy/fleet-bff -- node -e '
+fetch("http://claude-mem.claude-mem.svc.cluster.local:'"$PORT_GUARD"'/healthz").then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));
+' </dev/null >/dev/null 2>&1; then
+    echo "guard answers /healthz after $((i * 5))s"
+    break
+  fi
+  [ "$i" = 60 ] && { echo "FAIL — guard never answered /healthz on :$PORT_GUARD"; k -n "$NS_SVC" get pods -o wide; k -n "$NS_SVC" logs deploy/claude-mem -c guard --tail=20; exit 1; }
+  sleep 5
+done
+k -n "$NS_SVC" wait --for=condition=Ready pod -l app=claude-mem --timeout=300s
 k -n "$NS_SVC" get pvc claude-mem-data -o wide
 
 # One node program, run from the BFF pod (where CLAUDE_MEM_URL resolves and where the
@@ -96,6 +111,15 @@ const ok = (label, pass, detail = "") => {
   console.log(`${pass ? "PASS" : "FAIL"} ${label}${detail ? " — " + String(detail).slice(0, 220) : ""}`);
   if (!pass) failures += 1;
 };
+// Count the hits rather than substring-match the reply: claude-mem echoes the QUERY into
+// its output ("No results found matching \"<marker>\""), so a raw includes(marker) reads as
+// a leak on the very response that proves there is none.
+const hits = (t) => {
+  const m = t.match(/Found (\d+) result/i);
+  if (m) return Number(m[1]);
+  return /no results found/i.test(t) ? 0 : NaN;
+};
+const text = (body) => (body.result?.content ?? []).map((c) => c.text ?? "").join(" ");
 
 const session = async (headers) => {
   const init = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
@@ -133,16 +157,18 @@ const session = async (headers) => {
   // must rewrite the argument to A's pinned project rather than honour it.
   const save = await a.rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "save_memory",
     arguments: { text: `fleet-local cross-tenant note ${marker}: the token is FLEET-MEM-OK`, title: `t33 ${marker}`, project: orgB } } });
-  ok("cross-project write attempt was not an error", !save.body.result?.isError, `status=${save.status}`);
+  ok("cross-project write attempt was not an error", !save.body.result?.isError && !save.body.error, `status=${save.status}`);
 
   const b = await session(auth(token.B));
   const readB = await b.rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "search", arguments: { query: marker, project: orgB, limit: 10 } } });
-  const textB = (readB.body.result?.content ?? []).map((c) => c.text ?? "").join(" ");
-  ok("org B cannot read the marker", !textB.includes(marker) && !textB.includes("FLEET-MEM-OK"), `hits: ${textB ? textB.slice(0, 120) : "(no content)"}`);
+  const bodyB = text(readB.body);
+  ok("org B cannot read the marker", hits(bodyB) === 0 && !bodyB.includes("FLEET-MEM-OK"), `hits=${hits(bodyB)} ${bodyB.slice(0, 120) || "(no content)"}`);
 
+  // A asks for a THIRD project: the guard rewrites it to A's pin, so this returns the
+  // note only if the write landed in A rather than in B (or nowhere).
   const readA = await a.rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "search", arguments: { query: marker, project: "any-other-value", limit: 10 } } });
-  const textA = (readA.body.result?.content ?? []).map((c) => c.text ?? "").join(" ");
-  ok("org A reads its own marker (rewrite landed in A, not nowhere)", textA.includes(marker) || textA.includes("FLEET-MEM-OK"), `hits: ${textA ? textA.slice(0, 160) : "(no content)"}`);
+  const bodyA = text(readA.body);
+  ok("org A reads its own marker (rewrite landed in A, not nowhere)", hits(bodyA) >= 1, `hits=${hits(bodyA)} ${bodyA.slice(0, 160) || "(no content)"}`);
 
   // A bad signature must be as refused as no signature.
   const tampered = token.A.split(".").map((p, i) => (i === 2 ? "AAAA" + p.slice(4) : p)).join(".");
@@ -206,26 +232,46 @@ k -n fleet-system patch configmap fleet-bff-config --type merge \
 bash "$ROOT/scripts/50-bff-spa.sh"
 bash "$ROOT/scripts/fixes/t26-tenant-model-catalog.sh"
 
-echo "== verify a tenant binds the memory MCP with a Secret-backed header =="
-NS=${NS:-org-demo}
-k get remotemcpservers -n "$NS" 2>/dev/null | grep -i claude-mem \
-  || { echo "FAIL — no <tenant>-mcp-claude-mem in ns ${NS}"; exit 1; }
-k -n "$NS" get remotemcpservers -o json \
-  | jq -r '.items[] | select(.spec.url | contains(":'"${PORT_GUARD}"'/mcp")) | "\(.metadata.name) url=\(.spec.url) headersFrom=\(.spec.headersFrom // [] | map(.name + ":" + (.valueFrom.key // "literal")) | join(","))"'
-# The header must be a Secret reference, not a literal: a literal token is a credential
-# written into a release manifest, which is the thing this whole design avoids.
-REF=$(k -n "$NS" get remotemcpservers -o json | jq -r '
+echo "== verify every tenant binds the memory MCP with a Secret-backed header =="
+# Tenant-wide, not one namespace: the binding is rendered by buildTenantValues, so a
+# tenant missing it is a drift bug in the render path, not a per-org choice.
+BINDINGS=$(k get remotemcpservers -A -o json | jq -r '
   .items[] | select(.metadata.name | endswith("-mcp-claude-mem"))
-  | (.spec.headersFrom // [])[] | select(.name == "authorization") | "\(.valueFrom.type) \(.valueFrom.name) \(.valueFrom.key)"' | head -1)
-if [ -n "$REF" ]; then
-  read -r RTYPE RNAME RKEY <<<"$REF"
-  [ "$RTYPE" = "Secret" ] || { echo "FAIL — tenant header is not Secret-backed ($REF)"; exit 1; }
-  k -n "$NS" get secret "$RNAME" -o jsonpath="{.data.$RKEY}" | base64 -d \
-    | jq -r '"tenant token secret='"$RNAME"'/'"$RKEY"' sub=\(.sub) project=\(.project) exp=\(.exp)"'
-else
-  echo "FAIL — the tenant binding carries no authorization header, so the guard would deny every harness call"
+  | "\(.metadata.namespace) \(.metadata.name) \(.spec.url) \(
+      (.spec.headersFrom // [])[] | select(.name == "authorization")
+      | "\(.valueFrom.type // "literal") \(.valueFrom.name // "-") \(.valueFrom.key // "-")")"')
+if [ -z "$BINDINGS" ]; then
+  echo "FAIL — no <tenant>-mcp-claude-mem RemoteMCPServer anywhere: CLAUDE_MEM_URL did not reach the render"
   exit 1
 fi
+while read -r NS NAME SRCURL RTYPE RNAME RKEY; do
+  echo "-- $NS/$NAME url=$SRCURL"
+  # The guard port only: a binding that dials supergateway directly has no enforcement.
+  [ "$SRCURL" = "$URL" ] || { echo "FAIL — $NS/$NAME dials $SRCURL, not the guard at $URL"; exit 1; }
+  # A literal `value:` would put the tenant's credential into a release manifest, which
+  # is the thing this whole design avoids; no header at all means the guard denies the
+  # harness on every call.
+  [ "$RTYPE" = "Secret" ] || { echo "FAIL — $NS/$NAME authorization header is not Secret-backed ($RTYPE/$RNAME/$RKEY)"; exit 1; }
+  # The Secret holds a JWT, so the claims are the middle segment, and base64url needs its
+  # padding restored before anything can decode it. An expired or unscoped token is a
+  # harness that gets denied on its first memory call, so both are checked here, loudly.
+  CLAIMS=$(k -n "$NS" get secret "$RNAME" -o jsonpath="{.data.$RKEY}" | base64 -d | cut -d. -f2 | jq -Rr '
+    (gsub("_"; "/") | gsub("-"; "+")) as $b | (($b + "====")[0:(((($b | length) + 3) / 4) | floor) * 4] | @base64d | fromjson)
+    | "\(.sub) \(.project // "") \(.exp // 0)"')
+  read -r SUB PROJECT EXP <<<"$CLAIMS"
+  NOW=$(date +%s)
+  [ -n "$PROJECT" ] || { echo "FAIL — $NS/$NAME token $RNAME/$RKEY has no project claim, so the guard authorizes nothing"; exit 1; }
+  [ "$EXP" -gt "$NOW" ] || { echo "FAIL — $NS/$NAME token $RNAME/$RKEY expired at $EXP"; exit 1; }
+  echo "   token $RNAME/$RKEY: sub=$SUB project=$PROJECT valid_for_days=$(( (EXP - NOW) / 86400 ))"
+done <<<"$BINDINGS"
+# Discovery status: kagent dials the server's tools/list from the controller, which the
+# guard allows anonymously by design. A False here means the binding is unreachable or the
+# URL changed under it — the harness would then see no memory tools at all.
+echo "-- discovery status per binding:"
+k get remotemcpserver -A -o json | jq -r '
+  .items[] | select(.metadata.name | endswith("-mcp-claude-mem"))
+  | ((.status.conditions // []) | map([.type, .status, (.reason // "") | tostring] | join("=")) | join(" ")) as $c
+  | "   \(.metadata.namespace)/\(.metadata.name) \($c)"'
 echo "-- guard traffic seen so far (a decision line per caller):"
 k -n "$NS_SVC" logs deploy/claude-mem -c guard --tail=5 2>/dev/null || true
 
