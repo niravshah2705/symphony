@@ -125,10 +125,13 @@ Other modes:
   at the container's CPU limit instead of the node's core count. Without it the
   image merges its own telemetry forever and the pod can pin its CPU quota while
   serving no queries. See the chart README for the keys and the one-time
-  `TRUNCATE` an existing install needs.
+  `DROP` of the renamed `system.*_log_0` orphans an existing install needs.
 - `altinity` — `ClickHouseInstallation` CRD; needs the
   [Altinity operator](https://github.com/Altinity/clickhouse-operator)
-  installed cluster-wide before `helm install`.
+  installed cluster-wide before `helm install`. The same nine system tables are
+  bounded here, but as literals in `server_settings.xml`: this mode has no
+  `systemLogs` key block, and the operator-managed install is the one that runs
+  long enough for an unbounded table to matter.
 
 ### Kafka
 

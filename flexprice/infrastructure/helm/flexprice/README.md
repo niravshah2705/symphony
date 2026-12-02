@@ -216,7 +216,7 @@ clickhouse:
   database: flexprice
 ```
 
-### ClickHouse self-monitoring tables (standalone mode)
+### ClickHouse self-monitoring tables (standalone and altinity modes)
 
 `clickhouse.mode: standalone` renders a `config.d` override bounding the server's own
 `system.*_log` tables. By default the image leaves all of them on, collects
@@ -230,8 +230,9 @@ can sit at its CPU limit with no user query in `system.processes`.
 | `clickhouse.standalone.systemLogs.enabled` | `true` | `false` renders no override: exactly the pre-1.11 behaviour |
 | `...backgroundPoolSize` | `2` | merge/mutation threads. The image sizes this from the **node's** cores, not `limits.cpu` |
 | `...mergesMutationsRatio` | `1` | mutation tasks per background thread |
-| `...retentionDays` | `7` | TTL for the metric/async-metric/text/part logs; `0` omits the TTL clause |
-| `...metricsIntervalMs` | `60000` | collect + flush interval (image defaults: 1000 ms collect, 7500 ms flush) |
+| `...retentionDays` | `7` | TTL for the metric/async-metric/text/part/query logs; `0` omits the TTL clause |
+| `...diagnosticsRetentionDays` | `30` | TTL for the error/processors-profile/async-insert/opentelemetry-span logs; `0` omits the TTL clause |
+| `...metricsIntervalMs` | `60000` | collect + flush interval for the metric logs, and the `query_log` flush (image defaults: 1000 ms collect, 7500 ms flush) |
 | `...textLogLevel` | `warning` | the image writes at `trace`, so the merge pipeline logs its own Debug output into a table it must then merge |
 | `...querySampling` | `false` | `false` removes `trace_log` and `query_thread_log` from the config entirely |
 
@@ -241,16 +242,43 @@ Two constraints worth knowing before overriding:
   `number_of_free_entries_in_pool_to_*` merge_tree settings (image defaults 20, 8, 25)
   or the server exits at startup with `BAD_ARGUMENTS`. The chart emits that clamp, so
   changing the thread count is safe on its own.
-- `retentionDays` and the daily partition only reach tables created after the change;
-  ClickHouse reuses an existing `system.*_log` table as-is. Clear the old ones once —
-  they hold server telemetry, not billing data:
+- `retentionDays` / `diagnosticsRetentionDays` and the daily partition only reach tables
+  created after the change.
+  ClickHouse does not rewrite an existing `system.*_log` table: on a mismatched
+  definition it renames the old one to `<name>_0` and creates a fresh table under the
+  canonical name. The renamed table is no longer written to, but it keeps its monthly
+  partition and stays in the merge queue, so the clamped threads spend their whole
+  budget compacting dead telemetry. Drop the orphans once — they hold server telemetry,
+  not billing data. Do not drop the plain `<name>` tables; those are the live ones.
 
   ```sql
-  TRUNCATE TABLE system.asynchronous_metric_log;
-  TRUNCATE TABLE system.text_log;
-  TRUNCATE TABLE system.metric_log;
-  TRUNCATE TABLE system.part_log;
+  DROP TABLE IF EXISTS system.asynchronous_metric_log_0;
+  DROP TABLE IF EXISTS system.text_log_0;
+  DROP TABLE IF EXISTS system.metric_log_0;
+  DROP TABLE IF EXISTS system.part_log_0;
+  DROP TABLE IF EXISTS system.query_log_0;
+  -- the four diagnostics logs, bounded in 1.12.0:
+  DROP TABLE IF EXISTS system.error_log_0;
+  DROP TABLE IF EXISTS system.processors_profile_log_0;
+  DROP TABLE IF EXISTS system.asynchronous_insert_log_0;
+  DROP TABLE IF EXISTS system.opentelemetry_span_log_0;
+  -- querySampling=false stops writing these but leaves them on disk:
+  DROP TABLE IF EXISTS system.trace_log;
+  DROP TABLE IF EXISTS system.query_thread_log;
   ```
+
+  `TRUNCATE` is not the remedy: it empties the old table but leaves its
+  `PARTITION BY toYYYYMM` in place, so new parts land in one wide partition again.
+
+The nine bounded tables split into two groups on purpose. `metric_log`,
+`asynchronous_metric_log`, `text_log`, `part_log` and `query_log` are per-second samplers
+and a traffic ledger: a month of them is worth nothing and they are the ones that grew, so
+they get `retentionDays` plus a slowed flush. `error_log`, `processors_profile_log`,
+`asynchronous_insert_log` and `opentelemetry_span_log` are what you read *after* something
+broke, so they keep a month and their image flush intervals stay untouched — delaying a
+failure's entry to save merge work would remove the only reason to have the row.
+`opentelemetry_span_log` keys on `finish_date`, not `event_date`: it is the one table of the
+nine whose SystemLog timestamp column is the span's own end.
 
 Rendering is covered by `bash templates/tests/clickhouse-syslogs.test.sh`.
 

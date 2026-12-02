@@ -29,17 +29,32 @@
         written at `trace`, so the merge pipeline logs ~200k Debug lines an hour
         into a table whose inserts cause more merges.
 
-     NOTE on existing installs: partition_by and ttl only reach a table that is
-     created from now on. SystemLog reuses an existing table as-is (the "Will use
-     existing table" branch in src/Interpreters/SystemLog.cpp), so a deployment
-     that already has bloated system tables must clear them once after this
-     renders. They are diagnostic only and the server recreates them on the next
-     flush:
+     NOTE on existing installs: partition_by and ttl reach only a table created from
+     now on. ClickHouse does not rewrite an existing one — on a mismatched definition it
+     renames the old table to <name>_0 and creates a fresh table under the canonical
+     name. Measured on a 10-day-old install upgraded to this override: text_log_0 kept
+     75.5M rows across 36 parts in one monthly partition, and although nothing writes to
+     it any more it stays in the merge queue, so the two clamped MergeMutate threads spent
+     their whole budget compacting dead telemetry instead of the new tables. So after this
+     renders, drop the orphans once — the plain <name> tables are the live ones and must
+     not be dropped:
 
-       TRUNCATE TABLE system.asynchronous_metric_log
-       TRUNCATE TABLE system.text_log
-       TRUNCATE TABLE system.metric_log
-       TRUNCATE TABLE system.part_log
+       DROP TABLE IF EXISTS system.asynchronous_metric_log_0
+       DROP TABLE IF EXISTS system.text_log_0
+       DROP TABLE IF EXISTS system.metric_log_0
+       DROP TABLE IF EXISTS system.part_log_0
+       DROP TABLE IF EXISTS system.query_log_0
+       DROP TABLE IF EXISTS system.error_log_0
+       DROP TABLE IF EXISTS system.processors_profile_log_0
+       DROP TABLE IF EXISTS system.opentelemetry_span_log_0
+       DROP TABLE IF EXISTS system.asynchronous_insert_log_0
+
+     A table that querySampling=false removes from the config also survives on disk,
+     unwritten but taking space: trace_log keeps its last flush. Drop it too.
+
+     TRUNCATE is not the remedy. It empties the old table but leaves its monthly
+     PARTITION BY in place, so the new parts land in one wide partition again and the
+     merge pressure returns.
 */}}
 {{- define "flexprice.clickhouseMergeTreePool" -}}
 {{- $pool := int .pool | max 1 -}}
@@ -80,6 +95,11 @@
 {{- if hasKey $sl "retentionDays" }}{{ $retention = int $sl.retentionDays }}{{ end -}}
 {{- if lt $retention 0 -}}
 {{- fail "clickhouse.standalone.systemLogs.retentionDays must be 0 (keep the image default of no TTL) or a positive number of days" -}}
+{{- end -}}
+{{- $diag := 30 -}}
+{{- if hasKey $sl "diagnosticsRetentionDays" }}{{ $diag = int $sl.diagnosticsRetentionDays }}{{ end -}}
+{{- if lt $diag 0 -}}
+{{- fail "clickhouse.standalone.systemLogs.diagnosticsRetentionDays must be 0 (keep the image default of no TTL) or a positive number of days" -}}
 {{- end -}}
 {{- $interval := 60000 -}}
 {{- if hasKey $sl "metricsIntervalMs" }}{{ $interval = int $sl.metricsIntervalMs }}{{ end -}}
@@ -132,6 +152,57 @@
     <ttl>event_date + INTERVAL {{ $retention }} DAY DELETE</ttl>
     {{- end }}
   </part_log>
+  <query_log>
+    <!-- Left alone, query_log is the one table that still grows after the others are
+         bounded: log_queries is on in both modes, the image flushes every 7500 ms, and
+         with no TTL and a monthly partition it accumulates one row per API call. Measured
+         on a kind install holding 941 meter_usage rows: 23.7k query_log rows and rising
+         every minute while every bounded table sat under a megabyte. It is also the only
+         one of these whose growth tracks traffic rather than uptime, so it is the first
+         to matter on a busy stack. -->
+    <flush_interval_milliseconds>{{ $interval }}</flush_interval_milliseconds>
+    <partition_by>toYYYYMMDD(event_date)</partition_by>
+    {{- if gt $retention 0 }}
+    <ttl>event_date + INTERVAL {{ $retention }} DAY DELETE</ttl>
+    {{- end }}
+  </query_log>
+  {{- /* Four further system logs, bounded on their own clock because they are the
+       tables you consult after an incident rather than the ones a dashboard polls.
+       All four are on by default in 24.9 — verified against a running container, since
+       SystemLog starts a table when its config element exists, and adding an element for
+       a log that was off would create a new growing table instead of bounding one. They
+       get a partition and a TTL but no flush_interval: slowing their writes would delay
+       the record of a failure, which is the only reason to read these tables at all, and
+       unlike the five above they are not a per-second sampler whose parts pile up.
+       Monthly partitions do expire under a TTL, one month late and as a mutation; daily
+       partitions expire as a metadata drop. On a 2 CPU / 1 clamped-merge-thread pod the
+       mutation is the part worth avoiding. */}}
+  <error_log>
+    <partition_by>toYYYYMMDD(event_date)</partition_by>
+    {{- if gt $diag 0 }}
+    <ttl>event_date + INTERVAL {{ $diag }} DAY DELETE</ttl>
+    {{- end }}
+  </error_log>
+  <processors_profile_log>
+    <partition_by>toYYYYMMDD(event_date)</partition_by>
+    {{- if gt $diag 0 }}
+    <ttl>event_date + INTERVAL {{ $diag }} DAY DELETE</ttl>
+    {{- end }}
+  </processors_profile_log>
+  <asynchronous_insert_log>
+    <partition_by>toYYYYMMDD(event_date)</partition_by>
+    {{- if gt $diag 0 }}
+    <ttl>event_date + INTERVAL {{ $diag }} DAY DELETE</ttl>
+    {{- end }}
+  </asynchronous_insert_log>
+  <opentelemetry_span_log>
+    {{- /* finish_date, not event_date: this is the one table of the four whose SystemLog
+         timestamp column is not event_date — it partitions on the span's own end. */}}
+    <partition_by>finish_date</partition_by>
+    {{- if gt $diag 0 }}
+    <ttl>finish_date + INTERVAL {{ $diag }} DAY DELETE</ttl>
+    {{- end }}
+  </opentelemetry_span_log>
   {{- if not $sampling }}
   <!-- remove, not <enabled>0</enabled>: SystemLog starts a table when its config
        element exists and reads no "enabled" key, so an enabled child is inert.

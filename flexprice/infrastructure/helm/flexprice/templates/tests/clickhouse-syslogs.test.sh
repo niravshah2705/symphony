@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # clickhouse-syslogs.test.sh — helm-template assertions for the ClickHouse
-# system-log / background-pool override added in 1.11.0.
+# system-log / background-pool override added in 1.11.0, extended to query_log and
+# the four diagnostics logs in 1.12.0.
 #
 # Run: bash templates/tests/clickhouse-syslogs.test.sh   (from the chart root)
 # Run after helm dependency build; CHART_DIR may select a prepared chart copy.
@@ -60,14 +61,27 @@ nodes = children(xml_text)
 assert nodes["background_pool_size"].firstChild.data == "2"
 
 # the whole point of the change: bounded retention, slow collection, sampling off
-for table in ("metric_log", "asynchronous_metric_log", "text_log", "part_log"):
+for table in ("metric_log", "asynchronous_metric_log", "text_log", "part_log", "query_log"):
     assert table in nodes, table
     body = nodes[table].toxml()
     assert "toYYYYMMDD(event_date)" in body, table + " must partition daily"
     assert "INTERVAL 7 DAY DELETE" in body, table + " must carry the default TTL"
+# The four diagnostics logs run on their own clock: a month, not a week, because they
+# are read after an incident. opentelemetry_span_log has no event_date at all.
+for table, date_col in (("error_log", "event_date"),
+                        ("processors_profile_log", "event_date"),
+                        ("asynchronous_insert_log", "event_date"),
+                        ("opentelemetry_span_log", "finish_date")):
+    assert table in nodes, table
+    body = nodes[table].toxml()
+    assert date_col + " + INTERVAL 30 DAY DELETE" in body, table + " must carry the month TTL on " + date_col
+    assert not nodes[table].getElementsByTagName("flush_interval_milliseconds"), \
+        table + " must keep the image flush: a delayed record of a failure is useless"
 assert nodes["metric_log"].getElementsByTagName("collect_interval_milliseconds")
 assert not nodes["asynchronous_metric_log"].getElementsByTagName("collect_interval_milliseconds"), \
     "SystemLog only reads collect_interval for metric_log and error_log"
+assert int(nodes["query_log"].getElementsByTagName("flush_interval_milliseconds")[0].firstChild.data) == 60000, \
+    "query_log must follow metricsIntervalMs, not the image's 7500 ms flush"
 assert nodes["text_log"].getElementsByTagName("level")[0].firstChild.data == "warning"
 for removed in ("trace_log", "query_thread_log"):
     assert removed in nodes, removed
@@ -118,19 +132,48 @@ print("PASS enabled=false renders nothing")
 
 result = render("clickhouse.standalone.systemLogs.retentionDays=0")
 assert result.returncode == 0, result.stderr
-assert "<ttl>" not in fragment(result), "retentionDays=0 must omit the TTL clause, not emit INTERVAL 0 DAY"
+nodes = children(fragment(result))
+for table in ("metric_log", "asynchronous_metric_log", "text_log", "part_log", "query_log"):
+    assert not nodes[table].getElementsByTagName("ttl"), \
+        table + ": retentionDays=0 must omit the TTL clause, not emit INTERVAL 0 DAY"
+assert nodes["error_log"].getElementsByTagName("ttl"), "diagnosticsRetentionDays is a separate clock"
 print("PASS retentionDays=0")
+
+result = render("clickhouse.standalone.systemLogs.diagnosticsRetentionDays=0")
+assert result.returncode == 0, result.stderr
+nodes = children(fragment(result))
+for table in ("error_log", "processors_profile_log", "asynchronous_insert_log", "opentelemetry_span_log"):
+    assert not nodes[table].getElementsByTagName("ttl"), table + " must omit the TTL clause at 0"
+    assert nodes[table].getElementsByTagName("partition_by"), table + " must stay partitioned"
+assert nodes["query_log"].getElementsByTagName("ttl"), "the five keep their own retentionDays"
+print("PASS diagnosticsRetentionDays=0")
+
+result = render("clickhouse.standalone.systemLogs.diagnosticsRetentionDays=14")
+assert result.returncode == 0, result.stderr
+assert "event_date + INTERVAL 14 DAY DELETE" in children(fragment(result))["error_log"].toxml()
+print("PASS diagnosticsRetentionDays=14")
 
 result = render("clickhouse.standalone.systemLogs.querySampling=true")
 assert result.returncode == 0, result.stderr
 nodes = children(fragment(result))
 assert "trace_log" not in nodes and "query_thread_log" not in nodes
+assert "query_log" in nodes, "querySampling=false must not remove query_log itself"
+for table in ("error_log", "processors_profile_log", "asynchronous_insert_log", "opentelemetry_span_log"):
+    assert table in nodes, table + " is not a sampling table and must survive querySampling=true"
 print("PASS querySampling=true keeps the sampling tables")
+
+result = render("clickhouse.standalone.systemLogs.metricsIntervalMs=120000")
+assert result.returncode == 0, result.stderr
+nodes = children(fragment(result))
+assert int(nodes["query_log"].getElementsByTagName("flush_interval_milliseconds")[0].firstChild.data) == 120000, \
+    "query_log flush must track metricsIntervalMs"
+print("PASS metricsIntervalMs reaches query_log")
 
 # --- invalid input fails with an actionable message ----------------------------
 for setting in ["clickhouse.standalone.systemLogs.backgroundPoolSize=0",
                 "clickhouse.standalone.systemLogs.mergesMutationsRatio=0",
                 "clickhouse.standalone.systemLogs.retentionDays=-1",
+                "clickhouse.standalone.systemLogs.diagnosticsRetentionDays=-1",
                 "clickhouse.standalone.systemLogs.metricsIntervalMs=500",
                 "clickhouse.standalone.systemLogs.textLogLevel=verbose"]:
     result = render(setting)
@@ -160,6 +203,18 @@ for key, default in defaults.items():
     if default > 16:
         assert value < default, key + " must be clamped below its fatal default"
 assert "<background_merges_mutations_concurrency_ratio>2</" in chi
+ql = re.search(r"^ {10}<query_log>\n((?: {12}.*\n)+?) {10}</query_log>", chi, re.M)
+assert ql, "altinity query_log must be an element with children, not a self-closed flush-only tag"
+assert "toYYYYMMDD(event_date)" in ql.group(1), "altinity query_log must partition daily"
+assert "INTERVAL 7 DAY DELETE" in ql.group(1), "altinity query_log must carry a TTL"
+for table, date_col in (("error_log", "event_date"),
+                        ("processors_profile_log", "event_date"),
+                        ("asynchronous_insert_log", "event_date"),
+                        ("opentelemetry_span_log", "finish_date")):
+    found = re.search(r"^ {10}<%s>\n((?: {12}.*\n)+?) {10}</%s>" % (table, table), chi, re.M)
+    assert found, "altinity %s must be an element with a partition and a TTL" % table
+    assert "INTERVAL 30 DAY DELETE" in found.group(1), "altinity %s must carry the month TTL" % table
+    assert date_col in found.group(1), "altinity %s must key on %s" % (table, date_col)
 print("PASS altinity renders the clamp and remove=")
 
 # --- external mode stays empty -------------------------------------------------
