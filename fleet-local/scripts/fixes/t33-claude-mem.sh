@@ -22,7 +22,8 @@
 #      only way in
 #   6) flip the single switch on: CLAUDE_MEM_GUARD_SECRET into fleet-bff-env +
 #      CLAUDE_MEM_URL into fleet-bff-config, rebuild the BFF, re-render live tenants
-#      (t26) and check the rendered RemoteMCPServer carries the Secret-backed header
+#      (t26) and check the rendered RemoteMCPServer carries the Secret-backed header and
+#      that every AgentTemplate of the tenant binds it
 #
 # The feature is gated by CLAUDE_MEM_URL end to end (BFF observer/injector + the kagent
 # MCP binding); CLAUDE_MEM_GUARD_SECRET is its other half and the BFF refuses to boot
@@ -264,6 +265,16 @@ while read -r NS NAME SRCURL RTYPE RNAME RKEY; do
   [ "$EXP" -gt "$NOW" ] || { echo "FAIL — $NS/$NAME token $RNAME/$RKEY expired at $EXP"; exit 1; }
   echo "   token $RNAME/$RKEY: sub=$SUB project=$PROJECT valid_for_days=$(( (EXP - NOW) / 86400 ))"
 done <<<"$BINDINGS"
+# A RemoteMCPServer nobody references is a passing test and a dead feature: kagent hands a
+# server to a harness through spec.tools[].mcp on the AgentTemplate, so every template of
+# the tenant must name it. That is the "usable with each harness" requirement, per tenant.
+echo "-- memory MCP bound per AgentTemplate:"
+while read -r NS NAME; do
+  UNBOUND=$(k -n "$NS" get agenttemplates -o json | jq -r --arg n "$NAME" '
+    [.items[] | select(([.spec.tools[]? | select(.mcp) | .mcp.server.name] | index($n)) | not) | .metadata.name] | join(" ")')
+  [ -n "$UNBOUND" ] && { echo "FAIL — $NS: these AgentTemplates do not bind $NAME: $UNBOUND"; exit 1; }
+  echo "   $NS: $(k -n "$NS" get agenttemplates --no-headers 2>/dev/null | wc -l | tr -d ' ') templates bind $NAME"
+done <<<"$(printf '%s\n' "$BINDINGS" | awk '{print $1, $2}')"
 # Discovery status: kagent dials the server's tools/list from the controller, which the
 # guard allows anonymously by design. A False here means the binding is unreachable or the
 # URL changed under it — the harness would then see no memory tools at all.
