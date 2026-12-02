@@ -257,11 +257,13 @@ either number moves: 711Mi peak against a 1Gi limit is inside its limit, and the
 
 After the three applied rows: node memory requests 7268Mi -> 7588Mi (63% of allocatable), all
 three pods `Burstable` and `ready=true`, and the remaining BestEffort set is exactly the
-workloads this repo does not own. After the database and application cuts above, and with
-`org-test` offboarded: **requests 6948Mi (58%), limits 17940Mi (150%)** — down from 7588Mi/63%
-and 19220Mi/160%. Load average settled at 2.89 with 6.5GiB `MemAvailable`. The limits figure is
-still over 100% by design: it is the oversubscription this node has always run with; what changed
-is that the oversubscription is now measured against peaks instead of guesses.
+workloads this repo does not own. Final totals, with the database and application cuts above,
+LiteLLM and `flexprice-temporal` reserved, and `org-test` offboarded: **requests 8100Mi (67%),
+limits 17684Mi (148%)** — against 7588Mi (63%) / 19220Mi (160%) before. Requests went *up* by
+design: the earlier reservation was the fiction, since it excluded the two pods using the most
+memory. Load average 1.0 with 5.9GiB `MemAvailable`. The limits figure is still over 100% because
+this node has always been overcommitted; what changed is that the oversubscription is now measured
+against peaks instead of guesses.
 
 **Cause of the simultaneous cold start** (fixed in the chart, see
 `deploy/flexprice/helm/values-kind.yaml:174-182`): the infra probes were
