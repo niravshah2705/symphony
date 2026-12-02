@@ -44,6 +44,8 @@
     "billing:metrics:probe": "bash scripts/kind-otel-roundtrip.sh",
     "billing:flexprice:bootstrap": "node scripts/flexprice-bootstrap.js",
     "billing:flexprice:helm": "node scripts/flexprice-helm.js",
+    "billing:flexprice:syslogs:check": "bash flexprice/infrastructure/helm/flexprice/templates/tests/clickhouse-syslogs.test.sh",
+    "billing:flexprice:syslogs:live": "bash flexprice/infrastructure/helm/flexprice/templates/tests/clickhouse-syslogs-live.test.sh",
     "billing:flexprice:stage": "node scripts/flexprice-stage-chart.js",
     "billing:flexprice:spike": "node scripts/flexprice-spike/run.js",
     "billing:flexprice:provision": "node scripts/flexprice-provision.js",

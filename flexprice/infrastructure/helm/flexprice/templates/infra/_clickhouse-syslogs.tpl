@@ -196,12 +196,27 @@
     {{- end }}
   </asynchronous_insert_log>
   <opentelemetry_span_log>
-    {{- /* finish_date, not event_date: this is the one table of the four whose SystemLog
-         timestamp column is not event_date — it partitions on the span's own end. */}}
-    <partition_by>finish_date</partition_by>
-    {{- if gt $diag 0 }}
-    <ttl>finish_date + INTERVAL {{ $diag }} DAY DELETE</ttl>
-    {{- end }}
+    {{- /* Not <partition_by>/<ttl> siblings like the three blocks above. This is the one
+         system log whose table engine is declared in the image itself
+         (/etc/clickhouse-server/config.xml:1226 in 24.9-alpine: "engine MergeTree /
+         partition by toYYYYMM(finish_date) / order by (finish_date, finish_time_us,
+         trace_id)"), and SystemLog refuses to start when a table has an <engine> *and* a
+         partition_by setting — Code: 36 BAD_ARGUMENTS, "If 'engine' is specified for system
+         table, PARTITION BY parameters should be specified directly inside 'engine'", thrown
+         from createSystemLog<OpenTelemetrySpanLog> during metadata load, so the pod exits
+         ~45s after start and CrashLoops. The whole clause is therefore overridden here and
+         the image's ORDER BY copied verbatim: that <engine> exists because a span has two
+         timestamps and sorting by finish avoids inserting data too far into the past.
+         finish_date, not event_date: this is also the one table of the four whose partition
+         column is the span's own end. */}}
+    <engine>
+      engine MergeTree
+      partition by toYYYYMMDD(finish_date)
+      order by (finish_date, finish_time_us, trace_id)
+      {{- if gt $diag 0 }}
+      ttl finish_date + INTERVAL {{ $diag }} DAY DELETE
+      {{- end }}
+    </engine>
   </opentelemetry_span_log>
   {{- if not $sampling }}
   <!-- remove, not <enabled>0</enabled>: SystemLog starts a table when its config

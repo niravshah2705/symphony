@@ -343,8 +343,16 @@ spec:
             <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
           </asynchronous_insert_log>
           <opentelemetry_span_log>
-            <partition_by>finish_date</partition_by>
-            <ttl>finish_date + INTERVAL 30 DAY DELETE</ttl>
+            <!-- The one system log whose engine the clickhouse-server image declares for
+            itself. SystemLog refuses to start (Code: 36, BAD_ARGUMENTS) when a table with an
+            <engine> also gets a partition_by element, so PARTITION BY and TTL go inside the
+            engine clause here and the image's ORDER BY is copied unchanged. -->
+            <engine>
+              engine MergeTree
+              partition by toYYYYMMDD(finish_date)
+              order by (finish_date, finish_time_us, trace_id)
+              ttl finish_date + INTERVAL 30 DAY DELETE
+            </engine>
           </opentelemetry_span_log>
           <trace_log remove="1"/>
         </clickhouse>

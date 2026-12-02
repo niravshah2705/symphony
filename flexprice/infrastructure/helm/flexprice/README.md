@@ -269,6 +269,14 @@ Two constraints worth knowing before overriding:
 
   `TRUNCATE` is not the remedy: it empties the old table but leaves its
   `PARTITION BY toYYYYMM` in place, so new parts land in one wide partition again.
+- **`opentelemetry_span_log` must be bounded inside `<engine>`, never with a sibling
+  `partition_by`/`ttl`.** It is the only system log the image declares an engine for
+  (`/etc/clickhouse-server/config.xml:1226` in `24.9-alpine`), and for a table that has one,
+  ClickHouse rejects a separate `partition_by` setting at metadata load:
+  `Code: 36 (BAD_ARGUMENTS)`, the server exits about 45 s after starting and CrashLoops.
+  The chart therefore overrides the whole clause and copies the image's
+  `ORDER BY (finish_date, finish_time_us, trace_id)` unchanged. If you add a system log to
+  this override, check whether the image gives it an engine before choosing the shape.
 
 The nine bounded tables split into two groups on purpose. `metric_log`,
 `asynchronous_metric_log`, `text_log`, `part_log` and `query_log` are per-second samplers
@@ -280,7 +288,21 @@ failure's entry to save merge work would remove the only reason to have the row.
 `opentelemetry_span_log` keys on `finish_date`, not `event_date`: it is the one table of the
 nine whose SystemLog timestamp column is the span's own end.
 
-Rendering is covered by `bash templates/tests/clickhouse-syslogs.test.sh`.
+Two tests cover this override, and only one of them proves the server accepts it:
+
+```bash
+npm run billing:flexprice:syslogs:check  # helm-template assertions on the rendered XML
+npm run billing:flexprice:syslogs:live   # boots clickhouse-server:24.9 with that XML
+```
+
+The first proves we *asked* for the right thing. It cannot tell that a `partition_by` next to
+an image-declared `<engine>` is a startup failure, nor that ClickHouse silently keeps an
+existing table's old definition when only the columns match — 1.12.0 shipped through 24 green
+render assertions and then CrashLooped a working database on exit 36. The live test boots a
+real server, fails if it will not come up, and reads `PARTITION BY`/`TTL` back out of
+`system.tables` after `SYSTEM FLUSH LOGS`. It needs docker and skips cleanly when no daemon is
+reachable, so it is not part of `npm test`; run it after changing
+`templates/infra/_clickhouse-syslogs.tpl` or the altinity `server_settings.xml` block.
 
 ### Temporal (e.g. Temporal Cloud)
 

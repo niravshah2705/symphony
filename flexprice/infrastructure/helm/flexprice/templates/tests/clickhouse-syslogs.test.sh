@@ -83,6 +83,29 @@ assert not nodes["asynchronous_metric_log"].getElementsByTagName("collect_interv
 assert int(nodes["query_log"].getElementsByTagName("flush_interval_milliseconds")[0].firstChild.data) == 60000, \
     "query_log must follow metricsIntervalMs, not the image's 7500 ms flush"
 assert nodes["text_log"].getElementsByTagName("level")[0].firstChild.data == "warning"
+
+# opentelemetry_span_log is the exception, and the trap that took a running database down:
+# the clickhouse-server image declares an <engine> for this one system log
+# (config.xml:1226 in 24.9-alpine), and SystemLog then refuses to start at all if the config
+# also carries a partition_by element — Code: 36 BAD_ARGUMENTS, thrown from
+# createSystemLog<OpenTelemetrySpanLog> during metadata load, so the pod CrashLoops ~45 s
+# after every start. PARTITION BY and TTL must therefore live INSIDE the engine clause, and
+# a sibling element here is not a cosmetic difference but an outage. Verified against a live
+# 24.9 server, not just a render: templates/tests/clickhouse-syslogs-live.test.sh.
+otel = nodes["opentelemetry_span_log"]
+assert not otel.getElementsByTagName("partition_by"), \
+    "partition_by beside an <engine> is exit 36: the server will not start"
+assert not otel.getElementsByTagName("ttl"), \
+    "ttl belongs inside the engine clause for this table only"
+engine = otel.getElementsByTagName("engine")[0].firstChild.data
+assert "toYYYYMMDD(finish_date)" in engine, "opentelemetry_span_log must partition daily"
+assert "finish_date + INTERVAL 30 DAY DELETE" in engine, "opentelemetry_span_log must carry the month TTL"
+assert "order by (finish_date, finish_time_us, trace_id)" in engine, \
+    "the image orders on finish time because a span has two timestamps; keep it verbatim"
+for table in ("error_log", "processors_profile_log", "asynchronous_insert_log"):
+    assert nodes[table].getElementsByTagName("partition_by"), table
+    assert not nodes[table].getElementsByTagName("engine"), \
+        table + " has no image-declared engine: siblings are the correct form"
 for removed in ("trace_log", "query_thread_log"):
     assert removed in nodes, removed
     assert nodes[removed].attributes.get("remove"), removed + " must use remove, not <enabled>"
@@ -142,9 +165,16 @@ print("PASS retentionDays=0")
 result = render("clickhouse.standalone.systemLogs.diagnosticsRetentionDays=0")
 assert result.returncode == 0, result.stderr
 nodes = children(fragment(result))
-for table in ("error_log", "processors_profile_log", "asynchronous_insert_log", "opentelemetry_span_log"):
+for table in ("error_log", "processors_profile_log", "asynchronous_insert_log"):
     assert not nodes[table].getElementsByTagName("ttl"), table + " must omit the TTL clause at 0"
     assert nodes[table].getElementsByTagName("partition_by"), table + " must stay partitioned"
+# same rule at 0: partition stays, the TTL disappears, and it disappears from inside the
+# engine clause rather than from a sibling element
+otel0 = nodes["opentelemetry_span_log"]
+assert not otel0.getElementsByTagName("ttl")
+assert "toYYYYMMDD(finish_date)" in otel0.getElementsByTagName("engine")[0].firstChild.data
+assert "INTERVAL" not in otel0.getElementsByTagName("engine")[0].firstChild.data, \
+    "diagnosticsRetentionDays=0 must drop the TTL from the engine clause too"
 assert nodes["query_log"].getElementsByTagName("ttl"), "the five keep their own retentionDays"
 print("PASS diagnosticsRetentionDays=0")
 
@@ -215,6 +245,20 @@ for table, date_col in (("error_log", "event_date"),
     assert found, "altinity %s must be an element with a partition and a TTL" % table
     assert "INTERVAL 30 DAY DELETE" in found.group(1), "altinity %s must carry the month TTL" % table
     assert date_col in found.group(1), "altinity %s must key on %s" % (table, date_col)
+# The altinity branch inherits the image's config.xml too, so it carries the same exit-36
+# constraint: opentelemetry_span_log is bounded inside <engine> and must not grow a sibling
+# partition_by element. Assert it on the rendered text, since a real Altinity install needs
+# the operator and cannot be booted by the live test.
+otel_alt = re.search(r"^ {10}<opentelemetry_span_log>\n((?: {12}.*\n)+?) {10}</opentelemetry_span_log>",
+                     chi, re.M)
+assert otel_alt, "altinity opentelemetry_span_log block"
+assert "<partition_by>" not in otel_alt.group(1), \
+    "altinity: partition_by beside the image's <engine> is exit 36, the server will not start"
+assert "<engine>" in otel_alt.group(1), "altinity must bound opentelemetry_span_log inside <engine>"
+assert "toYYYYMMDD(finish_date)" in otel_alt.group(1)
+for table in ("error_log", "processors_profile_log", "asynchronous_insert_log"):
+    block = re.search(r"^ {10}<%s>\n((?: {12}.*\n)+?) {10}</%s>" % (table, table), chi, re.M)
+    assert "<partition_by>" in block.group(1), table + " keeps the sibling form: no image engine"
 print("PASS altinity renders the clamp and remove=")
 
 # --- external mode stays empty -------------------------------------------------

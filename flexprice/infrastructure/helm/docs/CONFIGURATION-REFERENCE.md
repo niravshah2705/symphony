@@ -131,7 +131,10 @@ Other modes:
   installed cluster-wide before `helm install`. The same nine system tables are
   bounded here, but as literals in `server_settings.xml`: this mode has no
   `systemLogs` key block, and the operator-managed install is the one that runs
-  long enough for an unbounded table to matter.
+  long enough for an unbounded table to matter. In both modes `opentelemetry_span_log`
+  is bounded inside its `<engine>` clause, not with a sibling `partition_by`: the image
+  declares an engine for that one table, and ClickHouse refuses to start otherwise.
+  See the chart README.
 
 ### Kafka
 

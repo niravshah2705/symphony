@@ -25,6 +25,36 @@ FlexPrice app release.
   of the nine bounded tables whose SystemLog timestamp column is not `event_date`. The same
   four blocks are emitted in the altinity `server_settings.xml` branch.
 
+### Fixed
+- **`opentelemetry_span_log` is bounded through its `<engine>` clause, not a sibling
+  `partition_by`.** The first version of the block above used the same
+  `partition_by`/`ttl` shape as the other three, and that made ClickHouse refuse to start:
+  `Code: 36 (BAD_ARGUMENTS) — "If 'engine' is specified for system table, PARTITION BY
+  parameters should be specified directly inside 'engine' and 'partition_by' setting doesn't
+  make sense"`, thrown from `createSystemLog<OpenTelemetrySpanLog>` during metadata load, so
+  the pod exited ~45 s after every start and CrashLooped on an install that was healthy
+  before the upgrade. `opentelemetry_span_log` is the only system log the image declares an
+  engine for (`/etc/clickhouse-server/config.xml:1226` in `24.9-alpine`), which is why the
+  other eight tables and all four of 1.11.0's were unaffected. Its `PARTITION BY`, `ORDER BY`
+  and `TTL` now all live inside one `<engine>` override, with the image's `ORDER BY
+  (finish_date, finish_time_us, trace_id)` copied verbatim — that engine exists because a span
+  has two timestamps and ordering on the finish avoids inserting data far into the past. The
+  same shape applies in the altinity branch.
+- **Live acceptance is now a test.** `templates/tests/clickhouse-syslogs.test.sh` renders
+  XML and asserts on the text; the 24 assertions it holds all passed on XML a real server
+  would not boot with. `templates/tests/clickhouse-syslogs-live.test.sh` (
+  `npm run billing:flexprice:syslogs:live`) starts `clickhouse/clickhouse-server:24.9-alpine`
+  with the rendered fragment, fails if the server will not come up, and then asserts from
+  `system.tables` that all nine tables came out day-partitioned with a TTL. That second half
+  matters too: ClickHouse keeps an existing table's definition when only the columns differ,
+  so `PARTITION BY`/`TTL` changes are only visible after the rename-and-recreate, and a
+  render test cannot observe it either way.
+- **The rollout was exercised.** Applied to a running kind install: the four tables came up
+  `toYYYYMMDD(...)` with `TTL ... toIntervalDay(30)`, the four renamed `_0` tables were
+  dropped, `trace_log`/`query_thread_log` are absent, and the `system` database sits at
+  2.32 MiB with ClickHouse at ~50m of its 2-core limit (it had been pinning the quota).
+  `flexprice.meter_usage` (941) and `flexprice.events` (393) unaffected.
+
 ### Changed
 - **`query_log` is now bounded like the other system tables.** 1.11.0 covered
   `metric_log`, `asynchronous_metric_log`, `text_log` and `part_log`, and left the one
