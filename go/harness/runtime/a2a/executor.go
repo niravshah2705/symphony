@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"sync"
 	"time"
 
@@ -214,7 +215,22 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 
 		turn, err := validateRequest(reqCtx)
 		if err != nil {
-			fail("invalid_request", err)
+			// A refusal the caller cannot read is indistinguishable from a crash, and it
+			// costs the caller real money: the stream ends as a bare TASK_STATE_FAILED, so
+			// the BFF cannot tell a request it shaped wrongly from a run that broke. The
+			// runErr path below publishes the reason as the task's status.message; a request
+			// rejected before any compute was issued deserves the same explanation. A
+			// rejection without a task handle cannot carry one, so it stays an error only.
+			a2alog.Error(ctx, "Harness runtime request rejected", err)
+			result = tracing.Result{TaskState: string(a2atype.TaskStateFailed), Error: "invalid_request"}
+			endInvocation()
+			if reqCtx == nil || reqCtx.TaskID == "" || reqCtx.ContextID == "" {
+				yield(nil, err)
+				return
+			}
+			message := taskMessage(reqCtx, safeFailure(err.Error()))
+			apia2a.SetTimelinePosition(message, sink.nextTimelinePosition())
+			yield(a2atype.NewStatusUpdateEvent(reqCtx, a2atype.TaskStateFailed, message), nil)
 			return
 		}
 		// Capture the current turn's prompt only. A segment that answers an
@@ -859,14 +875,37 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 		}
 		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}}, nil
 	}
-	if len(reqCtx.Message.Parts) != 1 || reqCtx.Message.Parts[0] == nil {
-		return runtime.Turn{}, fmt.Errorf("harness runtime accepts exactly one user text part")
+	prompt, err := userPrompt(reqCtx.Message.Parts)
+	if err != nil {
+		return runtime.Turn{}, err
 	}
-	text := reqCtx.Message.Parts[0].Text()
-	if text == "" {
-		return runtime.Turn{}, fmt.Errorf("harness runtime accepts a non-empty text part")
+	return runtime.Turn{Prompt: prompt}, nil
+}
+
+// userPrompt is the turn's words. A client may split one message across several text
+// parts — an injected context block ahead of the question, a wrapped prompt — and the
+// supervisor runs exactly one prompt, so the parts are joined rather than refused.
+// Reasoning parts are skipped: they describe what the model already thought, not what
+// it is being asked. A part that carries no text cannot be represented in runtime.Turn
+// at all, so it is refused by name; answering as though an attachment never arrived
+// would be worse than refusing.
+func userPrompt(parts a2atype.ContentParts) (string, error) {
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == nil || apia2a.IsThought(part) {
+			continue
+		}
+		if _, isText := part.Content.(a2atype.Text); !isText {
+			return "", fmt.Errorf("harness runtime accepts text parts, not %T", part.Content)
+		}
+		if text := part.Text(); text != "" {
+			texts = append(texts, text)
+		}
 	}
-	return runtime.Turn{Prompt: text}, nil
+	if len(texts) == 0 {
+		return "", fmt.Errorf("harness runtime requires at least one non-empty text part")
+	}
+	return strings.Join(texts, "\n\n"), nil
 }
 
 func requiresInput(state a2atype.TaskState) bool {
