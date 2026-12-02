@@ -59,6 +59,7 @@ import {
   inspectFrame,
   rewriteAgentCard,
   turnFromRestBody,
+  withMemoryPreamble,
   type RestTurn,
   type WireFrame,
 } from './translate.ts';
@@ -242,7 +243,10 @@ export async function openTurn(
   const memory: MemoryHandle = { orgId: ctx.orgId, projectId: ctx.projectId, conversationId, userText };
   if (memoryEnabled() && !taskId && userText) {
     const context = await buildMemoryContext(ctx.orgId, ctx.projectId, userText, ctx.log).catch(() => undefined);
-    if (context) message.parts = [{ text: `<fleet-memory>\n${context}\n</fleet-memory>` }, ...message.parts];
+    // One text part, not a second one: the pinned harness runtime image accepts exactly
+    // one (go/harness/runtime/a2a/executor.go), so a prepended block made every
+    // memory-primed turn fail before a model call.
+    if (context) message.parts = withMemoryPreamble(message.parts, context);
   }
   return { session, message, agent, memory };
 }
@@ -287,6 +291,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   let rpcError: string | undefined;
   let framesSeen = 0;
   let answered = false;
+  let agentOutput = false;
   let thoughtOpen = false;
   let readError: string | undefined;
   // claude-mem: only pay for collecting the turn's text when memory is on, so a
@@ -309,6 +314,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     }
     if (frame.state) state = frame.state;
     if (frame.producesOutput) answered = true;
+    if (frame.agentOutput) agentOutput = true;
     if (memoryActive) {
       if (frame.answer) answerText += frame.answer;
       if (frame.toolCalls) for (const call of frame.toolCalls) if (call.name) toolNames.push(call.name);
@@ -351,6 +357,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   }
 
   const aborted = Boolean(pump.aborted?.());
+  const seconds = (Date.now() - startedAt) / 1000;
   const settlement = classifyStreamEnd({
     state,
     failureMessage,
@@ -359,6 +366,8 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     rpcError,
     framesSeen,
     answered,
+    agentOutput,
+    elapsedSeconds: seconds,
   });
   // The browser left and the task never reached a terminal state: kagent would
   // otherwise keep streaming into nothing. A cancel the controller refuses (the
@@ -366,7 +375,6 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   if (settlement.outcome === 'client_abort' && taskId && pump.onCancel) {
     await pump.onCancel(taskId).catch((err: Error) => pump.log?.(`failed to cancel aborted task: ${err.message}`));
   }
-  const seconds = (Date.now() - startedAt) / 1000;
   // A failed settle leaves the row 'running', which is not a lost billing:
   // meter_seconds is cumulative, so the next turn's settle bills this compute
   // too. Swallowing the write error therefore keeps the stream intact.
@@ -455,6 +463,7 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
   const startedAt = Date.now();
   const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message }, 120_000);
   const frame = inspectFrame(JSON.stringify(rpc.body));
+  const seconds = (Date.now() - startedAt) / 1000;
   const settlement = classifyStreamEnd({
     state: frame?.state,
     failureMessage: frame?.statusMessage,
@@ -463,8 +472,9 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
     upstreamBody: rpc.status >= 400 ? JSON.stringify(rpc.body) : undefined,
     framesSeen: 1,
     answered: frame?.producesOutput === true,
+    agentOutput: frame?.agentOutput === true,
+    elapsedSeconds: seconds,
   });
-  const seconds = (Date.now() - startedAt) / 1000;
   if (settlement.outcome === 'awaiting_input') await pauseTurn(session.id, seconds, settlement.reason);
   else await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
   ctx.log?.('a2a send settled', { outcome: settlement.outcome, seconds, status: rpc.status });

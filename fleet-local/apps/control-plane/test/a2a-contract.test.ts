@@ -235,3 +235,69 @@ test('task ownership is checked against our own contexts, never the client', () 
   assert.equal(assertTaskOwnership({ id: 't1' }, contexts), 'task carries no context id');
   assert.equal(assertTaskOwnership(undefined, contexts), 'task not found');
 });
+
+// Proven live: a turn the harness runtime refused on request shape arrived as SUBMITTED
+// then a bare TASK_STATE_FAILED after 0.08s, and was billed as compute. The wire carried
+// no explanation, so the classification has to come from what is absent.
+const REFUSAL = { state: 'TASK_STATE_FAILED', framesSeen: 2, agentOutput: false, elapsedSeconds: 0.08 };
+
+test('a refusal that produced nothing in no time never ran, and is never billed', () => {
+  const settlement = classifyStreamEnd(REFUSAL);
+  assert.equal(settlement.outcome, 'upstream_error');
+  assert.match(settlement.reason ?? '', /refused the request before it started/);
+  assert.equal(settlementPolicy('closed', settlement.outcome), 'skip', 'the write-off is what the sweeper reads');
+});
+
+test('the same silence after a real run is still billed', () => {
+  // Five minutes of tool calls that surfaced nothing burned compute. The window is the
+  // only thing separating the two, so it must not be generous.
+  const late = classifyStreamEnd({ ...REFUSAL, elapsedSeconds: 300 });
+  assert.equal(late.outcome, 'failed');
+  assert.equal(settlementPolicy('closed', late.outcome), 'meter');
+});
+
+test('an agent that answered and then failed is billed whatever the clock says', () => {
+  const ran = classifyStreamEnd({ ...REFUSAL, agentOutput: true });
+  assert.equal(ran.outcome, 'failed');
+  assert.equal(settlementPolicy('closed', ran.outcome), 'meter');
+});
+
+test('a refusal with words of its own keeps them, and is written off as the platform’s fault', () => {
+  // This is what the fixed harness runtime publishes. The sentence is the reason the user
+  // sees; the write-off no longer needs the timing rule, so a slow cold start cannot
+  // smuggle a refusal back into the bill.
+  for (const message of [
+    'harness runtime accepts exactly one user text part',
+    'harness runtime requires at least one non-empty text part',
+    'harness runtime accepts text parts, not a2a.Raw',
+    'task ID and context ID are required',
+  ]) {
+    assert.ok(isPlatformFault(message), `${message} is a shape the caller was never charged for`);
+    const settlement = classifyStreamEnd({ state: 'failed', failureMessage: message, framesSeen: 2, agentOutput: false, elapsedSeconds: 90 });
+    assert.equal(settlement.outcome, 'upstream_error', message);
+    assert.equal(settlement.reason, message, 'the harness’s own words are the explanation');
+  }
+});
+
+test('an ordinary agent failure is nobody else’s fault', () => {
+  assert.equal(isPlatformFault('harness runtime could not apply the patch'), false);
+  assert.equal(isPlatformFault('the tests failed'), false);
+  const settlement = classifyStreamEnd({ state: 'failed', failureMessage: 'the build still fails after three attempts', framesSeen: 9, agentOutput: true, elapsedSeconds: 420 });
+  assert.equal(settlement.outcome, 'failed');
+  assert.equal(settlementPolicy('closed', settlement.outcome), 'meter');
+});
+
+test('a completed turn with no output is explained, and still billed', () => {
+  // Distinct from the refusal above: the agent ran, chose to say nothing, and the row has
+  // to be able to tell a human that.
+  const silent = classifyStreamEnd({ state: 'completed', framesSeen: 4, answered: false, agentOutput: false, elapsedSeconds: 30 });
+  assert.equal(silent.outcome, 'completed');
+  assert.equal(silent.reason, 'the agent completed the turn without producing any output');
+});
+
+test('a settlement with no timing from the caller is classified as before', () => {
+  // facadeCancel and every other caller that cannot measure the window must not start
+  // writing off failures it knows nothing about.
+  assert.equal(classifyStreamEnd({ state: 'failed', framesSeen: 1, agentOutput: false }).outcome, 'failed');
+  assert.equal(classifyStreamEnd({ state: 'failed', framesSeen: 1, elapsedSeconds: 0.1 }).outcome, 'failed');
+});

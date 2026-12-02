@@ -298,3 +298,19 @@ test('a stream that ends mid-turn, before any terminal state, is a platform faul
   assert.equal(settlement.outcome, 'upstream_error');
   assert.deepEqual(types(), ['RUN_STARTED', 'RUN_ERROR']);
 });
+
+// The live shape of the bug: SUBMITTED, then a bare TASK_STATE_FAILED carrying neither an
+// explanation nor any output, two frames and a tenth of a second after the turn opened.
+test('a refusal the agent never explained settles as a write-off, and says so', async () => {
+  const blocks = [
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_SUBMITTED' } } }),
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_FAILED' } } }),
+  ];
+  const { settlement, types, events } = await run(blocks);
+  assert.equal(settlement.outcome, 'upstream_error', 'compute that was never issued is never billed');
+  assert.match(settlement.reason ?? '', /before it started/);
+  assert.deepEqual(types(), ['RUN_STARTED', 'RUN_ERROR']);
+  const error = events[1] as { message?: string; code?: string };
+  assert.equal(error.code, 'upstream_error');
+  assert.match(error.message ?? '', /retry/, 'the human is told to retry, not shown an empty bubble');
+});

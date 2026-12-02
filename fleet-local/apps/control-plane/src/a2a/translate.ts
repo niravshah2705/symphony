@@ -103,6 +103,24 @@ function carriesParts(list: unknown): boolean {
   });
 }
 
+// The claude-mem recall index rides INSIDE the user's own text part, never as a part of
+// its own. One text part is the shape every published harness runtime image accepts
+// (go/harness/runtime/a2a/executor.go rejected anything else until the digest currently
+// pinned in deploy/bff/configmap.yaml was rebuilt), so a second part made a memory-primed
+// turn fail before a single model call — and fail silently, because the refusal never
+// reached a status.message. Recalled text is model-written, so a note containing the
+// closing delimiter is neutralised: it must not be able to end its own block and pass as
+// the user's words. A part list with no text at all (an attachment-only turn) is returned
+// untouched — the preamble is context for a question, not a substitute for one.
+export function withMemoryPreamble<T extends { text?: string }>(parts: T[], context: string): T[] {
+  const at = parts.findIndex((part) => typeof part?.text === 'string' && part.text !== '');
+  if (at < 0) return parts;
+  const block = `<fleet-memory>\n${context.split('</fleet-memory>').join('<\\/fleet-memory>')}\n</fleet-memory>`;
+  return parts.map((part, index): T =>
+    index === at ? { ...part, text: `${block}\n\n${part.text ?? ''}` } : part,
+  );
+}
+
 // One agent-produced file as it rides the wire: inline bytes or a URI reference.
 // The AG-UI encoder re-speaks this as a CUSTOM event the SPA renders directly.
 export interface WireFile {
@@ -186,6 +204,14 @@ export interface WireFrame {
    * without producing answer text, and must not be reported as an empty turn.
    */
   producesOutput?: boolean;
+  /**
+   * The agent itself said something: an artifact or a bare Message reply, NOT the
+   * status.message of a task state. A runtime that refuses a request can publish its
+   * refusal as a status message (go/harness/runtime/a2a/executor.go), and that must
+   * not read as "the turn produced output" — it is what marks a never-started run as
+   * never-started even when the refusal is self-describing.
+   */
+  agentOutput?: boolean;
   /**
    * Tool invocations carried by this frame's data parts (kagent's function_call
    * / function_response convention). The AG-UI encoder turns these into the
@@ -287,6 +313,7 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const answer = answersOf(artifacts ?? [], parts ?? [], statusParts ?? []);
   if (answer) frame.answer = answer;
   if (carriesParts(artifacts) || carriesParts(parts) || carriesParts(statusParts)) frame.producesOutput = true;
+  if (carriesParts(artifacts) || carriesParts(parts)) frame.agentOutput = true;
   const tools = toolsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
   if (tools.length > 0) frame.toolCalls = tools;
   const files = filesOf(artifacts ?? [], parts ?? [], statusParts ?? []);
