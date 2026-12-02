@@ -207,12 +207,19 @@ their own docs say to treat the payload as advisory — so nothing in this proje
 accepts a FlexPrice webhook as an amount, ever. Read the record back over the
 authenticated API instead.
 
-## On kind, from the upstream Helm chart
+## On kind, from the Helm chart
 
 `npm run billing:flexprice:helm` (`scripts/flexprice-helm.js`) installs the same
-FlexPrice into the existing `kind-<cluster>` cluster from the chart that ships inside
-the pinned checkout (`internal/ee/infrastructure/helm/flexprice`, staged into
-`helm/build/` because it is not published as an OCI artifact). Nine phases —
+FlexPrice into the existing `kind-<cluster>` cluster from **this repo's tracked chart**
+(`flexprice/infrastructure/helm/flexprice`, staged into `helm/build/` because it is not
+published as an OCI artifact), and falls back to the copy inside the pinned checkout
+(`internal/ee/infrastructure/helm/flexprice`) only when the tracked one is absent. The
+order matters: chart work is reviewed and version-bumped in the tracked copy, so reading
+only the checkout would reinstall whatever the pin contains and silently revert it —
+which is exactly what nearly happened to the ClickHouse system-log override, present in
+the tracked copy at 1.11.0 while the checkout on this machine was still at 1.10.0.
+Preflight logs which source it resolved and prints a NOTE when the two versions differ.
+Nine phases —
 `preflight secrets chart infra dbinit temporal migration app verify` — each idempotent,
 so `--from migration` resumes cleanly and `--dry-run` rehearses the whole thing without
 changing anything. It refuses a non-kind kubectl context: the values are kind values.

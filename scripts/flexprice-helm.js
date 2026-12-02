@@ -171,13 +171,35 @@ function preflight(env) {
   const hasKind = !run('kind', ['version'], { timeout: 20000, allowFail: true, read: true }).failed;
   log(`  kubectl, helm, docker present; kind CLI ${hasKind ? 'present' : 'absent (loading via docker exec + ctr)'}`);
 
-  // The chart lives in the pinned FlexPrice checkout, not in this repo: it ships
-  // with the source it configures, and deploy/flexprice/VERSION pins which source.
+  // Two copies of the chart exist and only one of them is where chart work lands.
+  // `flexprice/infrastructure/helm/flexprice` is the tracked copy this repo reviews and
+  // bumps; `<checkout>/internal/ee/infrastructure/helm/flexprice` is upstream's original,
+  // which does not move when this repo's chart does. Reading only the checkout therefore
+  // reverts every chart change made here: the ClickHouse system-log override (1.11.0) was
+  // applied to this cluster and a later run of this script would have staged 1.10.0 over
+  // it, silently, because the checkout on this machine is still at 1.10.0. So prefer the
+  // tracked copy and fall back to the checkout only when it is absent.
+  const trackedChart = path.join(REPO_ROOT, 'flexprice', 'infrastructure', 'helm', 'flexprice');
   const checkout = env.FLEXPRICE_CHECKOUT || readVersionField('checkout');
-  const chartSrc = path.join(checkout, 'internal/ee/infrastructure/helm/flexprice');
-  if (!fs.existsSync(chartSrc)) die(`chart not found at ${chartSrc}\n   run: npm run billing:flexprice:bootstrap`);
+  const checkoutChart = checkout
+    ? path.join(checkout, 'internal/ee/infrastructure/helm/flexprice') : '';
+  const chartSrc = fs.existsSync(path.join(trackedChart, 'Chart.yaml'))
+    ? trackedChart : checkoutChart;
+  if (!chartSrc || !fs.existsSync(path.join(chartSrc, 'Chart.yaml'))) {
+    die(`no Chart.yaml under ${trackedChart} or ${checkoutChart || '(checkout unresolved)'}\n   run: npm run billing:flexprice:bootstrap`);
+  }
+  log(`  chart=${chartSrc === trackedChart ? 'tracked (this repo)' : 'pinned checkout'} version ${readChartVersion(path.join(chartSrc, 'Chart.yaml'))}`);
+  if (chartSrc === trackedChart && checkoutChart
+      && fs.existsSync(path.join(checkoutChart, 'Chart.yaml'))) {
+    const checkoutVersion = readChartVersion(path.join(checkoutChart, 'Chart.yaml'));
+    const trackedVersion = readChartVersion(path.join(trackedChart, 'Chart.yaml'));
+    if (checkoutVersion !== trackedVersion) {
+      log(`  NOTE checkout chart ${checkoutVersion} != tracked chart ${trackedVersion} — installing the tracked one`);
+    }
+  }
   const pinned = readVersionField('commit');
-  const head = run('git', ['-C', checkout, 'rev-parse', 'HEAD'], { allowFail: true, read: true }).stdout;
+  const head = checkout && fs.existsSync(checkout)
+    ? run('git', ['-C', checkout, 'rev-parse', 'HEAD'], { allowFail: true, read: true }).stdout : '';
   if (head && pinned && head !== pinned) log(`  NOTE checkout HEAD ${head.slice(0, 8)} != VERSION pin ${pinned.slice(0, 8)} — using what is on disk`);
 
   const img = run('docker', ['images', '-q', IMAGE], { allowFail: true, read: true }).stdout;
