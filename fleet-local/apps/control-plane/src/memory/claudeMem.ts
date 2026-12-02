@@ -14,6 +14,7 @@
 // `void` back on any problem, so a turn is byte-identical whether or not memory
 // is reachable.
 
+import { SignJWT } from 'jose';
 import { config } from '../config.ts';
 
 // MCP tool names on the packaged claude-mem worker. If the image is switched to
@@ -35,6 +36,40 @@ export function memoryEnabled(): boolean {
 // another's, so the key is namespaced by the tenant's own ids.
 export function memoryProjectKey(orgId: string, projectId: string): string {
   return `${config.claudeMemProjectPrefix}:${orgId}:${projectId}`;
+}
+
+// The identity the guard in front of CLAUDE_MEM_URL accepts.
+//
+// This key is the whole reason the project prefix is a boundary rather than a
+// convention: the guard derives `args.project` from a token that verifies here and
+// nowhere else, and rewrites whatever the caller asked for. Without it, a prompt that
+// tells a harness to call search(project="fleet:<other-org>:...") would succeed.
+// Minted per call (15 min) rather than cached: memory is best-effort and off the chat
+// path, and an HMAC over a few hundred bytes is cheaper than a cache to invalidate.
+export interface GuardClaims {
+  sub: string;
+  project: string;
+  ttlSeconds: number;
+}
+
+// HS256 over the raw key bytes, matching the guard's Buffer.from(secret, 'utf8').
+export async function mintGuardToken({ sub, project, ttlSeconds }: GuardClaims): Promise<string> {
+  const key = new TextEncoder().encode(config.claudeMemGuardSecret);
+  return new SignJWT({ sub, project })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setIssuer(config.claudeMemGuardIssuer)
+    .setAudience(config.claudeMemGuardAudience)
+    .setIssuedAt()
+    .setExpirationTime(Math.floor(Date.now() / 1000) + ttlSeconds)
+    .sign(key);
+}
+
+const mintCallToken = (caller: Caller): Promise<string> =>
+  mintGuardToken({ sub: 'fleet-bff', project: memoryProjectKey(caller.orgId, caller.projectId), ttlSeconds: config.claudeMemCallTokenTtlSeconds });
+
+interface Caller {
+  orgId: string;
+  projectId: string;
 }
 
 type Log = (message: string, extra?: Record<string, unknown>) => void;
@@ -90,10 +125,14 @@ function contentText(env: RpcEnvelope | undefined): string {
 
 // POST one JSON-RPC message to the MCP endpoint. `headers` carries the session id
 // once we have one; the reply's session header (if any) is captured for reuse.
-async function rpcPost(body: Record<string, unknown>, sid: string | undefined, signal: AbortSignal): Promise<Response> {
+// Every message is sent under a caller token, including initialize: the guard on the
+// other end pins the project for tools/call, and a request it cannot attribute is one
+// it refuses.
+async function rpcPost(caller: Caller, body: Record<string, unknown>, sid: string | undefined, signal: AbortSignal): Promise<Response> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
+    Authorization: `Bearer ${await mintCallToken(caller)}`,
   };
   if (sid) headers['mcp-session-id'] = sid;
   return fetch(config.claudeMemUrl, { method: 'POST', headers, body: JSON.stringify(body), signal });
@@ -101,11 +140,12 @@ async function rpcPost(body: Record<string, unknown>, sid: string | undefined, s
 
 // Call an MCP tool, returning its text content (or undefined on any failure).
 // Does the initialize -> initialized -> tools/call dance on a fresh connection.
-async function callTool(name: string, args: Record<string, unknown>, log?: Log): Promise<string | undefined> {
+async function callTool(caller: Caller, name: string, args: Record<string, unknown>, log?: Log): Promise<string | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs());
   try {
     const init = await rpcPost(
+      caller,
       {
         jsonrpc: '2.0',
         id: 1,
@@ -127,12 +167,14 @@ async function callTool(name: string, args: Record<string, unknown>, log?: Log):
     const sid = init.headers.get('mcp-session-id') ?? cachedSessionId ?? undefined;
     cachedSessionId = sid;
     // notifications/initialized has no id (it is a notification); tolerate a miss.
-    await rpcPost({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid, controller.signal).catch(() => undefined);
+    await rpcPost(caller, { jsonrpc: '2.0', method: 'notifications/initialized' }, sid, controller.signal).catch(() => undefined);
 
-    const res = await rpcPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }, sid, controller.signal);
+    const res = await rpcPost(caller, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }, sid, controller.signal);
     if (!res.ok) {
       cachedSessionId = undefined;
-      log?.('claude-mem tool call refused', { tool: name, status: res.status });
+      // A 401 here is never claude-mem: it is the guard refusing the caller token,
+      // which means CLAUDE_MEM_GUARD_SECRET does not match the memory pod's.
+      log?.(res.status === 401 ? 'claude-mem guard rejected the caller token' : 'claude-mem tool call refused', { tool: name, status: res.status });
       return undefined;
     }
     const env = parseEnvelope(await res.text());
@@ -164,11 +206,12 @@ export interface IngestTurn {
 // deployed image, fall back to a query-ranked search so injection still primes.
 export async function buildMemoryContext(orgId: string, projectId: string, query: string, log?: Log): Promise<string | undefined> {
   if (!memoryEnabled()) return undefined;
+  const caller = { orgId, projectId };
   const project = memoryProjectKey(orgId, projectId);
-  const context = await callTool(TOOL_CONTEXT, { project }, log);
+  const context = await callTool(caller, TOOL_CONTEXT, { project }, log);
   if (context) return truncate(context, 3000);
   if (query.trim()) {
-    const results = await callTool(TOOL_CONTEXT_FALLBACK, { query: query.slice(0, 500), project, limit: 8 }, log);
+    const results = await callTool(caller, TOOL_CONTEXT_FALLBACK, { query: query.slice(0, 500), project, limit: 8 }, log);
     if (results) return truncate(results, 3000);
   }
   return undefined;
@@ -187,6 +230,7 @@ export async function ingestTurn(orgId: string, projectId: string, turn: IngestT
   const text = `Fleet conversation turn.\nUser: ${user || '(no text)'}\nAssistant: ${answer || '(no text)'}${toolLine}`;
   const title = truncate(user || 'fleet turn', 120);
   await callTool(
+    { orgId, projectId },
     TOOL_SAVE,
     {
       text,

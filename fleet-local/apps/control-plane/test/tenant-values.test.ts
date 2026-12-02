@@ -164,12 +164,21 @@ test('no claude-mem server or binding renders when the URL is empty', () => {
 // the operator's full MCP endpoint becomes the RemoteMCPServer url and claude-mem is
 // bound on EVERY harness/template, exactly like webfetch.
 test('a claude-mem URL binds the server on every template', () => {
-  const url = 'http://claude-mem.claude-mem.svc.cluster.local:3123/mcp';
-  const v = input({ cfg: cfg({ claudeMemUrl: url }) });
+  // The guard port, never supergateway's: the CR must not describe a route that
+  // bypasses the thing enforcing the project.
+  const url = 'http://claude-mem.claude-mem.svc.cluster.local:3124/mcp';
+  const v = input({ cfg: cfg({ claudeMemUrl: url }), secretName: 'litellm-demo-chat' });
   const mem = v.mcp.find((m) => m.name === 'claude-mem');
   assert.ok(mem, 'claude-mem RemoteMCPServer missing');
   assert.equal(mem.url, url);
   assert.equal(v.mcp[0].name, 'webfetch', 'webfetch stays first');
+  // The tenant's identity rides as a Secret-referenced header, so the guard pins this
+  // org's project on every call: a literal value would put a credential in the release,
+  // and no header at all would leave the harness free to name any project.
+  const header = (mem.headersFrom ?? []).find((h) => h.name === 'authorization');
+  assert.ok(header, 'claude-mem binding must present the guard token');
+  assert.deepEqual(header.valueFrom, { type: 'Secret', name: 'litellm-demo-chat', key: 'MEMORY_GUARD_TOKEN' });
+  assert.equal(header.value, undefined, 'no literal header value in a manifest');
   assert.ok(v.templates.length > 0, 'expected templates to assert against');
   for (const t of v.templates) {
     assert.deepEqual(t.mcp, ['webfetch', 'claude-mem'], `template ${t.name} must bind claude-mem`);

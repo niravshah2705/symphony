@@ -5,7 +5,7 @@
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
 import { FLEET_HEADERS, type ModelCatalogEntry } from '@fleet-local/shared';
-import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
+import { litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
 
 export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
 
@@ -95,9 +95,17 @@ export function buildTenantValues(input: TenantValuesInput) {
   const hasCodex = catalog.some((m) => m.runtime === 'codex');
   const hasQoder = catalog.some((m) => m.runtime === 'qoder');
   const orgEnv = [...OTEL_ENV, fleetOrgAttr(orgId)];
-  // claude-mem is opt-in via the URL, so a disabled deployment renders nothing.
+  // claude-mem is opt-in via the URL, so a disabled deployment renders nothing. The
+  // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
+  // reference, so the CR carries a name/key and never the value, and the guard derives
+  // the caller's pinned project from it instead of trusting args.project.
   const memoryMcp = cfg.claudeMemUrl
-    ? { name: CLAUDE_MEM_MCP_NAME, description: 'claude-mem session memory (recall + save)', url: cfg.claudeMemUrl }
+    ? {
+        name: CLAUDE_MEM_MCP_NAME,
+        description: 'claude-mem session memory (recall + save)',
+        url: cfg.claudeMemUrl,
+        headersFrom: [{ name: memoryGuardHeader, valueFrom: { type: 'Secret', name: secretName, key: memoryGuardSecretKey } }],
+      }
     : undefined;
 
   return {

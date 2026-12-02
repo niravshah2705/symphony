@@ -5,15 +5,48 @@
 # Service fronting the claude-mem stdio MCP server as streamable-HTTP, plus a PVC
 # for the SQLite DB.
 #
+# Two containers, and the split is the security boundary:
+#
+#   claude-mem  supergateway :3123 — the MCP server itself. Loopback only: the
+#               Service has no 3123 port and the Ingress policy below admits only
+#               3124, so nothing outside this pod can reach it. It trusts whatever
+#               project a request names, which is exactly why it is not exposed.
+#   guard       node guard.mjs :3124 — authenticates the caller with an HS256 token
+#               minted by the control plane and REWRITES args.project to that
+#               caller's own pinned project before forwarding. This is the object
+#               CLAUDE_MEM_URL and every tenant RemoteMCPServer point at.
+#
 # The tenant chart renders one RemoteMCPServer CR (name: claude-mem) per org
 # pointing at the Service below, bound on every harness/template — the same seam
-# webfetch uses. The BFF A2A facade (CLAUDE_MEM_URL) dials the identical endpoint.
+# webfetch uses — plus a Secret-backed `authorization` header carrying that tenant's
+# pinned-project token. The BFF A2A facade dials the identical endpoint with its own
+# minted token.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: claude-mem
   labels:
     app.kubernetes.io/part-of: fleet-local
+---
+# The guard's HS256 verification key, and the script it runs, arrive from outside:
+# scripts/fixes/t33-claude-mem.sh creates the Secret from a fresh random key (never a
+# committed value) and renders the ConfigMap from deploy/claude-mem/guard.mjs so the
+# manifest is not a copy of the source. The BFF holds the SAME key in fleet-bff-env
+# and is the only minter.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: claude-mem-guard-script
+  namespace: claude-mem
+  labels:
+    app.kubernetes.io/part-of: fleet-local
+data:
+  # Populated by t33 (`kubectl create configmap --from-file=guard.mjs`). An empty
+  # placeholder keeps `kubectl apply -f` valid on its own; the guard container cannot
+  # start against it, which is the intended loud failure.
+  guard.mjs: |
+    console.error("claude-mem guard: guard.mjs was not mounted — run scripts/fixes/t33-claude-mem.sh");
+    process.exit(1);
 ---
 # One small volume holds claude-mem.db (+ its -wal/-shm). ReadWriteOnce is enough:
 # single replica, and a memory DB is not designed for concurrent writers anyway.
@@ -105,10 +138,63 @@ spec:
             # SQLite needs to create -wal/-shm files on the mount, so the PVC
             # volume may not be read-only; the rootfs stays read-only.
             readOnlyRootFilesystem: false
+        # The guard is the only addressable container. It reuses the claude-mem
+        # image (it ships Node) so there is one artifact to build and load; the
+        # script itself comes from the ConfigMap so a fix is a `kubectl apply`,
+        # not an image rebuild.
+        - name: guard
+          image: fleet-claude-mem:0.1.0
+          imagePullPolicy: Never
+          command: ["node", "/guard/guard.mjs"]
+          ports:
+            - name: guard
+              containerPort: 3124
+          env:
+            - name: GUARD_PORT
+              value: "3124"
+            - name: GUARD_UPSTREAM
+              value: http://127.0.0.1:3123/mcp
+            # The verification key only. The guard never mints, so it can never be
+            # the thing that hands out a token.
+            - name: CLAUDE_MEM_GUARD_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: claude-mem-guard-keys
+                  key: CLAUDE_MEM_GUARD_SECRET
+          volumeMounts:
+            - name: guard-script
+              mountPath: /guard
+              readOnly: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          # /healthz is honest here: the guard is a plain HTTP server with no slow
+          # startup, so if it answers, it is ready to authenticate traffic.
+          readinessProbe:
+            httpGet: { path: /healthz, port: guard }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: guard }
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: claude-mem-data
+        - name: guard-script
+          configMap:
+            name: claude-mem-guard-script
+            items:
+              - key: guard.mjs
+                path: guard.mjs
 ---
 apiVersion: v1
 kind: Service
@@ -121,9 +207,11 @@ spec:
   selector:
     app: claude-mem
   ports:
-    - name: mcp
-      port: 3123
-      targetPort: mcp
+    # Deliberately only the guard. Exposing 3123 as well would put an
+    # unauthenticated, caller-scopes-itself MCP endpoint on the same DNS name.
+    - name: guard
+      port: 3124
+      targetPort: guard
 ---
 # Egress posture: the MCP server is self-contained — it only reads/writes the
 # SQLite DB on the PVC (search, save_memory, session_start_context). Vector recall
@@ -131,21 +219,21 @@ spec:
 # is false, so there is NO reason for this pod to reach the public internet,
 # LiteLLM, Flexprice, the substrate router or the K8s API. Deny all egress except
 # cluster DNS (harmless, lets a future debug tool resolve); a compromised or
-# prompt-driven memory write cannot pivot outward from here.
+# prompt-driven memory write cannot pivot outward from here. The one exception is
+# guard -> supergateway on loopback, spelled out so a CNI that filters pod-local
+# traffic still delivers it.
 #
-# Ingress is intentionally unrestricted, exactly like deploy/webfetch: the only
-# policy selecting these pods is this Egress one, so the ingress side stays at the
-# cluster default-open posture. The MCP clients are dynamic — the BFF in
-# fleet-system plus worker pods in per-tenant org-* namespaces and the substrate
-# actors — and pinning an ingress allowlist here would silently break the agent
-# recall path the moment a tenant namespace is not enumerated. The load-bearing
-# boundary is egress (above); the pod holds no credential, so admitting cluster
-# clients to a memory service scoped by tenant project-key is the accepted local
-# posture.
+# Ingress is now pinned, and that is the point: 3124 (the guard) is admitted from the
+# namespaces that legitimately dial it — fleet-system (the BFF facade), kagent
+# (controller-side tool discovery), ate-system (the substrate worker/egress pods that
+# carry Actor traffic) and every tenant namespace labelled fleet.local/org-id — while
+# 3123 is admitted from nowhere. The label-selector half is why new orgs need no edit
+# here: onboarding labels each tenant namespace fleet.local/org-id, so a fresh tenant is
+# admitted by its own label.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: claude-mem-egress-dns-only
+  name: claude-mem-net
   namespace: claude-mem
 spec:
   podSelector:
@@ -153,6 +241,7 @@ spec:
       app: claude-mem
   policyTypes:
     - Egress
+    - Ingress
   egress:
     # DNS only, to any namespace (kube-dns). No data-plane egress to any IP.
     - to:
@@ -162,3 +251,25 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # guard -> supergateway, in-pod.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: claude-mem
+      ports:
+        - protocol: TCP
+          port: 3123
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [fleet-system, kagent, ate-system]
+        - namespaceSelector:
+            matchExpressions:
+              - key: fleet.local/org-id
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 3124

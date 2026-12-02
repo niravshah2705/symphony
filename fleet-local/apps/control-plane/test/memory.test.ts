@@ -15,6 +15,7 @@ interface RpcCall {
   method: string; // the JSON-RPC method: initialize | notifications/initialized | tools/call
   tool?: string; // params.name on a tools/call
   args?: Record<string, unknown>; // params.arguments on a tools/call
+  auth?: string; // the Authorization header the client presented
 }
 
 // Stub the MCP endpoint. `onTool` answers each tools/call by tool name; every
@@ -33,9 +34,11 @@ function stubMcp(
   globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
     const method = body.method ?? '';
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const auth = headers.Authorization;
     if (method === 'tools/call' && body.params?.name) {
       const args = body.params.arguments ?? {};
-      calls.push({ url: String(url), method, tool: body.params.name, args });
+      calls.push({ url: String(url), method, tool: body.params.name, args, auth });
       const out = onTool(body.params.name, args);
       if (out.status && out.status >= 400) return new Response('upstream down', { status: out.status });
       if (out.error) return new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, error: { message: out.error } }), { status: 200 });
@@ -43,7 +46,7 @@ function stubMcp(
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { content } }), { status: 200 });
     }
     // initialize / notifications/initialized: ack, no session id.
-    calls.push({ url: String(url), method });
+    calls.push({ url: String(url), method, auth });
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200 });
   }) as typeof fetch;
   return calls;
@@ -61,7 +64,9 @@ function withMemoryUrl(t: TestContext, url: string): void {
   });
 }
 
-const MCP_URL = 'http://claude-mem.claude-mem.svc.cluster.local:3123/mcp';
+// The guard endpoint (3124), which is what CLAUDE_MEM_URL is documented to point at —
+// supergateway's 3123 is loopback-only inside the memory pod and never dialed.
+const MCP_URL = 'http://claude-mem.claude-mem.svc.cluster.local:3124/mcp';
 
 test('memory is disabled with an empty URL and touches the network not at all', async (t) => {
   withMemoryUrl(t, '');
@@ -158,4 +163,28 @@ test('ingest skips a note that is empty on both sides', async (t) => {
   const calls = stubMcp(t, () => ({}));
   await ingestTurn('org1', 'proj1', { userText: '', answerText: '' });
   assert.equal(calls.some((c) => c.tool === 'save_memory'), false, 'nothing worth noting means no save_memory');
+});
+
+// The client half of the guard contract: every message — discovery included — is sent
+// under a caller token whose project claim is exactly this conversation's key. The guard
+// (deploy/claude-mem/guard.mjs) is what reads it; test/guard.test.ts pins the format, and
+// here we only pin that the BFF presents one rather than dialing anonymously.
+test('memory calls are authenticated with a project-scoped bearer token', async (t) => {
+  withMemoryUrl(t, MCP_URL);
+  const calls = stubMcp(t, () => ({ text: 'primed' }));
+  await buildMemoryContext('org1', 'proj1', 'what did we decide');
+  const tokens = calls.map((c) => c.auth ?? '');
+  assert.ok(tokens.length >= 2, 'expected an initialize and a tools/call');
+  assert.ok(calls.every((c) => c.url.includes(':3124/')), 'the client dials the guard, never the raw MCP port');
+  for (const header of tokens) {
+    assert.match(header, /^Bearer /, 'every message carries the caller token');
+    const claims = JSON.parse(Buffer.from(header.slice(7).split('.')[1] ?? '', 'base64url').toString('utf8')) as {
+      project: string;
+      aud: string;
+      exp: number;
+    };
+    assert.equal(claims.project, 'fleet:org1:proj1');
+    assert.equal(claims.aud, 'claude-mem-mcp');
+    assert.ok(claims.exp > Math.floor(Date.now() / 1000), 'token must outlive the call it signs');
+  }
 });

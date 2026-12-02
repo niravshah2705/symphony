@@ -30,6 +30,16 @@ if (qoderRuntimeImage && !DIGEST_PIN.test(qoderRuntimeImage)) {
   throw new Error('QODER_RUNTIME_IMAGE must be pinned by @sha256 digest — the kagent Harness CRD rejects tags');
 }
 
+// claude-mem is one switch (the URL) and it must not be half-on: the URL points at the
+// guard sidecar, which answers 401 to anything it cannot verify, and the BFF's memory
+// client swallows errors by design. Without the key that looks exactly like an empty
+// memory store, so refuse to boot instead.
+const claudeMemUrl = opt('CLAUDE_MEM_URL', '');
+const claudeMemGuardSecret = opt('CLAUDE_MEM_GUARD_SECRET', '');
+if (claudeMemUrl && claudeMemGuardSecret.length < 32) {
+  throw new Error('CLAUDE_MEM_GUARD_SECRET (at least 32 characters) is required when CLAUDE_MEM_URL is set — it is the key the claude-mem guard verifies caller tokens with');
+}
+
 export const config = {
   port: Number(opt('PORT', '8080')),
   host: opt('HOST', '0.0.0.0'),
@@ -50,17 +60,34 @@ export const config = {
   // the whole feature — no A2A context injection, no turn ingest, and the tenant
   // chart renders no claude-mem RemoteMCPServer — so an unset flag leaves the wire
   // byte-identical to before. When set, it is the streamable-HTTP MCP endpoint of
-  // the claude-mem service (see deploy/claude-mem/claude-mem.yaml), including the
-  // /mcp path, e.g. http://claude-mem.claude-mem.svc.cluster.local:3123/mcp. The
-  // BFF speaks the same MCP the harnesses bind (session_start_context / save_memory),
-  // so one URL serves both the observer seam and the agent-side recall tools.
-  claudeMemUrl: opt('CLAUDE_MEM_URL', ''),
+  // the claude-mem GUARD (see deploy/claude-mem/claude-mem.yaml), including the
+  // /mcp path, e.g. http://claude-mem.claude-mem.svc.cluster.local:3124/mcp — the
+  // guard port, never supergateway's 3123. The BFF speaks the same MCP the harnesses
+  // bind (session_start_context / save_memory), so one URL serves both the observer
+  // seam and the agent-side recall tools, and one key authenticates both.
+  claudeMemUrl,
   // Best-effort budget for one memory call; a dead/slow worker must never add
   // latency to a chat turn, so every memory request is bounded and swallowed.
   claudeMemTimeoutMs: Number(opt('CLAUDE_MEM_TIMEOUT_MS', '5000')),
   // Per-project memory scoping. One org's memory must never surface in another's,
   // so the claude-mem project key is namespaced by the tenant's own ids.
   claudeMemProjectPrefix: opt('CLAUDE_MEM_PROJECT_PREFIX', 'fleet'),
+  // HS256 key for the guard sidecar in front of that URL (deploy/claude-mem/guard.mjs).
+  // claude-mem takes `project` from the CALLER, so this key is what converts the
+  // project prefix from a convention into a server-side rule: the guard derives the
+  // pinned project from a verified token and rewrites the argument, so neither a
+  // harness nor a prompt can opt out. Same value as the memory pod's Secret.
+  claudeMemGuardSecret,
+  claudeMemGuardIssuer: opt('CLAUDE_MEM_GUARD_ISSUER', 'fleet-local-claude-mem'),
+  claudeMemGuardAudience: opt('CLAUDE_MEM_GUARD_AUDIENCE', 'claude-mem-mcp'),
+  // Per-call lifetime for the BFF's own observer token. Short because the BFF can
+  // mint another at any time; the tenant binding cannot, so it gets the long one.
+  claudeMemCallTokenTtlSeconds: Number(opt('CLAUDE_MEM_CALL_TOKEN_TTL_SECONDS', '900')),
+  // Tenant binding token lifetime. The value is baked into the tenant Secret and
+  // presented by the egress gateway on every MCP call, so it must outlive a run, not
+  // a turn; re-running onboarding or scripts/fixes/t26 re-mints it. When it lapses the
+  // harness-side memory tools fail closed (401) — the BFF-side observer is unaffected.
+  claudeMemTenantTokenTtlSeconds: Number(opt('CLAUDE_MEM_TENANT_TOKEN_TTL_SECONDS', '31536000')),
 
   // kagent controller (trusted-proxy auth; NetworkPolicy on :8083 is load-bearing).
   kagentControllerUrl: opt('KAGENT_CONTROLLER_URL', 'http://kagent-controller.kagent.svc.cluster.local:8083'),
