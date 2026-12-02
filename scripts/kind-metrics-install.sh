@@ -21,13 +21,19 @@
 #   2. The kubernetes-pods job discovers pods in two namespaces only, and keeps
 #      them only with the prometheus.io/scrape annotation. Anything we want
 #      scraped must live in ate-system or otel-system.
+#   3. Every ${env:NAME} in those configs has a supplier — an env entry or an envFrom
+#      Secret/ConfigMap — both on the cluster and in the file the cluster is built from.
+#      A config that resolves an unset variable is admitted, starts, and exports nothing.
+#      Drift is reported with its DIRECTION (cluster ahead, repo ahead, or forked), because
+#      --snapshot and --apply fix opposite problems and the wrong one deletes the other side.
 #
 # Modes:
 #   (default)   verify everything, install nothing, exit non-zero on a broken contract
 #   --dry-run   verify, then rehearse --apply for real (server-side dry run + the
 #               exact rollout it would perform) without mutating the cluster
 #   --apply     push the in-tree ConfigMaps into the cluster and roll the pods
-#   --snapshot  rewrite the in-tree ConfigMaps from the live cluster
+#   --snapshot  rewrite the in-tree ConfigMaps from the live cluster, then list the objects
+#               they resolve through so a captured config never outruns its supplier
 #   --report    print the install/skip decision table and stop
 set -uo pipefail
 
@@ -58,7 +64,10 @@ for a in "$@"; do
     --dry-run) mode=dryrun ;;
     --snapshot) mode=snapshot ;;
     --report) mode=report ;;
-    -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    # Print the header block rather than a hardcoded line range: the range below used to be
+    # `sed -n '2,32p'`, which silently truncated or over-shot the help every time a contract
+    # was documented. Stop at the first non-comment line instead.
+    -h|--help) awk 'NR>1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown flag: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -104,6 +113,86 @@ emit_manifest() {
 }
 
 live_cm() { kubectl --context "$CTX" -n "$NS" get "cm/$1" -o "jsonpath={.data.$2}" 2>/dev/null; }
+
+# ---- env references: the config is half the contract, the Deployment is the other half ----
+#
+# `${env:NAME}` inside a collector config is a promise rather than a value. The ConfigMap is
+# admitted either way, the pod starts either way, and what breaks is silent: the exporter builds
+# with an empty header and every span it is given is dropped. So two objects have to agree — the
+# ConfigMap (which --snapshot captures) and the container's env/envFrom plus whatever Secret that
+# points at (which --snapshot did NOT capture). That is exactly how this cluster came to run a
+# Langfuse OTLP exporter whose key pair lived in an otel-system Secret no file in the repo
+# created: the config was snapshotted, the supplier was hand-made, and the next --apply or
+# s03/s05 re-run would delete one half and leave the other pointing at nothing.
+json_keys() {
+  node -e 'let s="";process.stdin.on("data",(d)=>s+=d).on("end",()=>{try{console.log(Object.keys(JSON.parse(s)||{}).join(" "))}catch(e){}});'
+}
+
+# env_refs <config text> -> every NAME in a ${env:NAME}, sorted
+env_refs() {
+  grep -oE '\$\{env:[A-Za-z_][A-Za-z0-9_]*\}' <<< "$1" | sed -E 's/\$\{env:([A-Za-z0-9_]+)\}/\1/' | sort -u
+}
+
+# env_supplier_check <deployment> <live config> <repo file holding that Deployment, or "">
+#
+# Read-only. Answers, for each reference: what supplies it on the cluster, and does the repo
+# copy of the same Deployment carry that wiring. The second question is the one a snapshot
+# otherwise never asks.
+env_supplier_check() {
+  local dep="$1" cfg="$2" repo_file="$3" ref src
+  local refs; refs=$(env_refs "$cfg")
+  if [ -z "$refs" ]; then
+    ok "deploy/$dep config resolves no \${env:...} references (self-contained)"
+    return
+  fi
+  if ! kubectl --context "$CTX" -n "$NS" get "deploy/$dep" >/dev/null 2>&1; then
+    note "deploy/$dep is absent, so the \${env:...} references in its config ($(tr '\n' ' ' <<< "$refs")) have no supplier yet"
+    return
+  fi
+  local direct ef_secrets ef_cms
+  direct=$(kubectl --context "$CTX" -n "$NS" get "deploy/$dep" -o 'jsonpath={.spec.template.spec.containers[0].env[*].name}' 2>/dev/null)
+  ef_secrets=$(kubectl --context "$CTX" -n "$NS" get "deploy/$dep" -o 'jsonpath={.spec.template.spec.containers[0].envFrom[*].secretRef.name}' 2>/dev/null)
+  ef_cms=$(kubectl --context "$CTX" -n "$NS" get "deploy/$dep" -o 'jsonpath={.spec.template.spec.containers[0].envFrom[*].configMapRef.name}' 2>/dev/null)
+  for ref in $refs; do
+    src=""
+    [[ " $direct " == *" $ref "* ]] && src="env (literal, on the pod spec)"
+    if [ -z "$src" ]; then
+      local obj
+      for obj in $ef_secrets; do
+        [[ " $(kubectl --context "$CTX" -n "$NS" get "secret/$obj" -o "jsonpath={.data}" 2>/dev/null | json_keys) " == *" $ref "* ]] && { src="secret/$obj (envFrom)"; break; }
+      done
+      for obj in $ef_cms; do
+        [ -z "$src" ] && [[ " $(kubectl --context "$CTX" -n "$NS" get "cm/$obj" -o "jsonpath={.data}" 2>/dev/null | json_keys) " == *" $ref "* ]] && src="configmap/$obj (envFrom)"
+      done
+    fi
+    if [ -z "$src" ]; then
+      bad "deploy/$dep config reads \${env:$ref} and nothing supplies it: no env entry by that name, and none of envFrom [$ef_secrets $ef_cms] carries it. The exporter using it silently exports nothing."
+      continue
+    fi
+    ok "\${env:$ref} comes from $src on deploy/$dep"
+    # The supplier existing on the cluster is not enough: a fresh cluster runs the repo's
+    # Deployment, so the same wiring has to be committed with the config that needs it.
+    if [ -n "$repo_file" ] && [ -f "$HERE/$repo_file" ]; then
+      local repo_ef
+      repo_ef=$(node -e '
+        const fs = require("fs");
+        const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const d = (doc.items || [doc]).find((i) => i.kind === "Deployment" && i.metadata && i.metadata.name === process.argv[2]);
+        if (!d) { console.log("NO-SUCH-DEPLOYMENT"); process.exit(0); }
+        const c = (d.spec.template.spec.containers || [])[0] || {};
+        console.log((c.envFrom || []).map((e) => (e.secretRef && "secret/" + e.secretRef.name + " (envFrom)")
+          || (e.configMapRef && "configmap/" + e.configMapRef.name + " (envFrom)") || "?").join(" | "));
+      ' "$HERE/$repo_file" "$dep" 2>/dev/null)
+      if [[ " $repo_ef " == *"$src"* ]]; then
+        ok "  and $repo_file carries the same wiring"
+      else
+        bad "$repo_file does not carry $src for \${env:$ref} (its envFrom is: ${repo_ef:-none}). A cluster built from the repo would boot this config with the variable empty — add the envFrom to that file, and mint the Secret in fleet-local/scripts/setup/s05-observability.sh."
+      fi
+    elif [ -n "$repo_file" ]; then
+      note "$repo_file not found, so the supplier of \${env:$ref} cannot be checked against the repo"
+    fi
+  done
+}
 
 report() {
   cat <<'EOF'
@@ -180,6 +269,13 @@ snapshot() {
       bad "$f: malformed manifest ($shape)"
     fi
   done
+
+  # A snapshot is only self-contained if nothing in it resolves through the pod. Ask, here,
+  # rather than letting --apply discover it: capturing `${env:NAME}` without the Secret behind
+  # it commits a config that boots clean and exports nothing.
+  printf '  the snapshot covers the ConfigMaps; these are the objects they depend on:\n'
+  env_supplier_check opentelemetry-collector "$(live_cm opentelemetry-collector-config 'otel-collector-config\.yaml')" "fleet-local/deploy/observability/otel-system.json"
+  env_supplier_check prometheus "$(live_cm prometheus-config 'prometheus\.yml')" ""
 }
 
 verify() {
@@ -227,7 +323,24 @@ verify() {
     if [ "$(printf '%s\n' "$have" | norm)" = "$(printf '%s\n' "$want" | norm)" ]; then
       ok "$cm matches the in-tree copy"
     else
-      bad "$cm differs from $file (cluster: hand-patched? repo: stale?) — --snapshot or --apply"
+      # Which side is AHEAD decides the remedy, and guessing it deletes work: --snapshot
+      # overwrites the repo file with the cluster, --apply overwrites the cluster with the
+      # repo. The old message named both, so an operator who had just edited the repo would
+      # run --apply and silently erase a live-only change — which is how the collector's
+      # Langfuse exporter nearly went: it existed on the cluster a week before anything in the
+      # repo knew. In diff, "<" is repo-only and ">" is cluster-only.
+      local d repo_only cluster_only
+      d=$(diff <(printf '%s\n' "$have" | norm) <(printf '%s\n' "$want" | norm) || true)
+      repo_only=$(grep -c '^<' <<< "$d")
+      cluster_only=$(grep -c '^>' <<< "$d")
+      if [ "$cluster_only" -gt 0 ] && [ "$repo_only" -eq 0 ]; then
+        bad "$cm is AHEAD of $file: $cluster_only line(s) exist on the cluster only, so the repo is stale. --snapshot adopts them; do NOT --apply, which would delete them from the running collector."
+      elif [ "$repo_only" -gt 0 ] && [ "$cluster_only" -eq 0 ]; then
+        bad "$file is AHEAD of $cm: $repo_only line(s) exist in the repo only, so the cluster never got them. --apply pushes them."
+      else
+        bad "$cm and $file disagree in BOTH directions: $repo_only line(s) only in the repo, $cluster_only only on the cluster (one edited line counts as one of each). Neither --snapshot nor --apply is neutral here — read the delta and merge by hand."
+      fi
+      sed -n '1,24p' <<< "$d" | sed 's/^/        /'
       drift="$drift $file"
     fi
   done
@@ -236,6 +349,9 @@ verify() {
   local prom_live col_live
   prom_live=$(live_cm prometheus-config 'prometheus\.yml')
   col_live=$(live_cm opentelemetry-collector-config 'otel-collector-config\.yaml')
+
+  # -- every ${env:...} in that config has a supplier, on the cluster AND in the repo
+  env_supplier_check opentelemetry-collector "$col_live" "fleet-local/deploy/observability/otel-system.json"
 
   local keep_line
   keep_line=$(grep -n 'regex: (substrate|otelcol)_.\*' <<< "$prom_live" | head -1 | cut -d: -f1)

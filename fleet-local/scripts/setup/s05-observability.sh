@@ -8,6 +8,8 @@
 #     deploy/observability/otel-system.json (digest-pinned). ClusterIP only:
 #     NO Ingress by design — reach them with scripts/port-forwards.sh.
 #     OTEL_REPLICAS=0 installs the three workloads at zero replicas (default 1).
+#     The collector also exports traces to Langfuse, whose key pair arrives as
+#     otel-system/langfuse-otlp-keys — minted from langfuse-stores once Langfuse is up.
 #  b) Langfuse v3 (chart 2.2.0, image pinned) on the shared flexprice stores —
 #     via the existing scripts/20-langfuse.sh (unchanged). Needs substrate's
 #     RustFS (step 6) and the langfuse database/bucket created by step 8
@@ -61,11 +63,6 @@ else
   kc -n otel-system rollout status deploy/prometheus             --timeout=600s
 fi
 
-# verify the telemetry contract the fleet billing reads (fails if the cluster
-# and the in-tree copies disagree; changes nothing)
-( cd "$ROOT" && bash scripts/kind-metrics-install.sh ) \
-  || warn "kind-metrics-install guard unhappy — read its output before trusting cost graphs"
-
 # The fleet RustFS identity (Langfuse S3 backend + tenant snapshot jobs) was
 # created ad-hoc on the original cluster; both scripts/20-langfuse.sh and
 # scripts/00-prereqs.sh only READ it. Derive it from the substrate rustfs
@@ -83,9 +80,49 @@ fi
 
 if kc -n ate-system get secret kagent-rustfs-credentials >/dev/null 2>&1; then
   bash scripts/20-langfuse.sh
+
+  # The collector's traces pipeline ends in `otlphttp/langfuse`, and that exporter's
+  # Authorization header is `Basic ${env:LANGFUSE_OTLP_BASIC}` — an env reference, not a
+  # literal, because the collector ConfigMap is readable by anything with get on configmaps
+  # in this namespace and the pair is a credential. Two objects carry it, and both were
+  # created by hand on the original cluster, so a fresh setup-env.sh came up with a collector
+  # that silently dropped every trace: the ConfigMap (deploy/flexprice/kind) and the
+  # container's envFrom (deploy/observability/otel-system.json) are in the repo now, this
+  # Secret was not. Same source 30-litellm.sh uses below: the langfuse-stores Secret, with
+  # the fixed fleet-local project's public key.
+  #
+  # Compare before writing, and roll after changing: envFrom resolves at container start, so
+  # a re-created Secret without a rollout leaves the running pod sending the pair it booted
+  # with — which reads as "Langfuse has no traces from before the rotation".
+  if kc -n langfuse get secret langfuse-stores >/dev/null 2>&1; then
+    LF_SK=$(kc -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
+    LF_WANT=$(printf 'pk-lf-fleet-local:%s' "$LF_SK" | base64)
+    LF_HAVE=$(kc -n otel-system get secret langfuse-otlp-keys -o jsonpath='{.data.LANGFUSE_OTLP_BASIC}' 2>/dev/null | base64 -d)
+    if [ "$LF_HAVE" = "$LF_WANT" ]; then
+      say "secret otel-system/langfuse-otlp-keys already matches langfuse-stores"
+    else
+      kc -n otel-system create secret generic langfuse-otlp-keys \
+        --from-literal=LANGFUSE_OTLP_BASIC="$LF_WANT" --dry-run=client -o yaml | kc apply -f -
+      say "secret otel-system/langfuse-otlp-keys derived from langfuse/langfuse-stores (value never printed)"
+      # Only worth a restart when the collector actually runs; at OTEL_REPLICAS=0 the
+      # annotation change is free and the pods arrive with the right env anyway.
+      kc -n otel-system rollout restart deploy/opentelemetry-collector
+      [ "$OTEL_REPLICAS" = "0" ] || kc -n otel-system rollout status deploy/opentelemetry-collector --timeout=300s
+      say "collector restarted so the new envFrom resolves (Langfuse traces resume on the next span batch)"
+    fi
+  else
+    warn "langfuse/langfuse-stores is absent — cannot mint otel-system/langfuse-otlp-keys. The collector will start (its envFrom is optional) but every trace it receives fails to export."
+  fi
+
   bash scripts/30-litellm.sh
 else
   warn "substrate/RustFS + the langfuse stores (step 8's 00-prereqs) not in place yet — skipping Langfuse + the litellm langfuse half."
   warn "setup-env.sh re-runs this step as 5b after step 8; manually: bash fleet-local/scripts/setup/s05-observability.sh"
 fi
+# Verify the telemetry contract the fleet billing reads (fails if the cluster and the in-tree
+# copies disagree; changes nothing). Deliberately LAST, rather than right after the ConfigMaps
+# are applied: the collector's Langfuse exporter resolves through the Secret minted above, so
+# running this guard before the mint reported a supplier gap that setup was about to close.
+( cd "$ROOT" && bash scripts/kind-metrics-install.sh ) \
+  || warn "kind-metrics-install guard unhappy — read its output before trusting cost graphs"
 say "STEP5 OK — collector/jaeger/prometheus up; langfuse + full litellm callback chain where substrate allowed it"
