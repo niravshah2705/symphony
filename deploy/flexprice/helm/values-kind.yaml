@@ -47,6 +47,38 @@ nameOverride: ""
 # installs the release as `flexprice`, so both paths agree.
 fullnameOverride: flexprice
 
+# ── Infrastructure probe windows ──────────────────────────────────────────────
+# Widened from the chart defaults for this node, and widened *here* rather than by
+# patching live objects. scripts/flexprice-helm.js used to run `relaxInfraProbes()`
+# after every phase — a `kubectl patch` of timeoutSeconds/failureThreshold on the four
+# StatefulSets, to 20/6, because an exec probe that is CPU-throttled does not answer
+# inside the chart's 3-5 s and a liveness timeout KILLS a healthy database (see the
+# notes under `postgres.internal.resources` and `kafkaConfig.internal.resources`).
+# Out-of-band, that meant every `helm upgrade` re-rendered four pod templates back to
+# the fragile defaults, and the re-widening recreated four databases in the same second:
+# load average 187 and a `global_oom` on this 12 GiB VM. As a values key the upgrade
+# renders what is already running, so there is no rollout to recover from.
+#
+# Only the two timing fields. `periodSeconds`, `initialDelaySeconds` and the commands
+# stay as the chart chose them; kafka's startupProbe (30 x 10s = 300 s) was never part
+# of the widening, so it stays at its default too.
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    kafka:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    redis:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    clickhouse:
+      # The chart set no timeoutSeconds at all here, so the kubelet's 1 s default
+      # applied to a `/ping` a busy server can take longer than that to answer.
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+
 image:
   repository: flexprice-app
   # Built from the pinned checkout by scripts/flexprice-bootstrap.js; ghcr.io
@@ -171,10 +203,11 @@ postgres:
       size: 5Gi
       storageClass: "standard"
     resources:
-      # The CPU limit here is not a fairness knob, it is a survival one. The chart
-      # hardcodes a liveness probe of `pg_isready` with timeoutSeconds 5 and
-      # failureThreshold 3 (infra/postgres.yaml — no values key for it), and an
-      # exec probe that is CPU-throttled does not return in 5s. At the 500m default
+      # The CPU limit here is not a fairness knob, it is a survival one. The probe is
+      # `pg_isready` — an exec probe, and an exec probe that is CPU-throttled does not
+      # return in time whatever its timeout says (this file widens the window to 20/6
+      # under `infra.probes`, but a 500m throttle cannot answer in 20 s either). At the
+      # 500m default
       # the container was killed mid-migration on this node (load average 57, swap
       # full), which reset dbmate's connection
       # (`read tcp …:5432: connection reset by peer`) and — with

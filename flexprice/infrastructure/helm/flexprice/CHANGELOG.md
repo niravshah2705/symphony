@@ -9,6 +9,31 @@ Chart versions are independent of the application (`appVersion`) version —
 `Chart.yaml#version` bumps on every chart change, `appVersion` follows the
 FlexPrice app release.
 
+## [1.12.1] - 2026-12-02
+
+### Added
+- **`infra.probes.{postgres,kafka,redis,clickhouse}.{liveness,readiness,startup}`** — the
+  two fields `timeoutSeconds` and `failureThreshold` for the bundled infrastructure's probes,
+  which were literals in `templates/infra/*.yaml`. Exposing them is not a configurability
+  feature: the local dev tooling needed wider windows on a loaded node (an exec probe that is
+  CPU-throttled does not answer in 3-5 s, and a liveness timeout restarts a healthy database
+  mid-migration), so it patched them onto the live StatefulSets after every `helm upgrade`.
+  The rendered template and the patched object disagreed by design, so every upgrade rewrote
+  four pod templates in the same second and cold-started every database together — load
+  average 187 and a `global_oom` on a 12 GiB single-node kind cluster. With the windows in
+  values, an upgrade renders the pod template it already deployed and there is no rollout.
+  Defaults are byte-identical to the literals this replaces, so no existing install changes;
+  `templates/tests/infra-probes.test.sh` asserts that, because the defaults are now the only
+  thing standing between a chart bump and a four-database restart. Only the two timing fields
+  are exposed: the probe commands, ports, `periodSeconds` and `initialDelaySeconds` the chart
+  chose deliberately stay in the templates, and the test asserts a values key for them does not
+  reach the render. `timeoutSeconds: 0` omits the field, which preserves the historical
+  ClickHouse behaviour of setting none (the kubelet's 1 s default); an unrecognised service
+  name under `infra.probes` fails the render rather than being ignored, because a typo would
+  restore the silent rollout. `templates/infra/temporal.yaml` still hardcodes its four probe
+  windows: `infra.probes` covers only the databases the local path actually widened, and
+  threading temporal through the same helper would be a second, unevidenced change.
+
 ## [1.12.0] - 2026-12-02
 
 ### Added

@@ -319,6 +319,40 @@ temporal:
 
 ---
 
+## Infrastructure probe windows
+
+`timeoutSeconds` and `failureThreshold` for the four bundled databases are values, not
+literals:
+
+```yaml
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }   # defaults = the old literals
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    clickhouse:
+      liveness: { timeoutSeconds: 0, failureThreshold: 5 }    # 0 omits timeoutSeconds
+```
+
+Only those two fields. Commands, ports, `periodSeconds` and `initialDelaySeconds` stay in
+the templates, and `templates/infra/temporal.yaml` still hardcodes its own.
+
+Widen them here rather than patching the running StatefulSets. A `kubectl patch` of a probe
+makes the deployed pod template differ from the chart's render, so the next `helm upgrade`
+rewrites four pod templates in the same second and cold-starts postgres, kafka, redis and
+ClickHouse simultaneously; on a single-node cluster that is an OOM, not a slow rollout. It is
+also the reason to be conservative in the other direction: `pg_isready` and
+`kafka-metadata-quorum` are **exec** probes, and one that is CPU-throttled does not return
+inside its timeout — the kubelet then kills a healthy database mid-migration. Keep the CPU
+limit high enough to answer the probe (`values-prod.example.yaml` and the local values file
+both document hitting exactly this).
+
+`templates/tests/infra-probes.test.sh` asserts the defaults still equal the literals they
+replaced, that a per-service override reaches only its own probe, and that a bad or unknown
+key fails the render with the reason.
+
+---
+
 ## Data protection — keep PVs across `helm uninstall`
 
 By default the chart treats in-cluster database volumes as long-lived. Two

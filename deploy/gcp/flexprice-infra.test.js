@@ -160,12 +160,37 @@ test('the chart is staged, not pulled, and staging does three named things', () 
   assert.match(stagingScript, /if \(removed !== 4\) throw/, 'a fifth dependency, or a renamed one, must stop the build rather than be guessed past');
   assert.match(stagingScript, /timeoutSeconds: 20/);
   assert.match(stagingScript, /failureThreshold: 6/);
+  // Two chart shapes reach the same live state: literals, which staging rewrites, and a
+  // chart whose probes read .Values.infra.probes (1.12.1+), which staging must leave alone
+  // and merely assert. Without the second branch the script throws on a chart that is
+  // already correct, and the temptation is to delete the check rather than the literals.
+  assert.match(stagingScript, /infraProbeTimings/,
+    'staging must detect the infra.probes seam instead of text-editing past it');
+  assert.match(stagingScript, /hardcoded probe timing\(s\) remain/,
+    'a literal left beside the seam silently outranks the values key');
   assert.match(stagingScript, /nodeSelector/, 'postgres/kafka/redis templates expose no placement keys; the patch injects them');
   assert.match(stagingScript, /sha256/, 'a patched chart must be identified by a recorded digest');
   // The files it must touch, and the one that already has placement keys.
   for (const c of ['postgres', 'kafka', 'clickhouse', 'redis']) {
-    assert.ok(stagingScript.includes(`'${c}'`), `staging must widen ${c} probes`);
+    assert.ok(stagingScript.includes(`'${c}'`), `staging must handle ${c} probe windows`);
   }
+  // And the local counterpart: with the seam present, the widening is a values edit.
+  const kindValues = read('deploy', 'flexprice', 'helm', 'values-kind.yaml');
+  assert.match(kindValues, /^infra:\n {2}probes:/m, 'values-kind must own the probe windows');
+  for (const c of ['postgres', 'kafka', 'redis', 'clickhouse']) {
+    for (const p of ['liveness', 'readiness']) {
+      // Comment lines and the sibling probe keys may sit between the service key and the
+      // one being asserted, so a strict "next line" match would depend on prose.
+      const shape = `${c}:\\n`
+        + `(?: {6}(?:#.*|(?:liveness|readiness|startup): .*)\\n)*`
+        + ` {6}${p}: \\{ timeoutSeconds: 20, failureThreshold: 6 \\}`;
+      assert.match(kindValues, new RegExp(shape), `values-kind does not widen ${c} ${p}`);
+    }
+  }
+  assert.match(read('scripts', 'flexprice-helm.js'), /function assertInfraProbes/,
+    'the local path must verify the rendered windows, not patch them onto live objects');
+  assert.doesNotMatch(read('scripts', 'flexprice-helm.js'), /patch', 'sts'/,
+    'relaxInfraProbes is gone: re-patching probes is what made every upgrade restart four databases');
   const placement = stagingScript.match(/const PLACEMENT_FILES = \[[^\]]*\]/);
   assert.ok(placement, 'no placement injection list');
   assert.doesNotMatch(placement[0], /clickhouse/, 'clickhouse already reads .Values.clickhouse.standalone.nodeSelector');

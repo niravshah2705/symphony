@@ -974,3 +974,55 @@ true
 true
 {{- end -}}
 {{- end -}}
+
+{{/*
+flexprice.infraProbeTimings — the timeoutSeconds / failureThreshold lines for one bundled
+infrastructure probe, read from .Values.infra.probes.<service>.<probe>.
+
+  {{ include "flexprice.infraProbeTimings" (dict "root" $ "service" "postgres" "probe" "liveness") | nindent 12 }}
+
+These two fields used to be literals in templates/infra/*.yaml while the local dev path
+widened them on live objects out-of-band, so every `helm upgrade` re-rendered four
+StatefulSet pod templates at once and cold-started every database together. Keeping them in
+values is what makes an upgrade a no-op for a cluster that is already tuned. Emit only the
+two, never the command, port, period or initialDelay the chart chose deliberately.
+
+timeoutSeconds: 0 means "omit the field", preserving the kubelet's 1 s default where the
+chart historically set none (clickhouse) — so the helper's output must stay non-empty.
+
+A service name under infra.probes that the chart does not render is a failure, not an
+ignored key: a typo would silently restore the simultaneous rollout this exists to prevent.
+*/}}
+{{- define "flexprice.infraProbeTimings" -}}
+{{-   $probes := dict -}}
+{{-   with .root.Values.infra -}}
+{{-     with index . "probes" -}}
+{{-       $probes = . -}}
+{{-     end -}}
+{{-   end -}}
+{{-   range $name, $unused := $probes -}}
+{{-     if not (hasKey (dict "postgres" 1 "kafka" 1 "redis" 1 "clickhouse" 1) $name) -}}
+{{-       fail (printf "infra.probes.%s names no bundled infrastructure, so it would be silently ignored. The services are postgres, kafka, redis and clickhouse." $name) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if not (hasKey $probes $.service) -}}
+{{-     fail (printf "infra.probes.%s is missing — restore the `infra` block from values.yaml; the chart cannot render probe timings without it." $.service) -}}
+{{-   end -}}
+{{-   $svc := index $probes $.service -}}
+{{-   if not (hasKey $svc $.probe) -}}
+{{-     fail (printf "infra.probes.%s.%s is missing — restore the `infra` block from values.yaml." $.service $.probe) -}}
+{{-   end -}}
+{{-   $probe := index $svc $.probe -}}
+{{-   $timeout := int (default 0 $probe.timeoutSeconds) -}}
+{{-   $failure := int (default 0 $probe.failureThreshold) -}}
+{{-   if lt $failure 1 -}}
+{{-     fail (printf "infra.probes.%s.%s.failureThreshold must be >= 1 (got %d)." $.service $.probe $failure) -}}
+{{-   end -}}
+{{-   if lt $timeout 0 -}}
+{{-     fail (printf "infra.probes.%s.%s.timeoutSeconds must be >= 0, where 0 omits the field." $.service $.probe) -}}
+{{-   end -}}
+{{-   if gt $timeout 0 -}}
+timeoutSeconds: {{ $timeout }}
+{{   end -}}
+failureThreshold: {{ $failure }}
+{{- end -}}

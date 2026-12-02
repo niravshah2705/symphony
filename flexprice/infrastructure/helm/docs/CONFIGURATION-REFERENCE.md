@@ -197,6 +197,24 @@ temporalConfig:
       retention: 72h
 ```
 
+### Probe windows
+
+```yaml
+infra:
+  probes:
+    postgres:     # kafka, redis and clickhouse take the same shape
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+```
+
+Only these two fields are exposed, and the defaults above are the literals the chart used
+before the keys existed — set nothing and nothing changes. `timeoutSeconds: 0` omits the
+field (that is the historical ClickHouse shape, where the kubelet's 1 s default applied).
+Widen a window in values rather than patching the running StatefulSet: an out-of-band patch
+makes the deployed template differ from the render, so the next `helm upgrade` rewrites four
+pod templates at once and cold-starts every database together. Read the exec-probe warning in
+the chart README before shrinking one.
+
 ## Secrets
 
 ```yaml

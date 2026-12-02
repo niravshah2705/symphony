@@ -18,6 +18,47 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# Probe timing for the bundled infrastructure (postgres, kafka, redis, clickhouse).
+#
+# These windows are the reason a `helm upgrade` used to restart every database. The
+# chart hardcoded them while the local dev tool widened them on the live objects
+# out-of-band (`relaxInfraProbes()` in scripts/flexprice-helm.js, `PROBE_WIDEN` in
+# scripts/flexprice-stage-chart.js), so the rendered pod template never matched what was
+# deployed: every upgrade rewrote four StatefulSet templates in the same second and
+# cold-started postgres, kafka, redis and clickhouse simultaneously. On a single-node
+# kind cluster that is what produced a load average of 187 and a `global_oom`.
+#
+# Widen the windows here instead of patching live objects and an upgrade renders what is
+# already running, so there is no unintended rollout. Only `timeoutSeconds` and
+# `failureThreshold` are exposed: the commands, ports, `periodSeconds` and
+# `initialDelaySeconds` the chart chose are deliberate and stay hardcoded.
+#
+# Defaults below are byte-identical to the previous literals, so no existing install
+# changes. Do not shrink a `timeoutSeconds` below what an exec probe needs when its
+# container is CPU-throttled — `pg_isready` and `kafka-metadata-quorum` are both exec
+# probes, and a timeout kills a healthy database mid-migration rather than waiting.
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    kafka:
+      liveness: { timeoutSeconds: 10, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 10, failureThreshold: 5 }
+      # failureThreshold x periodSeconds (30 x 10) = 300 seconds of allowed startup.
+      # KRaft controller election plus the first topic scan is slower than that on a
+      # throttled node, and the startup probe gates the other two.
+      startup: { timeoutSeconds: 5, failureThreshold: 30 }
+    redis:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    clickhouse:
+      # The chart set no timeoutSeconds for clickhouse, so the kubelet's 1 s default
+      # applied to a /ping that a busy server can take longer than that to answer.
+      # `0` keeps omitting it; set a positive number to emit the field.
+      liveness: { timeoutSeconds: 0, failureThreshold: 5 }
+      readiness: { timeoutSeconds: 0, failureThreshold: 3 }
+
 # ServiceAccount for the pods
 # On AWS EKS, annotate with the IAM role ARN for IRSA (IAM Roles for Service Accounts).
 # The role's trust policy must allow the OIDC provider to assume it for this service account.

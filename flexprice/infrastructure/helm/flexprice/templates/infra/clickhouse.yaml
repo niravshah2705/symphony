@@ -121,14 +121,14 @@ spec:
               port: http
             initialDelaySeconds: 30
             periodSeconds: 10
-            failureThreshold: 5
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "liveness") | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /ping
               port: http
             initialDelaySeconds: 10
             periodSeconds: 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "readiness") | nindent 12 }}
       {{- if $syslogs }}
       volumes:
         - name: syslogs-config

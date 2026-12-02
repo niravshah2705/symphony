@@ -303,10 +303,12 @@ function helmPhase(label, sets, timeout) {
   step(label);
   healPendingRelease();
   const args = ['upgrade', '--install', RELEASE, STAGED_CHART, '-f', VALUES, '-n', NAMESPACE,
-    // relaxInfraProbes() writes probe timings the chart does not render, which server-side
-    // apply would otherwise report as a conflict against its own fields and refuse the
-    // upgrade with. Taking ownership back here is what makes the two orderings (chart
-    // renders, script widens) repeatable rather than a one-shot.
+    // Any field that was `kubectl patch`ed outside the chart — this node's out-of-memory
+    // fixes, a hand-adjusted resource request — is owned by `kubectl-patch` in
+    // managedFields, and server-side apply refuses to take it back without this flag.
+    // It is NOT here for the probe timings any more: those render from
+    // values-kind.yaml `infra.probes`, so an upgrade no longer rewrites four pod templates
+    // against what is deployed. Keep it until no live object carries an unreflected patch.
     '--force-conflicts',
     ...sets.flatMap((s) => ['--set', s]), '--wait', '--timeout', `${timeout}s`];
   const res = run('helm', args, { timeout: (timeout + 120) * 1000, allowFail: true });
@@ -319,47 +321,49 @@ function helmPhase(label, sets, timeout) {
     die(`${label} did not become Ready in ${timeout}s`);
   }
   log(`  ${sets.filter((s) => !/frontend/.test(s)).join(' ')}`);
-  relaxInfraProbes();
+  assertInfraProbes();
 }
 
-// The chart hardcodes the infra probes and exposes no values key for them: postgres
-// readiness is `pg_isready` with timeoutSeconds 3, liveness 5s x 3 failures, and
-// ClickHouse both at 1s. On a saturated single-node kind cluster those are not slow
-// answers but timeouts, and a timeout KILLS a healthy database: dbmate then dies with
+// The infra probe windows are a chart values key now: `infra.probes` in VALUES widens the
+// defaults (postgres readiness 3s, liveness 5s x 3, ClickHouse no timeout at all, so the
+// kubelet's 1s) to 20/6. That matters on a saturated single-node kind cluster, where a
+// narrow window is not a slow answer but a kill: `pg_isready` times out, dbmate dies with
 // `connection reset by peer`, `backoffLimit: 0` fails the whole pre-upgrade hook, and
 // Temporal loses its connection badly enough that namespace writes return
-// "no usable database connection found". Widen the timing only — every command, port,
-// period and initial delay the chart chose stays as rendered.
+// "no usable database connection found".
 //
-// Called after EVERY helm phase, not just infra: each `upgrade --install` re-renders
-// the chart and would put the fragile defaults back. The patch is a no-op once applied,
-// so it never costs an extra pod restart.
+// This used to `kubectl patch` those fields onto the live StatefulSets after every phase,
+// because the chart exposed no key for them — which is precisely what made an upgrade
+// destructive. Helm re-rendered the fragile literals, the patch put the wide ones back, and
+// in between, four pod templates changed: every database cold-started inside the same
+// second (load average 187, `global_oom`). It asserts instead. A chart bump that drops the
+// seam, or a values file edited back to the defaults, fails here with the reason rather than
+// in a CrashLoop forty minutes later.
 const INFRA_PROBES = [['flexprice-postgres', 'postgres'], ['flexprice-kafka', 'kafka'],
   ['flexprice-clickhouse', 'clickhouse'], ['flexprice-redis', 'redis']];
+const WIDENED = { timeoutSeconds: 20, failureThreshold: 6 };
 
-function relaxInfraProbes() {
-  const widened = { timeoutSeconds: 20, failureThreshold: 6 };
+function assertInfraProbes() {
   for (const [sts, container] of INFRA_PROBES) {
-    // A `kubectl patch` is a mutating request, not an apply, so it never gets refused for
-    // conflicts; it does leave the fields owned by `kubectl-patch`, which is why the
-    // upgrade above runs with --force-conflicts. (`--field-manager=helm` here does NOT
-    // work: it creates a second entry under helm's name with operation=Patch, and helm's
-    // Apply then conflicts with its own impostor.)
-    run('kubectl', ['patch', 'sts', sts, '-n', NAMESPACE, '-p', JSON.stringify({
-      spec: { template: { spec: { containers: [{ name: container, livenessProbe: widened, readinessProbe: widened }] } } },
-    })]);
-    // The StatefulSet is RollingUpdate, but the pod that is already running keeps the
-    // timings it was created with: after the first patch here, `get sts` reported
-    // timeoutSeconds 15 while `get pod` still reported 5 and the revision labels
-    // already matched, so the controller saw nothing to roll. Compare the live pod
-    // against the template and recreate it once when they disagree — otherwise the
-    // widened values exist only in the spec and the probe still kills the database.
-    const live = run('kubectl', ['get', 'pod', `${sts}-0`, '-n', NAMESPACE, '-o',
-      `jsonpath={.spec.containers[?(@.name=="${container}")].livenessProbe.timeoutSeconds}`], { read: true, allowFail: true }).stdout;
-    if (live === '20') continue;
-    run('kubectl', ['delete', 'pod', `${sts}-0`, '-n', NAMESPACE, '--wait=true'], { timeout: 420000 });
-    run('kubectl', ['rollout', 'status', `statefulset/${sts}`, '-n', NAMESPACE, '--timeout=420s'], { timeout: 480000 });
-    log(`  ${sts}-0 recreated with widened probes`);
+    // Read the POD, not the StatefulSet. A template can carry the widened numbers while the
+    // running container keeps the ones it was created with — the old patch hit exactly that,
+    // because a RollingUpdate STS does not roll for a probe change it considers cosmetic —
+    // and it is the live probe that kills the database.
+    const where = `.spec.containers[?(@.name=="${container}")].`;
+    const got = run('kubectl', ['get', 'pod', `${sts}-0`, '-n', NAMESPACE, '-o',
+      `jsonpath={${where}livenessProbe.timeoutSeconds} {${where}livenessProbe.failureThreshold} `
+      + `{${where}readinessProbe.timeoutSeconds} {${where}readinessProbe.failureThreshold}`],
+      { read: true, allowFail: true }).stdout.trim();
+    if (got === '') continue; // this phase does not deploy that database
+    const want = `${WIDENED.timeoutSeconds} ${WIDENED.failureThreshold} `
+      + `${WIDENED.timeoutSeconds} ${WIDENED.failureThreshold}`;
+    if (got !== want) {
+      die(`${sts}-0 renders liveness/readiness timeoutSeconds+failureThreshold as [${got}], `
+        + `not [${want}]. ${VALUES} no longer widens infra.probes.${container}, so this upgrade `
+        + 'is about to restart a healthy database on a probe timeout. Fix the values file — do '
+        + 'not patch the live object: that is the out-of-band edit this replaced.');
+    }
+    log(`  ${sts}-0 probe windows come from values (${got})`);
   }
 }
 

@@ -187,6 +187,50 @@ workerpools explicit `spec.template.resources`; stop failed-build retries by
 fixing T-08; add resource requests to langfuse/flexprice frontend (736 MB RSS for
 a static frontend is heavy).
 
+**Recurrence 3 (2026-12-02, 11 GiB VM):** load 187 inside the node and a
+`global_oom` that drained `kubelet-kubepods-besteffort.slice` with
+`memory.oom.group` set — one BestEffort container dragged its whole pod group
+down with it (victim: `ateworker-gviso`). Raising the node was **not** available:
+the kind node container is already unbounded (`NanoCpus: 0`, `Memory: 0`), so the
+ceiling is the 12 GiB Docker Desktop VM on a 16 GiB host that is itself in deep
+swap. `kubectl describe node`: allocatable **12,233,044 KiB / 8 CPU / 110 pods**,
+memory **requests ~7.1 GiB but limits ~18.8 GiB** — the kernel enforces the
+limits, so the node is oversubscribed on the number that matters. Node RSS was
+only ~3.5 GiB against ~10.5 GiB used: the pressure is page cache and kernel from
+several databases cold-starting in the same second, not resident application
+memory. **So the lever is per-workload memory sizing and eviction ranking, not CPU
+and not node size.**
+
+Measured `memory.peak` from each pod's cgroup
+(`/sys/fs/cgroup/memory.sl.../<pod-uid>/memory.peak`, read via
+`docker exec flexprice-local-control-plane`) is authoritative where `kubectl top`
+is only an instant — and **peaks are floors on faulted memory, not ceilings on
+configured memory**: Postgres `mmap`s `shared_buffers` (128 MiB on both servers)
+and only touched pages are charged, so a 98 MiB peak sits *under* a 128 MiB
+buffer pool. Sizing from peaks alone would under-size a warm database:
+
+| Workload | request | limit | peak | Outcome |
+|---|---|---|---|---|
+| `flexprice/flexprice-postgres` | 256Mi | 1Gi | 267Mi | **request was below its own peak** → raised to 384Mi. A DB whose request is under its working set is the kubelet's first eviction candidate, and evicting the billing DB is what cascades into app CrashLoops. |
+| `flexprice/flexprice-kafka` | 768Mi | 1536Mi | 652Mi | `confluentinc/cp-kafka:7.7.1` runs `-Xmx1G -Xms1G` from the image default — the chart renders no `KAFKA_HEAP_OPTS` at all, so the committed heap exceeded the memory *request*. Now `-Xmx512m -Xms512m`, limit 1Gi. Kafka's throughput lives in the page cache, not the heap. |
+| `flexprice/flexprice-clickhouse` | 1Gi | 2Gi | ~286Mi | request was ~4x the steady footprint → 512Mi / 1536Mi. `maxMemoryUsageGB: 1` stays: a per-query bound above the container limit would be meaningless. |
+| `ate-system/postgres` | **1Gi** (1056Mi pod, incl. sidecar) | 2Gi | **98Mi** | **largest single reservation on the node for a database peaking at 98 MiB.** Deliberately *not* patched: no manifest in this repo — `ate-setup` creates it (it is also the `ate-setup/Apply` entry in `managedFields`), so any `kubectl patch` is reverted on that tool's next run, exactly like the otel scale-down below. Change it upstream in the substrate bootstrap or not at all. |
+| `flexprice/flexprice-postgresql` | 16Mi | 64Mi | 4.9Mi | **Not a second database, and not stray**: `fleet.local/role: psql-alias`, container `psql` running `sleep infinity`, `PGHOST` pointed at the real service. It exists so `kubectl exec -it flexprice-postgresql-0 -n flexprice -- psql -U flexprice -d flexprice` works (see `flexprice/infrastructure/helm/docs/local-setup-troubleshooting.md:522`), and the DNS name it aliases is what `Service/flexprice-postgresql` (ExternalName → `flexprice-postgres`) resolves for `litellm-local.yaml:10` and the chart's default Temporal `host`. Deleting the pod saves 16Mi and breaks a documented command; **keep it, don't confuse it with `flexprice-postgres`.** |
+
+15 containers still declare no memory request at all and are therefore QoS
+BestEffort — the exact class the OOM above drained first: `ate-idp-server` (x2),
+`rustfs-langfuse-bucket`, `flexprice-ui`, `temporal-ui`, the `kagent-default`
+worker, the three `org-*/worker` pods, `local-path-provisioner`. A minimal
+32-64Mi request moves each out of that class.
+
+**Cause of the simultaneous cold start** (fixed in the chart, see
+`deploy/flexprice/helm/values-kind.yaml:174-182`): the infra probes were
+hardcoded literals in the chart while `scripts/flexprice-helm.js`
+(`relaxInfraProbes()`) widened them on the *live* objects out-of-band. Every
+`helm upgrade --force-conflicts` therefore rewrote four StatefulSet pod templates
+in the same second and restarted postgres, kafka, clickhouse and redis together.
+Probe windows are now values keys, so an upgrade renders what is already deployed.
+
 ## T-09 (rejected approach) Google GCS as the snapshot store
 
 User asked about "google gsc for storage" → clarified **no AWS/GCP account exists**.

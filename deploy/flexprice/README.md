@@ -258,18 +258,23 @@ Four things the chart cannot do on this pin, each covered deliberately:
   serving traffic with no namespace, and the worker crash-loops on
   `Namespace default is not found` looking like a Temporal client bug. The script
   registers it in the foreground instead.
-- **surviving a busy node** — the infra probes are hardcoded (`pg_isready` at
-  `timeoutSeconds: 3`, ClickHouse at 1s) with no values key, so CPU starvation reads as
-  a dead database: Postgres gets SIGTERM'd mid-`dbmate`, `backoffLimit: 0` fails the
-  whole pre-upgrade hook, and Temporal answers
-  `no usable database connection found`. `relaxInfraProbes()` widens the timings after
-  every phase — which is why every `helm upgrade` here runs `--force-conflicts`: the
-  patch is an out-of-band write, and server-side apply otherwise refuses the next
-  upgrade with a conflict on exactly those fields. Patching with
-  `--field-manager=helm` does *not* avoid this; it creates a second entry under helm's
-  name that helm's own apply then conflicts with. Widening the template also does not
-  reach a running pod, so the function compares the live pod to the template and
-  recreates it once.
+- **surviving a busy node** — an infra probe is an exec (`pg_isready`,
+  `kafka-metadata-quorum`), and CPU starvation makes a slow answer look like a dead
+  database: Postgres gets SIGTERM'd mid-`dbmate`, `backoffLimit: 0` fails the whole
+  pre-upgrade hook, and Temporal answers
+  `no usable database connection found`. The chart's defaults (3-5s timeouts, ClickHouse
+  with no `timeoutSeconds` at all) are too narrow for that, so
+  `deploy/flexprice/helm/values-kind.yaml` widens them through the chart's
+  `infra.probes` keys. That is a values key as of chart 1.12.1 and used to be an
+  out-of-band `kubectl patch` (`relaxInfraProbes()`), which is what made every
+  `helm upgrade` here a four-database cold start: the patch made the deployed pod
+  template differ from the render, so the upgrade rewrote all four at once and the
+  script patched them back. It is now `assertInfraProbes()` — it reads the live pod and
+  fails the run if the chart stopped rendering the widened windows, and it does not
+  write. `--force-conflicts` remains on the upgrade for any *other* manual patch still
+  owned by `kubectl-patch`; drop it once the live state matches the chart. Patching with
+  `--field-manager=helm` never avoided the conflict anyway: it created a second entry
+  under helm's name that helm's own apply then conflicted with.
 
 Verified 2026-11-14: all eleven checks in `verify` pass — `/health`, authenticated
 `/v1/meters`, 401 without a key, 403 without `X-Environment-ID`, both seeded
