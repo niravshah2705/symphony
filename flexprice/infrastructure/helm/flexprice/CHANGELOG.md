@@ -9,6 +9,113 @@ Chart versions are independent of the application (`appVersion`) version —
 `Chart.yaml#version` bumps on every chart change, `appVersion` follows the
 FlexPrice app release.
 
+## [1.12.1] - 2026-12-02
+
+### Added
+- **`infra.probes.{postgres,kafka,redis,clickhouse}.{liveness,readiness,startup}`** — the
+  two fields `timeoutSeconds` and `failureThreshold` for the bundled infrastructure's probes,
+  which were literals in `templates/infra/*.yaml`. Exposing them is not a configurability
+  feature: the local dev tooling needed wider windows on a loaded node (an exec probe that is
+  CPU-throttled does not answer in 3-5 s, and a liveness timeout restarts a healthy database
+  mid-migration), so it patched them onto the live StatefulSets after every `helm upgrade`.
+  The rendered template and the patched object disagreed by design, so every upgrade rewrote
+  four pod templates in the same second and cold-started every database together — load
+  average 187 and a `global_oom` on a 12 GiB single-node kind cluster. With the windows in
+  values, an upgrade renders the pod template it already deployed and there is no rollout.
+  Defaults are byte-identical to the literals this replaces, so no existing install changes;
+  `templates/tests/infra-probes.test.sh` asserts that, because the defaults are now the only
+  thing standing between a chart bump and a four-database restart. Only the two timing fields
+  are exposed: the probe commands, ports, `periodSeconds` and `initialDelaySeconds` the chart
+  chose deliberately stay in the templates, and the test asserts a values key for them does not
+  reach the render. `timeoutSeconds: 0` omits the field, which preserves the historical
+  ClickHouse behaviour of setting none (the kubelet's 1 s default); an unrecognised service
+  name under `infra.probes` fails the render rather than being ignored, because a typo would
+  restore the silent rollout. `templates/infra/temporal.yaml` still hardcodes its four probe
+  windows: `infra.probes` covers only the databases the local path actually widened, and
+  threading temporal through the same helper would be a second, unevidenced change.
+
+## [1.12.0] - 2026-12-02
+
+### Added
+- **`clickhouse.standalone.systemLogs.diagnosticsRetentionDays`** (default `30`) — a TTL and
+  a daily partition for the four self-monitoring tables 1.11.0 and the `query_log` change
+  above still left unbounded: `error_log`, `processors_profile_log`,
+  `asynchronous_insert_log` and `opentelemetry_span_log`. They are on by default in 24.9
+  (confirmed against a running container — `SystemLog` starts a table when its config element
+  exists, so declaring one that was off would have created a new growing table rather than
+  bounding one), and each kept `PARTITION BY toYYYYMM` with no TTL. They get a month, not
+  the week the samplers get, because they are read after an incident; their flush intervals
+  stay at the image defaults, since delaying a failure's entry to save merge work removes the
+  only reason to keep the row. `opentelemetry_span_log` keys on `finish_date` — it is the one
+  of the nine bounded tables whose SystemLog timestamp column is not `event_date`. The same
+  four blocks are emitted in the altinity `server_settings.xml` branch.
+
+### Fixed
+- **`opentelemetry_span_log` is bounded through its `<engine>` clause, not a sibling
+  `partition_by`.** The first version of the block above used the same
+  `partition_by`/`ttl` shape as the other three, and that made ClickHouse refuse to start:
+  `Code: 36 (BAD_ARGUMENTS) — "If 'engine' is specified for system table, PARTITION BY
+  parameters should be specified directly inside 'engine' and 'partition_by' setting doesn't
+  make sense"`, thrown from `createSystemLog<OpenTelemetrySpanLog>` during metadata load, so
+  the pod exited ~45 s after every start and CrashLooped on an install that was healthy
+  before the upgrade. `opentelemetry_span_log` is the only system log the image declares an
+  engine for (`/etc/clickhouse-server/config.xml:1226` in `24.9-alpine`), which is why the
+  other eight tables and all four of 1.11.0's were unaffected. Its `PARTITION BY`, `ORDER BY`
+  and `TTL` now all live inside one `<engine>` override, with the image's `ORDER BY
+  (finish_date, finish_time_us, trace_id)` copied verbatim — that engine exists because a span
+  has two timestamps and ordering on the finish avoids inserting data far into the past. The
+  same shape applies in the altinity branch.
+- **Live acceptance is now a test.** `templates/tests/clickhouse-syslogs.test.sh` renders
+  XML and asserts on the text; the 24 assertions it holds all passed on XML a real server
+  would not boot with. `templates/tests/clickhouse-syslogs-live.test.sh` (
+  `npm run billing:flexprice:syslogs:live`) starts `clickhouse/clickhouse-server:24.9-alpine`
+  with the rendered fragment, fails if the server will not come up, and then asserts from
+  `system.tables` that all nine tables came out day-partitioned with a TTL. That second half
+  matters too: ClickHouse keeps an existing table's definition when only the columns differ,
+  so `PARTITION BY`/`TTL` changes are only visible after the rename-and-recreate, and a
+  render test cannot observe it either way.
+- **The rollout was exercised.** Applied to a running kind install: the four tables came up
+  `toYYYYMMDD(...)` with `TTL ... toIntervalDay(30)`, the four renamed `_0` tables were
+  dropped, `trace_log`/`query_thread_log` are absent, and the `system` database sits at
+  2.32 MiB with ClickHouse at ~50m of its 2-core limit (it had been pinning the quota).
+  `flexprice.meter_usage` (941) and `flexprice.events` (393) unaffected.
+
+### Changed
+- **`query_log` is now bounded like the other system tables.** 1.11.0 covered
+  `metric_log`, `asynchronous_metric_log`, `text_log` and `part_log`, and left the one
+  table that keeps growing afterwards: `log_queries` is on in both modes, so `query_log`
+  took a row per API call on the image's 7500 ms flush, in one `toYYYYMM` partition, with
+  no TTL. Measured on a kind install that 1.11.0 had just brought from 1867m to 136m:
+  every bounded table sat under a megabyte while `query_log` reached 23.7k rows and rose
+  every minute. It now follows `metricsIntervalMs` for its flush and `retentionDays` for
+  its TTL, in the standalone override and in the altinity `server_settings.xml` branch
+  (whose `<query_log>` previously set only the flush).
+- **The migration step is `DROP`, not `TRUNCATE`, and targets the `_0` tables.** The
+  1.11.0 note said `SystemLog` "reuses an existing table as-is". It does not: on a
+  definition mismatch it renames the old table to `<name>_0` and creates a fresh one under
+  the canonical name. The renamed table is unwritten but keeps its monthly partition and
+  stays in the merge queue, so the clamped threads spend their budget on dead telemetry —
+  2.59 GiB across 36 parts in `text_log_0` on the measured install, with the live
+  `text_log` at 2,495 rows. `TRUNCATE` empties the old table but leaves
+  `PARTITION BY toYYYYMM` in place, so the pressure returns. Drop the orphans instead;
+  the plain `<name>` tables are the live ones.
+- A table that `querySampling: false` removes from the config also survives on disk
+  unwritten. `trace_log` held 39.7 MiB after 1.11.0 stopped writing it, so the cleanup
+  list now includes it and `query_thread_log`.
+
+### Fixed
+- The template's own doc comment and the README described the wrong ClickHouse behaviour
+  and prescribed the wrong cleanup. Both corrected against a measured upgrade.
+
+### Migration
+Upgrade `flexprice` to this chart, restart the StatefulSet, and drop the orphans listed in
+the README's "ClickHouse self-monitoring tables" section once — 1.12.0 adds four more to that list
+(`error_log_0`, `processors_profile_log_0`, `asynchronous_insert_log_0`,
+`opentelemetry_span_log_0`). No new values key is required: `query_log` is bounded whenever
+`systemLogs.enabled` is true, `retentionDays: 0` omits its TTL like the other four samplers,
+and `diagnosticsRetentionDays` defaults to 30 (`0` restores the image's unbounded behaviour
+for those four alone).
+
 ## [1.11.0] - 2026-12-01
 
 ### Added
@@ -50,9 +157,12 @@ FlexPrice app release.
 ### Migration
 NOT inert by design: `mode: standalone` renders one new ConfigMap, a pod-template
 checksum annotation, and a new volumeMount. Upgrade `flexprice` to this chart and
-restart the StatefulSet, then clear the pre-existing tables once — `SystemLog`
-reuses an existing table as-is (its "Will use existing table" branch), so
-`partition_by` and `ttl` only reach tables created after the change:
+restart the StatefulSet, then clear the pre-existing tables once.
+
+> The procedure below was wrong as first written — it claimed `SystemLog` reuses an
+> existing table as-is and prescribed `TRUNCATE`. ClickHouse renames the old table to
+> `<name>_0` and creates a fresh one, so the cleanup targets the `_0` orphans and uses
+> `DROP`. Corrected in 1.11.0-follow-up / 1.12.0; see that entry and the README.
 
 ```sql
 TRUNCATE TABLE system.asynchronous_metric_log;

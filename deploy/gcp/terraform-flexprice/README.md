@@ -70,15 +70,19 @@ build and does three things to it:
    values shape, and Helm refuses to install a chart whose deps are not vendored.
    This is what `flexprice-helm.js` already does locally; it is a packaging fact,
    not a fix.
-2. **Widens the fragile probes.** `templates/infra/postgres.yaml` hardcodes
-   `timeoutSeconds: 5` / `failureThreshold: 3` (and the same shape in
-   `clickhouse.yaml`, `kafka.yaml`, `redis.yaml`) with **no values key**, so a
-   `helm_release`'s `set`/`values` cannot reach them — those write values, not
-   templates. On a busy node a cold Postgres loses that race and the pod restarts
-   forever. The staged chart raises them to `20`/`6` inside `livenessProbe` and
-   `readinessProbe`. This is the same widening `relaxInfraProbes()` performed
-   out-of-band; doing it at staging is what makes `--force-conflicts` and
-   `force_update` unnecessary.
+2. **Widens the fragile probes — or proves the chart no longer needs it.** A chart
+   whose `templates/infra/*.yaml` hardcode `timeoutSeconds` / `failureThreshold` cannot be
+   tuned from a `helm_release`'s `set`/`values`: those write values, not templates. On a
+   busy node a cold Postgres loses that race and the pod restarts forever, so the staged
+   chart raises them to `20`/`6` inside `livenessProbe` and `readinessProbe`. This is the
+   same widening `relaxInfraProbes()` performed out-of-band locally; doing it at staging is
+   what makes `--force-conflicts` and `force_update` unnecessary. The tracked chart
+   (`flexprice/infrastructure/helm/flexprice`, 1.12.1+) has since moved both fields into
+   `.Values.infra.probes`, so staging detects the seam, leaves the template untouched and
+   requires the **values file** to widen — text-editing a values-driven field is how the
+   local cluster ended up re-rendering four pod templates on every upgrade. A partially
+   threaded template (say `liveness` from values, `readiness` still literal) fails the
+   build rather than being guessed past.
 3. **Injects global placement into `postgres`/`kafka`/`redis`.** The node pool is
    tainted `fleet.dev/dedicated=flexprice:NoSchedule`, so a pod must both select
    and tolerate it. Those three templates expose **no** placement key (unlike

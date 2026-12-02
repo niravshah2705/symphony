@@ -73,6 +73,40 @@ existing collector — but the `kubernetes-pods` job is how `ate_actor_stats_*`
 silently removes the ability to sanity-check an org's bill against CPU its
 atespace actually burnt.
 
+## Contract 3 — a captured config can still be half an object
+
+`otel-collector-configmap.yaml` ends its traces pipeline in
+`otlphttp/langfuse`, and that exporter authenticates with
+
+```yaml
+headers:
+  Authorization: Basic ${env:LANGFUSE_OTLP_BASIC}
+```
+
+The variable is deliberately not in the ConfigMap: anything with `get` on
+configmaps in `otel-system` can read one, and the value is a project key pair.
+It arrives from `otel-system/langfuse-otlp-keys` through the collector's
+`envFrom`, and that pair of objects spans three files, which is where the trap
+is:
+
+| Object | Lives in | Who creates it |
+|---|---|---|
+| the exporter | `otel-collector-configmap.yaml` (here) | `--snapshot`, then `s05-observability.sh` |
+| `envFrom: secretRef langfuse-otlp-keys (optional: true)` | `fleet-local/deploy/observability/otel-system.json` | `kubectl apply` in setup step 5 |
+| the Secret itself | cluster only — never committed | `s05-observability.sh`, derived from `langfuse/langfuse-stores` |
+
+All three were hand-made on the original cluster, so `--snapshot` captured the
+first and nothing else: a fresh `setup-env.sh` came up with a collector that
+accepts every span and exports none of them to Langfuse. The guard now checks the
+coupling in both directions — every `${env:NAME}` has a supplier on the running
+Deployment, *and* the repo's copy of that Deployment carries it.
+
+`optional: true` is what keeps step 5 bootable before Langfuse exists (the
+variable is simply empty until `s05` mints the pair and rolls the collector).
+Because `envFrom` resolves at container start, rotating `langfuse-stores`
+requires that rollout; a re-created Secret alone leaves the pod exporting the
+pair it booted with.
+
 ## Why `--apply` includes a rollout
 
 Both ConfigMaps are mounted into their pods, so `kubectl apply` alone updates the

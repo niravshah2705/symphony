@@ -18,6 +18,47 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# Probe timing for the bundled infrastructure (postgres, kafka, redis, clickhouse).
+#
+# These windows are the reason a `helm upgrade` used to restart every database. The
+# chart hardcoded them while the local dev tool widened them on the live objects
+# out-of-band (`relaxInfraProbes()` in scripts/flexprice-helm.js, `PROBE_WIDEN` in
+# scripts/flexprice-stage-chart.js), so the rendered pod template never matched what was
+# deployed: every upgrade rewrote four StatefulSet templates in the same second and
+# cold-started postgres, kafka, redis and clickhouse simultaneously. On a single-node
+# kind cluster that is what produced a load average of 187 and a `global_oom`.
+#
+# Widen the windows here instead of patching live objects and an upgrade renders what is
+# already running, so there is no unintended rollout. Only `timeoutSeconds` and
+# `failureThreshold` are exposed: the commands, ports, `periodSeconds` and
+# `initialDelaySeconds` the chart chose are deliberate and stay hardcoded.
+#
+# Defaults below are byte-identical to the previous literals, so no existing install
+# changes. Do not shrink a `timeoutSeconds` below what an exec probe needs when its
+# container is CPU-throttled — `pg_isready` and `kafka-metadata-quorum` are both exec
+# probes, and a timeout kills a healthy database mid-migration rather than waiting.
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    kafka:
+      liveness: { timeoutSeconds: 10, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 10, failureThreshold: 5 }
+      # failureThreshold x periodSeconds (30 x 10) = 300 seconds of allowed startup.
+      # KRaft controller election plus the first topic scan is slower than that on a
+      # throttled node, and the startup probe gates the other two.
+      startup: { timeoutSeconds: 5, failureThreshold: 30 }
+    redis:
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+    clickhouse:
+      # The chart set no timeoutSeconds for clickhouse, so the kubelet's 1 s default
+      # applied to a /ping that a busy server can take longer than that to answer.
+      # `0` keeps omitting it; set a positive number to emit the field.
+      liveness: { timeoutSeconds: 0, failureThreshold: 5 }
+      readiness: { timeoutSeconds: 0, failureThreshold: 3 }
+
 # ServiceAccount for the pods
 # On AWS EKS, annotate with the IAM role ARN for IRSA (IAM Roles for Service Accounts).
 # The role's trust policy must allow the OIDC provider to assume it for this service account.
@@ -967,12 +1008,21 @@ clickhouse:
       # matters because backgroundPoolSize x this must stay >= the clamped
       # merge_tree free-entry thresholds the chart emits alongside it.
       mergesMutationsRatio: 1
-      # Days of history retained per table. 0 omits the TTL clause (image default:
+      # Days of history retained per table: metric_log, asynchronous_metric_log,
+      # text_log, part_log and query_log. 0 omits the TTL clause (image default:
       # unbounded). Daily partitions below make expiry a partition drop rather than
       # a merge.
       retentionDays: 7
+      # Days of history retained per table: error_log, processors_profile_log,
+      # asynchronous_insert_log and opentelemetry_span_log. These four are the records
+      # you read after something broke, so they keep a month by default; the five above
+      # are per-second samplers and traffic ledgers that buy nothing from a month of
+      # rows. 0 omits the TTL clause (image default: unbounded). Their flush intervals
+      # are deliberately left at the image defaults so a failure is visible immediately.
+      diagnosticsRetentionDays: 30
       # Milliseconds between metric_log / asynchronous_metric_log collections and
-      # flushes. Image default is 1000 ms collect / 7500 ms flush.
+      # flushes, and the query_log flush. Image default is 1000 ms collect /
+      # 7500 ms flush.
       metricsIntervalMs: 60000
       # Minimum level written to system.text_log. Image default is `trace`, which
       # records the merge pipeline's own Debug output. `warning` keeps failures.
@@ -1111,6 +1161,13 @@ kafkaConfig:
       size: 20Gi
       storageClass: ""  # Use default storage class if empty
     resources: {}
+    # JVM heap, passed to the cp-kafka image as KAFKA_HEAP_OPTS. Empty means the image
+    # default, which is -Xmx1G -Xms1G — a *committed* 1 GiB, so on a small node it exceeds
+    # a request sized from observed RSS and the container becomes the eviction candidate.
+    # Keep it comfortably below resources.limits.memory: cgroup peak is a floor on faulted
+    # memory, not a ceiling on configured heap, and the gap between the two is what pays for
+    # metaspace, off-heap buffers, thread stacks and the page cache Kafka reads through.
+    heapOpts: ""
     service:
       type: ClusterIP
       internalPort: 9092

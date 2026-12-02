@@ -121,14 +121,14 @@ spec:
               port: http
             initialDelaySeconds: 30
             periodSeconds: 10
-            failureThreshold: 5
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "liveness") | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /ping
               port: http
             initialDelaySeconds: 10
             periodSeconds: 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "readiness") | nindent 12 }}
       {{- if $syslogs }}
       volumes:
         - name: syslogs-config
@@ -308,7 +308,15 @@ spec:
           <background_merges_mutations_concurrency_ratio>{{ $ratio }}</background_merges_mutations_concurrency_ratio>
           <background_schedule_pool_size>4</background_schedule_pool_size>
           <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
-          <query_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></query_log>
+          {{- /* query_log is the one system table this branch left unbounded: the flush
+               was already slowed to 30000 ms, but with no partition_by and no ttl every
+               row still lands in one toYYYYMM partition forever. Same bound as the
+               standalone override in _clickhouse-syslogs.tpl. */}}
+          <query_log>
+            <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+          </query_log>
           {{- /* remove="1", not <enabled>0</enabled>: SystemLog starts a table when
               the config element exists (src/Interpreters/SystemLog.cpp returns early
               on !config.has(prefix)) and never reads an "enabled" child, so the
@@ -316,6 +324,36 @@ spec:
           <query_thread_log remove="1"/>
           <metric_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></metric_log>
           <asynchronous_metric_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></asynchronous_metric_log>
+          {{- /* The four incident-forensics logs, same bound as the standalone override in
+               _clickhouse-syslogs.tpl. Kept in sync by clickhouse-syslogs.test.sh: this
+               branch hand-writes its XML instead of including that helper because its
+               settings arrive through ClickHouseInstallation.files rather than a ConfigMap
+               mounted on a bare pod, but an unbounded table is the same fault in either
+               shape and the operator-managed install is the one that runs for months. */}}
+          <error_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </error_log>
+          <processors_profile_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </processors_profile_log>
+          <asynchronous_insert_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </asynchronous_insert_log>
+          <opentelemetry_span_log>
+            <!-- The one system log whose engine the clickhouse-server image declares for
+            itself. SystemLog refuses to start (Code: 36, BAD_ARGUMENTS) when a table with an
+            <engine> also gets a partition_by element, so PARTITION BY and TTL go inside the
+            engine clause here and the image's ORDER BY is copied unchanged. -->
+            <engine>
+              engine MergeTree
+              partition by toYYYYMMDD(finish_date)
+              order by (finish_date, finish_time_us, trace_id)
+              ttl finish_date + INTERVAL 30 DAY DELETE
+            </engine>
+          </opentelemetry_span_log>
           <trace_log remove="1"/>
         </clickhouse>
 
