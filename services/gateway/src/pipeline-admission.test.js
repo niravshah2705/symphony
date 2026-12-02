@@ -281,7 +281,7 @@ test('the SDK-free billing gate uses authoritative tenant scope and blocks befor
 
 test('admission forwards user auth and authoritative scope, then dispatches only a normalized secret-free snapshot', async () => {
   const TP = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
-  const context = { organizationId: 'org-tenant', projectId: 'project-tenant' };
+  const context = { organizationId: 'org-tenant', projectId: 'project-tenant', isDefaultProject: false };
   const calls = [];
   const value = createPipelineAdmission({
     serviceCall: async (baseUrl, path, options) => {

@@ -88,6 +88,10 @@ function requestContext(req, { llmGatewayEnabled = llmGatewayAvailable() } = {})
     return Object.freeze({
       organizationId: cleanContextId(validated.organizationId),
       projectId: cleanContextId(validated.projectId),
+      // The default-project verdict comes from the org service's context payload
+      // and nothing else: it is deliberately absent from the header branch below,
+      // so a caller cannot assert it, and contextHeaders never forwards it.
+      isDefaultProject: validated.isDefaultProject === true,
       llmGateway,
       traceparent,
     });
@@ -95,6 +99,7 @@ function requestContext(req, { llmGatewayEnabled = llmGatewayAvailable() } = {})
   return Object.freeze({
     organizationId: cleanContextId(header(req, ORGANIZATION_HEADER)),
     projectId: cleanContextId(header(req, PROJECT_HEADER)),
+    isDefaultProject: false,
     llmGateway,
     traceparent,
   });

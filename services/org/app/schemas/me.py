@@ -83,6 +83,10 @@ class ContextProjectResponse(BaseModel):
     role: ProjectRole
     status: str = "ACTIVE"
     tags: list[TagResponse] = []
+    # Server-derived, for the same reason as the organization flag below: the
+    # workflow lock keys off this, and reading the `default=true` tag client-side
+    # would let an org admin unlock the default project by renaming a tag.
+    is_default: bool = False
 
 
 class ContextOrganizationResponse(BaseModel):

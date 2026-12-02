@@ -8,7 +8,10 @@
 // `write` = the view performs actions (so read-only roles don't see it).
 export const MENU_PERMISSIONS = Object.freeze({
   agent: { domain: 'workspace', level: 'read' },
-  workflows: { domain: 'org', level: 'read' },
+  // The gateway mounts /api/workflows under `workspace` (services/gateway/src/index.js),
+  // and an anonymous GET answers with the frozen demo lane (workflow/demo.js), so the
+  // designer is part of the public read-only surface rather than an org-scoped one.
+  workflows: { domain: 'workspace', level: 'read' },
   'agent-jobs': { domain: 'workspace', level: 'read' },
   calls: { domain: 'workspace', level: 'write' },
   // Actor cards: the list is workspace:read, but every verb on a card is a write

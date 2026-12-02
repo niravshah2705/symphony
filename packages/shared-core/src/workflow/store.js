@@ -9,8 +9,16 @@
 const { readStore, writeStore, readLegacyStore, writeLegacyStore } = require('../store.js');
 const model = require('./model.js');
 const defaults = require('../workflow-defaults.js');
+const globalStore = require('./global-store.js');
 
 const DEFAULT_PERSONA = defaults.DEFAULT_TENANT_SEED.defaultPersona;
+// The canonical lane's id. The binding for a project that has none yet defaults to
+// it, and `full-lifecycle` is what the default project is locked to.
+const CANONICAL_WORKFLOW_ID = 'full-lifecycle';
+// The node-level fields a project may rebind without forking the shared graph.
+// Everything else on a node (its id, kind, position, edge wiring) is structure, and
+// structure changes go through a project copy — not an override.
+const BINDING_OVERRIDE_FIELDS = Object.freeze(['harness', 'model', 'modelFamily', 'taskTier', 'systemPrompt', 'connectors']);
 
 function nowIso() {
   return new Date().toISOString();
@@ -35,10 +43,27 @@ function getWorkflow(id) {
  * match the stored revision — a mismatch returns { conflict: true, workflow }
  * with the server copy so the client can rebase. Returns
  * { ok, workflow } | { conflict, workflow } | { error, errors? }.
+ *
+ * `guard` ({ projectId, isAdmin }) is the lock seam. It is optional only so the
+ * internal callers that run before a project context exists keep working; every
+ * gateway mutation path passes it, and `assertWorkflowWritable` refuses the write
+ * there. A caller that omits it is a caller that has decided not to check, which is
+ * why the reserved-id refusal below is NOT inside the guard: no caller, guarded or
+ * not, may store a tenant document under a global graph's id.
  */
-function putWorkflow(input, { expectedRevision = null, actor = null } = {}) {
+function putWorkflow(input, { expectedRevision = null, actor = null, guard = null } = {}) {
   const validated = model.validateWorkflowGraphV2(input);
   if (!validated.ok) return { error: validated.errors[0] || 'Workflow is invalid.', errors: validated.errors };
+  if (globalStore.isGlobalWorkflowId(validated.workflow.id)) {
+    return {
+      error: 'This workflow id belongs to the platform workflow; duplicate it to customize the components.',
+      code: 'workflow_reserved_id',
+    };
+  }
+  if (guard) {
+    const allowed = assertWorkflowWritable(validated.workflow.id, guard);
+    if (!allowed.ok) return allowed;
+  }
   const current = readStore();
   const existing = current.workflows.find((workflow) => workflow.id === validated.workflow.id) || null;
   const storedRevision = existing ? Number(existing.revision) || 0 : 0;
@@ -58,7 +83,11 @@ function putWorkflow(input, { expectedRevision = null, actor = null } = {}) {
   return { ok: true, workflow };
 }
 
-function deleteWorkflow(id) {
+function deleteWorkflow(id, { guard = null } = {}) {
+  if (guard) {
+    const allowed = assertWorkflowWritable(id, guard);
+    if (!allowed.ok) return allowed;
+  }
   const current = readStore();
   const remaining = current.workflows.filter((workflow) => workflow.id !== id);
   if (remaining.length === current.workflows.length) return { ok: false, error: 'Workflow was not found.' };
@@ -66,13 +95,27 @@ function deleteWorkflow(id) {
   return { ok: true };
 }
 
-function duplicateWorkflow(id, { name, actor = null } = {}) {
-  const source = getWorkflow(id);
+function duplicateWorkflow(id, { name, actor = null, guard = null } = {}) {
+  if (guard) {
+    // Duplicating a platform lane IS the customize path for a new project, so the
+    // reserved-id refusal must not apply here — only the project's own lock does.
+    // In a locked project the lane may be read and run but not forked, or the lock
+    // would be one "Save as" deep.
+    const allowed = assertProjectUnlocked(guard);
+    if (!allowed.ok) return allowed;
+  }
+  const source = getWorkflow(id) || globalStore.getGlobalWorkflow(id);
   if (!source) return { error: 'Workflow was not found.' };
   const existingIds = new Set(listWorkflows().map((workflow) => workflow.id));
-  let copyId = model.stableId(`${id}-copy`) || `${id}-copy`;
+  let copyId = model.stableId(`${source.id}-copy`) || `${source.id}-copy`;
   for (let n = 2; existingIds.has(copyId); n += 1) copyId = `${id}-copy-${n}`;
-  return putWorkflow({ ...source, id: copyId, name: name || `${source.name} (copy)` }, { expectedRevision: 0, actor });
+  // A copy of a global lane records where it came from and is a plain tenant graph:
+  // `scope`/`locked` are deliberately not carried over, since the copy is exactly the
+  // editable artifact the shared document refuses to be.
+  return putWorkflow(
+    { ...source, id: copyId, name: name || `${source.name} (copy)`, scope: undefined, locked: undefined, exampleId: source.id, isExample: true },
+    { expectedRevision: 0, actor, guard },
+  );
 }
 
 /**
@@ -130,12 +173,24 @@ function seedTenantFromDefaults({ seedGraphs = true } = {}) {
  * Refuses while the tenant already has workflows — the client imports only
  * against an empty collection, so a two-tab race can never duplicate.
  */
-function importV1Workflows(graphs) {
+function importV1Workflows(graphs, { guard = null } = {}) {
+  if (guard) {
+    // Checked before the emptiness rule: a locked project is refused because it is
+    // locked, not because of whatever state its collection happens to be in.
+    const allowed = assertProjectUnlocked(guard);
+    if (!allowed.ok) return allowed;
+  }
   const current = readStore();
   if (current.workflows.length) {
     return { ok: false, skipped: true, reason: 'Tenant already has workflows; import skipped.', workflows: current.workflows };
   }
   if (!Array.isArray(graphs) || !graphs.length) return { ok: false, skipped: true, reason: 'No workflows supplied.', workflows: current.workflows };
+  // An import is a bulk write, so it cannot be allowed to plant a tenant document
+  // over a global id — that would shadow the shared lane for this org.
+  const reserved = graphs
+    .map((graph) => model.stableId(graph && graph.id))
+    .filter((id) => id && globalStore.isGlobalWorkflowId(id));
+  if (reserved.length) return { ok: false, reason: `Import refuses platform workflow ids: ${reserved.join(', ')}` };
   const stamp = nowIso();
   const imported = [];
   const seen = new Set();
@@ -151,7 +206,13 @@ function importV1Workflows(graphs) {
 }
 
 /** Reset the tenant copy of a component back to the platform default. */
-function resetTenantToDefaults({ actor = null } = {}) {
+function resetTenantToDefaults({ actor = null, guard = null } = {}) {
+  // A reset clears the tenant's `agents` overrides too, which are the components the
+  // locked lane renders from — so it is a mutation of a locked project's workflow.
+  if (guard) {
+    const allowed = assertProjectUnlocked(guard);
+    if (!allowed.ok) return allowed;
+  }
   const current = readStore();
   const fresh = defaults.cloneDefaults();
   const stamp = nowIso();
@@ -167,6 +228,283 @@ function resetTenantToDefaults({ actor = null } = {}) {
   return { workflows: readStore().workflows };
 }
 
+// ------------------------------------------------------- project bindings + lock
+
+/**
+ * A project's use of a workflow: which graph it runs, whether it may be edited, and
+ * the node-level component rebinding that lets a new project change harness/model/
+ * prompt WITHOUT forking the shared lane.
+ *
+ * Stored in the tenant root keyed by projectId, because a project id is only
+ * meaningful inside its organization and the workspace root already isolates
+ * organizations (a binding from another tenant simply is not here).
+ */
+function listWorkflowBindings() {
+  const stored = readStore().workflowBindings;
+  return (Array.isArray(stored) ? stored : []).filter((record) => record && record.projectId);
+}
+
+function getWorkflowBinding(projectId) {
+  const wanted = model.stableId(projectId);
+  if (!wanted) return null;
+  return listWorkflowBindings().find((record) => record.projectId === wanted) || null;
+}
+
+/**
+ * Create or update one project's binding.
+ *
+ * `isDefaultProject` is the reason this function refuses rather than trusts: the
+ * default project's lock is a platform rule, so a client that could write
+ * `locked: false` here would have found the one API that undoes the feature. The
+ * caller (the gateway) learns the verdict from the org service, never from a header.
+ */
+function putWorkflowBinding(projectId, patch = {}, { actor = null, isDefaultProject = false } = {}) {
+  const wanted = model.stableId(projectId);
+  if (!wanted) return { error: 'Project id is required.' };
+  const current = readStore();
+  const bindings = listWorkflowBindings();
+  const existing = bindings.find((record) => record.projectId === wanted) || null;
+  const requestedWorkflowId = model.stableId(patch.workflowId || (existing && existing.workflowId) || CANONICAL_WORKFLOW_ID);
+  const exists = Boolean(getWorkflow(requestedWorkflowId) || globalStore.getGlobalWorkflow(requestedWorkflowId));
+  if (!exists) return { error: `Workflow "${requestedWorkflowId}" was not found.` };
+
+  let workflowId = requestedWorkflowId;
+  let source = patch.source || (existing && existing.source) || 'project';
+  let locked = patch.locked != null ? Boolean(patch.locked) : Boolean(existing && existing.locked);
+  if (isDefaultProject) {
+    // The default project is locked to the canonical lane, full stop: a binding that
+    // points at a tenant copy would be an editable workflow in disguise.
+    workflowId = CANONICAL_WORKFLOW_ID;
+    source = 'global';
+    locked = true;
+  }
+  const graph = getWorkflow(workflowId) || globalStore.getGlobalWorkflow(workflowId);
+  const overrides = normalizeBindingOverrides(
+    patch.overrides != null ? patch.overrides : (existing && existing.overrides),
+    graph,
+  );
+  const binding = {
+    id: wanted,
+    projectId: wanted,
+    workflowId,
+    source,
+    locked,
+    overrides,
+    // The Kubernetes namespace the project's CRs live in, written by the materialize
+    // step. Surfaced on reads so the designer can show where a lane actually runs;
+    // null until something has been placed there.
+    namespace: patch.namespace || (existing && existing.namespace) || null,
+    crs: Array.isArray(patch.crs) ? patch.crs : (Array.isArray(existing && existing.crs) ? existing.crs : []),
+    materializedAt: patch.materializedAt || (existing && existing.materializedAt) || null,
+    updatedAt: nowIso(),
+    updatedBy: actor ? String(actor) : null,
+  };
+  const next = existing
+    ? bindings.map((record) => (record.projectId === wanted ? binding : record))
+    : [...bindings, binding];
+  writeStore({ ...current, workflowBindings: next });
+  return { ok: true, binding };
+}
+
+/**
+ * The default project's binding, written the first time the gateway resolves that a
+ * project IS the default one. Idempotent: a project already bound to the locked lane
+ * returns its record without a write.
+ */
+function ensureDefaultProjectBinding(projectId, { actor = null } = {}) {
+  const existing = getWorkflowBinding(projectId);
+  if (existing && existing.workflowId === CANONICAL_WORKFLOW_ID && existing.locked === true) return existing;
+  const result = putWorkflowBinding(projectId, { workflowId: CANONICAL_WORKFLOW_ID }, { actor, isDefaultProject: true });
+  return result.ok ? result.binding : existing;
+}
+
+/** Whitelist + coerce the node-level overrides so a bad patch cannot store a value
+ * that later renders an invalid CR. Unknown node ids are dropped: an override for a
+ * step the lane does not have is noise, not a pending insert. */
+function normalizeBindingOverrides(input, graph) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const overrides = {};
+  const nodeIds = graph ? new Set((graph.nodes || []).map((node) => node.id)) : null;
+  for (const [rawNodeId, rawPatch] of Object.entries(source)) {
+    const nodeId = model.stableId(rawNodeId);
+    if (!nodeId) continue;
+    if (nodeIds && !nodeIds.has(nodeId)) continue;
+    if (!rawPatch || typeof rawPatch !== 'object' || Array.isArray(rawPatch)) continue;
+    const entry = {};
+    // Same acceptance rule as an agent profile: a known harness name, or a DNS-shaped
+    // one the cluster reported through /kagent/capabilities.
+    if (rawPatch.harness != null) {
+      entry.harness = model.HARNESS_OPTIONS.includes(rawPatch.harness) ? rawPatch.harness
+        : (/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(String(rawPatch.harness || '')) ? String(rawPatch.harness).slice(0, 63) : '');
+    }
+    if (rawPatch.model != null) entry.model = model.plainText(rawPatch.model, 128);
+    if (rawPatch.modelFamily != null) entry.modelFamily = model.normalizeModelFamily(rawPatch.modelFamily);
+    if (rawPatch.taskTier != null) entry.taskTier = model.TASK_TIERS.includes(rawPatch.taskTier) ? rawPatch.taskTier : 'medium';
+    if (rawPatch.systemPrompt != null) entry.systemPrompt = model.plainText(rawPatch.systemPrompt, 16000);
+    if (rawPatch.connectors != null) {
+      entry.connectors = Array.isArray(rawPatch.connectors)
+        ? rawPatch.connectors.map((value) => model.plainText(value, 80)).filter(Boolean).slice(0, 20)
+        : [];
+    }
+    if (Object.keys(entry).length) overrides[nodeId] = entry;
+  }
+  return overrides;
+}
+
+/** Project one graph through a binding's overrides (read-time only — the shared
+ * document and the tenant copy both stay exactly as stored). */
+function applyBindingOverrides(graph, overrides) {
+  if (!graph || !overrides || !Object.keys(overrides).length) return graph;
+  const nodes = (graph.nodes || []).map((node) => {
+    const patch = overrides[node.id];
+    if (!patch || node.kind !== 'agent') return node;
+    return { ...node, ...patch };
+  });
+  return { ...graph, nodes };
+}
+
+/**
+ * Whether one project may write the graph `id`. Returns { ok } or
+ * { ok:false, error, code }.
+ *
+ * Two refusals, in this order. A platform graph is never writable from a tenant path
+ * at all — the shared lane is edited through the platform-admin surface only, and it
+ * is refused for every project, locked or not, so a new project cannot shadow it. And
+ * a locked project writes no workflow at all: "the default project follows the fixed
+ * workflow" means the lane is what it runs, not that it may keep the lane plus a
+ * private variant. `isAdmin` is the PLATFORM admin: it repairs a stored binding that
+ * says locked when it should not, and it unlocks nothing else — the org service's
+ * verdict is a fact about the project, not a permission, so an operator edits the lane
+ * itself through the global surface like everyone else.
+ */
+function assertWorkflowWritable(id, { projectId = null, isAdmin = false, isDefaultProject = false } = {}) {
+  const wanted = model.stableId(id);
+  if (!wanted) return { ok: false, error: 'Workflow id is required.', code: 'invalid_workflow_id' };
+  if (globalStore.isGlobalWorkflowId(wanted)) {
+    return {
+      ok: false,
+      code: 'workflow_locked',
+      error: 'The platform workflow is shared by every organization and cannot be edited from a project. Duplicate it to customize the components.',
+    };
+  }
+  const project = assertProjectUnlocked({ projectId, isAdmin, isDefaultProject });
+  if (!project.ok) return project;
+  const binding = projectId ? getWorkflowBinding(projectId) : null;
+  if (!isAdmin && binding && binding.locked === true && binding.workflowId === wanted) {
+    return { ok: false, code: 'workflow_locked', error: 'This workflow is locked for the default project.' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Whether the project itself may change any of its workflow state. Unlike
+ * `assertWorkflowWritable` this says nothing about a particular id, so it is the gate
+ * for the operations that consume a platform graph without claiming it: duplicating
+ * the lane, resetting the tenant, importing.
+ *
+ * The lock comes from TWO places, because either can be missing. `isDefaultProject` is
+ * the org service's verdict on this request — the authoritative answer, and the one
+ * that works before any binding row has ever been written. `binding.locked` is the
+ * stored state, which is what a project that was demoted from default keeps honouring,
+ * and the only half a platform admin may override (to repair a row that is wrong).
+ */
+function assertProjectUnlocked({ projectId = null, isAdmin = false, isDefaultProject = false } = {}) {
+  if (!projectId) return { ok: true };
+  if (isDefaultProject) return lockedProject();
+  const binding = getWorkflowBinding(projectId);
+  if (!isAdmin && binding && binding.locked === true) return lockedProject();
+  return { ok: true };
+}
+
+function lockedProject() {
+  return {
+    ok: false,
+    code: 'workflow_locked',
+    error: 'The default project runs the locked platform workflow. Create a new project to change its components.',
+  };
+}
+
+/**
+ * Agent profiles that the *locked* project may not rewrite: the ones its bound graph
+ * references. Deliberately keyed on the lock rather than on the platform graph's
+ * at-rest flag — a platform lane is always locked, and a new project customizes it
+ * precisely by editing those profiles in its own namespace.
+ */
+function protectedProfileIds(projectId = null, { isDefaultProject = false } = {}) {
+  const ids = new Set();
+  if (!projectId) return ids;
+  const binding = getWorkflowBinding(projectId);
+  const locked = isDefaultProject || Boolean(binding && binding.locked === true);
+  if (!locked) return ids;
+  const workflowId = (binding && binding.workflowId) || CANONICAL_WORKFLOW_ID;
+  const graph = getWorkflow(workflowId) || globalStore.getGlobalWorkflow(workflowId);
+  for (const node of (graph && graph.nodes) || []) {
+    if (node.kind === 'agent' && node.refId) ids.add(node.refId);
+  }
+  return ids;
+}
+
+/**
+ * The designer's workflow list: the tenant's own graphs plus the platform lanes,
+ * merged so a global reads as if it were stored in this project. Nothing is copied —
+ * that is the whole point of the global root, and it means a revised lane reaches
+ * every project on the next read instead of waiting for a per-org migration.
+ *
+ * `scope` selects the view: 'all' (default) merges, 'tenant' is the historical
+ * tenant-only list, 'global' is the platform set. A binding's overrides are projected
+ * onto the graph it points at, so a new project sees the components it actually
+ * reconfigured while the shared document stays untouched.
+ */
+function listWorkflowsMerged({ projectId = null, scope = 'all', isDefaultProject = false } = {}) {
+  const tenant = listWorkflows();
+  const globals = scope === 'tenant' ? [] : globalStore.listGlobalWorkflows();
+  const stored = projectId ? getWorkflowBinding(projectId) : null;
+  // A default project with no binding row yet still runs the locked lane: the org
+  // verdict is the authority, the row is the memory of it.
+  const binding = isDefaultProject
+    ? { ...(stored || {}), workflowId: CANONICAL_WORKFLOW_ID, source: 'global', locked: true }
+    : stored;
+  const globalIds = new Set(globals.map((graph) => graph.id));
+  const merged = [];
+  for (const graph of globals) {
+    const isBound = Boolean(binding && binding.workflowId === graph.id);
+    merged.push({
+      // A platform graph is locked at rest for every project — that is the invariant
+      // the read must not be able to break. Whether the *project* is locked to it is
+      // the binding's own answer, surfaced on `binding.locked`.
+      ...applyBindingOverrides(graph, isBound ? binding.overrides : null),
+      locked: true,
+      canEdit: false,
+      namespace: (isBound && binding.namespace) || null,
+      binding: isBound ? { workflowId: graph.id, source: binding.source, locked: binding.locked } : null,
+    });
+  }
+  for (const graph of tenant) {
+    // A tenant document can only share a global id if it predates the reservation
+    // check; the platform copy wins in the list rather than the other way round.
+    if (globalIds.has(graph.id)) continue;
+    const isBound = Boolean(binding && binding.workflowId === graph.id);
+    // A locked project locks every graph in it, not only the bound one: `assertProjectUnlocked`
+    // refuses writes to any of them, so the read must not advertise one as editable.
+    const projectLocked = Boolean(binding && binding.locked === true);
+    merged.push({
+      ...applyBindingOverrides(graph, isBound ? binding.overrides : null),
+      scope: 'tenant',
+      locked: projectLocked,
+      canEdit: !projectLocked,
+      namespace: (isBound && binding.namespace) || null,
+      binding: isBound ? { workflowId: graph.id, source: binding.source, locked: binding.locked } : null,
+    });
+  }
+  return scope === 'global' ? merged.filter((graph) => graph.scope === 'global') : merged;
+}
+
+/** One graph by id across both scopes, with the caller's binding applied. */
+function getEffectiveWorkflow(id, { projectId = null, isDefaultProject = false } = {}) {
+  const wanted = model.stableId(id);
+  return listWorkflowsMerged({ projectId, isDefaultProject }).find((graph) => graph.id === wanted) || null;
+}
+
 // -------------------------------------------------------------- agent profiles
 
 /** Tenant profiles merged over the platform defaults (tenant copy wins by id). */
@@ -180,10 +518,20 @@ function getAgentProfile(id) {
   return listAgentProfiles().find((profile) => profile.id === id) || null;
 }
 
-function upsertAgentProfile(input, { actor = null } = {}) {
+function upsertAgentProfile(input, { actor = null, projectId = null, isDefaultProject = false } = {}) {
   const id = model.stableId(input && input.id);
   const name = model.plainText(input && input.name, 120);
   if (!id || !name) return { error: 'Agent profile needs a valid id and name.' };
+  // The side door on the lock: a node renders its CR from the profile it references,
+  // so overwriting `coding` in the default project would edit the fixed lane through
+  // the component list. Only a locked project is gated — a new project customizes
+  // precisely by rewriting these profiles in its own namespace.
+  if (protectedProfileIds(projectId, { isDefaultProject }).has(id)) {
+    return {
+      error: 'This agent profile is used by the locked platform workflow. Duplicate the workflow in a new project to change its components.',
+      code: 'workflow_locked',
+    };
+  }
   // Normalize whatever backend claims the spec for. The credential-shaped env
   // rows `normalizeKagentSpec` drops only stay out of the document if the
   // normalized result is what gets written — validating and then storing the
@@ -333,6 +681,14 @@ function setWorkflowDefaultsSection(section, value) {
     if (!Array.isArray(value)) return { error: 'workflows defaults must be an array.' };
     const graphs = value.map((graph) => model.validateWorkflowGraphV2(graph)).filter((r) => r.ok).map((r) => r.workflow);
     if (graphs.length !== value.length) return { error: 'One or more default workflows failed v2 validation.' };
+    // The tenant seed is the examples list, and every graph it contains lands in a
+    // tenant scope where it would shadow the shared lane by id. An operator who wants
+    // to change the lane changes it through the global surface; keeping the two
+    // addressable sets disjoint is what makes the lock mean something.
+    const reserved = graphs.map((graph) => graph.id).filter((id) => globalStore.isGlobalWorkflowId(id));
+    if (reserved.length) {
+      return { error: `Default workflows may not redefine platform workflow ids: ${reserved.join(', ')}` };
+    }
     workflowDefaults.workflows = graphs;
   } else {
     return { error: `Unknown defaults section "${section}".` };
@@ -351,6 +707,15 @@ module.exports = {
   seedTenantFromDefaults,
   importV1Workflows,
   resetTenantToDefaults,
+  listWorkflowBindings,
+  getWorkflowBinding,
+  putWorkflowBinding,
+  ensureDefaultProjectBinding,
+  assertWorkflowWritable,
+  assertProjectUnlocked,
+  protectedProfileIds,
+  listWorkflowsMerged,
+  getEffectiveWorkflow,
   listAgentProfiles,
   getAgentProfile,
   upsertAgentProfile,

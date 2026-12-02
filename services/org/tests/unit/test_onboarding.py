@@ -7,10 +7,14 @@ from fastapi import BackgroundTasks
 from app.models.enums import OrgRole, ProjectRole
 from app.models.organization import Organization
 from app.models.organization_membership import OrganizationMembership
+from app.models.project import Project
+from app.models.tag import Tag
 from app.models.user import User
 from app.repositories.membership_repo import MembershipRepository
 from app.repositories.org_repo import OrgRepository
 from app.repositories.organization_membership_repo import OrganizationMembershipRepository
+from app.repositories.project_repo import ProjectRepository
+from app.repositories.tag_repo import TagRepository
 from app.repositories.user_repo import UserRepository
 from app.schemas.me import CreateOrgRequest
 from app.schemas.org import OrgUpdate
@@ -113,6 +117,7 @@ async def test_context_silently_creates_default_org_and_project_for_orgless_user
     assert len(org_res.projects) == 1
     proj_res = org_res.projects[0]
     assert proj_res.name == "default"
+    assert proj_res.is_default is True, "the workflow lock keys off this, not the tag"
     assert {t.name for t in proj_res.tags} == {"default=true", "initialise=false"}
 
 
@@ -144,3 +149,44 @@ async def test_is_default_survives_a_rename_and_only_onboarding_sets_it(db_sessi
     legacy = Organization.from_doc({"id": str(org.id), "name": "default"})
     assert legacy.is_default is False
     assert Organization.from_doc(reloaded.to_doc()).is_default is True
+
+
+@pytest.mark.asyncio
+async def test_default_tag_outside_the_free_tier_org_does_not_lock_a_project(db_session):
+    """The project verdict needs both halves, so neither alone can be forged.
+
+    An org admin can create the `default=true` tag in any organization and apply
+    it to any project, so the tag alone would let a paying project claim the
+    locked lane; the org flag alone would lock every project in the free tier.
+    """
+    from app.authz.principal import Principal
+
+    user = User(email="halves@example.com")
+    await UserRepository(db_session).add(user)
+    free_org, _default_project = await ensure_default_organization_and_project(db_session, user)
+    paid_org = await create_organization_for_user(
+        db_session, user, CreateOrgRequest(name="Paid Ltd"), background=BackgroundTasks()
+    )
+    moved_tag = await TagRepository(db_session).add(
+        Tag(org_id=paid_org.id, name=DEFAULT_TAG_DEFAULT)
+    )
+    await ProjectRepository(db_session).add(
+        Project(org_id=paid_org.id, name="Imitator", tags=[moved_tag])
+    )
+    await db_session.commit()
+
+    principal = Principal(
+        user_id=user.id,
+        org_id=paid_org.id,
+        org_role=OrgRole.ORG_ADMIN,
+        is_super_admin=False,
+        email=user.email,
+    )
+    context = await get_context(db_session, principal, user)
+
+    paid = next(org for org in context.organizations if org.id == paid_org.id)
+    assert paid.is_default is False
+    assert [(p.name, p.is_default) for p in paid.projects] == [("Imitator", False)]
+
+    free = next(org for org in context.organizations if org.id == free_org.id)
+    assert [(p.name, p.is_default) for p in free.projects] == [(DEFAULT_PROJECT_NAME, True)]
