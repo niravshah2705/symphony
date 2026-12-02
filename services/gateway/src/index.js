@@ -14,6 +14,7 @@ const { createProxy } = require('./proxy');
 const { blockInternalProxy } = require('./settings-internal-guard');
 const { mountRemovedAgentRouteTombstones } = require('./removed-agent-routes');
 const { mountGlobalQuestionsRoutes } = require('./global-questions-routes');
+const { requireChatAgentScope } = require('./agent-chat-scope');
 const { createAuthenticationMiddleware, requirePermission, requireAuthenticated, publicAuthConfig, bearerToken } = require('./auth');
 const { callJson } = require('./service-client');
 const { createConfigResolver } = require('./config-resolver');
@@ -289,6 +290,12 @@ app.post('/api/agent/business/prepare', requirePermission('workspace'), requireO
 app.post('/api/agent/conversations/:id/attachments', requirePermission('workspace'), requireOrganizationContext(), requireEulaAccepted(), plannerProxy);
 app.post('/api/agent/conversations/:id/attachments/:attachmentId/complete', requirePermission('workspace'), requireOrganizationContext(), requireEulaAccepted(), plannerProxy);
 app.post('/api/agent/conversations/:id/attachments/ask', requirePermission('workspace'), requireOrganizationContext(), requireEulaAccepted(), plannerProxy);
+// A message addressed to a workflow agent is authorized at this boundary — the
+// graph, the persona and the gate verdicts live here and nowhere the page can
+// edit them — and the resolved identity is stamped into the body, so the agent
+// service records what this service permitted rather than what the browser
+// claimed. Registered before the catch-all so this exact path wins.
+app.post('/api/agent/message', requireAuthenticated(), requirePermission('workspace'), requireOrganizationContext(), requireChatAgentScope, plannerProxy);
 // The discovery-question bank and its memory coverage. Registered before the
 // /api/agent catch-all so the bank's own gates win; see global-questions-routes.js
 // for why coverage needs an explicit authentication check and both model-backed

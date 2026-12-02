@@ -99,3 +99,100 @@ test('a reset re-initializes the tenant and marks the collection seeded', () => 
     assert.equal(wf.listWorkflows().length, 0, 'deleting the restored graphs is again a deliberate empty');
   });
 });
+
+/**
+ * The chat picker is derived, never stored: the same graph the canvas draws is
+ * what the agent view lists. These pin the three reasons a node the author
+ * offered can still be absent — a persona that was never granted the category,
+ * an upstream gate nobody has assessed, and a profile that has since been
+ * deleted — plus the one case that must stay open: an agent with no gate
+ * upstream is offered on a fresh tenant, otherwise the picker is empty and
+ * nothing in the product explains why.
+ */
+const gateCards = (passRate) => ({
+  id: 'gc', title: 'Specs gate',
+  cards: [{ id: 'c1', title: 'Readiness', items: ['Acceptance criteria are testable'], threshold: 80, passRate }],
+});
+
+const CHAT_GRAPH = () => ({
+  id: 'chat-flow', name: 'Chat flow', schemaVersion: 3,
+  nodes: [
+    { id: 'g1', kind: 'gate', name: 'Specs gate', gateConfig: gateCards(null) },
+    { id: 'a1', kind: 'agent', refId: 'coding', name: 'Build', chat: true },
+    { id: 'a2', kind: 'agent', refId: 'planning', name: 'Plan', chat: true },
+    { id: 'a6', kind: 'agent', refId: 'testing', name: 'Test', chat: true },
+    { id: 'a3', kind: 'agent', refId: 'launch', name: 'Launch', chat: true },
+    { id: 'a4', kind: 'agent', refId: 'security', name: 'Review' },
+    { id: 'a5', kind: 'agent', refId: 'ghost', name: 'Ghost', chat: true },
+  ],
+  edges: [
+    { id: 'e1', source: 'g1', target: 'a2' },
+    { id: 'e2', source: 'a2', target: 'a6' },
+  ],
+});
+
+test('the chat picker lists offered agents, and nothing the author did not offer', () => {
+  inOrg('chat-picker', () => {
+    wf.seedTenantFromDefaults();
+    const saved = wf.putWorkflow(CHAT_GRAPH(), { actor: 'dev@t.test' });
+    assert.equal(saved.ok, true, saved.error);
+    assert.equal(saved.workflow.schemaVersion, 3, 'a saved graph is labelled with the version that produced it');
+
+    const { agents, excluded } = wf.chatAgentsForWorkflow(saved.workflow, { persona: 'builder' });
+    assert.deepEqual(agents.map((agent) => agent.nodeId), ['a1'], 'only the ungated offered agent is pickable');
+    assert.equal(agents[0].profileId, 'coding');
+    assert.equal(agents[0].crdName, 'chat-flow-a1', 'the runtime identity is derived, not stored');
+    assert.deepEqual(excluded.map((row) => [row.nodeId, row.reason]), [
+      ['a2', 'gate_unassessed'],
+      ['a6', 'gate_unassessed'],
+      ['a3', 'persona_denied'],
+      ['a5', 'profile_missing'],
+    ]);
+    assert.ok(!excluded.some((row) => row.nodeId === 'a4'), 'an agent the author did not offer is silent, not an error row');
+    assert.match(excluded[0].detail, /not been assessed/);
+  });
+});
+
+test('a passed gate unlocks every agent downstream of it, transitively', () => {
+  inOrg('chat-gate-pass', () => {
+    wf.seedTenantFromDefaults();
+    const graph = CHAT_GRAPH();
+    graph.nodes[0].gateConfig = gateCards(95);
+    const { agents, excluded } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'builder' });
+    assert.deepEqual(agents.map((agent) => agent.nodeId), ['a1', 'a2', 'a6']);
+    assert.deepEqual(agents[1].gateIds, ['g1'], 'a two-hop gate still counts as upstream');
+    assert.deepEqual(excluded.map((row) => row.reason), ['persona_denied', 'profile_missing']);
+  });
+
+  inOrg('chat-gate-fail', () => {
+    wf.seedTenantFromDefaults();
+    const graph = CHAT_GRAPH();
+    graph.nodes[0].gateConfig = gateCards(50);
+    const { agents, excluded } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'builder' });
+    assert.deepEqual(agents.map((agent) => agent.nodeId), ['a1']);
+    assert.equal(excluded[0].reason, 'gate_not_passed', 'a scored bar below the threshold is a different answer than no score');
+  });
+
+  inOrg('chat-org-admin', () => {
+    wf.seedTenantFromDefaults();
+    const graph = CHAT_GRAPH();
+    graph.nodes[0].gateConfig = gateCards(95);
+    const { agents, excluded } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'org-admin' });
+    assert.deepEqual(agents.map((agent) => agent.nodeId), ['a1', 'a2', 'a6', 'a3'], 'org-admin is the wildcard grant');
+    assert.deepEqual(excluded.map((row) => row.reason), ['profile_missing']);
+  });
+});
+
+test('chatAgentById answers 403, 409 and 404 for the three kinds of no', () => {
+  inOrg('chat-by-id', () => {
+    wf.seedTenantFromDefaults();
+    const graph = wf.putWorkflow(CHAT_GRAPH()).workflow;
+    assert.equal(wf.chatAgentById(graph, 'a1', { persona: 'builder' }).ok, true);
+    const denied = wf.chatAgentById(graph, 'a3', { persona: 'builder' });
+    assert.equal(denied.status, 403, 'a persona denial is an access answer, not a state of the world');
+    assert.equal(denied.reason, 'persona_denied');
+    assert.equal(wf.chatAgentById(graph, 'a2', { persona: 'builder' }).status, 409);
+    assert.equal(wf.chatAgentById(graph, 'a4', { persona: 'builder' }).status, 404, 'an un-offered node is not in this picker at all');
+    assert.equal(wf.chatAgentById(graph, 'nope', { persona: 'builder' }).status, 404);
+  });
+});

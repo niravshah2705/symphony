@@ -27,6 +27,7 @@ export const AGENT_MODEL_PREFERENCES = Object.freeze([
 // prefix; v2 widens node kinds and agent-node fields. These constants mirror
 // packages/shared-core/src/workflow/model.js — workflow-designer-model.parity.test.mjs pins them.
 export const WORKFLOW_SCHEMA_VERSION_V2 = 2;
+export const WORKFLOW_SCHEMA_VERSION_V3 = 3;
 export const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate']);
 export const WORKFLOW_NODE_BACKENDS = Object.freeze(['substrate', 'kagent']);
 export const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
@@ -45,7 +46,10 @@ export const PERSONA_LABELS = Object.freeze({
 });
 export const DEFAULT_PERSONA_GRANTS = deepFreeze({
   'product-designer': ['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing'],
-  builder: ['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality'],
+  // 'Custom' is the category the gateway stamps on every tenant-authored
+  // profile; omitted from the grant list it made organization-created agents
+  // unusable for everyone but an Org Admin. Mirrors model.js.
+  builder: ['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality', 'Custom'],
   sre: ['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support'],
   'org-admin': null,
 });
@@ -712,6 +716,33 @@ function validateGateConfig(input) {
   return { ok: true, config };
 }
 
+export function clampPercent(value) {
+  return Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+}
+
+/**
+ * Mirror of model.js `gateVerdict` — the server holds the authority, and the
+ * parity test runs a corpus through both because an identity comparison of
+ * constants cannot catch a `>=` becoming a `>`. A card the canvas colours as
+ * passed must be a card the gateway will let the user talk to.
+ */
+export function gateVerdict(cards) {
+  const list = Array.isArray(cards) ? cards : [];
+  const assessed = list.filter((card) => card && card.passRate != null);
+  const met = assessed.filter((card) => card.passRate >= clampPercent(card.threshold));
+  const round = (values) => (values.length
+    ? Math.round(values.reduce((sum, value) => sum + clampPercent(value), 0) / values.length)
+    : 0);
+  return {
+    total: list.length,
+    met: met.length,
+    unassessed: list.length - assessed.length,
+    overall: round(assessed.map((card) => card.passRate)),
+    required: round(list.map((card) => card?.threshold)),
+    passed: list.length > 0 && assessed.length === list.length && met.length === list.length,
+  };
+}
+
 function normalizeNode(input, { usedIds = new Set(), deps = {}, allowedAgentIds, allowedContextIds } = {}) {
   if (!isRecord(input) || !WORKFLOW_NODE_KINDS_V2.includes(input.kind)) return null;
   const id = stableId(input.id) || nextId('node', usedIds, deps);
@@ -760,6 +791,8 @@ function normalizeNode(input, { usedIds = new Set(), deps = {}, allowedAgentIds,
       if (result.errors.length) node.kagentErrors = result.errors;
       node.kagentSpec = result.spec || undefined;
     }
+    // v3 opt-in, mirroring model.js: absent means not offered in the chat picker.
+    if (input.chat === true) node.chat = true;
   }
   return node;
 }
@@ -1484,4 +1517,29 @@ export function personaAllowsCategory(persona, category, grants = DEFAULT_PERSON
   const allowed = allowedCategoriesForPersona(persona, grants);
   if (allowed == null) return true;
   return allowed.includes(String(category || 'Custom'));
+}
+
+/** Mirror of model.js `CATEGORY_SYNONYMS` / `normalizeCategory`. */
+export const CATEGORY_SYNONYMS = Object.freeze({
+  Operations: 'DevOps / deployment',
+  Governance: 'Compliance',
+  Customer: 'Support',
+  Commercial: 'Commercial strategy',
+  Data: 'Data sanitation',
+});
+
+export function normalizeCategory(value) {
+  const text = plainText(value, 120);
+  if (!text) return 'Custom';
+  return CATEGORY_SYNONYMS[text] || text;
+}
+
+/**
+ * Mirror of model.js `migrateV2ToV3`: label the graph, keep every field the
+ * server owns. Never written back from a read.
+ */
+export function migrateV2ToV3(input) {
+  if (!isRecord(input)) return null;
+  if (Number(input.schemaVersion) === WORKFLOW_SCHEMA_VERSION_V3) return input;
+  return { ...input, schemaVersion: WORKFLOW_SCHEMA_VERSION_V3 };
 }

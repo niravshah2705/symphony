@@ -458,3 +458,102 @@ test('reset re-copies the platform defaults over tenant edits', async () => {
     assert.equal(wfStore.getWorkflow('gw-flow'), null);
   } finally { server.close(); }
 });
+
+/**
+ * The two reads the chat picker is built from. What matters here is that the
+ * answer differs by caller: the same graph, served to a Builder and to an Org
+ * Admin, must list different agents — because the persona comes from the verified
+ * uid and not from anything the request carried.
+ */
+const pickable = (passRate, id = 'pick-flow') => ({
+  id, name: 'Picker flow',
+  nodes: [
+    { id: 'g1', kind: 'gate', name: 'Specs gate', gateConfig: { id: 'gc', title: 'Specs', cards: [{ id: 'c1', title: 'Readiness', items: ['a'], threshold: 80, passRate }] } },
+    { id: 's1', kind: 'agent', refId: 'coding', name: 'Build', chat: true, backend: 'substrate', x: 0, y: 0 },
+    { id: 's2', kind: 'agent', refId: 'planning', name: 'Plan', chat: true, x: 60, y: 0 },
+    { id: 's3', kind: 'agent', refId: 'launch', name: 'Launch', chat: true, x: 120, y: 0 },
+    { id: 's4', kind: 'agent', refId: 'testing', name: 'Test', x: 180, y: 0 },
+  ],
+  edges: [{ id: 'e1', source: 'g1', target: 's2' }],
+});
+
+test('GET /:id/chat-agents answers for the caller persona, not the request', async () => {
+  const { app, state } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'GET', '/api/workflows');
+    // Only an admin may save this graph: it references a Launch agent, which the
+    // Builder save gate refuses. The picker read below is the point.
+    state.identity = IDENTITIES.admin;
+    const created = await call(url, 'POST', '/api/workflows', { body: pickable(null) });
+    assert.equal(created.status, 201, created.body && created.body.error);
+
+    state.identity = IDENTITIES.builder;
+    const asBuilder = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.equal(asBuilder.status, 200);
+    assert.deepEqual(asBuilder.body.agents.map((a) => a.nodeId), ['s1']);
+    assert.deepEqual(asBuilder.body.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['s2', 'gate_unassessed'], ['s3', 'persona_denied'],
+    ]);
+    assert.equal(asBuilder.body.persona, 'builder');
+    assert.equal(asBuilder.body.revision, created.body.revision);
+    assert.equal(asBuilder.body.agents[0].crdName, 'pick-flow-s1');
+    assert.ok(!asBuilder.body.excluded.some((a) => a.nodeId === 's4'), 'an un-offered node is silent');
+
+    state.identity = IDENTITIES.admin;
+    const asAdmin = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.deepEqual(asAdmin.body.agents.map((a) => a.nodeId), ['s1']);
+    assert.deepEqual(asAdmin.body.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['s2', 'gate_unassessed'], ['s3', 'persona_denied'],
+    ], 'the admin ROLE may save the graph, but the picker reads the admin PERSONA — which defaults to builder');
+
+    // Score the gate through the same API a reviewer uses, and the list widens.
+    const scored = await call(url, 'PUT', '/api/workflows/pick-flow', {
+      body: { ...pickable(95), revision: asAdmin.body.revision },
+    });
+    assert.equal(scored.status, 200, scored.body && scored.body.error);
+
+    state.identity = IDENTITIES.builder;
+    const after = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.deepEqual(after.body.agents.map((a) => a.nodeId), ['s1', 's2'],
+      'a passed gate unlocks the step downstream of it for the persona that may use it');
+    assert.deepEqual(after.body.excluded.map((a) => a.nodeId), ['s3']);
+
+    assert.equal((await call(url, 'GET', '/api/workflows/nope/chat-agents')).status, 404);
+  } finally { server.close(); }
+});
+
+test('GET /chat-agents aggregates the tenant, offering what is reachable and explaining the rest', async () => {
+  const { app, state } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'GET', '/api/workflows');
+    state.identity = IDENTITIES.admin;
+    await call(url, 'POST', '/api/workflows', { body: pickable(95, 'pick-2') });
+    state.identity = IDENTITIES.builder;
+    const list = await call(url, 'GET', '/api/workflows/chat-agents');
+    assert.equal(list.status, 200);
+    const ids = list.body.workflows.map((w) => w.id);
+    assert.ok(ids.includes('pick-2'));
+    assert.ok(ids.includes('default-adlc'), 'the platform graphs offer their own starts on a fresh tenant');
+    assert.ok(ids.includes('default-quickstart'));
+    const flow = list.body.workflows.find((w) => w.id === 'pick-2');
+    assert.deepEqual(flow.agents.map((a) => a.nodeId), ['s1', 's2']);
+    assert.equal(list.body.persona, 'builder');
+    const quickstart = list.body.workflows.find((w) => w.id === 'default-quickstart');
+    assert.deepEqual(quickstart.agents.map((a) => a.nodeId), ['qs-plan'],
+      'a builder with nothing scored yet still has one agent they can talk to');
+    const adlc = list.body.workflows.find((w) => w.id === 'default-adlc');
+    assert.deepEqual(adlc.agents, [], 'every ADLC offer sits outside the Builder persona on a fresh tenant');
+    assert.deepEqual(adlc.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['ideation', 'persona_denied'], ['monitoring', 'persona_denied'],
+    ], 'a step the persona may not use never reports gate state — the denial is the whole answer');
+
+    await call(url, 'PUT', '/api/workflows/me/persona', { body: { persona: 'sre' } });
+    const asSre = await call(url, 'GET', '/api/workflows/chat-agents');
+    const sreAdlc = asSre.body.workflows.find((w) => w.id === 'default-adlc');
+    assert.deepEqual(sreAdlc.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['ideation', 'persona_denied'], ['monitoring', 'gate_unassessed'],
+    ], 'the same node becomes an explained refusal once the persona holds it: the Specs Gate has no scores yet');
+  } finally { server.close(); }
+});

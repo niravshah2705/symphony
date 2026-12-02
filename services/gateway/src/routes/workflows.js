@@ -299,6 +299,41 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     return res.status(outcome.ok ? 200 : 502).json({ ...outcome, workflowId: graph.id, nodeId: node.id, backend: 'substrate' });
   }));
 
+  // Every graph the tenant has, aggregated for the chat picker. The agent view
+  // has no workflow selected — a person chooses an agent, not a workflow and
+  // then an agent — so the rail lists across the collection in one request.
+  // A graph with nothing offered contributes nothing and is dropped.
+  router.get('/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const workflows = wfStore.listWorkflows()
+      .map((graph) => {
+        const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+        return { id: graph.id, name: graph.name, revision: graph.revision, agents, excluded };
+      })
+      .filter((graph) => graph.agents.length || graph.excluded.length);
+    return res.set('Cache-Control', 'no-store').json({ persona: ctx.persona, workflows });
+  }));
+
+  // The agent list the chat picker is built from, for one saved workflow.
+  //
+  // Computed server-side and never assembled from the browser's filtered copy:
+  // the persona comes from the verified uid, and the gate verdicts come from the
+  // stored cards. `excluded` carries a reason per unavailable node so the rail
+  // can say why an agent is missing instead of showing a shorter list.
+  router.get('/:id/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const graph = wfStore.getWorkflow(workflowId(req));
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+    return res.set('Cache-Control', 'no-store').json({
+      workflowId: graph.id,
+      revision: graph.revision,
+      persona: ctx.persona,
+      agents,
+      excluded,
+    });
+  }));
+
   // ---------------------------------------------- platform-global defaults API
 
   router.get('/defaults', asyncHandler(async (req, res) => {

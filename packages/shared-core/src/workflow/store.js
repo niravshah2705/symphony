@@ -23,7 +23,9 @@ function byId(list) {
 // ------------------------------------------------------------------ workflows
 
 function listWorkflows() {
-  return readStore().workflows;
+  // Read-time v2 -> v3 labelling only; never persisted from here. See
+  // `migrateV2ToV3` for why re-normalizing would be wrong.
+  return readStore().workflows.map((workflow) => model.migrateV2ToV3(workflow) || workflow);
 }
 
 function getWorkflow(id) {
@@ -37,7 +39,7 @@ function getWorkflow(id) {
  * { ok, workflow } | { conflict, workflow } | { error, errors? }.
  */
 function putWorkflow(input, { expectedRevision = null, actor = null } = {}) {
-  const validated = model.validateWorkflowGraphV2(input);
+  const validated = model.validateWorkflowGraphV3(input);
   if (!validated.ok) return { error: validated.errors[0] || 'Workflow is invalid.', errors: validated.errors };
   const current = readStore();
   const existing = current.workflows.find((workflow) => workflow.id === validated.workflow.id) || null;
@@ -143,7 +145,7 @@ function importV1Workflows(graphs) {
     const migrated = model.migrateV1ToV2(raw);
     if (!migrated || seen.has(migrated.id)) continue;
     seen.add(migrated.id);
-    imported.push({ ...migrated, revision: 1, updatedAt: stamp, updatedBy: 'v1-import' });
+    imported.push({ ...model.migrateV2ToV3(migrated), revision: 1, updatedAt: stamp, updatedBy: 'v1-import' });
   }
   if (!imported.length) return { ok: false, skipped: true, reason: 'No supplied workflow was valid.', workflows: current.workflows };
   writeStore({ ...current, workflows: imported, workflowGraphsSeededAt: current.workflowGraphsSeededAt || stamp });
@@ -199,7 +201,7 @@ function upsertAgentProfile(input, { actor = null } = {}) {
     custom: true,
     id,
     name,
-    category: model.plainText(input.category, 120) || 'Custom',
+    category: model.normalizeCategory(input.category),
     persona: model.PERSONAS.includes(input.persona) ? input.persona : DEFAULT_PERSONA,
     purpose: model.plainText(input.purpose, 600),
     inputs: Array.isArray(input.inputs) ? input.inputs.map((v) => model.plainText(v, 240)).filter(Boolean).slice(0, 20) : [],
@@ -296,6 +298,104 @@ function graphPersonaViolations(graph, persona, grants = personaGrants()) {
   return violations;
 }
 
+// ------------------------------------------------------------- chat agents
+
+/**
+ * The agents one stored workflow offers in the chat picker, and why the ones
+ * that are missing do not appear.
+ *
+ * Four conditions, ordered to produce the most useful explanation: the author
+ * opted the node in (`chat: true`), its `refId` still resolves to a profile, the
+ * caller's persona is granted that profile's category, and every gate node
+ * upstream of it has passed.
+ *
+ * The gate dependency is DERIVED from the edges and never stored. The DAG is
+ * what the author drew, and a `requiresGates[]` copied off it would go stale the
+ * moment an edge moved — two authorities disagreeing on reload, with nothing
+ * reconciling them. Reachability is transitive, so a late gate locks the whole
+ * lane below it rather than only its immediate neighbour.
+ *
+ * Nodes the author never offered are skipped rather than reported: an
+ * un-offered step is not blocked, it is just not a chat agent, and listing one
+ * per node would bury the three exclusions an operator can actually act on.
+ */
+function chatAgentsForWorkflow(workflow, { persona, grants = personaGrants() } = {}) {
+  const agents = [];
+  const excluded = [];
+  if (!workflow || !Array.isArray(workflow.nodes)) return { agents, excluded };
+  const edges = Array.isArray(workflow.edges) ? workflow.edges : [];
+  const profiles = byId(listAgentProfiles());
+  const describe = (node, profile) => ({
+    nodeId: node.id,
+    name: node.name || (profile ? profile.name : node.id),
+    profileId: profile ? profile.id : null,
+    category: profile ? profile.category : 'Custom',
+    backend: node.backend || 'substrate',
+    harness: node.harness || '',
+    modelFamily: node.modelFamily || '',
+    taskTier: node.taskTier || 'medium',
+    // Deterministic, so the runtime identity is derived here rather than stored:
+    // a published node becomes the CR named `${workflow}-${node}` (the graph is
+    // in the name because a bare `n1` collides across every tenant workflow).
+    crdName: workflow.id ? `${workflow.id}-${node.id}` : null,
+  });
+  const gateState = workflow.nodes
+    .filter((node) => node && node.kind === 'gate' && node.gateConfig)
+    .map((gate) => ({ id: gate.id, name: gate.name, verdict: model.gateVerdict(gate.gateConfig.cards) }));
+
+  for (const node of workflow.nodes) {
+    if (!node || node.kind !== 'agent' || node.chat !== true) continue;
+    const profile = node.refId ? profiles.get(node.refId) : null;
+    if (!profile) {
+      excluded.push({ ...describe(node, null), reason: 'profile_missing', detail: 'This step points at an agent profile that no longer exists.' });
+      continue;
+    }
+    if (!model.personaAllowsCategory(persona, profile.category, grants)) {
+      excluded.push({
+        ...describe(node, profile),
+        reason: 'persona_denied',
+        detail: `The "${profile.category}" category is not granted to the ${persona} persona.`,
+      });
+      continue;
+    }
+    const upstream = gateState.filter((gate) => model.pathExists(edges, gate.id, node.id));
+    const blocking = upstream.filter((gate) => !gate.verdict.passed);
+    if (blocking.length) {
+      // Unassessed outranks below-threshold: "nobody has scored this yet" is the
+      // actionable answer, and reporting a 0% against the bar would read as a
+      // failed assessment that already happened.
+      const unassessed = blocking.find((gate) => gate.verdict.unassessed);
+      const gate = unassessed || blocking[0];
+      const verdict = gate.verdict;
+      excluded.push({
+        ...describe(node, profile),
+        reason: unassessed ? 'gate_unassessed' : 'gate_not_passed',
+        gateIds: blocking.map((item) => item.id),
+        detail: unassessed
+          ? `${gate.name}: ${verdict.unassessed} of ${verdict.total} cards have not been assessed.`
+          : `${gate.name}: ${verdict.total - verdict.met} of ${verdict.total} cards are below their threshold.`,
+      });
+      continue;
+    }
+    agents.push({ ...describe(node, profile), gateIds: upstream.map((gate) => gate.id) });
+  }
+  return { agents, excluded };
+}
+
+/**
+ * One agent node the picker may offer, or the reason it may not. Returns null
+ * when the node is not an agent, is not in this workflow, or is excluded for
+ * this caller — the caller decides between 404 and 403.
+ */
+function chatAgentById(workflow, nodeId, options = {}) {
+  const { agents, excluded } = chatAgentsForWorkflow(workflow, options);
+  const allowed = agents.find((agent) => agent.nodeId === nodeId);
+  if (allowed) return { ok: true, agent: allowed };
+  const blocked = excluded.find((agent) => agent.nodeId === nodeId);
+  if (blocked) return { ok: false, status: blocked.reason === 'persona_denied' ? 403 : 409, reason: blocked.reason, detail: blocked.detail };
+  return { ok: false, status: 404, reason: 'unknown_agent' };
+}
+
 // ------------------------------------------------------- platform-global layer
 
 /** Merged platform defaults: code fixtures overridden by the legacy singleton. */
@@ -331,7 +431,7 @@ function setWorkflowDefaultsSection(section, value) {
     workflowDefaults.agentProfiles = value;
   } else if (section === 'workflows') {
     if (!Array.isArray(value)) return { error: 'workflows defaults must be an array.' };
-    const graphs = value.map((graph) => model.validateWorkflowGraphV2(graph)).filter((r) => r.ok).map((r) => r.workflow);
+    const graphs = value.map((graph) => model.validateWorkflowGraphV3(graph)).filter((r) => r.ok).map((r) => r.workflow);
     if (graphs.length !== value.length) return { error: 'One or more default workflows failed v2 validation.' };
     workflowDefaults.workflows = graphs;
   } else {
@@ -359,6 +459,8 @@ module.exports = {
   getUserPersona,
   setUserPersona,
   graphPersonaViolations,
+  chatAgentsForWorkflow,
+  chatAgentById,
   effectiveWorkflowDefaults,
   setWorkflowDefaultsSection,
 };
