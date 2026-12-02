@@ -282,8 +282,41 @@ function stageChart(chartSrc) {
   const lines = fs.readFileSync(chartYaml, 'utf8').split('\n');
   const at = lines.findIndex((l) => /^dependencies:/.test(l));
   if (at < 0) die('Chart.yaml has no dependencies: block — the staging step is now wrong, fix it rather than trusting it');
+
+  // A vendored charts/ is gitignored, so it exists only if someone ran `helm dependency
+  // update` here — and when it does, stripping the block above is not enough. The
+  // `condition:` keys live IN that block, and helm renders everything under charts/
+  // regardless of Chart.yaml, so all four subcharts become unconditional. Temporal is what
+  // trips first: its own values default `server.enabled: true`, so server-secret.yaml runs
+  // and the lint dies with "Please specify sql password or existing secret for default
+  // store" — a failure that looks like a broken values file while `temporal.enabled: false`
+  // is sitting in values-kind.yaml doing exactly what it says.
+  const vendored = path.join(STAGED_CHART, 'charts');
+  const owned = fs.existsSync(vendored) ? fs.readdirSync(vendored).sort() : [];
   fs.writeFileSync(chartYaml, `${lines.slice(0, at).join('\n')}\n`);
   fs.rmSync(path.join(STAGED_CHART, 'Chart.lock'), { force: true });
+  fs.rmSync(vendored, { recursive: true, force: true });
+
+  // Deleting them loses nothing only while every condition stays false, so prove it with
+  // helm rather than with a YAML parser: render the chart with its dependencies INTACT and
+  // require that no subchart contributed an object. Two ways that render fails, both worth
+  // stopping for — a condition flipped to true in values-kind.yaml (the subchart renders,
+  // and with charts/ gone the database it was supposed to create silently is not), and a
+  // stale or broken vendored tarball. Skipped when charts/ is absent, which is the normal
+  // checkout: there is nothing there to drop.
+  if (owned.length) {
+    const intact = run('helm', ['template', RELEASE, chartSrc, '-f', VALUES], { read: true, allowFail: true, timeout: 120000 });
+    if (intact.failed) {
+      die(`the staged chart drops the vendored subcharts (${owned.join(', ')}) because every condition in values-kind.yaml `
+        + `is false, but the chart with them intact does not render: ${intact.stdout.split('\n').slice(-2).join(' ')}`);
+    }
+    const fromSubcharts = intact.stdout.split('\n').filter((l) => /^# Source: \S+\/charts\//.test(l));
+    if (fromSubcharts.length) {
+      die(`the staged chart drops the vendored subcharts (${owned.join(', ')}), but a subchart condition is enabled: `
+        + `${[...new Set(fromSubcharts.map((l) => l.split('/')[1]))].join(' ')} would have rendered ${fromSubcharts.length} objects.`);
+    }
+    log(`  vendored subcharts removed (${owned.length}: ${owned.join(', ')}) — none of them renders under ${path.basename(VALUES)}`);
+  }
 
   run('helm', ['lint', STAGED_CHART, '-f', VALUES], { timeout: 120000 });
   log(`  chart staged + linted (version ${readChartVersion(path.join(chartSrc, 'Chart.yaml'))})`);
@@ -583,12 +616,24 @@ async function verify(env) {
   const temporalSchemas = pgq('SELECT count(*) FROM schema_version', 'temporal');
   note('temporal database + schemas', Number(temporalSchemas || 0) > 0, `${temporalSchemas} rows`);
 
-  const pods = run('kubectl', ['get', 'pods', '-n', NAMESPACE, '--no-headers'], { allowFail: true }).stdout.split('\n').filter(Boolean);
-  const notReady = pods.filter((line) => {
-    const status = line.trim().split(/\s+/)[2];
-    return status !== 'Running' && status !== 'Completed';
+  // A pod carrying a deletionTimestamp is the rollout that just SUCCEEDED, not a workload
+  // that is down: `rollout status` returns as soon as the new ReplicaSet is Available, while
+  // its predecessor is still inside the grace period. Listing the namespace at that moment
+  // reported Terminating as not-ready and failed a healthy install, which sent the next
+  // operator to the logs of a pod that was already gone. Reported, not ignored: a pod stuck
+  // in Terminating is visible here, and a pod that never came up still fails the check.
+  const rows = run('kubectl', ['get', 'pods', '-n', NAMESPACE, '-o',
+    'jsonpath={range .items[*]}{.metadata.name}|{.status.phase}|{.metadata.deletionTimestamp}{"\n"}{end}'],
+    { allowFail: true }).stdout.split('\n').filter(Boolean);
+  const draining = rows.filter((l) => l.split('|')[2]).map((l) => l.split('|')[0]);
+  const notReady = rows.filter((l) => {
+    const [name, status, del] = l.split('|');
+    return !del && status !== 'Running' && status !== 'Succeeded' && status !== 'Completed'
+      ? `${name} ${status}` : false;
   });
-  note('all pods Running/Completed', notReady.length === 0, notReady.length ? `${notReady.join(' | ')}` : `${pods.length} pods`);
+  note('all pods Running/Completed', notReady.length === 0,
+    notReady.length ? notReady.join(' | ')
+      : `${rows.length} pods${draining.length ? ` (${draining.length} draining: ${draining.join(' ')})` : ''}`);
 
   return { ok: verdicts.every((v) => v.startsWith('OK')), verdicts };
 }

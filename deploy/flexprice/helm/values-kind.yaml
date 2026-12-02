@@ -93,6 +93,15 @@ imagePullSecrets: []
 # enabled is flipped per phase by the script (infra phase runs with all three off).
 # Single node: HPA needs metrics-server (kind ships none) and a PDB on one replica
 # only blocks drain, so both are off.
+#
+# All three are the same static Go binary, and the sizes below are what that means on
+# this node. Measured cgroup peaks (api 34Mi, consumer 46Mi, worker 37Mi — 23/43/29Mi of
+# that anon, the rest page cache): the previous 1Gi/768Mi/512Mi limits were the chart's
+# cloud defaults, and they were the single largest block of paper in the node's limit
+# column — 2.2Gi of commitments against ~120Mi of usage. Each new limit is still ~10x the
+# observed peak, so an ingest burst is a throttle rather than an OOMKill. Measured on pods
+# rolled minutes ago, which is why the multiple is generous and not 2x: raise a number here
+# only from a peak, never to silence a warning.
 api:
   enabled: true
   replicaCount: 1
@@ -103,10 +112,10 @@ api:
   resources:
     requests:
       cpu: 150m
-      memory: 512Mi
+      memory: 256Mi
     limits:
       cpu: 750m
-      memory: 1Gi
+      memory: 512Mi
 
 consumer:
   enabled: true
@@ -118,10 +127,10 @@ consumer:
   resources:
     requests:
       cpu: 100m
-      memory: 384Mi
+      memory: 128Mi
     limits:
       cpu: 500m
-      memory: 768Mi
+      memory: 256Mi
 
 worker:
   enabled: true
@@ -133,10 +142,10 @@ worker:
   resources:
     requests:
       cpu: 75m
-      memory: 256Mi
+      memory: 128Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 256Mi
 
 frontend:
   # The UI is a separate image (flexprice-front) and a separate question; the
@@ -214,17 +223,25 @@ postgres:
       # to answer the probe while it is also doing the work.
       requests:
         cpu: 250m
-        # Measured, not guessed: cgroup memory.peak on this pod was 267Mi, so the 256Mi this
-        # file used to ask for sat BELOW the working set — which makes the billing database
-        # the kubelet's first eviction candidate on a node whose limits are oversubscribed.
+        # Measured, not guessed: cgroup memory.peak on this pod is 329Mi (267Mi before the
+        # billing traffic came back), so the 256Mi this file used to ask for sat BELOW the
+        # working set — which makes the billing database the kubelet's first eviction
+        # candidate on a node whose limits are oversubscribed.
         # 384Mi is the configuration floor, not the peak: shared_buffers is 128MiB and
         # Postgres mmaps the pool, so a peak below it is faulted memory rather than a bound.
         memory: 384Mi
       limits:
         cpu: 2
-        # 1Gi leaves room above 384Mi of request for work_mem x max_connections (4MiB x 100)
-        # on top of the buffer pool.
-        memory: 1Gi
+        # 1Gi was the 100-connection number: shared_buffers 128MiB + work_mem 4MiB x
+        # max_connections 100 + maintenance_work_mem 64MiB = ~992MiB, so the limit only
+        # covered a worst case that this server never reaches. Measured on a loaded node
+        # (billing traffic + LiteLLM sharing it): 42 backends — 31 of them Temporal, 3
+        # flexprice, 2 litellm — against a cgroup peak of 329MiB of which only 71MiB is
+        # anon, the rest page cache Postgres is happy to lose. 42 x 8MiB + 128 + 64 = ~530MiB
+        # of real worst case, so 768MiB keeps a 45% margin on the connection pool as it
+        # actually runs while returning 256MiB to the node's overcommitted limit column.
+        # Below this the margin stops being about cache and starts being about an OOMKill.
+        memory: 768Mi
 
 # ── ClickHouse (hand-rolled standalone) ────────────────────────────────────────
 clickhouse:
@@ -282,9 +299,14 @@ kafkaConfig:
     # The image's own default is -Xmx1G -Xms1G, and nothing in the chart overrode it, so a
     # full gigabyte of *committed* heap sat inside a 768Mi request: the container was the
     # eviction candidate whenever the node came under pressure, whatever its RSS looked like.
-    # 512Mi is ample for a single-broker KRaft stack locally, and it restores the ~500Mi that
-    # the limit has to leave for metaspace, off-heap buffers, thread stacks and — the part
-    # Kafka actually depends on — the page cache.
+    # 512Mi restores the ~500Mi that the limit has to leave for metaspace, off-heap buffers,
+    # thread stacks and — the part Kafka actually depends on — the page cache.
+    #
+    # It is not roomier than that. From the broker's own GC log over a two-hour window with
+    # billing traffic running: live set after each young collection oscillates 190-324Mi, so
+    # a 512Mi committed heap runs at up to 63% occupancy and collects roughly every 10 s.
+    # Lowering heapOpts further does not save node memory either — Xms equals Xmx precisely so
+    # the reservation is honest — it buys more frequent pauses on the one bus metering writes to.
     heapOpts: "-Xmx512m -Xms512m"
     resources:
       # Same reason as postgres: cp-kafka's readiness exec runs
@@ -296,9 +318,13 @@ kafkaConfig:
         memory: 768Mi
       limits:
         cpu: 1500m
-        # 1Gi, down from 1536Mi. It must stay above heapOpts rather than near it: the 652Mi
-        # cgroup peak is a floor on faulted memory, not the ceiling a committed 1GiB heap
-        # plus off-heap will reach under load.
+        # 1Gi, down from 1536Mi — and this one stops here, unlike the other three databases.
+        # Measured with the heap change in effect: cgroup 763Mi current / 866Mi peak, of which
+        # 680Mi is ANON (committed heap 512Mi + ~46Mi metaspace + 105 thread stacks + code
+        # cache), and only 73Mi is inactive page cache. Anon is the part the kernel cannot
+        # reclaim when a container reaches its limit, so a 768Mi limit here is not headroom
+        # management, it is an OOMKill of the metering bus the moment the broker grows.
+        # 1Gi leaves 344Mi above the current anon; that is the smallest honest number.
         memory: 1Gi
 
 # ── Redis (hand-rolled, single node, no auth) ─────────────────────────────────
