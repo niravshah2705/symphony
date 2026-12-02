@@ -231,6 +231,46 @@ hardcoded literals in the chart while `scripts/flexprice-helm.js`
 in the same second and restarted postgres, kafka, clickhouse and redis together.
 Probe windows are now values keys, so an upgrade renders what is already deployed.
 
+**Keeping the trio off is a flag now, not a `kubectl scale`.** `OTEL_REPLICAS=0
+bash fleet-local/scripts/setup-env.sh --from 5` (or the same on
+`scripts/setup/s05-observability.sh`) installs the three Deployments at zero
+replicas instead of removing them. The flag exists because the stack was turned
+off by hand twice and came back on by itself: `deploy/observability/otel-system.json`
+is the only source of those three objects and step 5 re-applies it on every run, so an
+imperative scale is undone by design. Verified by server-side dry run against the live
+cluster — plain apply of the file returns `jaeger=1 opentelemetry-collector=1
+prometheus=1`, the override returns `0 0 0`, and the override refuses to apply unless it
+finds exactly three Deployments (a renamed or relocated workload must fail loudly rather
+than apply a document that leaves the stack up). **Consequence while off:**
+`docs/SUBSTRATE_METRICS.md` has actor-session billing reading this Prometheus, so local
+cost graphs and the reconciliation oracle have no source. `scripts/kind-metrics-install.sh`
+now says so as a `note` instead of `FAIL`-ing the two contracts, which are read from the
+ConfigMaps and stay verifiable at zero replicas.
+
+Two real findings came out of that guard run:
+
+- **Its default context was wrong for this cluster.** It defaulted to `kind-kind`
+  (the name the `deploy/kagent` scripts use) while fleet-local builds
+  `flexprice-local` (`scripts/setup/_common.sh:8` → `kind-flexprice-local`), so the
+  guard reported `namespace otel-system not reachable` — a context mismatch dressed up as
+  a broken telemetry contract, on the very path step 5 uses to check it. It now honours
+  `KUBE_CONTEXT`, then whichever of the two names exists here, and prints the chosen
+  context in its header either way.
+- **The live `otel-system/opentelemetry-collector-config` is *ahead* of the repo**, and
+  the drift `FAIL` is correct: three objects carry a Langfuse OTLP trace exporter that no
+  manifest in this repo creates — the `otlphttp/langfuse` exporter plus its entry in
+  `service.pipelines.traces.exporters` in the ConfigMap, `envFrom: secretRef
+  langfuse-otlp-keys (optional: true)` on the collector Deployment, and the Secret itself
+  (`LANGFUSE_OTLP_BASIC`, double-base64: a Langfuse key pair — **never commit it, never
+  print it**). Same class of defect as T-20: a hand-patch that the next scripted apply
+  silently removes. So `--apply`, and a plain step-5 re-run, would delete the exporter and
+  tracing to Langfuse would stop with no error anywhere. `--snapshot` is the right
+  direction for the ConfigMap, but only *together with* the `envFrom` in
+  `otel-system.json` and a script that mints the Secret from `langfuse-stores` the way
+  `scripts/30-litellm.sh` does — snapshotting the ConfigMap alone would persist a config
+  that references an env var nothing supplies. Left unbacked here deliberately: capturing
+  it is Langfuse work, not the ClickHouse/capacity change this documents.
+
 ## T-09 (rejected approach) Google GCS as the snapshot store
 
 User asked about "google gsc for storage" → clarified **no AWS/GCP account exists**.

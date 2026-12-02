@@ -31,7 +31,18 @@
 #   --report    print the install/skip decision table and stop
 set -uo pipefail
 
-CTX="${KUBE_CONTEXT:-kind-kind}"
+# Two kind cluster names are in use in this repo: the fleet-local setup scripts default to
+# kind-flexprice-local (fleet-local/scripts/setup/_common.sh:8) and the deploy/kagent scripts
+# default to kind-kind. A single hardcoded default is wrong on one of them, and wrong looks
+# like "namespace otel-system not reachable" — a contract failure that is really a context
+# mismatch. So honour KUBE_CONTEXT, then whichever of the two exists here.
+CTX="${KUBE_CONTEXT:-}"
+if [ -z "$CTX" ]; then
+  for c in kind-flexprice-local kind-kind; do
+    if kubectl config get-contexts -o name 2>/dev/null | grep -qx "$c"; then CTX="$c"; break; fi
+  done
+fi
+CTX="${CTX:-kind-flexprice-local}"
 NS="otel-system"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KUSTOMIZE_DIR="$HERE/deploy/flexprice/kind"
@@ -180,6 +191,19 @@ verify() {
   fi
   ok "context $CTX, namespace $NS"
 
+  # Is the stack simply switched off? OTEL_REPLICAS=0 (see
+  # fleet-local/scripts/setup/s05-observability.sh) scales all three Deployments to 0 on a
+  # node that cannot carry them — that is the T-12 remedy, not a fault. Everything this
+  # function checks above reads the two ConfigMaps, so the telemetry contract stays
+  # verifiable while the workloads are down; only the live queries below need a Prometheus
+  # that is running. Reporting the toggle is the difference between "contract broken" and
+  # "not measuring right now" for whoever reads this output next.
+  local otel_off=0
+  if [ -n "$(kubectl --context "$CTX" -n "$NS" get deploy -o jsonpath='{.items[?(@.spec.replicas==0)].metadata.name}' 2>/dev/null)" ] \
+     && [ -z "$(kubectl --context "$CTX" -n "$NS" get deploy -o jsonpath='{.items[?(@.spec.replicas>0)].metadata.name}' 2>/dev/null)" ]; then
+    otel_off=1
+  fi
+
   local ready
   ready=$(kubectl --context "$CTX" -n "$NS" get deploy \
     -o jsonpath='{range .items[*]}{.metadata.name}={.status.readyReplicas}{" "}{.spec.replicas}{"\n"}{end}' 2>/dev/null)
@@ -250,32 +274,38 @@ verify() {
   fi
 
   # -- live proof that the scrape path is alive right now
-  kubectl --context "$CTX" -n "$NS" port-forward svc/prometheus "$PROM_LOCAL_PORT:9090" \
-    >/tmp/fleet-metrics-pf.log 2>&1 &
-  local pf=$!
-  # disown so bash job control does not print "Terminated: 15" when the trap
-  # below kills it; the pid is still killable, it is just no longer a job.
-  disown "$pf" 2>/dev/null || true
-  trap 'kill '"$pf"' >/dev/null 2>&1' RETURN
-  sleep 3
-  local up
-  up=$(curl -s --max-time 8 "http://localhost:$PROM_LOCAL_PORT/api/v1/query" \
-        --data-urlencode 'query=count(up{job="otel-collector-self"} == 1)' | node -e '
-    let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const r=JSON.parse(d).data.result;console.log(r.length?r[0].value[1]:"0")}catch(e){console.log("ERR")}})')
-  if [ "$up" = "2" ]; then
-    ok "both collector scrape targets are up (8888 self-metrics, 8889 exported metrics)"
+  if [ "$otel_off" = 1 ]; then
+    note "otel-system is at 0 replicas (OTEL_REPLICAS=0): nothing to scrape, so this is skipped rather than failed."
+    note "consequence — docs/SUBSTRATE_METRICS.md bills actor sessions from this Prometheus: local cost"
+    note "graphs and the reconciliation oracle are dark until the stack is back on (OTEL_REPLICAS=1 and re-run)."
   else
-    bad "expected 2 up targets on job otel-collector-self, got $up — see /tmp/fleet-metrics-pf.log"
-  fi
+    kubectl --context "$CTX" -n "$NS" port-forward svc/prometheus "$PROM_LOCAL_PORT:9090" \
+      >/tmp/fleet-metrics-pf.log 2>&1 &
+    local pf=$!
+    # disown so bash job control does not print "Terminated: 15" when the trap
+    # below kills it; the pid is still killable, it is just no longer a job.
+    disown "$pf" 2>/dev/null || true
+    trap 'kill '"$pf"' >/dev/null 2>&1' RETURN
+    sleep 3
+    local up
+    up=$(curl -s --max-time 8 "http://localhost:$PROM_LOCAL_PORT/api/v1/query" \
+          --data-urlencode 'query=count(up{job="otel-collector-self"} == 1)' | node -e '
+      let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const r=JSON.parse(d).data.result;console.log(r.length?r[0].value[1]:"0")}catch(e){console.log("ERR")}})')
+    if [ "$up" = "2" ]; then
+      ok "both collector scrape targets are up (8888 self-metrics, 8889 exported metrics)"
+    else
+      bad "expected 2 up targets on job otel-collector-self, got $up — see /tmp/fleet-metrics-pf.log"
+    fi
 
-  local ate
-  ate=$(curl -s --max-time 8 "http://localhost:$PROM_LOCAL_PORT/api/v1/query" \
-        --data-urlencode 'query=count(count by (ate_template_atespace) (ate_actor_stats_cpu_time_seconds_total))' | node -e '
-    let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const r=JSON.parse(d).data.result;console.log(r.length?r[0].value[1]:"0")}catch(e){console.log("ERR")}})')
-  if [ "${ate:-0}" != "0" ] && [ "$ate" != "ERR" ]; then
-    ok "ate_actor_stats_* present for $ate atespace(s) — the reconciliation oracle has a source"
-  else
-    note "no ate_actor_stats_* series yet: the substrate control plane has sampled no actors in this cluster"
+    local ate
+    ate=$(curl -s --max-time 8 "http://localhost:$PROM_LOCAL_PORT/api/v1/query" \
+          --data-urlencode 'query=count(count by (ate_template_atespace) (ate_actor_stats_cpu_time_seconds_total))' | node -e '
+      let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const r=JSON.parse(d).data.result;console.log(r.length?r[0].value[1]:"0")}catch(e){console.log("ERR")}})')
+    if [ "${ate:-0}" != "0" ] && [ "$ate" != "ERR" ]; then
+      ok "ate_actor_stats_* present for $ate atespace(s) — the reconciliation oracle has a source"
+    else
+      note "no ate_actor_stats_* series yet: the substrate control plane has sampled no actors in this cluster"
+    fi
   fi
 
   printf '\n'
@@ -284,8 +314,15 @@ verify() {
     printf 'a dropped metric series looks identical to an actor that never ran.\n'
     return 1
   fi
-  printf 'All contracts hold. For the end-to-end OTLP->scrape->PromQL proof run:\n'
-  printf '  ./scripts/kind-otel-roundtrip.sh\n'
+  printf 'All contracts hold.'
+  if [ "$otel_off" = 1 ]; then
+    printf ' The stack is at 0 replicas, so the end-to-end OTLP->scrape->PromQL\n'
+    printf 'proof cannot run either. Re-run with the stack on (OTEL_REPLICAS=1) and then:\n'
+    printf '  ./scripts/kind-otel-roundtrip.sh\n'
+  else
+    printf ' For the end-to-end OTLP->scrape->PromQL proof run:\n'
+    printf '  ./scripts/kind-otel-roundtrip.sh\n'
+  fi
 }
 
 apply() {
