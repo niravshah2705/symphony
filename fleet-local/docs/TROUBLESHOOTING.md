@@ -217,11 +217,34 @@ buffer pool. Sizing from peaks alone would under-size a warm database:
 | `ate-system/postgres` | **1Gi** (1056Mi pod, incl. sidecar) | 2Gi | **98Mi** | **largest single reservation on the node for a database peaking at 98 MiB.** Deliberately *not* patched: no manifest in this repo — `ate-setup` creates it (it is also the `ate-setup/Apply` entry in `managedFields`), so any `kubectl patch` is reverted on that tool's next run, exactly like the otel scale-down below. Change it upstream in the substrate bootstrap or not at all. |
 | `flexprice/flexprice-postgresql` | 16Mi | 64Mi | 4.9Mi | **Not a second database, and not stray**: `fleet.local/role: psql-alias`, container `psql` running `sleep infinity`, `PGHOST` pointed at the real service. It exists so `kubectl exec -it flexprice-postgresql-0 -n flexprice -- psql -U flexprice -d flexprice` works (see `flexprice/infrastructure/helm/docs/local-setup-troubleshooting.md:522`), and the DNS name it aliases is what `Service/flexprice-postgresql` (ExternalName → `flexprice-postgres`) resolves for `litellm-local.yaml:10` and the chart's default Temporal `host`. Deleting the pod saves 16Mi and breaks a documented command; **keep it, don't confuse it with `flexprice-postgres`.** |
 
-15 containers still declare no memory request at all and are therefore QoS
-BestEffort — the exact class the OOM above drained first: `ate-idp-server` (x2),
-`rustfs-langfuse-bucket`, `flexprice-ui`, `temporal-ui`, the `kagent-default`
-worker, the three `org-*/worker` pods, `local-path-provisioner`. A minimal
-32-64Mi request moves each out of that class.
+**BestEffort eviction ranking, measured (2026-12-02).** Twelve containers declared no
+requests and no limits, so they were QoS BestEffort — the class the `global_oom` above
+drained, with `memory.oom.group` set so one of them sank its whole pod group. The plan was
+"a minimal 32-64Mi request each". Measured, that number was right for most of them and
+**dangerously wrong for two**:
+
+| Workload | current | cgroup peak | Action |
+|---|---|---|---|
+| `flexprice/flexprice-ui` | 7Mi | 17Mi | **done** — `requests.memory: 64Mi` in `deploy/uis/uis.yaml` |
+| `flexprice/temporal-ui` | 36Mi | 44Mi | **done** — 128Mi, same file |
+| `litellm/llm-mock` | 35Mi | 40Mi | **done** — 128Mi in `deploy/litellm/llm-mock.yaml` |
+| `litellm/litellm` | **967Mi** | **1.27Gi** | **not 64Mi.** Every model call in the fleet routes through it, and it had *no* reservation at all — the most load-bearing pod on the node was the kernel's first choice. `resources.requests.memory: 1Gi` added to `deploy/litellm/values-base.yaml` (renders; **not yet applied live** — `s03-litellm.sh` rolls the proxy, and `values-base` is the full fresh-install set, so the run must be the script, which re-applies `values-patch.yaml` for the Langfuse half). |
+| `org-*/worker` (x3) | 32-147Mi | **964Mi** (`org-test`) | WorkerPool CRs with no `spec.template.resources`. **Not repo-owned**: the app only *names* pools (`packages/shared-core/src/agent/registry/agent-crset.js` `workerPoolRef`); `kagent-default` is helm-owned and the `org-*` pools come from the substrate install. The CRD does support the field and `deploy/gcp/substrate-recreate.sh:304-310` already sets 500m/1Gi on GKE — kind should match: `kubectl -n <ns> patch workerpool <name> --type=merge -p '{"spec":{"template":{"resources":{"requests":{"memory":"256Mi"}}}}}'`. |
+| `ate-system/ate-idp-server` (x2) | 14-24Mi | 30Mi | substrate bootstrap creates it (like `ate-system/postgres` above): a patch is reverted on that tool's next run. 30Mi peak, so 128Mi is the number to ask upstream for. |
+| `local-path-storage/local-path-provisioner` | 60Mi | 62Mi | installed by `kind` itself, not by this repo. |
+| `kube-system/kube-proxy` | — | — | left alone deliberately: a kind/kubeadm DaemonSet, and patching it is a way to break the node's own networking for no eviction benefit. |
+| `ate-system/rustfs-langfuse-bucket` | — | — | not in the set any more: a **completed** Job (`Succeeded`), so it holds no memory to be evicted for. It was on the earlier list because that list came from a name search, not from a QoS query. |
+
+Two rules came out of this. **Requests only, no limits** — a limit turns pressure into an
+OOMKill of a specific pod, while eviction ranking already follows usage minus request, and the
+failure mode being fixed here is being *chosen first*, not being uncapped. And **a request below
+a container's own usage is worse than none**: it is precisely the inversion that made the billing
+database evictable above, so every number here is >= 2x the measured peak except LiteLLM, where
+the honest choice was the resident set (967Mi) rather than reserving 1.5GiB for a spike.
+
+After the three applied rows: node memory requests 7268Mi -> 7588Mi (63% of allocatable), all
+three pods `Burstable` and `ready=true`, and the remaining BestEffort set is exactly the
+workloads this repo does not own.
 
 **Cause of the simultaneous cold start** (fixed in the chart, see
 `deploy/flexprice/helm/values-kind.yaml:174-182`): the infra probes were
