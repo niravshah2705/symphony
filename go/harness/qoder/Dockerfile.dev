@@ -58,6 +58,7 @@ RUN apt-get update \
     && ln -s /opt/crg/bin/code-review-graph /usr/local/bin/code-review-graph \
     && apt-get purge -y --auto-remove python3-dev build-essential \
     && rm -rf /var/lib/apt/lists/* ~/.cache/pip \
+    && npm install -g @qoder-ai/qodercli@${RUNTIME_VERSION} \
     && groupadd --system -g 65532 runtime \
     && useradd --system --uid 65532 --gid runtime --home-dir /data --shell /usr/sbin/nologin runtime \
     && mkdir -p /data/adapter /data/qoder /data/workspace \
@@ -71,7 +72,24 @@ RUN chmod -R a+w /usr/local/cargo /usr/local/rustup
 
 ENV PATH="/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/google-cloud-sdk/bin:${PATH}" \
     CARGO_HOME=/usr/local/cargo \
-    RUSTUP_HOME=/usr/local/rustup
+    RUSTUP_HOME=/usr/local/rustup \
+    QODER_MCP_LAZY=1
+
+# Qoder runtime env, for reference — set at run/deploy time, NOT baked here
+# (except QODER_MCP_LAZY):
+#   QODER_PERSONAL_ACCESS_TOKEN  Personal Access Token created at
+#       qoder.com/account/integrations. Raw credential — qodercli reads it
+#       directly, so it cannot run behind the egress proxy (fail closed);
+#       mount it per-run (docker run -e / secret), never commit it.
+#   QODER_MODEL                  Model tier (or Qoder-native model id) for the
+#       main agent. Values seen in this repo's presets
+#       (packages/shared-core/src/agent/llm-presets.json): 'auto' (Qoder's
+#       server-selected tier, the SDK default) | 'performance' (higher-
+#       capability tier for complex planning/multi-file coding).
+#   QODER_SUBAGENT_MODEL         Same tier/id values as QODER_MODEL, applied to
+#       subagent (Task tool) runs instead of the main agent's model.
+#   QODER_MCP_LAZY=1             Lazy MCP tool loading (env baked in above);
+#       unset/0 to load all MCP tools eagerly.
 
 USER 65532:65532
 WORKDIR /data
