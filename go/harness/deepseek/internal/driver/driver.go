@@ -15,6 +15,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/deepseek/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -75,11 +76,17 @@ func (d *Driver) Args() []string {
 	return append(args, d.runtime.ExtraArgs...)
 }
 
+func (d *Driver) SupportsAttachments() bool { return true }
+
 // Run launches the CLI, streams its answer, tool calls, and per-step token usage, and returns a
 // terminal Outcome. The stream is the source of truth: dsh exits 0 even when the provider rejected
 // the request, so an exit status never overrides what the final event says about the turn.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("dsh prompt is required")
 	}
 	continuationID := turn.ContinuationID
@@ -109,7 +116,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, fmt.Errorf("start dsh: %w", err)
 	}
 	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
+		_, _ = io.WriteString(stdin, prompt)
 		// Closing the input ends the task, which is what "-" is waiting for.
 		_ = stdin.Close()
 	}()

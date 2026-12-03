@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/niravshah2705/symphony/go/harness/deepagent/config"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -69,6 +70,8 @@ func (d *Driver) Args() []string {
 	return args
 }
 
+func (d *Driver) SupportsAttachments() bool { return true }
+
 // Run launches the CLI, streams its answer, and returns a terminal Outcome.
 //
 // NOTE: deepagents-code 0.2.9 writes no machine-readable agent event stream. --json exists but covers
@@ -77,7 +80,11 @@ func (d *Driver) Args() []string {
 // stdout transcript. So this stays a documented bounded passthrough: each stdout line becomes a
 // TextDelta and the exit status selects the Outcome. Do not fabricate an event contract for it.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("deepagent prompt is required")
 	}
 	continuationID := turn.ContinuationID
@@ -89,7 +96,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	}
 
 	// -n takes the task as its value, which is what runs one turn and exits; no stdin is read.
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), "-n", turn.Prompt)...)
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), "-n", prompt)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
 	cmd.Env = d.environment
