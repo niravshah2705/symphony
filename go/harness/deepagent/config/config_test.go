@@ -43,13 +43,16 @@ func TestParseRejectsUnknownField(t *testing.T) {
 	}
 }
 
-// deepagents-code has no system-prompt flag, so a compiler document that promises one
-// names an option the driver can never pass. An ADK bundle's instruction is unaffected:
-// FromADK drops it, and both authors share Validate.
-func TestParseRejectsSystemPrompt(t *testing.T) {
-	_, err := Parse([]byte(strings.Replace(strictDocument, `"model": "mock-gpt",`, `"model": "mock-gpt", "system_prompt": "be concise",`, 1)))
-	if err == nil || !strings.Contains(err.Error(), "system_prompt") {
-		t.Fatalf("expected a system_prompt rejection, got %v", err)
+// A compiler document may name an instruction even though deepagents-code has no
+// system-prompt flag: the driver carries it as the profile agent's AGENTS.md, so the
+// field is supported by the runtime and must not fail the read.
+func TestParseCarriesSystemPrompt(t *testing.T) {
+	cfg, err := Parse([]byte(strings.Replace(strictDocument, `"model": "mock-gpt",`, `"model": "mock-gpt", "system_prompt": "be concise",`, 1)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.SystemPrompt != "be concise" {
+		t.Fatalf("system_prompt = %q, want the document's instruction", cfg.SystemPrompt)
 	}
 }
 
@@ -79,8 +82,8 @@ func TestFromADKMapsBundleFields(t *testing.T) {
 	if cfg.Model != "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free" {
 		t.Errorf("model = %q", cfg.Model)
 	}
-	if cfg.SystemPrompt != "" {
-		t.Errorf("system_prompt = %q, want the ADK instruction dropped: the CLI has no such flag", cfg.SystemPrompt)
+	if !strings.HasPrefix(cfg.SystemPrompt, "You are a concise coding agent") {
+		t.Errorf("system_prompt = %q, want the ADK instruction carried to AGENTS.md", cfg.SystemPrompt)
 	}
 	if cfg.ControlPlaneURL != "http://kagent-control-plane.kagent.svc" {
 		t.Errorf("control_plane_url = %q", cfg.ControlPlaneURL)

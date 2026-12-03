@@ -6,14 +6,41 @@ Namespace for every object. Empty falls back to the release namespace.
 {{- end -}}
 
 {{/*
-Prefixed object name. Usage:
-  {{ include "kagent-tenant.objectName" (dict "root" $ "kind" "model" "name" .name) }}
+Object-name composition. A tenant's objects are named <prefix><kind>-<name><suffix>.
+
+The prefix defaults to "<tenant.id>-" for backward compatibility, but tenant.id is
+NOT the name: onboarding sets tenant.namePrefix / tenant.nameSuffix explicitly,
+because two tenants can share a namespace (and therefore must disambiguate) without
+sharing an id, and a tenant alone in its own namespace wants no token in its names at
+all. Both are settable to the empty string; `default` cannot express that, hence the
+hasKey tests.
+
 The kind segment keeps a tenant's ModelConfigs, Harnesses, templates and Agents
 distinguishable in a shared namespace, where `kubectl get agents` alone would
-otherwise show a wall of <tenant>-<something>.
+otherwise show a wall of names.
+*/}}
+{{- define "kagent-tenant.objectPrefix" -}}
+{{- if hasKey .Values.tenant "namePrefix" -}}
+{{- .Values.tenant.namePrefix -}}
+{{- else -}}
+{{- printf "%s-" .Values.tenant.id -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kagent-tenant.objectSuffix" -}}
+{{- if hasKey .Values.tenant "nameSuffix" -}}
+{{- .Values.tenant.nameSuffix -}}
+{{- else -}}
+{{- "" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Usage:
+  {{ include "kagent-tenant.objectName" (dict "root" $ "kind" "model" "name" .name) }}
 */}}
 {{- define "kagent-tenant.objectName" -}}
-{{- printf "%s-%s-%s" .root.Values.tenant.id .kind .name -}}
+{{- printf "%s%s-%s%s" (include "kagent-tenant.objectPrefix" .root) .kind .name (include "kagent-tenant.objectSuffix" .root) -}}
 {{- end -}}
 
 {{/*
@@ -80,14 +107,25 @@ printf, or as an object literally named "acme-model-", which is worse — it
 applies cleanly and then never resolves.
 */}}
 {{- $lists := dict "models" "model" "harnesses" "harness" "templates" "template" "agents" "agent" "mcp" "mcp" "egress" "egress" }}
+{{- $prefix := include "kagent-tenant.objectPrefix" . }}
+{{- $suffix := include "kagent-tenant.objectSuffix" . }}
 {{- range $list, $kind := $lists }}
 {{- $seen := dict }}
 {{- range $entry := index $.Values $list }}
 {{- if not $entry.name }}
-  {{- fail (printf "%s entry %s has no name; every entry needs one to build the <tenant>-%s-<name> object name" $list (toYaml $entry | trunc 60 | trim) $kind) }}
+  {{- fail (printf "%s entry %s has no name; every entry needs one to build the %s%s-<name>%s object name" $list (toYaml $entry | trunc 60 | trim) $prefix $kind $suffix) }}
 {{- end }}
 {{- if hasKey $seen $entry.name }}
-  {{- fail (printf "duplicate %s name %q: two entries would render the same object %s-%s-%s" $kind $entry.name $.Values.tenant.id $kind $entry.name) }}
+  {{- fail (printf "duplicate %s name %q: two entries would render the same object %s%s-%s%s" $kind $entry.name $prefix $kind $entry.name $suffix) }}
+{{- end }}
+{{/*
+A Kubernetes object name is capped at 63 characters. That budget is shared by the
+prefix, the kind and the entry name, so a long tenant token or a long catalog id
+fails here — before the Agent applies and reports a name no reference can resolve.
+*/}}
+{{- $objectName := printf "%s%s-%s%s" $prefix $kind $entry.name $suffix }}
+{{- if gt (len $objectName) 63 }}
+  {{- fail (printf "%s object name %q is %d characters; Kubernetes names are capped at 63 — shorten tenant.namePrefix/nameSuffix or the %s entry name" $kind $objectName (len $objectName) $list) }}
 {{- end }}
 {{- $_ := set $seen $entry.name "" }}
 {{- end }}

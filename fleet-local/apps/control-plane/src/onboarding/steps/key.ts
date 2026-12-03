@@ -1,7 +1,8 @@
 import { config } from '../../config.ts';
 import { litellm } from '../../clients/litellm.ts';
 import { applyManifest, getJson } from '../../clients/k8s.ts';
-import { keyAlias, litellmSecretKey, litellmSecretName, litellmModelList, orgNamespace } from '../names.ts';
+import { keyAlias, litellmSecretKey, litellmModelList } from '../names.ts';
+import { tenantNaming } from '../../tenant-naming.ts';
 import type { StepExecutor } from '../machine.ts';
 
 // Diagram 8: a team-scoped LiteLLM virtual key, persisted ONLY as a k8s Secret in
@@ -21,14 +22,16 @@ export const keyStep: StepExecutor = async (ctx) => {
   const projectSlug = (ctx.results.project?.slug as string | undefined) ?? 'default';
   if (!projectId) throw new Error('key step: project result missing');
 
-  const ns = orgNamespace(ctx.orgSlug);
-  const secretName = litellmSecretName(ctx.orgSlug, projectSlug);
+  const n = tenantNaming({ orgId: ctx.orgId, orgSlug: ctx.orgSlug, dedicatedPool: ctx.dedicatedPool, projectSlug });
   const manifest = (valueB64: string) =>
-    `apiVersion: v1\nkind: Secret\nmetadata:\n  name: ${secretName}\n  namespace: ${ns}\n` +
+    `apiVersion: v1\nkind: Secret\nmetadata:\n  name: ${n.secret}\n  namespace: ${n.namespace}\n` +
+    // The org-id label is the credential inventory: credentials/qoderTokens.ts discovers
+    // which tenants to rotate through it, by label rather than by name. Renaming the
+    // Secret must not drop it, or PAT rotation silently skips every org.
     `  labels:\n    fleet.local/org-id: ${ctx.orgId}\n    fleet.local/project-id: ${projectId}\n` +
     `type: Opaque\ndata:\n  ${litellmSecretKey}: ${valueB64}\n`;
 
-  const existing = await getJson<{ data?: Record<string, string> }>('secret', secretName, ns);
+  const existing = await getJson<{ data?: Record<string, string> }>('secret', n.secret, n.namespace);
   if (!existing?.data?.[litellmSecretKey]) {
     const generated = await litellm.generateKey({
       key_alias: keyAlias(ctx.orgId, projectId),
@@ -38,11 +41,19 @@ export const keyStep: StepExecutor = async (ctx) => {
       max_budget: config.defaultProjectBudgetUsd,
       budget_duration: config.budgetDuration,
     });
-    if (!(await getJson('namespace', ns))) {
-      await applyManifest(`apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ${ns}\n`);
-    }
+    // No namespace is created here: the preceding namespace step either provisioned it
+    // (legacy/dedicated) or verified the cluster-owned one (shared). Applying a bare
+    // `{metadata:{name}}` Namespace over an existing one drops its labels through the
+    // three-way merge, which in shared mode would strip ate.dev/api-access from a
+    // namespace this org does not own.
     await applyManifest(manifest(Buffer.from(generated.key).toString('base64')));
   }
 
-  return { secretName, secretKey: litellmSecretKey, namespace: ns, projectId, keyAlias: keyAlias(ctx.orgId, projectId) };
+  return {
+    secretName: n.secret,
+    secretKey: litellmSecretKey,
+    namespace: n.namespace,
+    projectId,
+    keyAlias: keyAlias(ctx.orgId, projectId),
+  };
 };

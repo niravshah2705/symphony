@@ -19,20 +19,14 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedGooseVersion = "1.61.1"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
-	DisableUpdatesEnvName = "GOOSE_DISABLE_VERSION_CHECK"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Goose runtime configuration. Harness authors cannot override these values.
-func OwnsEnvironment(name string) bool {
-	switch name {
-	case DisableUpdatesEnvName:
-		return true
-	default:
-		return false
-	}
-}
+// goose reserves none: it reads no update-control variable, and `goose update` is
+// a subcommand the adapter never invokes, so the pinned image plus Validate's
+// version assertion is what guarantees the CLI a turn runs against.
+func OwnsEnvironment(string) bool { return false }
 
 type Config struct {
 	MaxContentLength *int64   `json:"max_content_length,omitempty"`

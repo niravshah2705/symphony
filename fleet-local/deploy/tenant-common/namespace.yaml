@@ -1,0 +1,26 @@
+# The shared tenant namespace — cluster infrastructure, applied by
+# scripts/setup/s07b-shared-tenant.sh.
+#
+# Every org created without "dedicated worker pool" renders its kagent objects in
+# HERE rather than getting a namespace of its own, so one gVisor WorkerPool carries
+# actor compute for all of them. That is the point: a cluster with many orgs stops
+# running one mostly-idle pool per org.
+#
+# Nothing in this file belongs to an org, and that is why no fleet.local/org-id label
+# appears anywhere below. The BFF never creates, re-labels or deletes these objects,
+# so an org's onboarding cannot re-parent the namespace out from under its owner, and
+# an org's offboarding cannot take the namespace out from under everyone else. When
+# the last shared-mode org is deleted, this namespace is meant to stay.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-common
+  labels:
+    # Substrate's actor-egress gate: an actor may only reach the control plane's :443
+    # from a namespace carrying this label. Without it every agent in the namespace
+    # stalls at bootstrap, which is the failure T-08 documents for org-* namespaces.
+    ate.dev/api-access: "true"
+    # Mirrors the per-tenant kagent.io/tenancy value; "shared" says the namespace is
+    # not one tenant's.
+    kagent.io/tenancy: shared
+    fleet.local/shared: "true"

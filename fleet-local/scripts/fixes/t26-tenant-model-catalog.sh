@@ -1,76 +1,129 @@
 #!/usr/bin/env bash
 # T-26 (P6+P7+P8): upgrade EXISTING tenant releases to the per-model catalog
-# (one ModelConfig/AgentTemplate/Agent per FLEET_MODELS entry, plus the P7
-# claude-harness / P8 codex-harness for runtime:"claude"/"codex" entries, plus the
-# claude-mem guard binding that harnesses use) without walking the browser
-# wizard again. It BUILDS the values with apps/control-plane/src/onboarding/tenant-values.ts
-# in the BFF pod — the same function workflow.ts calls for NEW orgs — so the two cannot
-# drift.
+# (one ModelConfig/AgentTemplate/Agent per deployment-catalog entry, plus the harness per
+# runtime that catalog uses) without walking the browser
+# wizard again. The values document is NOT re-derived here: it is rendered inside the BFF
+# container by apps/control-plane/src/tools/render-tenant-values.ts, which calls the same
+# buildTenantValues() that steps/workflow.ts calls for a new org. The jq mirror this script
+# used to carry had drifted (no MCP description, its own claude digest, no byo harness), and
+# a mirror is exactly how a sync run comes to disagree with onboarding.
+#
+# Names come from scripts/fixes/_naming.sh, the bash mirror of onboarding/names.ts,
+# so one run reaches a legacy org (org-<slug>, <slug>-agent-<id>-worker), a shared
+# org (tenant-common, agent-<id>-worker-<uuid8>) and a dedicated org (tenant-<uuid>,
+# agent-<id>-worker) without a single hardcoded name.
+#
+# The DEPLOYMENT catalog is read back from the pod, not from cm/fleet-bff-config:
+# withByoCatalog appends the BYO rows that a pinned DEEP*_RUNTIME_IMAGE brings, and FLEET_MODELS
+# is only that function's input. scripts/fixes/_catalog.sh (the bash mirror of selectCatalog)
+# then narrows it per org, because orgs.agent_ids is a restriction and the merge must know which
+# NAMES this run owns before it can carry everything else over. A global derivation would re-add
+# every agent the operator declined at create, in a namespace where it is then waited on and
+# billed.
+#
+# MERGE, not replace — the lesson t32 records in its own header. The release's current
+# values are read back with `helm get values -o json` and only the names this run owns are
+# replaced or pruned, so anything the control plane renders that this run does not ask for
+# survives verbatim instead of being silently deleted by the upgrade. Ownership:
+#   declined row           -> its model/template/agent (and byo harness/egress) are pruned;
+#   selected kagent/claude/codex row -> replaced with what the catalog says today;
+#   selected byo row       -> left exactly as the release has it. The render request carries
+#                             excludeByo, so no byo harness, egress substitution or Secret key
+#                             reference is emitted here even though buildTenantValues could
+#                             build them: qoder/deepagent/deepseek belong to
+#                             t32-qoder-harness.sh and to steps/workflow.ts, and re-stamping a
+#                             running byo Harness from a sync run is how it loses a PAT seed.
+#                             Consequence, learned the hard way: `kubectl patch harness …  image`
+#                             is NOT a way to re-pin a live tenant. The next run of this script
+#                             re-applies the release's own values and reverts the patch (and, until
+#                             FORCE_CONFLICTS=1, fails on the field manager the patch left behind).
+#                             Re-pin at the values level: `helm get values` → set
+#                             .harnesses[] | select(.name==<runtime>).image → helm upgrade -f.
 #
 # What it does per org/project row in fleet_control:
-#   1) LiteLLM /team/update + /key/update  -> models = catalog + openrouter/*
-#      (the existing secret key was minted pre-P6 with just mock-gpt+claude)
-#   2) helm upgrade <slug>-kagent-tenant with the catalog values (helm prunes
-#      the legacy single agent <slug>-agent-worker and renders worker-<id>)
-#   3) wait for every Agent Ready (substrate golden build per new agent)
-#   4) projects.agent_name -> <slug>-agent-<defaultId>-worker (chat default)
+#   1) LiteLLM /team/update + /key/update  -> models = the DEPLOYMENT catalog + openrouter/*
+#      (the existing secret key was minted pre-P6 with just mock-gpt+claude). Deliberately
+#      wider than the org's agents, matching steps/key.ts: a declined model is unreachable
+#      because no Agent exists for it, and granting one later costs no LiteLLM round-trip.
+#   2) render this org's values in-pod, merge them over the release's, helm template
+#      pre-flight, then helm upgrade <release>
+#   3) wait for every selected, non-experimental Agent Ready (substrate golden build per
+#      new agent)
+#   4) projects.agent_name -> the org's default model's agent (chat default)
 # No credential is printed; the master key is read from the BFF pod env in-pod.
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
 k() { kubectl --context "$CTX" "$@"; }
 BFF=( -n fleet-system )
 BFF_TARGET=deploy/fleet-bff
+# shellcheck source=./_naming.sh
+. "$(dirname "$0")/_naming.sh"
+# shellcheck source=./_catalog.sh
+. "$(dirname "$0")/_catalog.sh"
 
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d fleet_control -tAc "$1"; }
 
-CATALOG=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_MODELS}' | tr -d '\n\r')
-[ -n "$CATALOG" ] || { echo "FLEET_MODELS missing from fleet-bff-config — apply deploy/bff/configmap.yaml first" >&2; exit 1; }
+RENDER_TOOL=/app/apps/control-plane/dist/tools/render-tenant-values.js
+render() { k "${BFF[@]}" exec -i "$BFF_TARGET" -- node "$RENDER_TOOL"; }
+# The deployment catalog comes from the control plane that will do the rendering, not from the
+# configmap key: withByoCatalog appends the BYO rows a pinned image brings, so FLEET_MODELS
+# alone is a list of rows this cluster does not have.
+CATALOG=$(render <<< '{"deployCatalog":true}')
+[ -n "$CATALOG" ] || {
+  echo "the running BFF reported no catalog — is $RENDER_TOOL in the image (scripts/fixes/rebuild-bff.sh) and FLEET_MODELS set in cm/fleet-bff-config?" >&2
+  exit 1
+}
 CHART=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.TENANT_CHART_PATH}')
+# The shared namespace is cluster infrastructure; read which one the control plane is
+# configured against rather than assuming the default it was written with.
+FLEET_SHARED_NAMESPACE=${FLEET_SHARED_NAMESPACE:-$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_SHARED_NAMESPACE}')}
+export FLEET_SHARED_NAMESPACE
+# Only for the LiteLLM admin calls below: the values document's own litellm.baseUrl comes from
+# the pod's config, and the two are the same key (LITELLM_URL) in cm/fleet-bff-config.
 LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 
-# The values document itself is built in-pod by buildTenantValues (step 2), so the
-# per-runtime shapes that used to live here as a jq mirror — Anthropic for claude,
-# apiFormat:responses and no defaultHeaders for codex, the egress entry for qoder, the
-# per-template mcp bindings — exist in exactly one place: onboarding/tenant-values.ts.
-DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$CATALOG")
+# P7/P8 shapes — Anthropic provider for runtime:"claude", apiFormat:responses with no
+# defaultHeaders for runtime:"codex" — are buildTenantValues' business now. This list is the
+# LiteLLM allow-list only, which is deliberately wider than any one org's agents.
 LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
 
-rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'') from orgs o join projects p on p.org_id=o.id;")
+rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
 
-# ORG_FILTER=<slug> restricts the run to one tenant (verify org-test first).
+# ORG_FILTER=<slug> restricts the run to one tenant. With uuid slugs the slug is the org
+# id, so a new-mode org is filtered by its uuid; the name is easier to read:
+#   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
 ORG_FILTER=${ORG_FILTER:-}
-UNREADY=""
-while IFS='|' read -r slug orgId projId projSlug projNs; do
+# FORCE_CONFLICTS=1 passes --force-conflicts to the upgrade. It exists for one case: a Harness
+# whose `.spec.workload.image` was set with `kubectl patch` — the short path to canary a re-pinned
+# BYO image without a full re-onboarding — is owned by the `kubectl-patch` field manager, so every
+# later helm apply of it fails with "UPGRADE FAILED: conflict occurred while applying object …
+# conflict with \"kubectl-patch\" … .spec.workload.image". Forcing hands the field back to helm,
+# which is the manager that release expects. Default off: a conflict you did not cause is a fact
+# worth reading, not silently overwriting. A scalar flag string, not an array: bash 3.2 expands
+# an empty "${arr[@]}" under `set -u` as an unbound variable.
+force_conflicts=""
+[ -z "${FORCE_CONFLICTS:-}" ] || force_conflicts="--force-conflicts"
+while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -n "$slug" ] || continue
   if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
-  ns=${projNs:-org-$slug}
-  secret="litellm-$slug-$projSlug"
-  echo "== org $slug ($ns) =="
+  resolve_tenant_names "$orgId" "$slug" "$dedicated" "$projSlug" "$projNs"
+  ns=$TENANT_NS
+  secret=$TENANT_SECRET
+  echo "== org $slug ($ns, $TENANT_MODE) =="
 
-  # An org/project row with no namespace is a local fixture left behind by a probe that
-  # wrote DB state without deploying a tenant. There is no release, no Harness and no
-  # Secret to re-render, and every step below fails on it — including the LiteLLM
-  # /team/update for a team that no longer exists. Skip it loudly rather than dying
-  # halfway through the sweep the run exists to perform.
-  if ! k get namespace "$ns" >/dev/null 2>&1; then
-    echo "SKIP org $slug — namespace $ns does not exist (orphaned DB row: nothing to render)"
-    continue
-  fi
+  OCATALOG=$(org_catalog "$CATALOG" "$agentIds")
+  # BYO_RUNTIMES lives in _catalog.sh: the byo rows are preserved, never re-derived here.
+  SEL_BYO=$(org_byo "$OCATALOG")
+  echo "  catalog: $(jq -r 'map(.id) | join(",")' <<<"$OCATALOG")$( [ -z "$agentIds" ] && echo " (unrestricted: the whole catalog)" )"
+  # The chat default follows the ORG's catalog, a byo row included: that Agent is in the
+  # release whether or not this run is allowed to render it.
+  DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$OCATALOG")
 
-  # The same reasoning one step further: a namespace whose tenant Secret is absent is an OLDER stack.
-  # It was provisioned before the catalog — release named `kagent` instead of `<slug>-kagent-tenant`,
-  # secret `secrets-litellm` instead of `litellm-<slug>-<project>`, one agent `agent-mock-worker`
-  # instead of `worker-<id>` — so every name below addresses an object that does not exist here, and
-  # with pipefail the failed secret read alone used to abort the whole sweep mid-list. `set -e` must
-  # not decide which tenants get upgraded; the script does. Skip loudly. (t33's pairing check sweeps
-  # every Harness in the cluster, however it was rendered, so a skipped row is still verified.)
-  if ! k -n "$ns" get secret "$secret" >/dev/null 2>&1; then
-    echo "SKIP org $slug — secret $secret not found in $ns (legacy stack: predates the per-model catalog shape)"
-    continue
-  fi
+  # The names this run owns, per values list — see catalog_owned in _catalog.sh.
+  OWNED=$(catalog_owned "$CATALOG" "$OCATALOG")
 
   # 1) LiteLLM team + key model lists (in-pod: keys travel only via stdin/env,
   #    never argv/logs). /key/list on this build exposes only token hashes, so
@@ -95,67 +148,65 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     })().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
   ' "$LITELLM_URL" "$LMODELS" "$projId"
 
-  # 2) helm upgrade with the CANONICAL values document. buildTenantValues is the same
-  #    pure function the onboarding workflow calls, run in the BFF pod (it has the app
-  #    sources, the real config, and kubectl for the credential writes). An earlier jq
-  #    mirror of it here silently dropped every binding the wizard rendered but the
-  #    mirror did not — the claude-mem RemoteMCPServer included. The mirror is gone, so
-  #    main's OTLP 4317→4318 fix here is inherited from ACTOR_OTLP instead.
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
-    const [orgId, orgSlug, projectId, secretName, ns] = process.argv.slice(1);
-    const src = "/app/apps/control-plane/src/";
-    const { config } = await import(src + "config.ts");
-    const { buildTenantValues } = await import(src + "onboarding/tenant-values.ts");
-    const { mintQoderToken } = await import(src + "credentials/qoderTokens.ts");
-    const { ensureTenantGuardToken } = await import(src + "memory/tenantToken.ts");
-    // Both credentials live in the Secret the CRs reference, so both must exist before
-    // the release does: a header or substitution pointing at a missing key fails closed.
-    await mintQoderToken({ namespace: ns, secretName, orgId });
-    const memory = await ensureTenantGuardToken({ namespace: ns, secretName, orgId, projectId });
-    const values = buildTenantValues({ orgId, orgSlug, projectId, secretName, catalog: config.modelCatalog, cfg: config });
-    values.namespace = ns;
-    const { writeFileSync } = await import("node:fs");
-    writeFileSync("/tmp/t26-values.json", JSON.stringify(values));
-    console.log("values built; claude-mem binding:", memory ? "on" : "off");
-  ' "$orgId" "$slug" "$projId" "$secret" "$ns" </dev/null
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$slug-kagent-tenant" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
-  echo "helm release $slug-kagent-tenant upgraded"
+  # 2) the values document, rendered IN THE POD by the same buildTenantValues() that
+  #    steps/workflow.ts runs for a new org: the model shapes, the harness set, the egress
+  #    substitutions, the MCP description, the snapshot root. What stays here are the facts a
+  #    database row holds (org/project ids, the slug, dedicated_pool, agent_ids).
+  request=$(jq -cn --arg orgId "$orgId" --arg orgSlug "$slug" --arg projectId "$projId" \
+    --arg projectSlug "$projSlug" --arg dedicated "$dedicated" --arg agentIds "$agentIds" '{
+      orgId: $orgId, orgSlug: $orgSlug, projectId: $projectId, projectSlug: $projectSlug,
+      dedicatedPool: ($dedicated == "t"),
+      agentIds: ($agentIds | split(",") | map(select(. != ""))),
+      excludeByo: true }')
+  derived=$(render <<<"$request")
+  # The pod derives the names inside the document and _naming.sh derives the namespace, release
+  # and Secret this script points at. If the two ever disagree, the upgrade would write one
+  # org's objects under another's decorations, so refuse before anything mutates.
+  want_names="$ns|$NAME_PREFIX|$NAME_SUFFIX|$TENANT_POOL|$secret"
+  got_names=$(jq -r '[.namespace, .tenant.namePrefix, .tenant.nameSuffix, .workerPool.name,
+                      .litellm.apiKeySecret] | join("|")' <<<"$derived")
+  [ "$got_names" = "$want_names" ] || {
+    echo "  naming mismatch for org $slug: pod says $got_names, _naming.sh says $want_names — not upgrading" >&2
+    exit 1
+  }
+  # The guard token before the release that references it. buildTenantValues binds the
+  # claude-mem RemoteMCPServer to <secret>.MEMORY_GUARD_TOKEN, and a header pointing at a
+  # key the Secret does not have fails closed at the gateway with nothing naming it. Gated
+  # on the document: with memory disabled the render carries no binding, and minting a key
+  # nobody references would leave a credential in the tenant Secret the operator never asked for.
+  if [ "$(jq -r '[ .mcp[]? | select(.name=="claude-mem") ] | length' <<<"$derived")" != "0" ]; then
+    k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
+      const [orgId, projectId, namespace, secretName] = process.argv.slice(1);
+      const { ensureTenantGuardToken } = await import("/app/apps/control-plane/dist/memory/tenantToken.js");
+      if (!await ensureTenantGuardToken({ namespace, secretName, orgId, projectId })) {
+        throw new Error("the rendered document binds the claude-mem guard, but this process has memory disabled");
+      }
+    ' "$orgId" "$projId" "$ns" "$secret" </dev/null
+    echo "  guard token ensured in $secret"
+  fi
 
-  # 3) every per-model Agent Ready (first nemotron/claude golden build pulls a snapshot).
-  #
-  # A timeout here must not abort the sweep. An Agent stays un-Ready for reasons this script cannot
-  # fix — the standing local example is qoder, whose tenant Secret has no PAT, so ensureQoderToken
-  # skips, QODER_API_KEY never appears, and kagent refuses the Agent on ResolvedRefs. The render and
-  # t33's pairing check are what the run exists to prove and they hold either way, and kagent is
-  # already the fail-closed gate: an Agent that cannot resolve its refs never serves a turn, so no
-  # billed no-op can leak out of a skipped wait. Print the condition kagent is stuck on and continue.
-  NOTREADY=""
-  for m in $(jq -r '.[].id' <<<"$CATALOG"); do
-    if ! k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$slug-agent-$m-worker" --timeout="${AGENT_WAIT:-600s}" >/dev/null 2>&1; then
-      echo "WARN agent $slug-agent-$m-worker is not Ready:"
-      k -n "$ns" get "agents.api.kagent.dev/$slug-agent-$m-worker" \
-        -o jsonpath='{range .status.conditions[?(@.status=="False")]}    {.type}: {.message}{"\n"}{end}' 2>/dev/null
-      NOTREADY="$NOTREADY $m"
-    fi
+  cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
+  vals=$(catalog_merge "$cur" "$derived" "$OWNED")
+  if [ "$(jq -r 'length' <<<"$SEL_BYO")" != "0" ]; then
+    echo "  byo rows left exactly as the release has them: $(jq -r 'map(.id) | join(",")' <<<"$SEL_BYO") — sync them with scripts/fixes/t32-qoder-harness.sh (qoder) or a control-plane workflow run"
+  fi
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t26-values.json" <<<"$vals"
+  # A _helpers.tpl rejection must be loud and happen BEFORE anything mutates.
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
+  echo "  pre-flight render OK"
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install $force_conflicts "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
+  echo "helm release $TENANT_RELEASE upgraded"
+
+  # 3) every selected, non-experimental Agent Ready (first nemotron/claude golden build
+  #    pulls a snapshot). Experimental rows are rendered but never waited on — exactly what
+  #    steps/agent.ts does — and a declined row has no Agent to wait for.
+  for m in $(jq -r '[ .[] | select(.experimental != true) ] | .[].id' <<<"$OCATALOG"); do
+    k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$(tenant_agent "$m")" --timeout=600s
   done
 
-  # 4) chat default follows the catalog default model — but never onto an Agent kagent refuses, which
-  #    would send every chat turn to a workload that cannot resolve its own refs.
-  case " $NOTREADY " in
-    *" $DEF "*)
-      echo "SKIP chat default — $slug-agent-$DEF-worker is not Ready (WARN above)" ;;
-    *)
-      fp "update projects set agent_name='$slug-agent-$DEF-worker' where id='$projId';" >/dev/null </dev/null
-      echo "projects.agent_name -> $slug-agent-$DEF-worker" ;;
-  esac
-  if [ -n "$NOTREADY" ]; then
-    echo "NOTE org $slug rendered, but these model agents still need an operator: agent $slug-agent-* -$NOTREADY"
-    UNREADY="$UNREADY $slug:[$NOTREADY ]"
-  fi
+  # 4) chat default follows the org's default model, or its first selected row.
+  default_agent=$(tenant_agent "$DEF")
+  fp "update projects set agent_name='$default_agent' where id='$projId';" >/dev/null </dev/null
+  echo "projects.agent_name -> $default_agent"
 done <<<"$rows"
-if [ -n "$UNREADY" ]; then
-  echo "T26 OK with gaps — per-model agents live, chat default set where the default agent is Ready;"
-  echo "  still un-Ready (credential gaps, not render failures):$UNREADY"
-else
-  echo "T26 OK — per-model agents live; pick the model in the chat dropdown"
-fi
+echo "T26 OK — per-model agents live; pick the model in the chat dropdown"

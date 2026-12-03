@@ -40,10 +40,12 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 			return nil, fmt.Errorf("prepare %s directory: %w", directory.name, err)
 		}
 	}
-	// The image pins a pi version; keep the native runtime from
-	// self-updating past the installed build.
+	// The image pins a pi version; skip the release lookup pi would otherwise make
+	// for a self-update, which it cannot complete from inside the sandbox, and the
+	// managed-tool downloads it makes independently of that lookup.
 	environment := append([]string{}, input.Environment...)
 	environment = setEnv(environment, config.DisableUpdatesEnvName, "1")
+	environment = setEnv(environment, config.OfflineEnvName, "1")
 	return driver.New(driver.Config{
 		Runtime:     cfg,
 		Workspace:   input.Workspace,

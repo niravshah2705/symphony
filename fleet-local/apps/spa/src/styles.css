@@ -112,6 +112,9 @@ input:not(.aui-root *), select:not(.aui-root *), textarea:not(.aui-root *) {
 .org-select { min-width: 200px; }
 
 .inline-form { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+/* The agent checklist spans the form's width and wraps, so eight rows read as a list
+   instead of one cramped line squeezed between the pool checkbox and Create. */
+.agent-choices { display: flex; flex-direction: column; gap: 4px; width: 100%; }
 
 .tabs { display: flex; gap: 6px; margin-bottom: 16px; }
 .tab { background: transparent; border: 1px solid transparent; }

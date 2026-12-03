@@ -1,0 +1,42 @@
+# The shared actor pool for every shared-mode tenant, plus the service account its
+# workers run as. Applied by scripts/setup/s07b-shared-tenant.sh.
+#
+# Why the pool lives here and not per org: Harness.spec.substrate.workerPoolRef is a
+# name resolved inside the Harness's own namespace, so a namespace has exactly one
+# pool that every tenant in it shares. That is the capacity trade the shared mode is
+# built on.
+#
+# __WORKER_IMAGE__ is replaced at apply time with the image the cluster's existing
+# WorkerPool is actually running (see the script). It is deliberately not committed:
+# it tracks the substrate version installed by step 6, and a pinned copy here would
+# silently schedule shared-mode actors on an older runtime after an upgrade.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sa-common
+  namespace: tenant-common
+  labels:
+    fleet.local/shared: "true"
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: pool-common
+  namespace: tenant-common
+  labels:
+    fleet.local/shared: "true"
+    # kagent discovers pools by these two (the same pair the per-tenant pools carry),
+    # and the values are facts about this pool rather than about any org.
+    kagent.dev/worker-pool-name: pool-common
+    kagent.dev/worker-pool-namespace: tenant-common
+spec:
+  # More than the single replica a solo tenant gets by default: this pool carries every
+  # shared-mode org's actors. Raise it with WORKER_POOL_REPLICAS on a busy cluster.
+  replicas: __REPLICAS__
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: gvisor-default
+  template:
+    serviceAccountName: sa-common
+  workerImage: __WORKER_IMAGE__

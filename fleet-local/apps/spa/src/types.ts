@@ -9,18 +9,29 @@ export interface User {
 // drops out of /api/me.
 export type OrgStatus = 'active' | 'disabled' | 'offboarding' | 'deleted';
 
-export interface Org {
+/** Mirrors TenantMode in apps/control-plane/src/onboarding/names.ts: where the org's
+ *  objects live, and therefore whether its actor compute is shared with other orgs. */
+export type TenantMode = 'legacy' | 'shared' | 'dedicated';
+
+export interface OrgRow {
   id: string;
+  /** The uuid id. It differs only for orgs created before uuid slugs, whose names the
+   *  platform still carries. Never typeable, so never used as a confirmation word. */
   slug: string;
   name: string;
   status: OrgStatus;
+  dedicated_pool: boolean;
+  /** The create-time agent selection: a restriction on the catalog, so an empty list
+   *  means every row the cluster offers — including rows added after this org was made. */
+  agent_ids: string[];
+}
+
+export interface Org extends OrgRow {
   /** The caller's own role, which is why the lifecycle controls can be hidden
    *  rather than left to fail with a 403. Only the list endpoints carry it. */
   role: string;
+  mode: TenantMode;
 }
-
-/** What the org mutations return: the row itself, without the membership join. */
-export type OrgRow = Omit<Org, 'role'>;
 
 export interface Project {
   id: string;

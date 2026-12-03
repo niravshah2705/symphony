@@ -9,6 +9,11 @@ metadata:
 data:
   SPA_ROOT: /app/apps/spa/dist
   TENANT_CHART_PATH: /app/deploy/charts/kagent-tenant
+  # Where every org without a dedicated worker pool lands, along with pool-common and
+  # sa-common. Set up by scripts/setup/s07b-shared-tenant.sh; the BFF only verifies it
+  # exists (POST /api/orgs) and reads it, never creates or deletes it. Change it here and
+  # re-run that step — onboarding names objects against whatever this says.
+  FLEET_SHARED_NAMESPACE: tenant-common
   LANGFUSE_PUBLIC_KEY: pk-lf-fleet-local
   FLEXPRICE_ENVIRONMENT_ID: "00000000-0000-0000-0000-000000000000"
   # PLACEHOLDER — scripts/seed-flexprice.sh patches the real plan ID after the
@@ -79,17 +84,43 @@ data:
   # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
   # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
   # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
-  # one in-cluster origin. They stay EMPTY until a tenant canaries a turn through
-  # them; setting a digest appends the (experimental) catalog entry and renders the
-  # harness, so no agent is ever offered without an image behind it. These are the
-  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4 in
-  # the same #377 rebuild — the deepseek (dsh) driver is now stream-mapped and both
-  # configs reject a strict `system_prompt` at Parse, which is what keeps an ADK
-  # bundle from failing Load at startup:
-  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
-  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
-  DEEPAGENT_RUNTIME_IMAGE: ""
-  DEEPSEEK_RUNTIME_IMAGE: ""
+  # one in-cluster origin. Setting a digest appends the catalog entry and renders the
+  # harness, so an empty value is what keeps a runtime from being offered with no image
+  # behind it; these two are pinned. deepagent has canaried a turn in-cluster, so its row is
+  # un-flagged in packages/shared — onboarding waits on it and the chat picker offers it. deepseek
+  # stays `"experimental": true` because no published image can settle a turn through it yet, which
+  # is the case the flag exists for. The rule is unchanged: render but do not wait until a tenant
+  # canaries a turn (a new org renders them — t26 leaves a BYO row as the release has it — then
+  # `-check` in the actor, then the flag flips in packages/shared).
+  # These are the index digests of the builds that carry config.FromADK. The version
+  # strings are unchanged from #376's, and that is the trap: build-runtime-images.yml
+  # rebuilds on a Dockerfile/CSV change only, so #376's adapter-only diff published
+  # nothing, and its pinned digests (44f0b34…, 3163d8a…) were the pre-ADK 2026-11-20
+  # builds. Booting one against a BYO bundle fails at config load with
+  # `decode config: json: unknown field "runtime"`, the container never opens :8081, and
+  # the golden build dies on the wakeup probe — Ready=False ActorTemplateRetrying, not a
+  # credential problem. Verified by grepping each binary for the ADK branch. Re-run
+  # `rebuild: all` on that workflow after an adapter change, then re-check the digest.
+  # deepagent is the 0.2.9 build from this branch, so it carries the rewritten driver
+  # (`--model-params`/`--stdin` in the binary, and no `--system-prompt`, which
+  # deepagents-code has never had) — grep-verified inside the image. #389 rebuilt tag
+  # 0.2.9 from main afterwards, which has the ADK loader but #377's argv (`--quiet --model …`
+  # with the prompt positional), so the tag and this digest are different builds: pin the
+  # digest, never the tag.
+  # deepseek is #389's main build: every deepseek job in this branch's dispatch was cancelled
+  # before it pushed. Its driver is #377's, which names a profile instead of flags — `--profile
+  # headless --json --permission-mode danger-full-access -`, no `--model`/`--system-prompt` — and
+  # that argv is accepted: run in the image, the turn reaches `turn_end`. But headless ships with
+  # the provider route `deepseek-official`, so it ends in
+  # `MISSING_CREDENTIAL: llm-deepseek: no API key for provider route "deepseek-official"` — the
+  # run dials DeepSeek, never the tenant's LiteLLM, and no EgressPolicy substitution can help an
+  # origin the harness was never pointed at. This branch's driver supplies the missing half with
+  # `--patch <file>` (the model route + persona overlay) and `--session-id <id>` (resume, where
+  # #377 fabricates a uuid every turn). So a deepseek turn fails until the merge rebuild publishes
+  # 0.2.3-alpha.3 from the fixed source; that row stays `"experimental": true` until a turn returns
+  # through it, which is the rule above.
+  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880"
+  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d"
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
   DEEPSEEK_ADAPTER_COMMAND: /usr/local/bin/deepseek-runtime
   # The env names each CLI reads for the model endpoint. They are ours to choose

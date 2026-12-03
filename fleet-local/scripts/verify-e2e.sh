@@ -32,8 +32,8 @@ echo "=== 2. observability NOT exposed (no Ingress) ==="
 obs_ing=$(kubectl get ingress -A -o jsonpath='{range .items[*]}{.spec.rules[*].host}{"\n"}{end}' 2>/dev/null | grep -E 'langfuse|jaeger|prometheus' || true)
 [ -z "$obs_ing" ] && ok "no langfuse/jaeger/prometheus Ingress" || bad "observability exposed: $obs_ing"
 
-echo "=== 3. onboarding org-demo (interactive) ==="
-man "Google login at https://app.fleet.dev -> wizard -> onboard org-demo; re-run = zero duplicates; ORG_UUID=$ORG_UUID"
+echo "=== 3. onboarding (interactive) ==="
+man "Google login at https://app.fleet.dev -> wizard -> create an org by name only (no slug: the uuid names every object) and onboard it; re-run = zero duplicates; ORG_UUID=$ORG_UUID"
 
 echo "=== 4. long-running multi-turn chat SSE (interactive) ==="
 man "chat >60s mock-gpt streams AG-UI events (RUN_STARTED → TEXT_MESSAGE_* → a terminal frame) on POST /api/agui/…; sessions.thread_id + outcome recorded; kagent.fleet.dev SSO shows same agent"
@@ -121,6 +121,30 @@ lfcount=$(kubectl -n litellm exec deploy/litellm -c litellm -- sh -c \
   'env | grep -c "^LANGFUSE_"' 2>/dev/null)
 [ "${lfcount:-0}" -ge 3 ] && ok "pod env has LANGFUSE_PUBLIC_KEY/SECRET_KEY/HOST ($lfcount)" \
   || man "pod env unreadable (no shell?) — the two read-backs above are authoritative"
+
+echo "=== 15. shared tenant namespace is cluster infrastructure (T-naming) ==="
+# scripts/setup/s07b-shared-tenant.sh makes these before any org exists, and no tenant
+# onboarding or offboarding may touch them: a shared-mode org that deleted pool-common
+# would stop every other org's actors.
+SHARED_NS=${FLEET_SHARED_NAMESPACE:-$(kubectl -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_SHARED_NAMESPACE}' 2>/dev/null)}
+SHARED_NS=${SHARED_NS:-tenant-common}
+[ "$(kubectl get ns "$SHARED_NS" -o jsonpath='{.metadata.labels.ate\.dev/api-access}' 2>/dev/null)" = "true" ] \
+  && ok "namespace/$SHARED_NS carries the substrate egress gate label" \
+  || bad "namespace/$SHARED_NS missing or ungated — run scripts/setup/s07b-shared-tenant.sh"
+# No org owns this namespace, so no tenant label may appear on it (the label is the
+# offboarding selector: an org-labelled shared object would be deleted with an org).
+[ -z "$(kubectl get ns "$SHARED_NS" -o jsonpath='{.metadata.labels.fleet\.local/org-id}' 2>/dev/null)" ] \
+  && ok "namespace/$SHARED_NS carries no fleet.local/org-id" \
+  || bad "namespace/$SHARED_NS is labelled as some org's — a tenant stamped cluster infrastructure"
+pools=$(kubectl -n "$SHARED_NS" get workerpool pool-common -o jsonpath='{.spec.replicas}' 2>/dev/null)
+[ -n "$pools" ] && ok "workerpool/pool-common exists (replicas=$pools)" \
+  || bad "workerpool/pool-common missing in $SHARED_NS — run scripts/setup/s07b-shared-tenant.sh"
+kubectl -n "$SHARED_NS" get sa sa-common >/dev/null 2>&1 && ok "serviceaccount/sa-common exists" \
+  || bad "serviceaccount/sa-common missing in $SHARED_NS"
+gate=$(helm get values substrate -n ate-system -o json 2>/dev/null \
+  | jq -r --arg ns "$SHARED_NS" '[.credentialProvider.namespacePolicies[]?.atespace] | index($ns) != null')
+[ "$gate" = "true" ] && ok "substrate credentialProvider grants $SHARED_NS" \
+  || bad "substrate namespacePolicies has no $SHARED_NS entry — actors there cannot fetch credentials"
 
 echo
 echo "RESULT  PASS=$PASS FAIL=$FAIL MANUAL=$MANUAL"

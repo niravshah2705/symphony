@@ -138,16 +138,24 @@ export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
   runtime: 'qoder',
 };
 
-// DeepAgent and DeepSeek are marked experimental: their images publish, their
-// adapters now read a BYO bundle, but no tenant has canaried a turn through a
-// `byo` Harness for either one yet. `experimental` is what stops onboarding from
-// waiting on an agent that may never go Ready and keeps it out of the chat picker.
+// `experimental` is what stops onboarding from waiting on an agent that may never
+// go Ready and keeps it out of the chat picker, so a row carries it until a turn
+// returns through it in-cluster.
+//
+// deepagent has: one settled on the shared tenant against the digest pinned in
+// `deploy/bff/configmap.yaml`, which is the row's only gate.
+//
+// deepseek has a second one, and it is the image rather than the turn. A build whose
+// argv stops at `--profile headless` boots, streams, and ends in MISSING_CREDENTIAL
+// for the provider route that profile ships with — `deepseek-official`, never the
+// tenant's LiteLLM origin, so no EgressPolicy substitution is ever addressed. Only the
+// profile patch this branch's driver passes puts the gateway in front of the CLI, so the
+// row cannot be proven until a build carrying it is published.
 export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'deepagent',
   label: 'Nemotron 550B (DeepAgent runtime)',
   model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
   runtime: 'deepagent',
-  experimental: true,
 };
 
 export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
@@ -185,6 +193,46 @@ export function withByoCatalog(
     out = [...out, { ...BYO_CATALOG_ENTRIES[runtime] }];
   }
   return out;
+}
+
+// The catalog one org was provisioned from. `ids` is a restriction and not a
+// snapshot: empty means the whole catalog, so an org created before a runtime
+// existed still receives it, and a create that ticked everything stores nothing.
+// Order always comes from `catalog`, never from the submitted selection, so the
+// render contract is identical for two orgs that selected the same rows differently.
+export function selectCatalog(
+  catalog: readonly ModelCatalogEntry[],
+  ids: readonly string[],
+): ModelCatalogEntry[] {
+  if (ids.length === 0) return [...catalog];
+  const picked = catalog.filter((m) => ids.includes(m.id));
+  // An org with no rows has no Agent for `attach` to bind and no model to offer in
+  // the picker, which is a worse failure than provisioning a row it declined. So a
+  // selection that matches nothing — every id retired from the catalog, or a hand
+  // written row — falls back to the whole catalog instead of returning [].
+  return picked.length > 0 ? picked : [...catalog];
+}
+
+// Validate a create-time selection against the live catalog: dedupe, keep the ids
+// the deployment actually has, report the rest so the route can name both halves
+// in its 400. A fixed UI list against a configurable catalog drifts silently
+// otherwise, and the silent version is an org missing an agent the operator ticked.
+export function normalizeAgentSelection(
+  submitted: readonly string[],
+  catalog: readonly ModelCatalogEntry[],
+): { ids: string[]; unknown: string[] } {
+  const known = new Set(catalog.map((m) => m.id));
+  const ids: string[] = [];
+  const unknown: string[] = [];
+  for (const value of submitted) {
+    const id = typeof value === 'string' ? value.trim() : '';
+    if (!id || ids.includes(id)) continue;
+    if (known.has(id)) ids.push(id);
+    else unknown.push(id);
+  }
+  // Full coverage is stored as empty rather than as the id list, so a row added to
+  // the catalog later reaches an org that asked for everything.
+  return { ids: ids.length === known.size ? [] : ids, unknown };
 }
 
 export function encodeBaggage(entries: Record<string, string | undefined>): string {

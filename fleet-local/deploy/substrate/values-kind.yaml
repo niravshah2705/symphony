@@ -1,10 +1,20 @@
 # Substrate (ate-system) fleet-local values — chart
 # oci://ghcr.io/kagent-dev/substrate/helm/substrate 1.0.1, applied AFTER
 # flexprice/docs/install-substrate-local.sh bootstrapped the signer/pools.
-# Rebuilt from the live release values; tenant entries the live cluster accrued
-# (org-demo/org-prod/org-fun) are intentionally ABSENT — the BFF onboarding gate
-# appends one namespacePolicies entry per tenant org via helm upgrade
-# --reuse-values (never split the podcert/atelet sub-releases out of this release).
+# Rebuilt from the live release values; per-tenant entries the live cluster accrued
+# (org-demo/org-prod/org-fun) are intentionally ABSENT — a DEDICATED-mode org's
+# namespace is appended by the BFF onboarding gate via helm upgrade --reuse-values
+# (never split the podcert/atelet sub-releases out of this release).
+#
+# tenant-common is NOT one of those: it is the shared namespace every non-dedicated org
+# runs in, provisioned by scripts/setup/s07b-shared-tenant.sh, so its gate is committed
+# infrastructure here and survives an org's create and delete.
+#
+# CAVEAT: helm replaces lists rather than merging them, so re-applying this file drops
+# any onboarding-appended org-*/tenant-* entry — the shared-mode orgs are unaffected
+# because tenant-common comes from this file, and re-running step 6 is what restores it.
+# scripts/setup/s07b-shared-tenant.sh adds ONLY its own entry, additively, for a cluster
+# that predates this line.
 ateApi:
   authorization:
     bootstrapOwners:
@@ -21,6 +31,8 @@ credentialProvider:
   namespacePolicies:
     - allowedNamespaces: [kagent]
       atespace: kagent
+    - allowedNamespaces: [tenant-common]
+      atespace: tenant-common
 
 postgres:
   clientCertificates:

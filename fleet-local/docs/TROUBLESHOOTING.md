@@ -71,12 +71,65 @@ prices → "No prices match the subscription criteria"): ₹83 ≈ USD×1.10 at 
 FLAT_FEE on the passthrough meter, backdated start_date.
 **Script:** `scripts/fixes/t06-flexprice-inr.sh` (creates the INR price if absent).
 
+**Variant (2026-12-03): `404 {"message":"Plan with ID plan_01M7T6… was not found"}`** on
+`POST /v1/subscriptions`, surfacing in the wizard as `Create Agent … Failed attempt 3` on the
+`flexprice` step. `deploy/bff/configmap.yaml` carries a **placeholder** plan id — every fresh
+Flexprice database mints a new one — so after a re-seed the ConfigMap names a plan that no
+longer exists while `/v1/plans` lists different ids entirely. The BFF reads
+`FLEXPRICE_PLAN_ID` only at boot.
+**Fix:** `bash scripts/seed-flexprice.sh` — idempotent, resolves the plan by name from
+`deploy/flexprice/prices-plan.json`, patches `cm/fleet-bff-config`, and restarts the BFF. Then
+re-run onboarding (`POST /api/orgs/:id/onboard` re-selects only the steps that are not `done`;
+`machine.ts:69-77` gives a failed step a fresh attempt budget). Diagnose without the BFF:
+`GET /v1/plans?limit=200` and compare against `kubectl -n fleet-system get cm fleet-bff-config
+-o jsonpath='{.data.FLEXPRICE_PLAN_ID}'`. `scripts/fixes/t06,t07` no longer hardcode a plan id
+— both call `resolve_flexprice` in `scripts/fixes/_flexprice.sh`, which reads the live
+ConfigMap and takes credentials from `Secret/litellm-fleet-secrets` first (the litellm
+Deployment env is empty on a chart-installed litellm, so an empty `x-api-key` answered 401 as
+HTML and jq reported "Invalid numeric literal" instead of an auth failure).
+
 ## T-07 Flexprice: one active wallet per currency+type (409 already_exists)
 
 **Symptom:** `createWallet` 409 when a stale USD wallet exists.
 **Fix:** Step now lists wallets and picks the INR one, else creates
 (`onboarding/steps/flexprice.ts` + `flexprice.listWallets`). Stray zero-balance
 wallet closed via `POST /v1/wallets/{id}/terminate` (route discovered via T-05 method).
+
+**Regression found 2026-12-03: that list is not scoped, so the step funds another tenant.**
+Flexprice accepts `customer_id` on `GET /v1/wallets` and **ignores** it — the response is
+every wallet in the environment. Verified against the live API: with `customer_id` set to a
+customer that has no wallet, all 3 existing wallets came back, none of them its own. So
+`wallets.find(currency==='inr')` returned the wallet of whichever org was onboarded first,
+`createWallet` never ran, and `topupWallet` credited ₹50 of the new org's opening budget into
+**that org's balance**. Same query in `scripts/fixes/t07-flexprice-org.sh`.
+
+Blast radius on this cluster before the fix: all 7 completed orgs persisted the identical
+`wallet_01M7Z95QA8H23R5KF63KR6ZDG5` (check below), so 6 orgs have no wallet at all and every
+org's **Costs** page renders the first org's balance — `routes/orgs.ts:190` reads the persisted
+`walletId` and `costs/reconcile.ts:32` fetches its balance. Usage still billed correctly,
+because metering is keyed on the *customer*, not the wallet.
+
+**Fix:** `flexprice.listWallets` filters the response by `customer_id` client-side
+(`clients/flexprice.ts:66-79`); the wallet is then created per customer and topped up in place.
+`test/flexprice-wallet.test.ts` pins both layers — a foreign-only list must yield a POST
+`/v1/wallets` and a top-up addressed to the newly created wallet, never to the listed one.
+Do not infer that other list endpoints filter: `?customer_id=` on `/v1/subscriptions` and
+`/v1/invoices`, and `?external_id=` on `/v1/customers`, **do** honour the filter.
+
+```bash
+# Which orgs share a wallet (expect one distinct walletId per org):
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -c \
+  "select o.name, result_json->>'customerId' as cust, result_json->>'walletId' as wallet
+     from orgs o join onboarding_runs r on r.org_id=o.id and r.step='flexprice'
+     order by o.created_at"
+```
+
+Repairing an org that already has a wallet of its own is a re-run of the step; **returning a
+top-up that landed on a sibling org's balance is a manual adjustment** (`POST
+/v1/wallets/{id}/top-up` with `transaction_reason: CREDIT_NOTE`, or terminate and recreate) and
+is deliberately not automated here — it moves another tenant's money.
 
 ## T-08 Create Agent stuck NotReady — "golden build failed (GoldenActorCrashed)", wakeup probe :8081 refused
 
@@ -651,7 +704,9 @@ trail of why each line exists.
     (a) LiteLLM 1.109.1 `GET /key/list` returns **hashed-token strings**, not key objects, even with
     `?info=true`; `GET /key/info` (no id) errors. There is no alias→key_id enumeration path on this
     build. Fix: address the tenant key by its **plaintext value** (read inline from the org Secret
-    `litellm-<slug>-<projSlug>` field `key`, piped via stdin) and `POST /key/update {key:<token>}`.
+    field `key`, piped via stdin — the Secret's *name* is mode-dependent, so take it from
+    `scripts/fixes/_naming.sh`: `litellm-<slug>-<projSlug>` / `secrets-litellm-<uuid8>` /
+    `secrets-litellm`) and `POST /key/update {key:<token>}`.
     (b) `kubectl --context X -n ns deploy/foo exec …` → "flags cannot be placed before plugin name".
     `exec` must come **before** the target: `kubectl -n ns exec deploy/foo -- cmd`.
     (c) A `kubectl exec -i` **without an stdin redirect inside a `while read` loop swallows the loop's
@@ -673,8 +728,9 @@ trail of why each line exists.
     ride on claude turns; cost rows attribute via the tenant key (org/team) + traceparent, and
     `raw_user` may be empty because the claude runtime doesn't add identity baggage. Chart guards
     (a)+(b) in `_helpers.tpl`; `modelconfig.yaml` renders the `anthropic:` block and drops
-    `defaultHeaders` for Anthropic providers; `t26-tenant-model-catalog.sh` is runtime-aware
-    (`ORG_FILTER=<slug>` to do one tenant first).
+    `defaultHeaders` for Anthropic providers; `buildTenantValues()` is runtime-aware and
+    `t26-tenant-model-catalog.sh` renders through it in the BFF pod
+    (`ORG_FILTER=<slug-or-uuid>` to do one tenant first; `t32` requires it — see T-21).
 
 29. **P7 headless verification (`scripts/fixes/t28-claude-harness-probe.sh`) — the A2A wire shape.**
     A first probe written from intuition used `/a2a/{ns}/{name}` + `method:"message/stream"` +
@@ -726,7 +782,8 @@ builds/deploys/binds/probes the whole chain; the notes below are why each piece 
 2. **One shared Deployment, one CR per tenant.** `deploy/webfetch/webfetch.yaml`
    runs `webfetch` in ns `kagent` (the fetch tool is stateless; per-org
    deployments would buy nothing). The tenant chart renders a
-   `RemoteMCPServer` CR `<slug>-mcp-webfetch` in the TENANT namespace pointing at
+   `RemoteMCPServer` CR `mcp-webfetch` in the TENANT namespace (decorated by the org's
+   naming mode: `<slug>-mcp-webfetch`, `mcp-webfetch-<uuid8>`, or bare) pointing at
    `http://webfetch.kagent.svc.cluster.local:8087/mcp` — `allowedNamespaces`
    defaults to Same, so a same-namespace server is what the AgentTemplate can
    actually reference. Chart sugar: `values.mcp[]` (servers) +
@@ -1222,6 +1279,188 @@ Costs → Traces panel, which queries `GET /api/public/traces?userId=<email>`
 change on the actor→proxy hop, not an environment variable, and §7's read-back now
 reports the missing userId as an unmet item rather than letting an empty panel pass
 as "no traces yet".
+
+## T-21 Tenant naming: uuid slugs, three modes, and a shared namespace that must already exist
+
+An org's cluster names used to be derived from the slug typed in the UI, and each org owned
+a namespace plus a mostly-idle WorkerPool. Now `orgs.slug = orgs.id` (a server-minted uuid,
+never asked for in the UI), and the mode is **detected** by `modeFor()` in
+`apps/control-plane/src/onboarding/names.ts`: legacy (`slug !== id`, or a project whose
+`agent_namespace` starts `org-`), shared (default), dedicated (`orgs.dedicated_pool`). The
+name table is in [`SETUP-ENVIRONMENT.md`](./SETUP-ENVIRONMENT.md#tenant-naming-three-modes).
+Nothing was backfilled: the three pre-uuid orgs keep their `org-<slug>` / `<slug>-agent-…`
+names byte-for-byte.
+
+**Symptoms that mean the mode is being mis-detected** — a chat turn 404s against the
+controller, or onboarding reports a namespace that is not the one `helm -A ls` shows:
+
+```bash
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -tAc \
+  "select o.slug, o.id, (o.slug = o.id::text) as uuid_slug, o.dedicated_pool, \
+   coalesce(p.agent_namespace,'-') from orgs o left join projects p on p.org_id=o.id;"
+```
+
+(`slug` is text and `id` is uuid, so the comparison needs `::text`; `dedicated_pool` exists
+only after the first boot of a BFF built from this tree — `src/db/client.ts` applies
+`schema.sql` on startup, so an old pod reports the column as missing.)
+
+`slug = id` and `agent_namespace = tenant-common` is a shared org: its agent is
+`agent-<id>-worker-<uuid8>` **in `tenant-common`**, not `org-<slug>`. `scripts/fixes/_naming.sh`
+prints the whole set; `test/naming-scripts.test.ts` fails if it ever disagrees with
+`names.ts`, so re-run that test after touching either.
+
+**"the shared tenant namespace is not provisioned — missing: …"** at org creation, or the
+onboarding `namespace` step reporting `failed` with the same sentence, is not a bug:
+`tenant-common`/`pool-common`/`sa-common` and their substrate credential gate are cluster
+infrastructure from `scripts/setup/s07b-shared-tenant.sh`, and shared-mode onboarding
+deliberately provisions nothing. Run that step; or create the org with the Dedicated worker
+pool checkbox. The step **refuses to repair** a namespace that exists but lost its
+`ate.dev/api-access` label — creating the missing piece would make a tenant the owner of
+something its neighbours are running on.
+
+Two defects found while writing the tests for this, both of the silent kind:
+
+1. The shared-mode gate read `namespace.labels` instead of `namespace.metadata.labels`.
+   `kubectl get -o json` puts labels under `metadata`, so the value was always `undefined`
+   and **every** shared-mode org would have reported its own namespace as ungated and
+   refused to onboard. `test/namespace-step.test.ts` drives the real step against fake
+   `kubectl`/`helm` binaries precisely because that class of mistake is invisible in a type
+   check: the interface simply had the wrong shape, and TypeScript was happy.
+2. `scripts/fixes/t32-qoder-harness.sh` read the tenant Secret with `2>/dev/null`. A wrong
+   Secret name — which is what a hand-derived name becomes after a naming change — produced
+   an empty value, a skipped mint, a release applied without a live credential, and a
+   **green** run. The agent then failed on its first turn, far from the cause. The scripts
+   now source `_naming.sh`, `t32` requires `ORG_FILTER` (one operator PAT must not be seeded
+   into every tenant's Secret, and in shared mode those Secrets sit side by side), and a
+   missing Secret is an error.
+3. **"+ New org" answers `{"error":"inconsistent types deduced for parameter $1"}`** — in
+   both modes, so it is not the shared namespace. `orgs.id` is `uuid` and `orgs.slug` is
+   `text`, and slug is now the id, so the insert binds one parameter to two columns:
+   `VALUES ($1, $1, …)`. Postgres deduces a single type per numbered parameter and rejects
+   it at parse time, before anything is written. Fix: `VALUES ($1::uuid, $1::text, …)` in
+   `createOrg` and `ensureOrgById` (`src/db/orgs.ts`) — the same statement shape the upsert
+   uses, so a resumed onboarding run hits it too. Reproduce/verify without a row:
+   `PREPARE` the statement and `ROLLBACK` (see the block below).
+
+```bash
+# Both org-insert statements, type-checked by Postgres, writing nothing:
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -v ON_ERROR_STOP=1 -tAc "
+begin;
+prepare o1 as INSERT INTO orgs (id, slug, name, dedicated_pool)
+  VALUES (\$1::uuid, \$1::text, \$2, \$3) RETURNING id, slug;
+execute o1('11111111-2222-3333-4444-555555555555', 'probe', false);
+prepare o2 as INSERT INTO orgs (id, slug, name) VALUES (\$1::uuid, \$1::text, \$2)
+  ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING id, slug;
+execute o2('11111111-2222-3333-4444-555555555555', 'probe');
+rollback;"
+```
+
+The failure mode to keep in mind for shared mode is adoption, not collision: kagent resolves
+`workerPoolRef`/`harnessRef` by name inside the namespace, and `helm upgrade --install`
+matches a release by name — so two orgs whose names are not unique per org do not fail, the
+second silently takes over the first's agents and Secret. That is what the `-<uuid8>` suffix
+buys, and why offboarding a shared-mode org deletes by `fleet.local/org-id` with
+`deleteAll` over every CR kind the chart renders (`test/offboarding.test.ts` pins that the
+kind list still matches the chart, because a new kind with no entry there is a permanent
+leak in a namespace that is never deleted).
+
+## T-22 The wizard's step shows "running" forever and Retry changes nothing
+
+**Symptom:** an onboarding step — usually **Create Agent**, because it is the longest one —
+sits on *running* with `attempt 1` while the agents already exist in the namespace and are
+`Ready`. Pressing Retry finishes the other steps and leaves that one spinning.
+
+**Cause:** `runnableSteps` (`packages/shared/src/index.ts:236`) skips a step whose row says
+`running`, because that row is a claim: *"an executor is writing this right now."* The claim
+lives in a row, not in the process, so it outlives the process. The BFF is a single replica and
+`scripts/fixes/rebuild-bff.sh` restarts it mid-step, so every redeploy during a long step
+orphans that step permanently — and the same hazard applies to teardown, where the outcome is
+infrastructure and spend left behind with no way to resume.
+
+**Fix:** `runOrgOnboarding` now claims the org in-process (`activeOnboards`) and calls
+`resetStaleOnboardStates` before running, which flips leftover `running` rows to `pending` so
+the selector picks them up again. `runOrgOffboarding` had exactly this pair already
+(`offboarding/run.ts:10-14,22-29`); this is the same mechanism, with the SQL shared through
+`resetStaleStates(orgId, table)` in `db/onboarding.ts`. `POST /api/orgs/:id/onboard` answers
+409 while a run is live in this process, so a double-click cannot drive two machines at once.
+`test/onboarding.test.ts` pins both halves: a `running` row is not resumable, a `pending` one
+is — that asymmetry is the whole reason the reset exists.
+
+**Confirming it from the row:** the age of `updated_at` tells an orphan from a live step
+without touching anything. A live step is being written; an orphan's timestamp predates the
+current pod.
+
+```bash
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -c \
+  "select step, status, attempt, updated_at, now()-updated_at as age, left(error,50) as err
+     from onboarding_runs where org_id='<org-uuid>' order by updated_at"
+kubectl -n fleet-system get pod -l app.kubernetes.io/name=fleet-bff \
+  -o jsonpath='{.items[*].status.startTime}{"\n"}'
+```
+
+If the age is larger than the step could honestly take and the row is older than the pod, it is
+an orphan: retry with a BFF that carries this fix, or unblock the single row directly —
+
+```sql
+UPDATE onboarding_runs SET status = 'pending', updated_at = now()
+ WHERE org_id = '<org-uuid>' AND step = 'agent' AND status = 'running';
+```
+
+Every step is idempotent (fixed `idempotency_key`, apply/`kubectl wait`, find-or-create), which
+is what makes re-entering a step safe; the reset is deliberately narrow — only rows in `running`,
+never `failed`, so a real failure still reads as a failure.
+
+---
+
+## T-23 The wizard's Agent step says "skipped" for models I expected
+
+**Symptom:** an org finishes onboarding with two agents in its namespace instead of six, the chat
+dropdown offers only those two, and the **Create Agent** step reports them under *skipped*. Nothing
+failed — there is no error row.
+
+**Cause:** the create dialog's agent checkboxes. `orgs.agent_ids` is a **restriction** on
+`FLEET_MODELS`, and everything downstream reads the org through
+`selectCatalog(config.modelCatalog, org.agent_ids)`: the workflow step renders a row's ModelConfig,
+AgentTemplate, Agent, BYO Harness **and** its EgressPolicy only when that row is in the org's
+catalog; the agent step waits only on those; `GET /models` and the A2A facade resolve only those, so
+a turn asked for a declined model is refused with `400 unknown_model` rather than 404ing against a
+name the namespace never had. An experimental row also lands in *skipped* (rendered, not waited on),
+which is the other half of the same column — check which one applies before assuming a defect.
+
+**Fix / read it back:** the selection is **create-time only** (operator decision), so there is no UI
+to change it; a live org is changed by `scripts/fixes/t26-tenant-model-catalog.sh` for the
+non-BYO rows and `t32-qoder-harness.sh` for qoder:
+
+```bash
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -c \
+  "select name, agent_ids, array_length(agent_ids,1) as n from orgs order by created_at"
+```
+
+`{}` (zero rows) is **not** "nothing selected" — it is the whole catalog, which is what an
+all-ticked create stores and what every org predating this feature already holds. That is why
+"tick everything" is the safe default: a model added to `FLEET_MODELS` afterwards still reaches
+those orgs. The empty selection cannot be submitted — the SPA blocks it, because an empty list means
+unrestricted server-side, the opposite of the intent.
+
+**Why the LiteLLM allow-list still looks too wide:** `key.ts` and `project.ts` mint the team and key
+against the **full** catalog by design. A declined model is unreachable because no Agent exists for
+it, and granting one back later then costs no LiteLLM round-trip.
+
+**Two drift guards, both loud:** a create that names an id the cluster does not have is a `400`
+listing both the unknown ids and the valid ones (this is how a stale UI list is caught —
+`apps/spa/src/agentChoices.ts` is fixed values and must track `deploy/bff/configmap.yaml`
+`FLEET_MODELS` plus `BYO_CATALOG_ENTRIES`). And `apps/control-plane/test/catalog-scripts.test.ts`
+asserts `scripts/fixes/_catalog.sh` — the bash mirror of the same rules — produces the values
+document `tenant-values.ts` renders, because a sync script that read `FLEET_MODELS` alone would
+re-provision exactly the agents this selection removed.
 
 ---
 

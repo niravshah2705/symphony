@@ -1,0 +1,111 @@
+# SHARED naming mode (the default for a new org): one cluster-provisioned namespace
+# and one WorkerPool are shared by every shared-mode org, so this tenant's objects
+# carry a per-org token — the first 8 hex characters of the org UUID — as a SUFFIX.
+# Without it, org B's `helm upgrade` would adopt org A's Agent, AgentTemplate,
+# ModelConfig and Secret: kagent resolves every ref by name inside the namespace, so
+# names, not labels, are the ownership boundary here.
+#
+# Provisioned by scripts/setup/s07b-shared-tenant.sh, which owns tenant-common,
+# pool-common and sa-common; nothing in this file creates them.
+namespace: tenant-common
+tenant:
+  # The canonical org UUID, verbatim. It is the tenancy label value and the snapshot
+  # path segment — no slug.
+  id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  snapshotRoot: s3://ate-snapshots/60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  # Both are set explicitly (not omitted) so the chart does not fall back to the
+  # legacy "<tenant.id>-" prefix.
+  namePrefix: ""
+  nameSuffix: "-60c90971"
+workerPool:
+  name: pool-common
+litellm:
+  baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1
+  # Unique inside the shared namespace for the same reason the object names are: the
+  # bare `secrets-litellm` belongs to a tenant alone in its own namespace.
+  apiKeySecret: secrets-litellm-60c90971
+  apiKeySecretKey: key
+models:
+  - name: mock
+    provider: OpenAI
+    model: mock-gpt
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+      x-fleet-project-id: 7d1f2a34-5b6c-4d7e-8f90-1a2b3c4d5e6f
+  - name: qoder
+    provider: OpenAI
+    model: qwen3.8-flash
+    apiFormat: chatCompletions
+    stream: true
+    baseUrl: https://api.qoder.sh
+    apiKeySecret: secrets-litellm-60c90971
+    apiKeySecretKey: QODER_API_KEY
+    defaultHeaders:
+      x-fleet-org-id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+      x-fleet-project-id: 7d1f2a34-5b6c-4d7e-8f90-1a2b3c4d5e6f
+harnesses:
+  - name: app
+    type: kagent
+  - name: qoder
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8
+    command:
+      - /usr/local/bin/qoder-runtime
+    env:
+      - name: QODER_JOB_TOKEN
+        value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
+  # The OpenAI-compatible BYO runtimes have no controller translator, so the image
+  # reads the ADK bootstrap document and dials the tenant LiteLLM with an inert key
+  # that the `litellm` EgressPolicy rewrites at the gateway.
+  - name: deepagent
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880
+    command:
+      - /usr/local/bin/deepagent-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: deepseek
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d
+    command:
+      - /usr/local/bin/deepseek-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+templates:
+  - name: mock-coding
+    modelConfig: mock
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: qoder-coding
+    modelConfig: qoder
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+agents:
+  - name: mock-worker
+    template: mock-coding
+    harness: app
+  - name: qoder-worker
+    template: qoder-coding
+    harness: qoder
+    egress:
+      - qoder
+egress:
+  - name: qoder
+    destinations:
+      - origin: https://openapi.qoder.sh
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: secrets-litellm-60c90971, key: QODER_API_KEY }
+      - origin: https://*.qoder.sh
+commonLabels:
+  fleet.local/org-id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  fleet.local/project-id: 7d1f2a34-5b6c-4d7e-8f90-1a2b3c4d5e6f

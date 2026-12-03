@@ -80,14 +80,24 @@ export async function saveOffboardState(orgId: string, state: StepState<Offboard
 }
 
 // A step the process died inside stays 'running' forever, and a running step is
-// never re-selected — so without this a teardown interrupted by a BFF restart could
-// not be resumed, which would leave infrastructure (and spend) behind. Only called
-// for an org this process has no live machine for, so it cannot race itself.
-export async function resetStaleOffboardStates(orgId: string): Promise<number> {
+// never re-selected — so without this a run interrupted by a BFF restart (every
+// redeploy, since the deployment is a single replica) could not be resumed: a
+// teardown would leave infrastructure and spend behind, and an onboarding would
+// stick on a spinner the wizard can never clear. Only called for an org this
+// process has no live machine for, so it cannot race itself.
+async function resetStaleStates(orgId: string, table: RunsTable): Promise<number> {
   const res = await query(
-    `UPDATE offboarding_runs SET status = 'pending', updated_at = now()
+    `UPDATE ${table} SET status = 'pending', updated_at = now()
       WHERE org_id = $1 AND status = 'running'`,
     [orgId],
   );
   return res.rowCount ?? 0;
+}
+
+export function resetStaleOffboardStates(orgId: string): Promise<number> {
+  return resetStaleStates(orgId, 'offboarding_runs');
+}
+
+export function resetStaleOnboardStates(orgId: string): Promise<number> {
+  return resetStaleStates(orgId, 'onboarding_runs');
 }

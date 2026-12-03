@@ -20,15 +20,26 @@ const (
 	Version = 1
 	// PinnedDshVersion is the @deepseek-ai/dsh release the image installs.
 	PinnedDshVersion = "0.2.3-alpha.3"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the pinned version.
-	DisableUpdatesEnvName = "DSH_DISABLE_UPDATES"
+	// HomeEnvName relocates the dsh harness home, which holds the session logs a
+	// continuation resumes from. It points at the Actor's durable directory.
+	HomeEnvName = "DSH_HOME"
+	// ModelKeyEnvName and ModelBaseURLEnvName are the endpoint variables the BYO
+	// Harness fills with the tenant's LiteLLM origin and an inert placeholder key.
+	// dsh reads no standard variable, so the generated profile patch names these.
+	ModelKeyEnvName     = "OPENAI_API_KEY"
+	ModelBaseURLEnvName = "OPENAI_BASE_URL"
+	// ModelProviderName is the provider id the generated profile patch declares.
+	// It is dsh-internal and never leaves the patch document.
+	ModelProviderName = "litellm"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // DeepSeek runtime configuration. Harness authors cannot override these values.
+// dsh is updated by npm against its own prefix, not by a variable the CLI reads,
+// so the version pin plus Validate's assertion is the update guarantee.
 func OwnsEnvironment(name string) bool {
 	switch name {
-	case DisableUpdatesEnvName:
+	case HomeEnvName, ModelKeyEnvName, ModelBaseURLEnvName:
 		return true
 	default:
 		return false
@@ -75,12 +86,6 @@ func Parse(b []byte) (Config, error) {
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return Config{}, fmt.Errorf("decode config: trailing JSON value")
-	}
-	// Rejected here rather than in Validate: the guard is about a compiler-authored
-	// strict document promising a flag that does not exist, while an ADK bundle always
-	// carries the template's instruction (FromADK drops it) and shares Validate.
-	if strings.TrimSpace(cfg.SystemPrompt) != "" {
-		return Config{}, fmt.Errorf("system_prompt is not supported: the dsh headless profile has no such option, so instructions belong to the dsh profile")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -144,8 +149,10 @@ func FromADK(b []byte) (Config, error) {
 		cfg.LogLevel = doc.Runtime.LogLevel
 	}
 	if doc.Agent != nil {
-		// doc.Agent.Instruction is dropped: dsh headless takes no system-prompt flag, so
-		// the driver forwards the task text and nothing would ever read it.
+		// dsh takes no --system-prompt flag, so the instruction travels as the persona
+		// of the profile patch the adapter generates from this field. Dropping it here
+		// would silently un-compile the template's instructions.
+		cfg.SystemPrompt = doc.Agent.Instruction
 		if doc.Agent.Model != nil {
 			cfg.Model = doc.Agent.Model.Model
 		}

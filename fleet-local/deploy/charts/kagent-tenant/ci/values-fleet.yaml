@@ -1,7 +1,11 @@
-# Canonical fleet tenant wiring (reference for the BFF onboarding step 4/5).
-# ORG_UUID / PROJECT_UUID are replaced at install time with the canonical UUIDs
-# minted in onboarding steps 1 and 2b — the SAME ids used in LiteLLM, Flexprice,
-# baggage and the namespace label fleet.local/org-id.
+# Canonical fleet tenant wiring — the LEGACY naming mode, kept as the chart's
+# backward-compatibility fixture. ORG_UUID / PROJECT_UUID are replaced at install
+# time with the canonical UUIDs minted in onboarding steps 1 and 2b — the SAME ids
+# used in LiteLLM, Flexprice, baggage and the namespace label fleet.local/org-id.
+#
+# namePrefix/nameSuffix are deliberately ABSENT here: their absence is what proves a
+# release installed before the naming refactor still renders byte-identically (see
+# ci/values-shared.yaml and ci/values-dedicated.yaml for the two new modes).
 namespace: org-demo
 tenant:
   id: demo
@@ -84,9 +88,12 @@ harnesses:
         value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
   # An OpenAI-compatible byo runtime gets the same treatment: the key is the inert
   # placeholder (name list in _helpers.tpl), and the base URL is plain network config.
+  # These are the post-#376 index digests of :0.2.9 / :0.2.2-rc.4; the earlier builds
+  # under the same version strings predate config.FromADK and fail config load on a BYO
+  # bundle. See the note in deploy/bff/configmap.yaml.
   - name: deepagent
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880
     command:
       - /usr/local/bin/deepagent-runtime
     env:
@@ -96,7 +103,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: deepseek
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d
     command:
       - /usr/local/bin/deepseek-runtime
     env:

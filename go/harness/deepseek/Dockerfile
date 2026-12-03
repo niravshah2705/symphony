@@ -27,7 +27,6 @@ FROM ${NODE_IMAGE}
 ARG RUNTIME_VERSION=0.2.3-alpha.3
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    DSH_DISABLE_UPDATES=1 \
     DSH_VERSION=${RUNTIME_VERSION}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates git curl python3 make g++ \

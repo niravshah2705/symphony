@@ -1,4 +1,5 @@
 import { one, query } from './client.ts';
+import { modeFor, type TenantMode } from '../onboarding/names.ts';
 import type { OrgStatus } from './orgs.ts';
 import type { GoogleIdentity } from '../auth/google.ts';
 
@@ -35,20 +36,29 @@ export interface UserOrg {
   name: string;
   role: string;
   status: OrgStatus;
+  dedicated_pool: boolean;
+  /** The create-time agent restriction; empty means the org was given the whole catalog. */
+  agent_ids: string[];
 }
 
 // A deleted org carries no rows here by construction: the teardown's last step
 // removes its membership, which is what makes it invisible to every member
 // without any query needing a status filter.
-export async function orgsForUser(userId: string): Promise<UserOrg[]> {
+//
+// `mode` rides along because the slug became a uuid and says nothing to a reader: the
+// mode says where the org's objects live and whether its actor capacity is shared. It is
+// derived here from the row's own columns, so it cannot disagree with names.ts.
+export type UserOrgView = UserOrg & { mode: TenantMode };
+
+export async function orgsForUser(userId: string): Promise<UserOrgView[]> {
   const res = await query<UserOrg>(
-    `SELECT o.id, o.slug, o.name, m.role, o.status
+    `SELECT o.id, o.slug, o.name, m.role, o.status, o.dedicated_pool, o.agent_ids
        FROM org_members m JOIN orgs o ON o.id = m.org_id
       WHERE m.user_id = $1
       ORDER BY o.created_at`,
     [userId],
   );
-  return res.rows;
+  return res.rows.map((org) => ({ ...org, mode: modeFor(org) }));
 }
 
 export async function assertMember(orgId: string, userId: string): Promise<void> {

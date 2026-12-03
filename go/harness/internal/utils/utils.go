@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -42,6 +43,18 @@ func (b *BoundedBuffer) String() string {
 	return string(b.data)
 }
 
+// OneLine collapses every whitespace run in text into single spaces and clips
+// the result to limit bytes, dropping a trailing partial UTF-8 sequence. A
+// driver uses it to turn a CLI's multi-line usage dump or traceback into one
+// line short enough for a Failure message the A2A executor will not mask.
+func OneLine(text string, limit int) string {
+	oneLine := strings.Join(strings.Fields(text), " ")
+	if limit > 0 && len(oneLine) > limit {
+		oneLine = strings.ToValidUTF8(oneLine[:limit], "")
+	}
+	return oneLine
+}
+
 // EnsurePrivateDir creates path when necessary, rejects symlinks and
 // non-directories, and enforces owner-only permissions.
 func EnsurePrivateDir(path string) error {
@@ -57,6 +70,16 @@ func EnsurePrivateDir(path string) error {
 	}
 	if err := os.Chmod(path, 0o700); err != nil {
 		return fmt.Errorf("secure private directory %q: %w", path, err)
+	}
+	return nil
+}
+
+// RemovePrivateFile deletes path, reporting success when it is already absent.
+// An adapter uses it to retire a generated file whose configuration input has
+// gone away, so a stale copy cannot outlive the value that produced it.
+func RemovePrivateFile(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove private file %q: %w", path, err)
 	}
 	return nil
 }

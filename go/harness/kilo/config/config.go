@@ -19,20 +19,14 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedKiloVersion = "7.8.40"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
-	DisableUpdatesEnvName = "KILO_DISABLE_UPDATE"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Kilo runtime configuration. Harness authors cannot override these values.
-func OwnsEnvironment(name string) bool {
-	switch name {
-	case DisableUpdatesEnvName:
-		return true
-	default:
-		return false
-	}
-}
+// kilo reserves none: its bundle reads no update-control variable (it is a
+// separately installed CLI, updated by its own installer), so the pinned image
+// plus Validate's version assertion is what guarantees the CLI a turn runs against.
+func OwnsEnvironment(string) bool { return false }
 
 type Config struct {
 	MaxContentLength *int64   `json:"max_content_length,omitempty"`

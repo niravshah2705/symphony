@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { OFFBOARDING_STEPS, type OffboardingStepId, type StepState } from '@fleet-local/shared';
 import { idempotencyKey, runOffboarding, type StepExecutor } from '../src/onboarding/machine.ts';
+import { TENANT_KINDS, orgLabelSelector } from '../src/offboarding/steps.ts';
+import { buildTenantValues } from '../src/onboarding/tenant-values.ts';
+import { resolveNaming } from '../src/onboarding/names.ts';
 
 const ctx = {
   orgId: 'org-uuid',
@@ -9,6 +14,10 @@ const ctx = {
   orgName: 'Demo',
   userId: 'user-uuid',
   userEmail: 'nirav@example.com',
+  dedicatedPool: false,
+  // Empty = the whole catalog: the restriction only exists when an org was created with
+  // some boxes unticked.
+  agentIds: [],
 };
 
 type States = Partial<Record<OffboardingStepId, StepState<OffboardingStepId>>>;
@@ -152,4 +161,58 @@ test('results of an earlier step reach the steps that need them', async () => {
   const { states } = await runOffboarding(h.deps);
   assert.equal(states.team?.result?.backstoppedBy, 'sk-virtual');
   assert.equal(states.access?.result?.via, 'sk-virtual');
+});
+
+// The shared-mode branches in src/offboarding/steps.ts (namespace, workerpool,
+// serviceaccount, substrate gate) cannot be driven here without a database: every step
+// rebuilds its names through namingFor(), which reads onboarding_runs. Their proof is
+// verification 10 on the live cluster — delete the second shared org and show tenant-common,
+// pool-common, sa-common and the policy entry survive, org-1's agents stay Ready, and zero
+// objects still carry the deleted org's label. What IS checkable without a cluster is that
+// the teardown's scope is still correct as a set: the kinds it collects, and the label it
+// collects them by.
+
+// H4: with no namespace cascade in shared mode, deleteAll over these kinds is the only
+// thing standing between a deleted org and a permanent leak. A new CR kind in the chart
+// without an entry here is exactly that leak, so the list is derived from the chart.
+test('the teardown collects every object kind the chart renders', () => {
+  const plural = (kind: string) =>
+    kind.endsWith('y') ? `${kind.slice(0, -1)}ies` : /(s|x|z|ch|sh)$/.test(kind) ? `${kind}es` : `${kind}s`;
+  const templates = join(import.meta.dirname, '../../../deploy/charts/kagent-tenant/templates');
+  const rendered = readdirSync(templates)
+    .filter((f) => f.endsWith('.yaml'))
+    .map((f) => readFileSync(join(templates, f), 'utf8'))
+    .flatMap((body) => {
+      const kind = /^kind:\s*(\S+)\s*$/m.exec(body)?.[1];
+      const group = /^apiVersion:\s*(\S+)\/\S+$/m.exec(body)?.[1];
+      return kind && group ? [`${plural(kind.toLowerCase())}.${group}`] : [];
+    })
+    .sort();
+  assert.deepEqual(rendered, [...TENANT_KINDS].sort());
+});
+
+// The delete selector and the create label are one contract. If onboarding stops stamping
+// fleet.local/org-id, the shared-mode teardown silently leaves everything behind.
+test('the label the teardown deletes by is the label the release stamps', () => {
+  const naming = resolveNaming({ orgId: 'org-uuid', orgSlug: 'demo' });
+  const values = buildTenantValues({
+    orgId: 'org-uuid',
+    naming,
+    projectId: 'proj-uuid',
+    catalog: [{ id: 'mock', label: 'Mock', model: 'mock-gpt', default: true }],
+    cfg: {
+      snapshotRoot: 's3://ate-snapshots',
+      litellmUrl: 'http://litellm:4000',
+      qoderRuntimeImage: '',
+      qoderAdapterCommand: '',
+      qoderApiKeyEnv: 'QODER_API_KEY',
+      qoderBearerOrigins: [],
+      qoderGrantOrigins: [],
+      qoderModelBaseUrl: '',
+      customClaudeImage: '',
+    },
+  });
+  assert.deepEqual(Object.keys(values.commonLabels), ['fleet.local/org-id', 'fleet.local/project-id']);
+  assert.equal(orgLabelSelector('org-uuid'), 'fleet.local/org-id=org-uuid');
+  assert.ok('fleet.local/org-id' in values.commonLabels);
 });

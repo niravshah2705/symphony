@@ -16,6 +16,25 @@ CREATE TABLE IF NOT EXISTS orgs (
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS status_updated_at timestamptz NOT NULL DEFAULT now();
 
+-- Where the org's kagent objects go. false (the default) = the cluster-provisioned
+-- shared namespace tenant-common on pool-common; true = a private tenant-<uuid>
+-- namespace with its own pool. This is the ONE naming input that cannot be derived,
+-- because the choice is made before any cluster object exists to read it back from:
+-- mode, token and every object name come from onboarding/names.ts.
+--
+-- slug stays UNIQUE and is now the id for orgs created after this change; it differs
+-- only for the pre-existing org-<slug> tenants, which is precisely how names.ts
+-- identifies them as legacy and leaves their names alone.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS dedicated_pool boolean NOT NULL DEFAULT false;
+
+-- Which catalog rows this org's onboarding renders. Like dedicated_pool it is decided
+-- before any cluster object exists, and it is a RESTRICTION rather than a snapshot of
+-- the catalog: '{}' means the whole catalog, so the orgs created before this column —
+-- and every create where all the boxes were ticked — still receive a row added to
+-- FLEET_MODELS later. shared/selectCatalog turns the column into the org's catalog on
+-- every read; nothing else may re-derive it.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS users (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email       text NOT NULL UNIQUE,

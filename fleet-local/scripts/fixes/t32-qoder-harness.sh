@@ -4,9 +4,11 @@
 # wizard. Mirrors apps/control-plane/src/onboarding/tenant-values.ts; that file
 # stays canonical for NEW orgs.
 #
-# MERGE, not mirror. t26 rebuilt the whole values document from FLEET_MODELS,
+# MERGE, not mirror. t26 used to rebuild the whole values document from FLEET_MODELS,
 # which prunes anything a release carries that the code does not render (all three
-# releases carry a harness "custom-claude"). Here the current user-supplied
+# releases carry a harness "custom-claude"); it now renders the document in-pod via
+# tools/render-tenant-values.ts, but the rule below still holds for what it does not own.
+# Here the current user-supplied
 # values are read back with `helm get values -o json` and only the qoder objects
 # are appended/replaced, so every other release value survives verbatim.
 #
@@ -38,11 +40,19 @@
 # No /team/update or /key/update: those are LiteLLM's team/key model lists, and this
 # agent never touches LiteLLM.
 # No credential is printed or passed in argv: the token moves Secret -> stdin.
+#
+# Run it as: ORG_FILTER=<org slug or uuid> [QODER_TOKEN=<pat>] bash scripts/fixes/t32-qoder-harness.sh
+# Every name (namespace, Secret, release, agent, harness, egress policy) comes from
+# scripts/fixes/_naming.sh, so legacy, shared and dedicated tenants all resolve correctly.
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
 k() { kubectl --context "$CTX" "$@"; }
 BFF=( -n fleet-system )
 BFF_TARGET=deploy/fleet-bff
+# shellcheck source=./_naming.sh
+. "$(dirname "$0")/_naming.sh"
+# shellcheck source=./_catalog.sh
+. "$(dirname "$0")/_catalog.sh"
 
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
@@ -51,6 +61,10 @@ fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
 cm() { k -n fleet-system get cm fleet-bff-config -o jsonpath="{.data.$1}" | tr -d '\n\r'; }
 CATALOG=$(cm FLEET_MODELS)
 CHART=$(cm TENANT_CHART_PATH)
+# Shared-mode orgs live in the namespace cluster setup made, not one this script may
+# create — read which one the control plane is configured against.
+FLEET_SHARED_NAMESPACE=${FLEET_SHARED_NAMESPACE:-$(cm FLEET_SHARED_NAMESPACE)}
+export FLEET_SHARED_NAMESPACE
 IMG=${QODER_RUNTIME_IMAGE:-$(cm QODER_RUNTIME_IMAGE)}
 CMD=${QODER_ADAPTER_COMMAND:-$(cm QODER_ADAPTER_COMMAND)}
 # The long-lived PAT the operator seeds, the derived job token the gateway injects,
@@ -85,27 +99,45 @@ case "$IMG" in
   "") echo "QODER_RUNTIME_IMAGE is empty — set it in cm/fleet-bff-config to the qoder-runtime digest that contains the ADK-boot fix (config.Load); nothing to do." >&2; exit 1 ;;
   *) echo "QODER_RUNTIME_IMAGE $IMG is not digest-pinned — the Harness CRD rejects tags" >&2; exit 1 ;;
 esac
+require_env CMD
 
 ENTRY=$(jq -c '[ .[] | select(.runtime=="qoder") ][0]' <<<"$CATALOG")
 [ "$ENTRY" != "null" ] || { echo "no runtime:\"qoder\" entry in FLEET_MODELS — add the qoder catalog row first" >&2; exit 1; }
 
-rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'') from orgs o join projects p on p.org_id=o.id;")
+rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
 
-# ORG_FILTER=<slug> restricts the run to one tenant (canary: ORG_FILTER=test).
-ORG_FILTER=${ORG_FILTER:-}
-while IFS='|' read -r slug orgId projId projSlug projNs; do
+# ORG_FILTER is mandatory here. Without it every org in the cluster gets the same
+# QODER_TOKEN written into its Secret: one operator PAT would become every tenant's
+# Qoder credential, and in shared mode those Secrets sit in one namespace.
+#   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
+require_env ORG_FILTER
+while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -n "$slug" ] || continue
-  if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
-  ns=${projNs:-org-$slug}
-  secret="litellm-$slug-$projSlug"
-  echo "== org $slug ($ns) =="
+  if [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
+  resolve_tenant_names "$orgId" "$slug" "$dedicated" "$projSlug" "$projNs"
+  ns=$TENANT_NS
+  secret=$TENANT_SECRET
+  echo "== org $slug ($ns, $TENANT_MODE) =="
+
+  # An org that declined qoder at create has no qoder Agent, ModelConfig or template, and
+  # seeding one here would leave objects its own values document does not declare: the next
+  # sync (or offboarding) prunes them and the tenant has an agent that flickers.
+  hasQoder=$(org_catalog "$CATALOG" "$agentIds" | jq -c '[ .[] | select(.runtime=="qoder") ] | length > 0')
+  if [ "$hasQoder" != "true" ]; then
+    echo "  SKIP: org $slug did not select the qoder agent (orgs.agent_ids=${agentIds:-<empty: whole catalog>}) — nothing to seed"
+    continue
+  fi
 
   # 1) the Qoder PAT, under $PATKEY in the tenant Secret. The LiteLLM virtual key in
   #    .data.key authenticates against LiteLLM, which this agent no longer dials, so it
   #    is never copied into either Qoder key: a run that leaves that value in place
   #    produces an agent that boots and is refused on the first turn.
-  have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" 2>/dev/null | tr -d '\n')
+  #    A missing Secret is an error, not a skip: it means the name this script derived is
+  #    not the name the control plane wrote, and silently continuing is how a wrong
+  #    $secret used to read nothing and report success.
+  k -n "$ns" get secret "$secret" >/dev/null
+  have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" | tr -d '\n')
   if [ -n "${QODER_TOKEN:-}" ]; then
     printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN" | base64 | tr -d '\n')" \
       | k -n "$ns" patch secret "$secret" --type merge --patch-file=/dev/stdin >/dev/null
@@ -123,9 +155,9 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
   # credential is exactly the failure it is meant to prevent — so clear it here. The
   # mint below rewrites $TOKENKEY with a real jt-*, and a tenant with no PAT is left
   # alone rather than silently un-keyed.
-  pat=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" 2>/dev/null | tr -d '\n')
+  pat=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" | tr -d '\n')
   stale=$(k -n "$ns" get secret "$secret" -o json | jq -r --arg tk "$TOKENKEY" \
-    'select(.data[$tk] != null and .data[$tk] == .data.key) | "yes"' 2>/dev/null)
+    'select(.data[$tk] != null and .data[$tk] == .data.key) | "yes"')
   if [ "$stale" = "yes" ]; then
     if [ -n "$pat" ]; then
       k -n "$ns" patch secret "$secret" --type=json \
@@ -186,7 +218,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     # with it. No authentication — the collector takes no credential.
     otel: { name: "otel", destinations: [ { origin: $otlp } ] }
   }')
-  cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$slug-kagent-tenant" -n "$ns" -o json </dev/null)
+  cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
   merged=$(jq -c --argjson p "$patch" '
     def put($kind; $want): ((.[$kind] // []) | map(select(.name != $want.name))) + [$want];
     .models    = put("models";    $p.model)
@@ -196,23 +228,24 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     | .egress    = put("egress";    $p.egress)
     | .egress    = put("egress";    $p.otel)' <<<"$cur")
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t32-values.json" <<<"$merged"
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$slug-kagent-tenant" "$CHART" -n "$ns" \
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$TENANT_RELEASE" "$CHART" -n "$ns" \
     -f /tmp/t32-values.json >/dev/null </dev/null
   echo "  pre-flight render OK"
 
   # 3) upgrade
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$slug-kagent-tenant" "$CHART" -n "$ns" \
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$TENANT_RELEASE" "$CHART" -n "$ns" \
     -f /tmp/t32-values.json >/dev/null </dev/null
-  echo "  helm release $slug-kagent-tenant upgraded (qoder objects merged in)"
+  echo "  helm release $TENANT_RELEASE upgraded (qoder objects merged in)"
 
   # 4) report, never fail: onboarding does not wait on an experimental agent and
   #    neither does this run — a tenant whose qoder agent is stuck must still keep
   #    the five agents that work.
   qname=$(jq -r '.id' <<<"$ENTRY")
   conds() { k -n "$ns" get "$1" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}' 2>/dev/null | tr '\n' ' '; }
-  echo "  harness $slug-harness-$qname: $(conds "harness/$slug-harness-$qname")"
-  echo "  egress  $slug-egress-$qname: $(conds "egresspolicies.api.kagent.dev/$slug-egress-$qname")"
-  echo "  agent   $slug-agent-$qname-worker: $(conds "agents.api.kagent.dev/$slug-agent-$qname-worker")"
+  harness=$(tenant_harness "$qname"); egress=$(tenant_egress "$qname"); agent=$(tenant_agent "$qname")
+  echo "  harness $harness: $(conds "harness/$harness")"
+  echo "  egress  $egress: $(conds "egresspolicies.api.kagent.dev/$egress")"
+  echo "  agent   $agent: $(conds "agents.api.kagent.dev/$agent")"
 done <<<"$rows"
 echo "T32 DONE — qoder harness/model/template/agent/egress merged into every selected tenant"
 echo "  follow-up: kubectl -n <ns> get agents.api.kagent.dev,egresspolicies.api.kagent.dev | grep qoder"

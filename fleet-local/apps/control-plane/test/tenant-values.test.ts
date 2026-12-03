@@ -18,6 +18,7 @@ import {
   type TenantValues,
   type TenantValuesConfig,
 } from '../src/onboarding/tenant-values.ts';
+import { resolveNaming } from '../src/onboarding/names.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'a'.repeat(64)}`;
 const claudeDigest = `ghcr.io/niravshah2705/symphony/claude-runtime@sha256:${'b'.repeat(64)}`;
@@ -50,16 +51,88 @@ const byoCatalog: ModelCatalogEntry[] = [
   { ...DEEPAGENT_CATALOG_ENTRY },
   { ...DEEPSEEK_CATALOG_ENTRY },
 ];
+
+// Every name in the document comes from naming, so each mode is one input away. These
+// three are the fixtures: the rest of the suite renders legacy (byte-compatibility with
+// the live orgs) and the mode test below renders the other two.
+const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
+const namings = {
+  legacy: resolveNaming({ orgId: 'org-uuid', orgSlug: 'demo' }),
+  shared: resolveNaming({ orgId: UUID, orgSlug: UUID }),
+  dedicated: resolveNaming({ orgId: UUID, orgSlug: UUID, dedicatedPool: true }),
+};
 const input = (over: Partial<Parameters<typeof buildTenantValues>[0]> = {}) =>
   buildTenantValues({
     orgId: 'org-uuid',
-    orgSlug: 'demo',
+    naming: namings.legacy,
     projectId: 'proj-uuid',
-    secretName: 'litellm-demo-default',
     catalog,
     cfg: cfg(),
     ...over,
   });
+
+// The chart composes object names from tenant.namePrefix/<kind>-<name>/nameSuffix, so the
+// values document must carry the decorations and nothing else may re-derive them.
+test('each mode contributes its own namespace, pool, secret and name decorations', () => {
+  assert.deepEqual(
+    Object.entries(namings).map(([mode, naming]) => {
+      const v = input({ orgId: naming.orgId, naming });
+      return {
+        mode,
+        namespace: v.namespace,
+        pool: v.workerPool.name,
+        secret: v.litellm.apiKeySecret,
+        tenant: v.tenant,
+        // The qoder ModelConfig is the only per-model Secret reference; it must name
+        // this tenant's own Secret in every mode, since substitution reads it by name.
+        model: v.models.find((m) => m.name === 'qoder')?.apiKeySecret,
+      };
+    }),
+    [
+      {
+        mode: 'legacy',
+        namespace: 'org-demo',
+        pool: 'org-demo',
+        secret: 'litellm-demo-default',
+        // tenant.id stays the slug: it is the snapshot segment and the label value the
+        // live releases already carry.
+        tenant: {
+          id: 'demo',
+          namePrefix: 'demo-',
+          nameSuffix: '',
+          snapshotRoot: 's3://ate-snapshots/demo',
+        },
+        model: 'litellm-demo-default',
+      },
+      {
+        mode: 'shared',
+        namespace: 'tenant-common',
+        pool: 'pool-common',
+        secret: 'secrets-litellm-60c90971',
+        tenant: {
+          id: UUID,
+          namePrefix: '',
+          nameSuffix: '-60c90971',
+          snapshotRoot: `s3://ate-snapshots/${UUID}`,
+        },
+        model: 'secrets-litellm-60c90971',
+      },
+      {
+        mode: 'dedicated',
+        namespace: `tenant-${UUID}`,
+        pool: `pool-${UUID}`,
+        secret: 'secrets-litellm',
+        tenant: {
+          id: UUID,
+          namePrefix: '',
+          nameSuffix: '',
+          snapshotRoot: `s3://ate-snapshots/${UUID}`,
+        },
+        model: 'secrets-litellm',
+      },
+    ],
+  );
+});
 
 test('the qoder agent binds a byo harness carrying the pinned image and command', () => {
   const v = input();
@@ -224,7 +297,7 @@ test('a claude-mem URL binds the server on every template', () => {
   // The guard port, never supergateway's: the CR must not describe a route that
   // bypasses the thing enforcing the project.
   const url = 'http://claude-mem.claude-mem.svc.cluster.local:3124/mcp';
-  const v = input({ cfg: cfg({ claudeMemUrl: url }), secretName: 'litellm-demo-chat' });
+  const v = input({ cfg: cfg({ claudeMemUrl: url }) });
   const mem = v.mcp.find((m) => m.name === 'claude-mem');
   assert.ok(mem, 'claude-mem RemoteMCPServer missing');
   assert.equal(mem.url, url);
@@ -234,7 +307,7 @@ test('a claude-mem URL binds the server on every template', () => {
   // and no header at all would leave the harness free to name any project.
   const header = (mem.headersFrom ?? []).find((h) => h.name === 'authorization');
   assert.ok(header, 'claude-mem binding must present the guard token');
-  assert.deepEqual(header.valueFrom, { type: 'Secret', name: 'litellm-demo-chat', key: 'MEMORY_GUARD_TOKEN' });
+  assert.deepEqual(header.valueFrom, { type: 'Secret', name: namings.legacy.secret, key: 'MEMORY_GUARD_TOKEN' });
   assert.equal(header.value, undefined, 'no literal header value in a manifest');
   assert.ok(v.templates.length > 0, 'expected templates to assert against');
   for (const t of v.templates) {
@@ -338,7 +411,7 @@ const envOf = (values: TenantValues, name: string): Record<string, string> =>
   Object.fromEntries((values.harnesses.find((h) => h.name === name)?.env ?? []).map((e) => [e.name, e.value]));
 
 test('the hook-bearing harness is told where the guard is', () => {
-  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }), secretName: 'litellm-demo-chat' });
+  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }) });
   for (const name of ['qoder']) {
     const env = envOf(v, name);
     for (const key of MEMORY_ENV) assert.ok(key in env, `${name} harness env is missing ${key}`);
@@ -366,7 +439,7 @@ test('the hook-bearing harness is told where the guard is', () => {
 });
 
 test('the memory egress policy substitutes the tenant guard token on the guard origin', () => {
-  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }), secretName: 'litellm-demo-chat' });
+  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }) });
   const policy = v.egress.find((e) => e.name === 'claude-mem');
   assert.ok(policy, 'the claude-mem egress policy is missing, so every capture path would present a placeholder');
   // An origin, not the /mcp endpoint: the CRD pattern is ^https?://<host>(:port)?$.
@@ -376,7 +449,7 @@ test('the memory egress policy substitutes the tenant guard token on the guard o
       authentication: {
         header: 'authorization',
         prefix: 'Bearer ',
-        secretRef: { name: 'litellm-demo-chat', key: 'MEMORY_GUARD_TOKEN' },
+        secretRef: { name: namings.legacy.secret, key: 'MEMORY_GUARD_TOKEN' },
       },
     },
   ]);

@@ -19,15 +19,31 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedGeminiVersion = "0.71.1"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
-	DisableUpdatesEnvName = "GEMINI_CLI_DISABLE_AUTO_UPGRADE"
+	// HomeEnvName relocates Gemini CLI state. gemini reads it as the user's home
+	// rather than as its own directory: history, projects and the settings file land
+	// under $GEMINI_CLI_HOME/.gemini, exactly where they would under $HOME. Pointing
+	// it at the Actor's durable directory is what makes a settings file the adapter
+	// writes one the CLI loads, and keeps a resumed Actor on its own history.
+	HomeEnvName = "GEMINI_CLI_HOME"
+	// SystemPromptEnvName names a markdown file that replaces the CLI's built-in
+	// system prompt. gemini has no --system-prompt flag, so the compiled
+	// instruction travels as a path the adapter materializes; the CLI fails the run
+	// with "missing system prompt file" if it is set to a path that does not exist.
+	SystemPromptEnvName = "GEMINI_SYSTEM_MD"
 )
+
+// SettingsJSON is the settings document the adapter writes to
+// $GEMINI_CLI_HOME/.gemini/settings.json, the path gemini reports errors against.
+// general.enableAutoUpdate is the CLI's only update opt-out — gemini reads no
+// environment variable for it — and disabling it keeps a pinned image from
+// upgrading itself out from under Validate's version assertion.
+const SettingsJSON = `{"general":{"enableAutoUpdate":false}}` + "\n"
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Gemini runtime configuration. Harness authors cannot override these values.
 func OwnsEnvironment(name string) bool {
 	switch name {
-	case DisableUpdatesEnvName:
+	case HomeEnvName, SystemPromptEnvName:
 		return true
 	default:
 		return false

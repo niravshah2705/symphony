@@ -1,0 +1,52 @@
+# DEDICATED naming mode (the org opted into its own WorkerPool): the tenant is alone
+# in its namespace, so nothing needs a disambiguating token and every name is clean —
+# agent-qoder, secrets-litellm, harness-app. The Helm release name is `kagent`.
+#
+# Onboarding owns the whole lifecycle here: scripts/setup/s07b-shared-tenant.sh does
+# NOT create tenant-<uuid>, pool-<uuid> or sa-<uuid>; the namespace onboarding step does.
+namespace: tenant-60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+tenant:
+  id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  snapshotRoot: s3://ate-snapshots/60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  namePrefix: ""
+  nameSuffix: ""
+workerPool:
+  name: pool-60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+litellm:
+  baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1
+  apiKeySecret: secrets-litellm
+  apiKeySecretKey: key
+models:
+  - name: mock
+    provider: OpenAI
+    model: mock-gpt
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+      x-fleet-project-id: 7d1f2a34-5b6c-4d7e-8f90-1a2b3c4d5e6f
+harnesses:
+  - name: app
+    type: kagent
+  - name: deepagent
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880
+    command:
+      - /usr/local/bin/deepagent-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+templates:
+  - name: mock-coding
+    modelConfig: mock
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+agents:
+  - name: mock-worker
+    template: mock-coding
+    harness: app
+commonLabels:
+  fleet.local/org-id: 60c90971-4a2b-4c3d-8e5f-6a7b8c9d0e1f
+  fleet.local/project-id: 7d1f2a34-5b6c-4d7e-8f90-1a2b3c4d5e6f
