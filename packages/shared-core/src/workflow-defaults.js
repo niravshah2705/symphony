@@ -159,7 +159,7 @@ const TS = '2026-11-15T00:00:00.000Z';
 
 function defaultWorkflow(id, name, description, nodes, edges) {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     id, name, description,
     createdAt: TS, updatedAt: TS,
     viewport: { x: 40, y: 40, zoom: 0.82 },
@@ -175,7 +175,15 @@ const DEFAULT_ADLC_WORKFLOW = deepFreeze(defaultWorkflow(
   'Platform Improvement (ADLC)',
   'The default tenant workflow: Ideation to Deploy behind the Specs decision gate, with QA sign-off before release and monitoring after.',
   [
-    node('ideation', 'agent', 'ideation', 'Ideation Agent', 40, 260, { backend: 'substrate', taskTier: 'complex', connectors: ['figma', 'notion'] }),
+    // Two chat offers in the shipped pair, chosen by where they sit rather than
+    // by taste. Ideation is upstream of the Specs Gate, so a Product Designer can
+    // talk to it on a brand-new tenant; Monitoring is the last step downstream of
+    // it, so an SRE's picker is not empty but *explained* — the step is listed as
+    // unavailable until the organization scores the gate cards. Everything else
+    // stays un-offered: `unknown is not a pass` is the intended semantics, and a
+    // graph whose whole lane is pickable before anyone has assessed a gate would
+    // be the bug.
+    node('ideation', 'agent', 'ideation', 'Ideation Agent', 40, 260, { backend: 'substrate', taskTier: 'complex', connectors: ['figma', 'notion'], chat: true }),
     node('specs-gate', 'gate', null, 'Specs Gate', 320, 260, { gateConfig: gateConfigFromTemplate(), gateRef: 'gate-template-v1' }),
     node('planning', 'agent', 'planning', 'Planner Agent', 600, 120, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
     node('engineering', 'agent', 'coding', 'Coding Agent', 880, 120, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
@@ -187,7 +195,7 @@ const DEFAULT_ADLC_WORKFLOW = deepFreeze(defaultWorkflow(
       rejectionHandling: 'Return the defect report to the Coding Agent lane.',
     }),
     node('deploy', 'agent', 'deployment', 'Deploy Agent', 1720, 120, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', connectors: ['slack'], kagentSpec: kagentBinding('gpt-5') }),
-    node('monitoring', 'agent', 'monitoring', 'Monitoring Agent', 2000, 120, { connectors: ['slack'] }),
+    node('monitoring', 'agent', 'monitoring', 'Monitoring Agent', 2000, 120, { connectors: ['slack'], chat: true }),
   ],
   [
     edge('e1', 'ideation', 'specs-gate'),
@@ -207,7 +215,10 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
   'Quickstart: plan → code → review',
   'A minimal three-step workflow created during onboarding; duplicate and extend it, or reset from the platform defaults at any time.',
   [
-    node('qs-plan', 'agent', 'planning', 'Planning Agent', 40, 120),
+    // The onboarding minimum has no decision gate, so its first step is offered
+    // here: a Builder on a fresh tenant gets one agent they can actually talk to,
+    // and the graph reads as the same thing the canvas draws.
+    node('qs-plan', 'agent', 'planning', 'Planning Agent', 40, 120, { chat: true }),
     node('qs-code', 'agent', 'coding', 'Coding Agent', 320, 120),
     node('qs-review', 'approval', null, 'Peer review', 600, 120, { requiredRole: 'Builder' }),
   ],

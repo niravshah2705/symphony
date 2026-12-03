@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Workflow designer persistence API (schema v2 — agent substrate + kagent).
+ * Workflow designer persistence API (schema v3 — agent substrate + kagent).
  *
  * Mounted (in index.js) behind requireAuthenticated + requirePermission
  * ('workspace') + requireOrganizationContext, so every handler runs inside the
@@ -94,6 +94,20 @@ function assertGraphPersona(res, ctx, graph) {
 
 function workflowId(req) {
   return cleanContextId(String(req.params.id || ''));
+}
+
+/**
+ * The graph a chat read should be answered from, for the caller's project.
+ *
+ * Same seam the publish and materialize routes use: a project that borrows the
+ * shared lane gets the merged view — its binding overrides applied — so the agent
+ * list names the runtime that would actually answer, not the tenant's stale copy.
+ */
+function chatScopeGraph(req, ctx, id) {
+  return wfStore.getEffectiveWorkflow(id, {
+    projectId: ctx.projectId,
+    isDefaultProject: ctx.isDefaultProject,
+  });
 }
 
 function expectedRevision(req) {
@@ -392,6 +406,44 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     return res.status(outcome.ok ? 200 : 502).json({ ...outcome, workflowId: graph.id, nodeId: node.id, backend: 'substrate' });
   }));
 
+  // Every graph the caller can reach, aggregated for the chat picker. The agent
+  // view has no workflow selected — a person chooses an agent, not a workflow and
+  // then an agent — so the rail lists across the collection in one request.
+  // Merged, not tenant-only: a project pinned to the shared lane must still see
+  // the agents it is allowed to talk to. A graph with nothing offered and nothing
+  // to explain is dropped.
+  router.get('/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const workflows = wfStore
+      .listWorkflowsMerged({ projectId: ctx.projectId, isDefaultProject: ctx.isDefaultProject })
+      .map((graph) => {
+        const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+        return { id: graph.id, name: graph.name, revision: graph.revision, agents, excluded };
+      })
+      .filter((graph) => graph.agents.length || graph.excluded.length);
+    return res.set('Cache-Control', 'no-store').json({ persona: ctx.persona, workflows });
+  }));
+
+  // The agent list the chat picker is built from, for one saved workflow.
+  //
+  // Computed server-side and never assembled from the browser's filtered copy:
+  // the persona comes from the verified uid, and the gate verdicts come from the
+  // stored cards. `excluded` carries a reason per unavailable node so the rail
+  // can say why an agent is missing instead of showing a shorter list.
+  router.get('/:id/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const graph = chatScopeGraph(req, ctx, workflowId(req));
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+    return res.set('Cache-Control', 'no-store').json({
+      workflowId: graph.id,
+      revision: graph.revision,
+      persona: ctx.persona,
+      agents,
+      excluded,
+    });
+  }));
+
   // ------------------------------------------- per-tenant CR materialization
 
   // A graph is data; the CRs are what makes it run. Because the lane is shared and
@@ -476,6 +528,7 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     return res.json(result.workflow);
   }));
 
+  // ---------------------------------------------- platform-global defaults API
 
   router.get('/defaults', asyncHandler(async (req, res) => {
     res.set('Cache-Control', 'no-store').json(wfStore.effectiveWorkflowDefaults());

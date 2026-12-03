@@ -373,6 +373,18 @@ router.post(
     let warning = null;
     let memoryDraft = null;
     let canPrepare = false;
+    // Set by the gateway when the message was addressed to a workflow agent it
+    // resolved against the stored graph. Read-only echo: this service cannot
+    // check a persona grant or a gate verdict, so an `agent` from the browser is
+    // absent here and the message routes normally. Malformed stamps are ignored
+    // rather than refused — the intent classifier must still answer a question
+    // that happens to arrive with junk attached.
+    let agent = null;
+    try {
+      agent = conversations.normalizeAgentRef(body.agent) || null;
+    } catch (_) {
+      agent = null;
+    }
 
     if (route.intent === 'business') {
       // Keep /message fast: the real 6-step pipeline (fraud, revenue, memory,
@@ -397,7 +409,7 @@ router.post(
       memoryDraft = memory.detectMemoryWrite(route.input);
     }
 
-    res.json({ route, enrichment, warning, memoryDraft, canPrepare });
+    res.json({ route, enrichment, warning, memoryDraft, canPrepare, agent });
   })
 );
 
