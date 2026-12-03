@@ -57,6 +57,10 @@ const SAFE_ENV_KEYS = Object.freeze([
   'COMSPEC',
   'PATHEXT',
   'CI',
+  // Non-secret repo pointer for the Beep demo ("owner/name"). The agent is told to
+  // stop when it is unset, so it needs to read it; the token is not here — the
+  // egress proxy injects that, and no credential key may ever join this list.
+  'DEMO_GITHUB_REPO',
 ]);
 
 const BROKER_TOKEN_ENV = 'TECHSYMPHONY_BROKER_GIT_TOKEN';

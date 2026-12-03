@@ -37,6 +37,8 @@
     "plugins:digest": "node scripts/stamp-plugin-digest.js",
     "benchmarks:seed": "node scripts/seed-benchmarks.js",
     "benchmarks:check": "node scripts/seed-benchmarks.js --check",
+    "demo:bootstrap": "node --env-file-if-exists=.env scripts/bootstrap-demo.js",
+    "demo:check": "node --env-file-if-exists=.env scripts/bootstrap-demo.js --check",
     "observability:inputs": "node scripts/gen-observability-inputs.js",
     "observability:inputs:check": "node scripts/gen-observability-inputs.js --check",
     "billing:reconcile": "node --env-file-if-exists=.env services/billing/src/reconcile-gateway-spend.js",

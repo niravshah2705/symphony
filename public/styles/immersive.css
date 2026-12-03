@@ -475,6 +475,7 @@
 .detail-card strong { overflow-wrap: anywhere; font-weight: 600; }
 .rail-copy { color: var(--muted); font-family: var(--font-sans); font-size: 12px; line-height: 1.55; }
 .rail-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.rail-action-row { display: flex; flex-wrap: wrap; gap: 0 18px; }
 .rail-action-link, .empty-rail a { display: inline-flex; margin-top: 15px; color: var(--accent-2); font-size: 11px; font-weight: 600; }
 /* Workflow agents offered in chat: a chip set, not a form. A chip is a toggle
    for who the next message goes to, so it reads pressed or not, never checked. */

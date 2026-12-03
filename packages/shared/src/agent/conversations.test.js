@@ -138,3 +138,11 @@ test('normalizeMessages keeps a bounded agent reference and drops the rest', () 
 
   assert.throws(() => normalizeMessages([{ role: 'user', text: 'x', agent: 'adlc-flow/n7' }]), /agent must be an object/);
 });
+
+test('summarizeConversation carries the pipeline run id, and only when there is one', () => {
+  assert.equal(
+    summarizeConversation({ id: 'conv_1', messages: [], pipelineRunId: 'run-1' }).pipelineRunId,
+    'run-1',
+  );
+  assert.equal('pipelineRunId' in summarizeConversation({ id: 'conv_1', messages: [] }), false);
+});

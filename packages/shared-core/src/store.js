@@ -1676,6 +1676,10 @@ function addConversation(conversation = {}) {
     title: conversation.title || 'New conversation',
     ...(conversation.orgId ? { orgId: String(conversation.orgId) } : {}),
     ...(conversation.nativeProjectId ? { nativeProjectId: String(conversation.nativeProjectId) } : {}),
+    // The durable pipeline run this thread was started by. It is the only join
+    // the browser has between a conversation and GET /api/pipeline/runs/:runId,
+    // so a reload of an old thread can still find its branch and pull request.
+    ...(conversation.pipelineRunId ? { pipelineRunId: String(conversation.pipelineRunId).slice(0, 200) } : {}),
     createdAt: now,
     updatedAt: now,
     messages: Array.isArray(conversation.messages) ? conversation.messages.slice(0, MAX_MESSAGES_PER_CONVERSATION) : [],

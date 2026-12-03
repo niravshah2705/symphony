@@ -52,6 +52,8 @@ async function mockAgentWorkspace(page, {
   jobs = [],
   projects = [{ id: 'project-1', name: 'Checkout Platform' }],
   businesses = [],
+  conversations = [],
+  pipelineRun = null,
   documents = {
     indexedFiles: 3,
     results: [{ type: 'Workspace document', title: 'Revenue playbook', path: 'docs/revenue.md', snippet: 'Revenue decisions use retained customer value and gross margin.' }],
@@ -167,9 +169,18 @@ async function mockAgentWorkspace(page, {
   }));
   await page.route('**/api/agent/workspace-stream-token**', (route) => json(route, { token: 'test-workspace-token' }));
   // In-memory conversation store — one handler dispatches on method + path tail.
-  const conversationStore = [];
-  let convSeq = 0;
-  const summarize = (c) => ({ id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt, messageCount: c.messages.length });
+  // Seeded copies of any conversations the test declared, so a thread that was
+  // started by a durable pipeline run can be reopened from the list.
+  const conversationStore = conversations.map((c) => ({ messages: [], ...JSON.parse(JSON.stringify(c)) }));
+  let convSeq = conversationStore.length;
+  const summarize = (c) => ({
+    id: c.id,
+    title: c.title,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    messageCount: c.messages.length,
+    ...(c.pipelineRunId ? { pipelineRunId: c.pipelineRunId } : {}),
+  });
   await page.route('**/api/agent/conversations**', (route) => {
     const method = route.request().method();
     const rest = (new URL(route.request().url()).pathname.split('/api/agent/conversations')[1] || '');
@@ -199,6 +210,14 @@ async function mockAgentWorkspace(page, {
     if (method === 'PATCH') { conv.title = (route.request().postDataJSON() || {}).title; return json(route, { conversation: conv }); }
     if (method === 'DELETE') { conversationStore.splice(conversationStore.indexOf(conv), 1); return json(route, { ok: true }); }
     return json(route, { error: 'method' }, 405);
+  });
+  // Durable pipeline status: the Repository rail's only source of branch, pull
+  // request, and commit. Requests are captured so a test can assert the rail
+  // asked for the run its conversation names, and asked for it once.
+  const pipelineRunRequests = [];
+  await page.route('**/api/pipeline/runs/**', (route) => {
+    pipelineRunRequests.push(new URL(route.request().url()).pathname);
+    return pipelineRun ? json(route, pipelineRun) : json(route, { error: 'not found' }, 404);
   });
   // Attachments: a per-conversation in-memory store, plus a fake signed-URL
   // target so uploadToSignedUrl()'s PUT has somewhere to land.
@@ -273,7 +292,7 @@ async function mockAgentWorkspace(page, {
     });
   });
 
-  return { issuePosts, routedInputs, memoryPosts, evaluateInputs, prepareInputs, enqueuePosts, conversationStore, attachmentStore };
+  return { issuePosts, routedInputs, memoryPosts, evaluateInputs, prepareInputs, enqueuePosts, conversationStore, attachmentStore, pipelineRunRequests };
 }
 
 async function openAgent(page) {
@@ -287,6 +306,13 @@ async function routeRequest(page, input) {
   const composer = page.getByRole('textbox', { name: 'Ask or act from the Agent omnibox' });
   await composer.fill(input);
   await page.getByRole('button', { name: 'Send', exact: true }).click();
+}
+
+// The details rail is opt-in (closed is the CSS default), so a test that reads it
+// has to open it the way a visitor does.
+async function openRail(page) {
+  await page.locator('[data-rail-toggle]').click();
+  await expect(page.locator('.agent-workspace')).toHaveAttribute('data-rail-open', 'true');
 }
 
 test('greetings and unsafe scam requests stay on non-mutating routes', async ({ page }) => {
@@ -856,4 +882,94 @@ test('the "Ask about files" affordance stays hidden until an attachment is ready
   await expect(page.locator('.conversation-message.notice')).toContainText('Mock answer built from your attachments');
   await expect(page.locator('.conversation-message.notice')).toContainText('revenue.pdf');
   await expect(composer).toHaveValue('');
+});
+
+// The Repository rail reads a durable pipeline run, not model prose: the run id
+// arrives on the conversation record, and branch/review/commit come from the
+// coding stage's own result output. Reopening a thread must therefore show the
+// work without the browser having seen the start response.
+test('the Repository rail follows the conversation pipeline run and links its pull request', async ({ page }) => {
+  const reviewUrl = 'https://github.com/archagentix-dev/games-demo/pull/7';
+  const { pipelineRunRequests } = await mockAgentWorkspace(page, {
+    conversations: [{
+      id: 'conv_demo',
+      title: 'Planner: Neon Isles',
+      createdAt: 't',
+      updatedAt: 't2',
+      pipelineRunId: 'run-demo-1',
+      messages: [{ role: 'user', text: 'Make me a neon catan board' }],
+    }],
+    pipelineRun: {
+      run: {
+        runId: 'run-demo-1',
+        status: 'running',
+        requestedStages: ['plan', 'code', 'test'],
+        start: {
+          request: {
+            repository: {
+              provider: 'github', owner: 'archagentix-dev', name: 'games-demo',
+              fullName: 'archagentix-dev/games-demo',
+              url: 'https://github.com/archagentix-dev/games-demo.git',
+            },
+          },
+        },
+      },
+      stages: [
+        { stage: 'plan', status: 'succeeded', result: { status: 'succeeded', output: { summary: 'Planned 1 task' } } },
+        {
+          stage: 'code',
+          status: 'succeeded',
+          result: {
+            status: 'succeeded',
+            output: {
+              branch: 'demo/neon-isles',
+              review: reviewUrl,
+              artifact: { commitSha: 'd1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4' },
+            },
+          },
+        },
+        { stage: 'test', status: 'dispatching', result: null, dispatch: { count: 2, lastError: { code: 'pipeline_dispatch_failed', message: 'Stage command dispatch failed.' }, lastAttemptAt: 't3' } },
+      ],
+    },
+  });
+
+  await page.goto('/#/agent/conv_demo', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.agent-workspace')).toBeVisible();
+  await openRail(page);
+  await page.locator('[data-rail-tab="repo"]').click();
+
+  const rail = page.locator('#agent-details-panel');
+  await expect(rail).toContainText('archagentix-dev/games-demo');
+  await expect(rail).toContainText('demo/neon-isles');
+  await expect(rail).toContainText('d1a2b3c4d5');
+  await expect(rail.getByRole('link', { name: 'Open pull request' })).toHaveAttribute('href', reviewUrl);
+  await expect(rail.getByRole('link', { name: 'Open repository' })).toHaveAttribute(
+    'href',
+    'https://github.com/archagentix-dev/games-demo.git',
+  );
+  // Stages render from the run, including one whose dispatch retries failed.
+  await expect(rail.locator('.rail-job-card')).toHaveCount(3);
+  await expect(rail).toContainText('Stage command dispatch failed.');
+  // A conditional child that is absent must not reach the DOM as the text "null".
+  expect(await rail.textContent()).not.toMatch(/\bnull\b/);
+  expect(pipelineRunRequests).toEqual(['/api/pipeline/runs/run-demo-1']);
+
+  // A second visit is served from the cached run, so switching tabs is free.
+  await page.locator('[data-rail-tab="activity"]').click();
+  await page.locator('[data-rail-tab="repo"]').click();
+  await expect(rail).toContainText('demo/neon-isles');
+  expect(pipelineRunRequests).toEqual(['/api/pipeline/runs/run-demo-1']);
+});
+
+// Without a run there is nothing to read, and the rail says so instead of
+// inventing a branch.
+test('the Repository rail states that a thread with no pipeline run has no branch yet', async ({ page }) => {
+  const { pipelineRunRequests } = await mockAgentWorkspace(page);
+  await openAgent(page);
+  await openRail(page);
+  await page.locator('[data-rail-tab="repo"]').click();
+
+  const rail = page.locator('#agent-details-panel');
+  await expect(rail.locator('.empty-rail')).toContainText('No run for this thread');
+  expect(pipelineRunRequests).toEqual([]);
 });

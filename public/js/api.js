@@ -483,6 +483,10 @@ export const api = {
   getAgentCandidates: () => request('/agent/candidates'),
   getJobs: (options = {}) => request('/agent/jobs', options),
   getCoderStatus: (options = {}) => request('/coder', options),
+  // Durable pipeline run: { run, stages }. The Repository rail reads branch + review
+  // URL out of stages[].result.output, which is where the coding stage records them.
+  getPipelineRun: (runId, options = {}) =>
+    request(`/pipeline/runs/${encodeURIComponent(runId)}`, options),
   runAgentNow: () => request('/agent/run-now', { method: 'POST' }),
   enqueueProject: (payload) => request('/agent/enqueue', { method: 'POST', body: JSON.stringify(payload) }),
   // Short-lived token authorizing an EventSource (which cannot send a bearer header).

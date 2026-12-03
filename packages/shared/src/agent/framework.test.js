@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const { buildBackend, installSkills, configuredResourceNames, runWorkflow } = require('./framework');
+const { buildBackend, installSkills, configuredResourceNames, loadWorkflow, runWorkflow } = require('./framework');
 const { resolveSkillsSrc } = require('../config');
 
 // The vendored default skills live next to config.js, which now resides in
@@ -247,4 +247,20 @@ test('runWorkflow filters denied plugins before the MCP loader is called', async
     sentinel,
   );
   assert.deepEqual(seen, ['linear', 'github']);
+});
+
+// The descriptor is the only place a deepagent run's fixed rules can live: nothing
+// on the run path reads an agent profile, so the `beep` profile's systemPrompt is
+// display data. Both must resolve from one constant or the demo silently teaches
+// the model different rules than the designer shows.
+test('the beep descriptor carries the demo profile rules verbatim', () => {
+  const { BEEP_SYSTEM_PROMPT, DEFAULT_AGENT_PROFILES } = require('@software-factory/shared-core/workflow-defaults');
+  const beep = loadWorkflow('beep');
+  const profile = DEFAULT_AGENT_PROFILES.find((candidate) => candidate.id === 'beep');
+
+  assert.equal(beep.backend, 'shell', 'it edits a checked-out theme file, so it needs the shell');
+  assert.deepEqual(beep.mcp, [], 'no broad GitHub MCP: the repository broker is the only remote path');
+  assert.equal(beep.systemPrompt({}), BEEP_SYSTEM_PROMPT);
+  assert.equal(profile.systemPrompt, BEEP_SYSTEM_PROMPT);
+  assert.ok(beep.skills.every((name) => ['commit', 'push', 'pull'].includes(name)));
 });

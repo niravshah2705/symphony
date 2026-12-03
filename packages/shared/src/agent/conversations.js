@@ -171,6 +171,9 @@ function summarizeConversation(conversation) {
     createdAt: source.createdAt || null,
     updatedAt: source.updatedAt || null,
     messageCount: Array.isArray(source.messages) ? source.messages.length : 0,
+    // Lets the rail find the run for a thread selected from the list, without a
+    // second request. Absent for threads that never started a durable run.
+    ...(source.pipelineRunId ? { pipelineRunId: source.pipelineRunId } : {}),
   };
 }
 

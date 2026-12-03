@@ -630,6 +630,21 @@ const CODER = Object.freeze({
 });
 
 /**
+ * The Beep demo (see docs/DEMO_BEEP.md). `DEMO_GITHUB_REPO` is the "owner/name"
+ * the demo agent re-skins — a NON-SECRET pointer, so it is safe for the agent
+ * shell to see it and for the UI to display it. The credential stays out of
+ * reach by design: the token lives in the org vault and the egress proxy injects
+ * it, so this block must never gain a token field.
+ *
+ * Empty by default: the demo agent is told to stop rather than guess a repo when
+ * it is unset, so an unconfigured install cannot have a run silently target
+ * whatever the operator's coder workspace happens to hold.
+ */
+const DEMO = Object.freeze({
+  repo: String(process.env.DEMO_GITHUB_REPO || '').trim(),
+});
+
+/**
  * Optional MCP tool servers the agent framework can attach as tools (in addition
  * to the built-in web_search / linear_graphql tools) — "use a good mix of tools
  * along with skills to avoid rewriting code". Both are OFF by default so the
@@ -1067,6 +1082,7 @@ const CONFIG = Object.freeze({
   SUBSTRATE,
   KAGENT,
   CODER,
+  DEMO,
   MCP,
   TOOLS,
   AUTH,
