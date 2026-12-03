@@ -373,7 +373,11 @@ test('the ateapi bearer is one name across the three secret maps, and browser-un
   assert.match(models, /"substrateApiToken",\n\s*\)/, 'the vault key list lost substrateApiToken');
   // Operator-written only: a browser-writable control-plane bearer would let any
   // org admin point our client at a token of their choosing.
-  assert.match(models, /BROWSER_WRITABLE_SECRET_KEYS[\s\S]*?"substrateApiToken",\n\s*\)\n\)/,
+  // Order-independent: substrateApiToken must appear INSIDE the browser-writable
+  // exclusion tuple. Match within `not in ( ... )` (bounded by the first `)`)
+  // rather than requiring it to be the last entry — adding another excluded key
+  // after it is valid and must not trip this guard.
+  assert.match(models, /BROWSER_WRITABLE_SECRET_KEYS[\s\S]*?not in \([^)]*?"substrateApiToken",/,
     'substrateApiToken must stay out of the browser-writable set');
   // It is the one managed key resolved per request; env-mounted it would be
   // frozen at container start and served stale for days.
