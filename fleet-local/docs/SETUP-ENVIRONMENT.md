@@ -87,13 +87,30 @@ discovers tenants by that label, never by Secret name) and, in shared mode, the 
 deletion boundary: a teardown removes the release, the Secret, and `deleteAll` over every
 CR kind the chart renders, selected by that label.
 
-**Shared capacity is shared blast radius.** A shared-mode tenant is a *capacity* choice,
-not a security boundary: its actors run on `pool-common` in a namespace that holds every
-other shared tenant's Secret, and Kubernetes RBAC cannot scope a verb to a resource name.
-Use dedicated mode when tenants must not be able to read each other's credentials; the
-chart README's [Isolation you do not get](../deploy/charts/kagent-tenant/README.md#isolation-you-do-not-get)
+**Shared capacity is shared compute, not a shared credential.** A shared-mode tenant is a
+*capacity* choice: its actors run on `pool-common` in a namespace that also holds every other
+shared tenant's Secret, so physical isolation is gone. What that does **not** automatically grant
+is API access, and on `kind-flexprice-local` that was measured rather than assumed:
+
+```
+kubectl auth can-i list secrets -n tenant-common --as=system:serviceaccount:tenant-common:sa-common   # no
+kubectl auth can-i get  secrets -n tenant-common --as=system:serviceaccount:tenant-common:sa-common   # no
+kubectl auth can-i list secrets -n org-aaa       --as=system:serviceaccount:tenant-common:sa-common   # no
+```
+
+`sa-common` is the `template.serviceAccountName` of `pool-common`, the worker pod mounts the
+default projected `kube-api-access-*` token, and **no RoleBinding or ClusterRoleBinding names that
+service account at all** — so the token a shared-mode worker carries authorises nothing. The
+credential substitution never uses it either: the gateway injects per-actor Secrets from outside
+the sandbox. Two things this measurement does *not* cover, stated so nobody reads more into it
+than was checked: whether the actor's gVisor bundle even sees that projected token, and whether an
+actor's network namespace can reach the API server. Treat shared mode as isolated *by default
+configuration*, not by a policy that has been asserted and tested — if you bind anything to
+`sa-common`, that assumption ends. Use dedicated mode when you want the namespace boundary itself
+to carry the claim; the chart README's
+[Isolation you do not get](../deploy/charts/kagent-tenant/README.md#isolation-you-do-not-get)
 section states what is and is not enforced, and `scripts/verify-e2e.sh` section 15 proves
-the cluster-owned objects survived a teardown. Selection shrinks that radius in either mode: an agent
+the cluster-owned objects survived a teardown. Selection shrinks the surface in either mode: an agent
 an org declined at creation has no Harness and no `EgressPolicy` in the namespace at all
 ([Per-org agent selection](#per-org-agent-selection)), so a subset org is granted strictly less
 outbound surface than an all-ticked one.

@@ -67,15 +67,26 @@ resource *name*, so anyone with `get` on `agents.api.kagent.dev` in the namespac
 list every tenant's Agent, Harness, ModelConfig and Secret *names*. Names carry a
 tenant token in shared mode, so this reveals which tenants exist — never their values.
 
-**A shared namespace shares its Secrets.** Names are how tenants are told apart here,
-not boundaries: the namespace holds one `secrets-litellm-<token>` per tenant and RBAC
-cannot see the difference between them. Anyone with `get secret` in `tenant-common`
-reads every shared tenant's LiteLLM virtual key and Qoder job token. So a shared-mode
-tenant is a **capacity** decision, not a security boundary. The dedicated mode puts one
-tenant in `tenant-<uuid>` with its own pool and its own `secrets-litellm`, and that is
-the configuration to reach for when tenants must not read each other's credentials.
-Before relying on either, measure it in your cluster: exec into a worker pod and try to
-read a sibling Secret.
+**A shared namespace holds every shared tenant's Secrets, but nothing here grants them.**
+Names are how tenants are told apart in `tenant-common`, not boundaries: the namespace carries one
+`secrets-litellm-<token>` per tenant and RBAC cannot see the difference between them. What it *can*
+scope is the service account, and on the reference cluster that is what stops the read — measured,
+not assumed:
+
+```
+kubectl auth can-i list secrets -n tenant-common --as=system:serviceaccount:tenant-common:sa-common   # no
+kubectl auth can-i get  secrets -n tenant-common --as=system:serviceaccount:tenant-common:sa-common   # no
+```
+
+`sa-common` is `template.serviceAccountName` of `pool-common` and no binding names it, so a
+shared-mode worker's projected token authorises nothing. Anyone with `get secret` in
+`tenant-common` — a human, or a role you choose to bind to that account — would read every shared
+tenant's LiteLLM virtual key and Qoder job token, so a shared-mode tenant remains a **capacity**
+decision rather than a security boundary. The dedicated mode puts one tenant in `tenant-<uuid>` with
+its own pool and its own `secrets-litellm`, and that is the configuration to reach for when tenants
+must not read each other's credentials. Re-run the two `auth can-i` lines above in your cluster
+before relying on either answer; the worker image has no shell, so a `kubectl exec … kubectl get
+secret` probe will not work there.
 
 The `kagent` namespace default in `values.yaml` is the widest case of the same thing —
 platform-installed tenants share the pool *and* the namespace there by design.
