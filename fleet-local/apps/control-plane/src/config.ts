@@ -37,6 +37,17 @@ const qoderRuntimeImage = byoImage('QODER_RUNTIME_IMAGE');
 const deepagentRuntimeImage = byoImage('DEEPAGENT_RUNTIME_IMAGE');
 const deepseekRuntimeImage = byoImage('DEEPSEEK_RUNTIME_IMAGE');
 
+// claude-mem is one switch (the URL) and it must not be half-on: the URL points at the
+// guard sidecar, which answers 401 to anything it cannot verify. This process only mints
+// the tokens that guard accepts, so a key that does not match the memory pod's never shows
+// an error here — it looks exactly like an empty memory store, because both the harness-side
+// recall tools and the hooks' capture fail closed. Refuse to boot instead.
+const claudeMemUrl = opt('CLAUDE_MEM_URL', '');
+const claudeMemGuardSecret = opt('CLAUDE_MEM_GUARD_SECRET', '');
+if (claudeMemUrl && claudeMemGuardSecret.length < 32) {
+  throw new Error('CLAUDE_MEM_GUARD_SECRET (at least 32 characters) is required when CLAUDE_MEM_URL is set — it is the key the claude-mem guard verifies caller tokens with');
+}
+
 export const config = {
   port: Number(opt('PORT', '8080')),
   host: opt('HOST', '0.0.0.0'),
@@ -52,6 +63,32 @@ export const config = {
   sessionSecret: req('FLEET_SESSION_SECRET'),
   sessionCookie: '_fleet_sess',
   sessionTtlSeconds: 60 * 60 * 12,
+
+  // claude-mem (fleet-local only): the in-cluster memory service. Empty disables the whole
+  // feature — the tenant chart renders no claude-mem RemoteMCPServer and no capture env or
+  // egress grant — so an unset flag leaves the render byte-identical to before. When set, it
+  // is the streamable-HTTP MCP endpoint of the claude-mem GUARD (see
+  // deploy/claude-mem/claude-mem.yaml), including the /mcp path, e.g.
+  // http://claude-mem.claude-mem.svc.cluster.local:3124/mcp — the guard port, never
+  // supergateway's 3123. Its HOST:PORT is also what the hook env is derived from, so one URL
+  // serves recall and capture and one key authenticates both.
+  claudeMemUrl,
+  // Per-project memory scoping. One org's memory must never surface in another's,
+  // so the claude-mem project key is namespaced by the tenant's own ids.
+  claudeMemProjectPrefix: opt('CLAUDE_MEM_PROJECT_PREFIX', 'fleet'),
+  // HS256 key for the guard sidecar in front of that URL (deploy/claude-mem/guard.mjs).
+  // claude-mem takes `project` from the CALLER, so this key is what converts the
+  // project prefix from a convention into a server-side rule: the guard derives the
+  // pinned project from a verified token and rewrites the argument, so neither a
+  // harness nor a prompt can opt out. Same value as the memory pod's Secret.
+  claudeMemGuardSecret,
+  claudeMemGuardIssuer: opt('CLAUDE_MEM_GUARD_ISSUER', 'fleet-local-claude-mem'),
+  claudeMemGuardAudience: opt('CLAUDE_MEM_GUARD_AUDIENCE', 'claude-mem-mcp'),
+  // Tenant binding token lifetime. The value is baked into the tenant Secret and
+  // presented by the egress gateway on every MCP call and every hook delivery, so it must
+  // outlive a run, not a turn; re-running onboarding or scripts/fixes/t26 re-mints it. When
+  // it lapses, the harness-side memory tools and the claude-mem hooks both fail closed.
+  claudeMemTenantTokenTtlSeconds: Number(opt('CLAUDE_MEM_TENANT_TOKEN_TTL_SECONDS', '31536000')),
 
   // kagent controller (trusted-proxy auth; NetworkPolicy on :8083 is load-bearing).
   kagentControllerUrl: opt('KAGENT_CONTROLLER_URL', 'http://kagent-controller.kagent.svc.cluster.local:8083'),

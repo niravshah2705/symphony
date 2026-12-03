@@ -109,9 +109,8 @@ const APPROVER_ROLES = Object.freeze([
   ['HUMAN_REVIEWER', 'Human Reviewer'],
 ]);
 
-const AGENT_CATEGORIES = Object.freeze([
-  'Planning', 'Engineering', 'Quality', 'Operations', 'Research', 'Commercial', 'Customer', 'Data', 'Governance',
-]);
+// The category vocabulary is served data, not a list this view keeps: see
+// `categoryChoices` in the designer closure.
 
 let fieldSequence = 0;
 let flushPendingDesignerSave = null;
@@ -1836,6 +1835,30 @@ export async function renderWorkflows(view) {
     ])];
   }
 
+  /**
+   * The one place an author says "this step is something you can talk to".
+   *
+   * Nothing is offered by default: a v2 graph has no `chat` field at all, so the
+   * picker starts empty and is populated by intent. The checkbox is an opt-in,
+   * not a grant — the gateway re-derives persona and gate state on every read, so
+   * ticking this here cannot widen who sees the agent.
+   */
+  function chatOfferSection(node) {
+    const box = el('input', { type: 'checkbox', disabled: !canEdit });
+    box.checked = node.chat === true;
+    box.addEventListener('change', () => updateSelectedNode({ chat: box.checked || undefined }));
+    return [el('section', { class: 'workflow-inspector-section' }, [
+      el('h3', {}, 'Chat'),
+      el('label', { class: 'workflow-check' }, [
+        box,
+        el('span', {}, 'Offer this agent in the chat picker'),
+      ]),
+      el('p', { class: 'muted' }, 'It appears in the agent view only for someone whose persona is granted this '
+        + 'agent\'s category, and only once every decision gate upstream of it has passed. Saving the graph never '
+        + 'changes who may use it.'),
+    ])];
+  }
+
   function nodeInspector(node) {
     const workflow = currentWorkflow();
     const name = textInput(node.name || nodeLabel(node, state), { maxlength: '100', disabled: !canEdit });
@@ -1871,7 +1894,10 @@ export async function renderWorkflows(view) {
         });
         body.push(edit);
       }
-      if (node.kind === 'agent') body.push(...agentRuntimeSection(node));
+      if (node.kind === 'agent') {
+        body.push(...agentRuntimeSection(node));
+        body.push(...chatOfferSection(node));
+      }
     }
 
     const dependency = el('select', { disabled: !canEdit }, [
@@ -1933,9 +1959,41 @@ export async function renderWorkflows(view) {
     ];
   }
 
+  /**
+   * The categories a profile may be tagged with.
+   *
+   * This used to be a hardcoded list of nine that disagreed with the platform
+   * catalog: "DevOps / deployment", "Requirements" and every tenant-created
+   * category were missing, so editing such a profile reset its category to the
+   * first option and a rename quietly relabelled the agent — after which the
+   * palette hid it, because the persona grant named the category it used to
+   * have. The vocabulary is now the union of what the personas are granted and
+   * what this tenant's profiles already carry, run through the same synonym map
+   * the gateway applies on save so the two sides cannot disagree.
+   *
+   * Persona filtering belongs to the palette, not this select: an Org Admin
+   * grants categories, and a Builder tagging a profile they cannot use is
+   * visible the moment they look for it.
+   */
+  function categoryChoices(current) {
+    const names = new Set();
+    for (const table of [designerModel.DEFAULT_PERSONA_GRANTS, grants].filter(Boolean)) {
+      for (const key of designerModel.PERSONAS) {
+        for (const category of designerModel.allowedCategoriesForPersona(key, table) || []) {
+          names.add(designerModel.normalizeCategory(category));
+        }
+      }
+    }
+    for (const profile of getAgentCatalog(state)) names.add(designerModel.normalizeCategory(profile.category));
+    const chosen = designerModel.normalizeCategory(current || 'Custom');
+    if (!names.has(chosen)) names.add(chosen);
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }
+
   function agentProfileForm(existing = null) {
     const name = textInput(existing?.name, { required: true, maxlength: '80', placeholder: 'e.g. Accessibility reviewer' });
-    const category = el('select', {}, AGENT_CATEGORIES.map((value) => option(value, value, value === existing?.category)));
+    const chosenCategory = designerModel.normalizeCategory(existing?.category || 'Custom');
+    const category = el('select', {}, categoryChoices(existing?.category).map((value) => option(value, value, value === chosenCategory)));
     const description = textArea(existing?.description, { maxlength: '300', rows: '3', placeholder: 'Short palette description' });
     const purpose = textArea(existing?.purpose, { maxlength: '800', rows: '4', placeholder: 'What decision or outcome does this agent own?' });
     const inputs = textArea(lines(existing?.inputs), { maxlength: '1200', rows: '3', placeholder: 'One expected input per line' });

@@ -175,6 +175,12 @@ key, so it may be substituted onto this origin and nowhere else.
 {{- if and (eq $e.name "QODER_JOB_TOKEN") (regexMatch "(jt-|jrt-|pt-)[A-Za-z0-9]" $e.value) }}
   {{- fail (printf "harnesses[%q].env QODER_JOB_TOKEN carries a real Qoder token. The CLI must be handed the inert placeholder envelope ({\"token\":\"kagent-egress-placeholder\",...}) and the EgressPolicy substitutes the live job token at the gateway; a literal here is frozen into the ActorTemplate snapshot and cannot be rotated." $h.name) }}
 {{- end }}
+{{- if and (eq $e.name "CLAUDE_MEM_WORKER_INGEST_TOKEN") (ne $e.value "kagent-egress-placeholder") }}
+  {{- fail (printf "harnesses[%q].env sets CLAUDE_MEM_WORKER_INGEST_TOKEN to something other than the inert placeholder. It is the bearer the claude-mem hooks present on the memory origin, and the EgressPolicy substitutes the tenant's guard token there; a literal would freeze one tenant's memory credential into every Actor snapshot of this Harness." $h.name) }}
+{{- end }}
+{{- if and (eq $e.name "CLAUDE_MEM_DATA_DIR") (or (eq $e.value "/data") (hasPrefix "/data/" $e.value)) }}
+  {{- fail (printf "harnesses[%q].env puts the claude-mem client state under /data: DurableDir contents enter the Actor snapshot, and the hook outbox holds captured prompt and tool content. Point it at an ephemeral path (the control plane renders /tmp/claude-mem)." $h.name) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if and (or (eq $h.type "codex") (eq $h.type "claude")) (or $h.command $h.args) }}

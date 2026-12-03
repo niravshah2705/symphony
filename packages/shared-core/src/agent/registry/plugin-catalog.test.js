@@ -80,9 +80,18 @@ test('the matrix is rectangular and blanks unsupported cells', () => {
   assert.equal(rows.length, CATALOG.plugins.length);
   for (const row of rows) {
     assert.deepEqual(Object.keys(row.cells), columns, row.id);
-    // Nothing is fillable outside codex/claude until a byo runtime image exists.
+    const plugin = CATALOG.plugins.find((p) => p.id === row.id);
     for (const key of columns) {
-      if (key !== 'codex' && key !== 'claude') assert.equal(row.cells[key], '', `${row.id}/${key}`);
+      if (key === 'codex' || key === 'claude') continue;
+      const entry = plugin.harnesses[key];
+      // Nothing else is fillable until a byo runtime image exists; where one does,
+      // the cell is only honest if the catalog pins the digest it runs at.
+      if (entry && entry.engine === 'byo' && entry.status !== 'unsupported') {
+        assert.match(entry.runtimeImage, /^ghcr\.io\/[^/]+\/[^/]+\/[^@]+@sha256:[0-9a-f]{64}$/,
+          `${row.id}/${key} holds a cell without a digest-pinned runtime image`);
+        continue;
+      }
+      assert.equal(row.cells[key], '', `${row.id}/${key}`);
     }
   }
 });
@@ -234,9 +243,10 @@ test('the ecc record agrees with the harness-rootfs sources.json', () => {
   assert.match(eccSourceAgreement(versionDrift, ECC_SOURCE).join('\n'), /versionRange/);
 });
 
-test('the catalog covers all eight packs the milestone tracks', () => {
+test('the catalog covers all nine packs tracked in the matrix', () => {
   assert.deepEqual(CATALOG.plugins.map((p) => p.id).sort(), [
-    'agent-skills', 'code-review-graph', 'ecc', 'egm', 'graphify', 'hallmark', 'spec-kit', 'superpowers',
+    'agent-skills', 'claude-mem', 'code-review-graph', 'ecc', 'egm', 'graphify', 'hallmark', 'spec-kit',
+    'superpowers',
   ]);
 });
 

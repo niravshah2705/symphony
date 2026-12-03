@@ -1,21 +1,19 @@
 /**
- * Decision-gate verdict math, shared by the canvas card, the review dialog and
- * the tests.
+ * Decision-gate card shapes for the canvas and the review dialog.
  *
- * Kept DOM-free (`.mjs`, no browser globals): the same rules are what the
- * gateway validates a saved gate against, so a card the canvas colours as
- * passed must be a card the server agrees has passed — and `node --test` can
- * only import a module that never reaches for `document`.
+ * The verdict math itself is NOT here any more: `gateVerdict` and `clampPercent`
+ * live in the designer model, which mirrors the gateway's `workflow/model.js`, so
+ * the number that unlocks an agent in chat is computed by the same code on both
+ * sides and pinned by `workflow-designer-model.parity.test.mjs`. This module keeps
+ * the DOM-free helpers that only the dialog needs.
  */
 
 // The caps come from the designer model, which is the side the parity test
 // holds against the server's own normalizeGateConfig. Re-spelling 6 and 3 here
 // would let the dialog offer a seventh card the model then silently drops.
-import { GATE_CARD_MAX, GATE_ITEM_MAX } from './workflow-designer-model.mjs';
+import { GATE_CARD_MAX, GATE_ITEM_MAX, clampPercent, gateVerdict } from './workflow-designer-model.mjs';
 
-export { GATE_CARD_MAX, GATE_ITEM_MAX };
-
-export const clampPercent = (value) => Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+export { GATE_CARD_MAX, GATE_ITEM_MAX, clampPercent, gateVerdict };
 
 export function cloneGateCards(config) {
   return (Array.isArray(config?.cards) ? config.cards : []).slice(0, GATE_CARD_MAX).map((card, index) => ({
@@ -49,29 +47,6 @@ export function gateConfigFrom(template) {
       id: 'gate-card-1', title: 'Readiness', threshold: 80, passRate: null,
       items: Array.from({ length: GATE_ITEM_MAX }, () => ''),
     }],
-  };
-}
-
-/**
- * A card is met when its pass rate reaches its own threshold. A card with no
- * pass rate has not been assessed, so it is never met: "unknown" must not read
- * as a pass, which is why the approve button stays locked until every card has
- * a number rather than treating a blank as 100%.
- */
-export function gateVerdict(cards) {
-  const list = Array.isArray(cards) ? cards : [];
-  const assessed = list.filter((card) => card.passRate != null);
-  const met = assessed.filter((card) => card.passRate >= clampPercent(card.threshold));
-  const round = (values) => (values.length
-    ? Math.round(values.reduce((sum, value) => sum + clampPercent(value), 0) / values.length)
-    : 0);
-  return {
-    total: list.length,
-    met: met.length,
-    unassessed: list.length - assessed.length,
-    overall: round(assessed.map((card) => card.passRate)),
-    required: round(list.map((card) => card.threshold)),
-    passed: list.length > 0 && assessed.length === list.length && met.length === list.length,
   };
 }
 

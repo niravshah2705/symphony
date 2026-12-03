@@ -110,6 +110,10 @@ harnesses:
 # The fleet binds the shared webfetch server (ns kagent) so agents on any
 # harness can fetch URLs; streamable-HTTP is the only protocol all three
 # runtimes speak (codex/claude do not do SSE).
+# Optional `headersFrom` (api.kagent.dev/v1alpha3 ValueRef list) sends fixed
+# request headers; a Secret-backed entry is substituted by the egress gateway,
+# which is how the claude-mem guard token reaches that server without ever
+# appearing in a rendered manifest or an Actor env.
 mcp: []
   # - name: webfetch
   #   url: http://webfetch.kagent.svc.cluster.local:8087/mcp

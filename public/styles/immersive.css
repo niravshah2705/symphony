@@ -476,6 +476,19 @@
 .rail-copy { color: var(--muted); font-family: var(--font-sans); font-size: 12px; line-height: 1.55; }
 .rail-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .rail-action-link, .empty-rail a { display: inline-flex; margin-top: 15px; color: var(--accent-2); font-size: 11px; font-weight: 600; }
+/* Workflow agents offered in chat: a chip set, not a form. A chip is a toggle
+   for who the next message goes to, so it reads pressed or not, never checked. */
+.rail-chat-agents { display: grid; gap: 8px; padding: 4px 0 2px; }
+.rail-chat-agents button { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.chat-agent-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-agent-chip { display: inline-flex; flex-direction: column; gap: 1px; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 999px; font-size: 11px; }
+.chat-agent-chip small { color: var(--muted); font-size: 9px; }
+.chat-agent-chip:hover { border-color: var(--accent); }
+.chat-agent-chip.chosen { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.chat-agent-chip.chosen small { color: var(--accent-2); }
+.chat-agent-blocked { color: var(--muted); font-size: 11px; }
+.chat-agent-blocked summary { cursor: pointer; font-weight: 600; }
+.chat-agent-blocked ul { margin: 6px 0 0; padding-left: 16px; display: grid; gap: 4px; line-height: 1.45; }
 .activity-list { margin: 0; padding: 0; list-style: none; }
 .activity-list li { position: relative; display: grid; grid-template-columns: 62px 1fr; gap: 8px; padding: 0 0 13px 15px; color: var(--muted); font-size: 11px; }
 .activity-list li::before { content: ''; position: absolute; top: 4px; left: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
