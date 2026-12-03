@@ -67,14 +67,16 @@ intentional. Integrating them behind `substratePlannerImage` /
 | kilo | `ghcr.io/niravshah2705/symphony/kilo-runtime` | npm `@kilocode/cli` (global install; node:22-slim base) |
 | goose | `ghcr.io/niravshah2705/symphony/goose-runtime` | `aaif-goose/goose` release tarball, per-arch `goose-<arch>-unknown-linux-gnu.tar.gz` (ubuntu base) |
 
-The last six ship **one `current: true` version row each** (added with the kagent-registry PR); claude, codex,
-deepagent and deepseek ship **current + last 3 versions** (4 tags) each.
+The convention is **`current` + 1 old row** per runtime: one `current: true` row (the `:latest` build) plus
+the single previous release held as `current: false` for rollback. This manifest follows that for `claude`,
+`codex`, `deepseek`, `gemini`, `pi`, `qoder`, `kilo`, and `goose`; `opencode` and `deepagent` currently ship
+a single `current` row (no retained older release).
 
 `current` is a *tagging* flag, so a rotation moves two rows: the new current row
 (builds `:<version>` + `:latest`) and the demoted one (its `current` flipped to
 `false`). Both are rebuilt — republishing the demoted row without `:latest` is
 the cheap way to keep `:latest` pointing at exactly one digest, and two builds
-beats sixteen.
+beats rebuilding every retained tag.
 
 ## What gets rebuilt
 
@@ -82,7 +84,7 @@ beats sixteen.
 | --- | --- |
 | `runtime-images.csv` on a PR | none — the run resolves, preflights and reports the rows it *would* publish |
 | `runtime-images.csv` merged to `main` | only rows whose version, checksums or `current` moved |
-| a `Dockerfile` or the workflow itself | the whole manifest (22) — the recipe changed for every image |
+| a `Dockerfile` or the workflow itself | the whole manifest (18) — the recipe changed for every image |
 | anything else on `main` | nothing (the workflow does not trigger) |
 | `workflow_dispatch`, `rebuild: all` | the whole manifest, or one runtime if `runtime` is set |
 | `workflow_dispatch`, `rebuild: changed` | rows that moved versus the previous commit |
@@ -100,10 +102,10 @@ Two consequences worth knowing:
 
 ## Rotating versions (the normal workflow)
 
-1. Edit `go/harness/runtime-images.csv`:
+1. Edit `go/harness/runtime-images.csv` — the convention is **`current` + 1 old row** per runtime:
    - bump the `current: true` row's version to the new release (drop it to `false`
-     if you want to keep the previous one),
-   - shift the older versions down, keeping four rows per runtime,
+     to retain it as the one previous release),
+   - keep at most one `current: false` row (the last release); drop any older ones,
    - for **claude/codex**, fill `amd64_sha256` / `arm64_sha256` (see below). For
      deepagent/deepseek the checksum columns stay empty (uv/npm resolve integrity).
 2. Run the preflight:
@@ -133,7 +135,7 @@ Two consequences worth knowing:
 ```bash
 # single arch, quick check of one runtime at a pinned version
 docker build -f go/harness/claude/Dockerfile \
-  --build-arg RUNTIME_VERSION=2.1.326 --platform linux/amd64 \
+  --build-arg RUNTIME_VERSION=2.1.334 --platform linux/amd64 \
   -t claude-runtime:local go
 
 # multi-arch (needs buildx + qemu)
