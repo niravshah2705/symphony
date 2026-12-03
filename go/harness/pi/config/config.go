@@ -19,8 +19,12 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedPiVersion = "1.7.0"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
-	DisableUpdatesEnvName = "PI_DISABLE_AUTO_UPDATE"
+	// DisableUpdatesEnvName is the name pi reads to skip the release lookup that
+	// precedes a self-update: checkForNewPiVersion returns early when it is set,
+	// which is also what pi's own --offline flag does. pi reads no other update
+	// variable, so the pinned image plus Validate's version assertion still carries
+	// the guarantee that the CLI is the installed build.
+	DisableUpdatesEnvName = "PI_SKIP_VERSION_CHECK"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for

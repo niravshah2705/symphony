@@ -165,21 +165,29 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 |---|---|---|
 | Claude | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, `GOOGLE_APPLICATION_CREDENTIALS`, `KAGENT_CLAUDE_GOOGLE_CREDENTIALS_JSON`, `KAGENT_CLAUDE_MCP_CREDENTIAL_*`, `CLAUDE_CONFIG_DIR`, `DISABLE_UPDATES`, `CLAUDE_CODE_MAX_RETRIES`, `IS_SANDBOX`, `CLAUDE_CODE_ENABLE_TELEMETRY` | `go/harness/claude/config/config.go:25-56` (`OwnsEnvironment`) |
 | Codex | `CODEX_HOME`, `KAGENT_BOOTSTRAP_JSON`, `AWS_BEARER_TOKEN_BEDROCK`; `CODEX_OPENAI_BASE_URL`→`/openai`, `CODEX_CHATGPT_BASE_URL`→`/codex`, `CODEX_BACKEND`, `CODEX_OPENAI_MODEL`, `CODEX_CLIENT_VERSION` | `go/harness/codex/` + `packages/shared-core/src/config.js:281-324` |
-| DeepAgent | `DEEPAGENTS_DISABLE_UPDATES`, executable `deepagents-code`; `HOME`/`XDG_*` sandboxed | `go/harness/deepagent/config/config.go:15-31` |
-| DeepSeek | `DSH_DISABLE_UPDATES`, executable `dsh` | `go/harness/deepseek/config/config.go:19-37` |
+| DeepAgent | `DEEPAGENTS_CODE_AUTO_UPDATE=0`, `DEEPAGENTS_HOME` (durable), `DEEPAGENTS_CODE_OFFLINE=1`, `DEEPAGENTS_CODE_READ_PROJECT_DOTENV=0`, `DEEPAGENTS_CODE_MEMORY_AUTO_SAVE=0`, executable `deepagents-code`; `HOME`/`XDG_*` sandboxed | `go/harness/deepagent/config/config.go:18-45` |
+| DeepSeek | executable `dsh`, `DSH_HOME` (durable); dsh reads no update-control variable | `go/harness/deepseek/config/config.go:19-40` |
 | Qoder (JS) | `QODER_PERSONAL_ACCESS_TOKEN`, `QODERCLI_PATH`, `QODER_MODEL` | `packages/shared-core/src/config.js:483-493`, `store.js:717` |
 | Common agent env | `EGRESS_PROXY_URL`, `STREAM_TOKEN_SERVICE_URL`, `LANGFUSE_*` (basic-pair), `LLM_GATEWAY_FLAG` | `packages/shared/src/config.js`, `egress.js` |
 
 ### scaffold-experimental runtimes (image published + CLI pin asserted; provider env still to verify)
 
-| Harness | Executable | Disable-update env | Other env (proposed) |
+| Harness | Executable | Update control (verified against the pinned bundle) | Other env (proposed) |
 |---|---|---|---|
-| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` | `opencode.json` provider keys via `{env:…}`; OpenAI/Anthropic-compatible base URLs |
-| Gemini CLI | `gemini` | `GEMINI_CLI_DISABLE_AUTO_UPGRADE` | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
-| Pi | `pi` | `PI_DISABLE_AUTO_UPDATE` | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
-| Qoder | `qodercli` | `QODER_DISABLE_AUTO_UPDATE` | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
-| Kilo | `kilo` | `KILO_DISABLE_UPDATE` | `@kilocode/cli`; Claude/OpenAI-compat provider env *(low confidence)* |
-| Goose | `goose` | `GOOSE_DISABLE_VERSION_CHECK` | `GOOSE_PROVIDER`, `GOOSE_MODEL`; overrides `~/.config/goose/config.yaml` |
+| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | `opencode.json` provider keys via `{env:…}`; OpenAI/Anthropic-compatible base URLs |
+| Gemini CLI | `gemini` | no env: the adapter writes `{"general":{"enableAutoUpdate":false}}` to `$GEMINI_CLI_HOME/.gemini/settings.json` (the CLI treats `GEMINI_CLI_HOME` as the user's home, so a file beside that directory is never read) | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GEMINI_SYSTEM_MD` (instruction file the adapter materializes); `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
+| Pi | `pi` | `PI_SKIP_VERSION_CHECK` — set; it short-circuits `checkForNewPiVersion`, the fetch a self-update starts from | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
+| Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
+| Kilo | `kilo` | none: no update-control name exists in `@kilocode/cli`'s bundle | `@kilocode/cli`; Claude/OpenAI-compat provider env *(low confidence)* |
+| Goose | `goose` | none: `goose update` is a subcommand the adapter never runs, and no version-check env exists | `GOOSE_PROVIDER`, `GOOSE_MODEL`; overrides `~/.config/goose/config.yaml` |
+
+Where a CLI has no update-control variable, the guarantee that a turn runs against the audited
+build is the image pin plus `Validate`'s `--version` assertion — never an environment variable.
+The four names this column previously listed for Gemini, Qoder, Kilo and Goose (`GEMINI_CLI_DISABLE_AUTO_UPGRADE`,
+`QODER_DISABLE_AUTO_UPDATE`, `KILO_DISABLE_UPDATE`, `GOOSE_DISABLE_VERSION_CHECK`) were invented and read by
+nothing; they were removed from the adapters on 2026-12-03 after grepping each pinned bundle for the
+name (a 0-hit count is the proof). `gemini` additionally takes no `--system-prompt` flag and refuses an
+untrusted cwd, so its instruction travels as `GEMINI_SYSTEM_MD` and the driver passes `--skip-trust`.
 
 Each runtime now has a `go/harness/runtime-images.csv` row (`current: true`, one pinned version), a
 `resolve_url` entry in `scripts/verify-runtime-images.sh`, and a `Production()` config that sets

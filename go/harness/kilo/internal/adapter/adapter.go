@@ -40,25 +40,11 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 			return nil, fmt.Errorf("prepare %s directory: %w", directory.name, err)
 		}
 	}
-	// The image pins a kilo version; keep the native runtime from
-	// self-updating past the installed build.
-	environment := append([]string{}, input.Environment...)
-	environment = setEnv(environment, config.DisableUpdatesEnvName, "1")
+	// kilo reads no environment variable for update control, so the adapter adds
+	// nothing here: the image pins the version and Validate asserts it before a turn.
 	return driver.New(driver.Config{
 		Runtime:     cfg,
 		Workspace:   input.Workspace,
-		Environment: environment,
+		Environment: input.Environment,
 	}), nil
-}
-
-// setEnv replaces or appends one KEY=VALUE entry in a copy of the environment.
-func setEnv(environment []string, key, value string) []string {
-	out := make([]string, 0, len(environment)+1)
-	for _, entry := range environment {
-		if len(entry) >= len(key) && entry[:len(key)] == key+"=" {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return append(out, key+"="+value)
 }

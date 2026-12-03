@@ -20,8 +20,6 @@ const (
 	Version = 1
 	// PinnedDshVersion is the @deepseek-ai/dsh release the image installs.
 	PinnedDshVersion = "0.2.3-alpha.3"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the pinned version.
-	DisableUpdatesEnvName = "DSH_DISABLE_UPDATES"
 	// HomeEnvName relocates the dsh harness home, which holds the session logs a
 	// continuation resumes from. It points at the Actor's durable directory.
 	HomeEnvName = "DSH_HOME"
@@ -37,9 +35,11 @@ const (
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // DeepSeek runtime configuration. Harness authors cannot override these values.
+// dsh is updated by npm against its own prefix, not by a variable the CLI reads,
+// so the version pin plus Validate's assertion is the update guarantee.
 func OwnsEnvironment(name string) bool {
 	switch name {
-	case DisableUpdatesEnvName, HomeEnvName, ModelKeyEnvName, ModelBaseURLEnvName:
+	case HomeEnvName, ModelKeyEnvName, ModelBaseURLEnvName:
 		return true
 	default:
 		return false

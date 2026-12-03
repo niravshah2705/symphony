@@ -62,18 +62,23 @@ func (d *Driver) Validate(ctx context.Context) error {
 // a terminal result, which is what turns a run into execute_tool spans and token counts instead of
 // an undifferentiated block of text. yolo approval mode is required because a headless run has no
 // one to answer a tool prompt: at the default mode every tool the agent reaches for is declined.
+//
+// --skip-trust is not optional. The workspace is a directory no operator has trusted
+// interactively, and an untrusted folder both ends the run with "Gemini CLI is not
+// running in a trusted directory" and silently downgrades yolo to default, so a turn
+// that appeared to be agent-driven would be read-only. Instructions travel through the
+// GEMINI_SYSTEM_MD file the adapter materializes instead: gemini has no --system-prompt
+// flag, and passing one fails the run at argument parsing.
 func (d *Driver) Args() []string {
 	args := make([]string, 0, len(d.runtime.ExtraArgs)+4)
 	args = append(args,
 		"--output-format", "stream-json",
 		"--approval-mode", "yolo",
+		"--skip-trust",
 	)
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		args = append(args, "--model", model)
-	}
-	if sp := strings.TrimSpace(d.runtime.SystemPrompt); sp != "" {
-		args = append(args, "--system-prompt", sp)
 	}
 	return args
 }

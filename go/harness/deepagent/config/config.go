@@ -20,8 +20,10 @@ const (
 	Version = 1
 	// PinnedDeepagentsCodeVersion is the deepagents-code release the image installs.
 	PinnedDeepagentsCodeVersion = "0.2.9"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the pinned version.
-	DisableUpdatesEnvName = "DEEPAGENTS_DISABLE_UPDATES"
+	// AutoUpdateEnvName is deepagents-code's automatic-update toggle. A falsy value
+	// (0, false, no, off, or empty) opts out, which keeps the pinned image from
+	// upgrading past the version Validate asserts.
+	AutoUpdateEnvName = "DEEPAGENTS_CODE_AUTO_UPDATE"
 	// ProfileHomeEnvName relocates the deepagents-code profile root, which holds
 	// the agent profiles, the thread store and the transcripts. It points at the
 	// Actor's durable directory so a resumed Actor keeps its conversation history.
@@ -50,7 +52,7 @@ const (
 // DeepAgent runtime configuration. Harness authors cannot override these values.
 func OwnsEnvironment(name string) bool {
 	switch name {
-	case DisableUpdatesEnvName, ProfileHomeEnvName, OfflineEnvName, ReadProjectDotEnvEnvName,
+	case AutoUpdateEnvName, ProfileHomeEnvName, OfflineEnvName, ReadProjectDotEnvEnvName,
 		MemoryAutoSaveEnvName, ModelKeyEnvName, ModelBaseURLEnvName:
 		return true
 	default:

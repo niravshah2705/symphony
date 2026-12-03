@@ -67,10 +67,10 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The image and compiler pin an exact dsh version. Prevent the native runtime
-	// from self-updating past the version validated at startup.
+	// The image and compiler pin an exact dsh version. dsh reads no update-control
+	// variable, so Validate's assertion is what keeps a turn on the installed build;
+	// DSH_HOME relocates the harness home so a resumed Actor keeps its session logs.
 	environment := append([]string{}, input.Environment...)
-	environment = setEnv(environment, config.DisableUpdatesEnvName, "1")
 	environment = setEnv(environment, config.HomeEnvName, home)
 	return driver.New(driver.Config{
 		Runtime:     cfg,

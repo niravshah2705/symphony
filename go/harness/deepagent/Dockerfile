@@ -30,7 +30,7 @@ ARG RUNTIME_VERSION=0.2.9
 # env under UV_TOOL_DIR, both world-readable so the non-root runtime user can run it.
 ENV UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_TOOL_DIR=/usr/local/share/uv/tools \
-    DEEPAGENTS_DISABLE_UPDATES=1 \
+    DEEPAGENTS_CODE_AUTO_UPDATE=0 \
     DEEPAGENTS_CODE_VERSION=${RUNTIME_VERSION}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates git libgcc-s1 \

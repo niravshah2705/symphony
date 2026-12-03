@@ -155,7 +155,7 @@ func TestNewHardensTheRuntimeEnvironment(t *testing.T) {
 		"\"offline=${" + config.OfflineEnvName + "}\" " +
 		"\"dotenv=${" + config.ReadProjectDotEnvEnvName + "}\" " +
 		"\"memory=${" + config.MemoryAutoSaveEnvName + "}\" " +
-		"\"updates=${" + config.DisableUpdatesEnvName + "}\"\n" +
+		"\"autoUpdate=${" + config.AutoUpdateEnvName + "}\"\n" +
 		"echo 'Thread: thread-1' >&2"
 	if err := os.WriteFile(stub, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestNewHardensTheRuntimeEnvironment(t *testing.T) {
 	got := sink.text.String()
 	want := strings.Join([]string{
 		"home=" + filepath.Join(dirs.durable, "deepagent"),
-		"offline=1", "dotenv=0", "memory=0", "updates=1",
+		"offline=1", "dotenv=0", "memory=0", "autoUpdate=0",
 	}, "\n")
 	for _, line := range strings.Split(want, "\n") {
 		if !strings.Contains(got, line) {

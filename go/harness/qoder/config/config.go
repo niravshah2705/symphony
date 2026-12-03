@@ -21,20 +21,14 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedQoderVersion = "1.1.97"
-	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
-	DisableUpdatesEnvName = "QODER_DISABLE_AUTO_UPDATE"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Qoder runtime configuration. Harness authors cannot override these values.
-func OwnsEnvironment(name string) bool {
-	switch name {
-	case DisableUpdatesEnvName:
-		return true
-	default:
-		return false
-	}
-}
+// qodercli reserves none: its update toggle is a config-file setting, not an
+// environment variable, so the pinned image plus Validate's version assertion is
+// what guarantees the CLI a turn runs against.
+func OwnsEnvironment(string) bool { return false }
 
 type Config struct {
 	MaxContentLength *int64   `json:"max_content_length,omitempty"`

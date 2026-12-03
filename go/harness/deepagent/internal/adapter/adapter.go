@@ -53,7 +53,7 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 	// from inheriting a cloned repository's .env, and from writing its own
 	// learnings into the file that carries the compiled system prompt.
 	environment := append([]string{}, input.Environment...)
-	environment = setEnv(environment, config.DisableUpdatesEnvName, "1")
+	environment = setEnv(environment, config.AutoUpdateEnvName, "0")
 	environment = setEnv(environment, config.ProfileHomeEnvName, home)
 	environment = setEnv(environment, config.OfflineEnvName, "1")
 	environment = setEnv(environment, config.ReadProjectDotEnvEnvName, "0")
