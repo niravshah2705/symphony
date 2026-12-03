@@ -138,11 +138,47 @@ export async function pauseTurn(sessionId: string, seconds: number, reason: stri
 export async function beginTurn(sessionId: string): Promise<void> {
   await query(
     `UPDATE sessions
-        SET status = 'running', turn = turn + 1, metered_at = NULL,
+        SET status = 'running', turn = turn + 1, metered_at = NULL, turn_started_at = now(),
             outcome = NULL, close_reason = NULL, awaiting_since = NULL
       WHERE id = $1`,
     [sessionId],
   );
+}
+
+// Closes a turn that is still 'running' although its reader is gone. That happens
+// when the process streaming it dies mid-turn — a rollout, an eviction, an OOM — so
+// no pump is left to settle the row.
+//
+// Nothing else does: an open row is never metered (the sweeper only reads settled
+// ones) and it holds that org's offboarding gate open, which waits for zero running
+// sessions. The bound comes from the transport, not a guess: the ingress and the
+// oauth2-proxy both carry upstream-timeout=1800s, so a stream cannot legitimately be
+// older than that.
+//
+// The caller's outcome is a platform fault, which settlementPolicy writes off at 0
+// seconds — the honest verdict when nobody knows how much of the turn actually
+// streamed. So meter_seconds is NOT advanced here: the elapsed window is time the
+// platform lost, not compute an agent ran, and inventing a measurement would put a
+// number a customer could be billed onto a statement nobody can attest to.
+//
+// One consequence is accepted rather than worked around: a row that still owed
+// compute from an EARLIER turn (paused, with the emit failing) is written off along
+// with the turn that died, because outcome is per-row and upstream_error means "the
+// platform broke, charge nothing". The exposure is one sweep interval of already
+// measured seconds on a path that needs a repeated Flexprice failure, and the
+// alternative — a nonzero duration on an upstream_error event — would break the
+// clean rule every failure alert reads.
+export async function abandonStaleTurns(cutoff: Date, outcome: Outcome): Promise<SessionRow[]> {
+  const res = await query<SessionRow>(
+    `UPDATE sessions
+        SET status = 'closed', ended_at = now(),
+            duration_seconds = EXTRACT(EPOCH FROM (now() - started_at)),
+            outcome = $3, close_reason = $1, awaiting_since = NULL
+      WHERE status = 'running' AND turn_started_at < $2
+      RETURNING ${COLS}`,
+    ['the turn outlived the stream reading it — the platform lost it', cutoff, outcome],
+  );
+  return res.rows;
 }
 
 // The A2A contextId is the conversation handle the browser holds, so

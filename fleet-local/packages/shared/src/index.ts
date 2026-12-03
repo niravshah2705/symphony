@@ -86,7 +86,7 @@ export interface ModelCatalogEntry {
 
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
   { id: 'mock', label: 'Mock GPT (offline)', model: 'mock-gpt', default: true },
-  { id: 'claude', label: 'Claude Sonnet 4', model: 'claude-sonnet-4' },
+  { id: 'claude', label: 'Claude Sonnet 4.6', model: 'claude-sonnet-4' },
   {
     id: 'nemotron',
     label: 'Nemotron 3 Ultra 550B (free)',

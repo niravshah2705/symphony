@@ -20,6 +20,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/claude/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/logging"
@@ -148,6 +149,10 @@ func (d *ProcessDriver) Args(turn runtime.Turn) []string {
 	return args
 }
 
+// SupportsAttachments says an attached file is placed in the process workspace and named in the
+// prompt, so Claude reaches it with its own file tools rather than a CLI attachment flag.
+func (d *ProcessDriver) SupportsAttachments() bool { return true }
+
 // Run supervises one Claude Code process and emits its ordered runtime events.
 func (d *ProcessDriver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
 	return d.run(ctx, turn, sink, nil)
@@ -165,10 +170,19 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 			}
 		}
 	}()
-	if strings.TrimSpace(turn.Prompt) == "" && seed == nil {
+	prompt := turn.Prompt
+	if seed == nil {
+		// A deferred replay sends no new user turn, so it has no files to place and
+		// nothing to re-name in the prompt.
+		var prepErr error
+		if prompt, prepErr = attachments.Prepare(d.config.Workspace, turn); prepErr != nil {
+			return runtime.Outcome{}, prepErr
+		}
+	}
+	if strings.TrimSpace(prompt) == "" && seed == nil {
 		return runtime.Outcome{}, fmt.Errorf("Claude prompt is required")
 	}
-	message, err := agentstream.UserMessage(turn.Prompt)
+	message, err := agentstream.UserMessage(prompt)
 	if err != nil {
 		return runtime.Outcome{}, err
 	}

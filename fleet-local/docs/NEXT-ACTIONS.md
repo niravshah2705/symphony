@@ -203,12 +203,79 @@ billing blind spot). Four PRs, one seam:
 The OpenRouter key behind LiteLLM was dead and **was rotated 2026-11-23** into
 `litellm-fleet-secrets` `OPENROUTER_API_KEY` (+ `rollout restart deploy/litellm`);
 `nemotron`, `nemotron-claude` and `nemotron-codex` now answer real text through
-the facade and the browser client. What is still broken is a **retired model id**:
-the `claude` catalog entry maps to `openrouter/anthropic/claude-sonnet-4`, which
+the facade and the browser client. What was still broken was a **retired model id**:
+the `claude` catalog entry mapped to `openrouter/anthropic/claude-sonnet-4`, which
 OpenRouter no longer serves at all (`404 … is no longer available … no provider
-serves this model anymore`). Fix = a live slug in **two** places that must move
-together: `deploy/litellm/values-base.yaml` `model_list` (e.g.
-`anthropic/claude-sonnet-4.6`) and `deploy/bff/configmap.yaml`'s `FLEET_MODELS`
-`model` field — LiteLLM matches `model_name` verbatim, so one without the other
-just moves the failure. `/api/v1/models` lies with a 200 either way; only
-generation proves it.
+serves this model anymore`). **Fixed in `deploy/litellm/values-base.yaml`**: the
+upstream `model:` moved to the live `openrouter/anthropic/claude-sonnet-4.6` while
+`model_name` stays `claude-sonnet-4`, because LiteLLM matches `model_name` verbatim
+and every provisioned tenant's ModelConfig already carries that name — retargeting
+the upstream heals them all, whereas renaming would have moved `FLEET_MODELS`,
+`MODELS.claude` and every stored ModelConfig together. Takes effect on the next
+`helm upgrade` of the gateway, not on a BFF roll.
+
+## Picker honesty, the abort leak, and harness attachments (2026-12-03)
+
+- **`/models` now answers for the tenant, not the catalog.** `GET
+  /api/v1/models` previously returned the whole platform catalog with `mock`
+  marked default, so a tenant with one installed agent was shown six models and
+  offered one that could not start. `apps/control-plane/src/onboarding/availability.ts`
+  reads the installed set from the **onboarding record** (the `agent` step's
+  `{agentNames, namespace}`) rather than `kubectl`: measured from inside the BFF
+  pod, a namespaced `kubectl get agents` costs 3.4–5.2 s, and a picker request may
+  not pay that. `chatModels()` intersects the catalog with it and makes the
+  project's own agent the default; `assertTenantModel()` in the facade refuses an
+  explicit out-of-set choice **before** dialing, with
+  `reason: model_unavailable` and the available ids in the metadata, so the browser
+  shows a real reason instead of a turn that dies at the first generation.
+  `GET /api/v1/models` still cannot prove a model *answers* — only generation does
+  — but it no longer lists what the tenant cannot dial. Live-verified: the codex
+  tenant returns exactly `[nemotron-codex (default)]`, the mock tenant still
+  returns all six.
+- **The metering leak had two halves, and both were the same bug class.**
+  *Forward-looking:* `watchAbort` only consulted `request.raw.aborted` **between
+  frames**, so a client that left during agent silence — normal for a thinking
+  agent, which sends no frames for a minute at a time — left the row `running` and
+  the pump reading a body nobody wanted. `watch.signal` is now an `AbortSignal`
+  handed to `Readable.fromWeb`, and the abandoned turn settles as `client_abort`
+  with its measured seconds. Regression test:
+  `test/agui-pump.test.ts` "a client that leaves during agent silence still
+  settles" (passes in ~8 ms; it hangs against a hung stream without the fix).
+  *The row already wedged:* `sweepOnce` only reads **settled** rows, so a turn whose
+  reader died with the process — a rollout, an eviction, an OOM — was never metered
+  **and** held `waitForIdleSessions` (offboarding needs zero `running` sessions)
+  open forever. `sessions.turn_started_at` is new because `started_at` is the
+  *conversation's*: a row open for days with a turn that started ten seconds ago is
+  not a leak, and only the second kind is. `abandonStaleTurns()` closes a `running`
+  turn older than the transport's own ceiling (ingress + oauth2-proxy both carry
+  `upstream-timeout=1800s`, plus a 900s margin) as the caller-supplied
+  `ABANDONED_OUTCOME`, and it writes **no** `meter_seconds` — the elapsed window is
+  time the platform lost, not compute an agent ran. Live-verified against the
+  11-day row `87881c52-…`: the next sweep closed it, stamped `metered_at`, emitted
+  `metered_seconds = 0`, and `count(*) where status='running'` went to 0.
+  Accepted consequence: a row that still owed compute from an *earlier* turn (a
+  pause whose emit kept failing) is written off with the turn that died, because
+  `outcome` is per-row and `upstream_error` means "charge nothing".
+- **BYO harnesses can open an attachment.** `runtime.Turn` carries
+  `Attachments []Attachment` and `internal/attachments` is the one place that
+  decides where they land: `<workspace>/.fleet/attachments/` at `0600` (the other
+  processes in that sandbox are model-generated code), with a `path.Base` +
+  control-char + rune-safe-truncation sanitizer, and the resolved path re-verified
+  against the workspace rather than trusted. A part that arrived as a URL **is not
+  fetched** — an actor's egress is a capability, and a signed URL into another
+  tenant's storage is exactly the address model-generated code should not be talked
+  into opening; the prompt says the file was referenced and is unreachable here.
+  **Every** driver now declares `SupportsAttachments()` and runs its turn through
+  `attachments.Prepare`, so no harness silently degrades to `attachments.Describe()` (which stays
+  as the fallback for a future driver that truly has no filesystem). No CLI attachment flag is
+  passed: `codex exec -i`, `opencode run -f` and pi's `@files` exist on a laptop's current build but
+  drift from the pinned image, and an unknown option ends the turn. `internal/attachmentstest`
+  proves the wiring per driver — declaring support without calling `Prepare` is the silent failure,
+  because the executor stops describing the file the moment support is declared. The A2A executor
+  no longer rejects a multi-part message ("exactly one user text part" was the old
+  hard gate) and caps one turn at 20 MB per file and in total.
+  **Not shipped:** a Go adapter change reaches no actor until
+  `.github/workflows/build-runtime-images.yml` runs with `rebuild: all` and the
+  `@sha256` digests in `deploy/bff/configmap.yaml` and the chart's `harness.yaml`
+  are bumped — `runtime-images.csv` is the coupling, and until then the cluster
+  runs the previous images.

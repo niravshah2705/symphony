@@ -5,25 +5,38 @@ import { assertMember } from '../db/users.ts';
 import { findProjectById } from '../db/projects.ts';
 import { getSession, settleTurn } from '../db/sessions.ts';
 import { a2aHeaders, agentCard, makeTraceparent } from '../kagent/a2a.ts';
+import { tenantAvailability } from '../onboarding/availability.ts';
 import type { ModelCatalogEntry } from '@fleet-local/shared';
 
 // The picker's rows. An experimental entry is rendered in the tenant but not
 // offered: selecting it would fail the turn instead of degrading the others, and
 // the runtime is deliberately never sent to the browser.
-export function chatModels(catalog: readonly ModelCatalogEntry[]) {
-  return catalog
+//
+// `available` is the tenant's installed set (see onboarding/availability.ts): when it
+// is known, a model with no worker in this tenant is not offered at all, because
+// selecting one could only ever fail. `defaultModel` is the model the project's own
+// provisioned agent carries, which is what a run with no choice actually dials —
+// the platform default is not it (a codex tenant has no mock worker to default to).
+export function chatModels(catalog: readonly ModelCatalogEntry[], available?: string[], defaultModel?: string) {
+  const installed = available ? new Set(available) : undefined;
+  const rows = catalog
     .filter((m) => !m.experimental)
+    .filter((m) => !installed || installed.has(m.id))
     .map((m) => ({ id: m.id, label: m.label, model: m.model, default: m.default === true }));
+  if (!defaultModel) return rows;
+  const chosen = rows.some((r) => r.id === defaultModel) ? defaultModel : rows[0]?.id;
+  return rows.map((r) => ({ ...r, default: r.id === chosen }));
 }
 
 export async function chatRoutes(app: FastifyInstance): Promise<void> {
-  // P6: the model picker's source of truth (catalog; BFF restarts on FLEET_MODELS).
+  // P6: the model picker's source of truth (catalog ∩ what this tenant was given).
   app.get('/api/orgs/:orgId/projects/:projectId/models', { preHandler: requireAuth }, async (request, reply) => {
     const { orgId, projectId } = request.params as { orgId: string; projectId: string };
     await assertMember(orgId, request.fleetUser!.id);
     const project = await findProjectById(projectId);
     if (!project || project.org_id !== orgId) return reply.code(404).send({ error: 'project not found' });
-    return { models: chatModels(config.modelCatalog) };
+    const tenant = await tenantAvailability(orgId, project).catch(() => undefined);
+    return { models: chatModels(config.modelCatalog, tenant?.models, tenant?.defaultModel) };
   });
 
   app.get('/api/orgs/:orgId/projects/:projectId/agent-card', { preHandler: requireAuth }, async (request, reply) => {

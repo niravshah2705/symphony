@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/opencode/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
@@ -75,11 +76,20 @@ func (d *Driver) Args() []string {
 	return args
 }
 
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
+func (d *Driver) SupportsAttachments() bool { return true }
+
 // Run launches the CLI, streams its answer, tool calls, and per-step token usage, and returns a
 // terminal Outcome. The stream is the source of truth: an exit status only explains a run whose
 // stream produced no events, so a turn that reached step_finish is not re-reported as a failure.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("opencode prompt is required")
 	}
 	continuationID := turn.ContinuationID
@@ -90,7 +100,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, err
 	}
 
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), turn.Prompt)...)
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), prompt)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
 	cmd.Env = d.environment
