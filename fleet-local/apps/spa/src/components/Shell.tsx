@@ -5,13 +5,15 @@ import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Thread } from '../assistant-ui/Thread';
 import { Costs } from './Costs';
+import { Credentials } from './Credentials';
 
-type Tab = 'onboard' | 'chat' | 'costs' | 'offboard';
+type Tab = 'onboard' | 'chat' | 'costs' | 'credentials' | 'offboard';
 
 const TAB_LABEL: Record<Tab, string> = {
   onboard: 'Onboarding',
   chat: 'Chat',
   costs: 'Costs',
+  credentials: 'Credentials',
   offboard: 'Offboarding',
 };
 
@@ -96,6 +98,7 @@ export function Shell({
 
   const tabs: Tab[] = ['onboard', 'chat', 'costs'];
   const owner = activeOrg?.role === 'owner';
+  if (owner && activeOrg?.status !== 'offboarding') tabs.push('credentials');
   if (owner || activeOrg?.status === 'offboarding') tabs.push('offboard');
 
   return (
@@ -208,6 +211,7 @@ export function Shell({
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'chat' ? <Thread key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (
               <OffboardWizard
                 key={activeOrg.id}

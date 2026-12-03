@@ -213,6 +213,127 @@ function scopedVaultClient(scopeState) {
   return null;
 }
 
+// The two credentials collected through the zero-knowledge secrets.archagentix.com
+// drop box rather than the KMS vault. Key = the runtime/settings key, value = the
+// provider the secure-token route expects. Stored per-org in Secret Manager with a
+// platform common-tenant fallback; the plain vault field is retired for both.
+const SECURE_TOKEN_PROVIDERS = { qoderAccessToken: 'qoder', openrouterApiKey: 'openrouter' };
+const SECRETS_APP_ORIGIN = 'https://secrets.archagentix.com';
+
+function secureTokenClient(scopeState) {
+  const p = api.settingsPolicy;
+  if (scopeState.scope === 'org' && scopeState.identity?.isOrgAdmin) {
+    return {
+      status: (provider) => p.getSecureToken(provider),
+      put: (body) => p.setSecureToken(body),
+      del: (provider) => p.deleteSecureToken(provider),
+    };
+  }
+  return null;
+}
+
+// Open the secrets.archagentix.com pop-up in consume mode, wait for it to encrypt
+// a one-time link and hand {id, keyMaterial} back over postMessage. The pop-up is a
+// top-level window (not framed), so the secrets host keeps frame-ancestors 'none'.
+// Resolves null if the user closes it without depositing. The key fragment is only
+// ever accepted from SECRETS_APP_ORIGIN, and only for the provider we asked for.
+function collectSecureToken(provider) {
+  return new Promise((resolve) => {
+    const targetOrigin = SECRETS_APP_ORIGIN;
+    const url = `${targetOrigin}/?consume=${encodeURIComponent(provider)}&parent=${encodeURIComponent(location.origin)}`;
+    const popup = window.open(url, 'archagentix-secure-share', 'width=620,height=720,noopener=no');
+    let settled = false;
+    let poll = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      if (poll) clearInterval(poll);
+      resolve(value);
+    };
+    const onMessage = (event) => {
+      if (event.origin !== targetOrigin) return;
+      const data = event.data;
+      if (!data || data.type !== 'archagentix:secret-share' || data.provider !== provider) return;
+      if (typeof data.id !== 'string' || typeof data.keyMaterial !== 'string') return;
+      try { popup && popup.close(); } catch (_) { /* cross-window close may throw */ }
+      finish({ shareId: data.id, keyMaterial: data.keyMaterial });
+    };
+    window.addEventListener('message', onMessage);
+    if (popup) {
+      // If the pop-up is closed without a handoff, treat it as a cancel rather
+      // than hanging the caller forever.
+      poll = setInterval(() => { if (popup.closed) finish(null); }, 800);
+    } else {
+      finish(null); // blocked by a popup blocker
+    }
+  });
+}
+
+// A masked status line + "add/replace securely" pop-up control + a remove control,
+// for one provider. Org-admin, org scope. Falls back to a read-only note when the
+// caller cannot manage org secrets.
+function secureTokenControl({ scopeState, provider, label, hint }) {
+  const client = secureTokenClient(scopeState);
+  const status = el('span', { class: 'muted' }, client ? 'Checking…' : 'Organization admins only');
+  const addBtn = el('button', { type: 'button', class: 'btn' }, 'Add securely');
+  const removeBtn = el('button', { type: 'button', class: 'btn' }, 'Remove my key');
+  removeBtn.hidden = true;
+  if (!client) addBtn.disabled = true;
+
+  const describe = (s) => {
+    if (!s || !s.configured) {
+      status.textContent = 'Not configured';
+      removeBtn.hidden = true;
+      addBtn.textContent = 'Add securely';
+      return;
+    }
+    status.textContent = s.source === 'tenant'
+      ? 'Your key (BYOK) — in use'
+      : 'Using the platform key (common)';
+    removeBtn.hidden = s.source !== 'tenant';
+    addBtn.textContent = s.source === 'tenant' ? 'Replace securely' : 'Add your own key securely';
+  };
+
+  addBtn.addEventListener('click', async () => {
+    if (!client) return;
+    const share = await collectSecureToken(provider);
+    if (!share) return toast('Cancelled — no key was stored.', 'err');
+    addBtn.disabled = true;
+    try {
+      describe(await client.put({ provider, shareId: share.shareId, keyMaterial: share.keyMaterial }));
+      toast(`${label} added securely.`, 'ok');
+      window.dispatchEvent(new Event('lm:connection-changed'));
+    } catch (err) {
+      toast(err.message || 'Could not store the key.', 'err');
+    } finally {
+      addBtn.disabled = false;
+    }
+  });
+  removeBtn.addEventListener('click', async () => {
+    if (!client) return;
+    removeBtn.disabled = true;
+    try {
+      describe(await client.del(provider));
+      toast('Removed your key — the platform key is used instead.', 'ok');
+      window.dispatchEvent(new Event('lm:connection-changed'));
+    } catch (err) {
+      toast(err.message || 'Could not remove the key.', 'err');
+    } finally {
+      removeBtn.disabled = false;
+    }
+  });
+
+  if (client) {
+    client.status(provider).then(describe).catch(() => { status.textContent = 'Status unavailable'; });
+  }
+  return el('div', { class: 'vault-secret secure-token-control' }, [
+    el('div', { class: 'subhead policy-domain-head' }, [el('span', {}, label), status]),
+    el('p', { class: 'muted', style: 'margin:2px 0 6px;font-size:12px' }, hint),
+    el('div', { class: 'row', style: 'gap:6px;align-items:center' }, [addBtn, removeBtn]),
+  ]);
+}
+
 function overlayVaultState(settings, secrets = {}, connectors = {}, readiness = {}) {
   const isSet = (key) => Boolean(secrets[key] && secrets[key].set);
   settings.vaultSecrets = secrets;
@@ -224,7 +345,9 @@ function overlayVaultState(settings, secrets = {}, connectors = {}, readiness = 
   settings.hasOmlxApiKey = isSet('omlxApiKey');
   settings.hasHuggingfaceApiKey = isSet('huggingfaceApiKey');
   settings.hasAntigravityApiKey = isSet('geminiApiKey');
-  settings.hasQoderAccessToken = isSet('qoderAccessToken');
+  // qoderAccessToken + openrouterApiKey live in per-tenant Secret Manager, not the
+  // vault, so the mask here never reflects them. hydrateVaultState sets these from
+  // the secure-token status instead.
   settings.hasLangfuseKey = isSet('langfuseSecretKey');
   settings.jiraBaseUrl = connectors.jira_origin || '';
   settings.jiraEmail = connectors.jira_email || '';
@@ -265,6 +388,18 @@ async function hydrateVaultState(ctx, scopeState) {
   ctx.connectors = connectors;
   ctx.readiness = readiness;
   overlayVaultState(ctx.settings, secrets, connectors, readiness);
+  // Drive the two secure-token credentials from their Secret Manager status, not
+  // the vault mask (org scope + org admin only; the route 403s otherwise).
+  if (scopeState.scope === 'org' && scopeState.identity?.isOrgAdmin) {
+    const [qoder, openrouter] = await Promise.all([
+      api.settingsPolicy.getSecureToken('qoder').catch(() => null),
+      api.settingsPolicy.getSecureToken('openrouter').catch(() => null),
+    ]);
+    ctx.settings.qoderSecureStatus = qoder;
+    ctx.settings.openrouterSecureStatus = openrouter;
+    ctx.settings.hasQoderAccessToken = Boolean(qoder && qoder.configured);
+    ctx.settings.hasOpenrouterApiKey = Boolean(openrouter && openrouter.configured);
+  }
 }
 
 const SCOPE_META = {
@@ -1492,6 +1627,15 @@ function vaultSecretsEditor(scopeState) {
       el('p', { class: 'muted' }, 'KMS-encrypted and write-only — never shown again. “Managed” uses the platform key; “Customer” uses the key you paste here. Agents read from this vault.'),
     );
     for (const item of VAULT_SECRETS) {
+      if (SECURE_TOKEN_PROVIDERS[item.key]) {
+        wrap.append(secureTokenControl({
+          scopeState,
+          provider: SECURE_TOKEN_PROVIDERS[item.key],
+          label: item.label,
+          hint: 'Collected via secrets.archagentix.com and stored per-org in Secret Manager. Runs fall back to the platform key when your org has none.',
+        }));
+        continue;
+      }
       const entry = (secrets && secrets[item.key]) || { set: false, source: 'managed', allowed_sources: ['managed', 'customer'] };
       const allowedSources = Array.isArray(entry.allowed_sources) && entry.allowed_sources.length
         ? entry.allowed_sources : ['managed', 'customer'];
@@ -1874,7 +2018,6 @@ function integrationsSection(ctx, scopeState) {
   });
   const githubToken = pwd(settings.hasGithubToken ? 'Configured — paste to replace' : 'github_pat_… / ghp_…');
   const gitlabToken = pwd(settings.hasGitlabToken ? 'Configured — paste to replace' : 'glpat-…');
-  const openrouterApiKey = pwd(settings.hasOpenrouterApiKey ? 'Configured — paste to replace' : 'sk-or-v1-…');
   const jiraBaseUrl = el('input', { value: settings.jiraBaseUrl || '', placeholder: 'https://company.atlassian.net' });
   const jiraEmail = el('input', { value: settings.jiraEmail || '', type: 'email', placeholder: 'you@company.com' });
   const jiraToken = pwd(settings.hasJiraToken ? 'Configured — paste to replace' : 'Jira API token');
@@ -1897,7 +2040,6 @@ function integrationsSection(ctx, scopeState) {
   };
   const clearGithub = removalControl(settings.hasGithubToken, 'Remove saved GitHub token', githubToken);
   const clearGitlab = removalControl(settings.hasGitlabToken, 'Remove saved GitLab token', gitlabToken);
-  const clearOpenrouter = removalControl(settings.hasOpenrouterApiKey, 'Remove saved OpenRouter token', openrouterApiKey);
   const clearJira = removalControl(settings.hasJiraToken, 'Remove saved Jira token', jiraToken);
   const clearAsana = removalControl(settings.hasAsanaToken, 'Remove saved Asana token', asanaToken);
 
@@ -1946,9 +2088,9 @@ function integrationsSection(ctx, scopeState) {
     save.disabled = true;
     save.textContent = 'Saving…';
     status.textContent = '';
-    const wantsCredentialChange = [githubToken, gitlabToken, openrouterApiKey, jiraToken, asanaToken]
+    const wantsCredentialChange = [githubToken, gitlabToken, jiraToken, asanaToken]
       .some((input) => input.value.trim())
-      || [clearGithub, clearGitlab, clearOpenrouter, clearJira, clearAsana]
+      || [clearGithub, clearGitlab, clearJira, clearAsana]
         .some((control) => control.checkbox.checked);
     const payload = {
       planningProvider: planningProvider.value,
@@ -1960,8 +2102,6 @@ function integrationsSection(ctx, scopeState) {
       else if (githubToken.value.trim()) payload.githubToken = githubToken.value.trim();
       if (clearGitlab.checkbox.checked) payload.clearGitlabToken = true;
       else if (gitlabToken.value.trim()) payload.gitlabToken = gitlabToken.value.trim();
-      if (clearOpenrouter.checkbox.checked) payload.clearOpenrouterApiKey = true;
-      else if (openrouterApiKey.value.trim()) payload.openrouterApiKey = openrouterApiKey.value.trim();
       if (clearJira.checkbox.checked) payload.clearJiraToken = true;
       else if (jiraToken.value.trim()) payload.jiraToken = jiraToken.value.trim();
       if (clearAsana.checkbox.checked) payload.clearAsanaToken = true;
@@ -1981,7 +2121,6 @@ function integrationsSection(ctx, scopeState) {
       for (const [key, input, clearControl, customerOnly] of [
         ['githubToken', githubToken, clearGithub, false],
         ['gitlabToken', gitlabToken, clearGitlab, true],
-        ['openrouterApiKey', openrouterApiKey, clearOpenrouter, false],
         ['jiraApiToken', jiraToken, clearJira, true],
         ['asanaAccessToken', asanaToken, clearAsana, true],
       ]) {
@@ -2001,7 +2140,6 @@ function integrationsSection(ctx, scopeState) {
       }
       githubToken.value = '';
       gitlabToken.value = '';
-      openrouterApiKey.value = '';
       jiraToken.value = '';
       asanaToken.value = '';
       const hasVaultEntries = Boolean(vault && Object.keys(entries).length);
@@ -2012,9 +2150,6 @@ function integrationsSection(ctx, scopeState) {
         hasGitlabToken: hasVaultEntries
           ? Boolean(entries.gitlabToken && entries.gitlabToken.set)
           : Boolean(savedIntegrations && savedIntegrations.hasGitlabToken),
-        hasOpenrouterApiKey: hasVaultEntries
-          ? Boolean(entries.openrouterApiKey && entries.openrouterApiKey.set)
-          : Boolean(savedIntegrations && savedIntegrations.hasOpenrouterApiKey),
         hasJiraToken: hasVaultEntries
           ? Boolean(entries.jiraApiToken && entries.jiraApiToken.set)
           : Boolean(savedIntegrations && savedIntegrations.hasJiraToken),
@@ -2025,13 +2160,11 @@ function integrationsSection(ctx, scopeState) {
       Object.assign(settings, nextState);
       githubToken.placeholder = nextState.hasGithubToken ? 'Configured — paste to replace' : 'github_pat_… / ghp_…';
       gitlabToken.placeholder = nextState.hasGitlabToken ? 'Configured — paste to replace' : 'glpat-…';
-      openrouterApiKey.placeholder = nextState.hasOpenrouterApiKey ? 'Configured — paste to replace' : 'sk-or-v1-…';
       jiraToken.placeholder = nextState.hasJiraToken ? 'Configured — paste to replace' : 'Jira API token';
       asanaToken.placeholder = nextState.hasAsanaToken ? 'Configured — paste to replace' : 'Asana personal access token';
       for (const [control, saved] of [
         [clearGithub, nextState.hasGithubToken],
         [clearGitlab, nextState.hasGitlabToken],
-        [clearOpenrouter, nextState.hasOpenrouterApiKey],
         [clearJira, nextState.hasJiraToken],
         [clearAsana, nextState.hasAsanaToken],
       ]) {
@@ -2068,8 +2201,12 @@ function integrationsSection(ctx, scopeState) {
     githubFields,
     gitlabFields,
     el('div', { class: 'subhead' }, 'Model provider key'),
-    field('OpenRouter API Key', openrouterApiKey, 'Saved server-side as OPENROUTER_API_KEY and injected by the egress proxy on OpenRouter calls.'),
-    clearOpenrouter.row,
+    secureTokenControl({
+      scopeState,
+      provider: 'openrouter',
+      label: 'OpenRouter API key',
+      hint: 'Collected via secrets.archagentix.com and stored per-org in Secret Manager. Agents fall back to the platform key when your org has none.',
+    }),
     el('div', { class: 'row' }, [save, status]),
   ]);
 }

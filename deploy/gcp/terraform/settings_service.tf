@@ -118,6 +118,83 @@ resource "google_secret_manager_secret_iam_member" "settings_org_s2s_signing_key
   member    = "serviceAccount:${google_service_account.settings.email}"
 }
 
+# --- Secure-token collection (secrets.archagentix.com) -----------------------
+# qoderAccessToken / openrouterApiKey are collected through the client-side
+# encrypted drop box and stored PER ORG in Secret Manager (never the KMS vault),
+# with a common-tenant SM secret as the platform fallback. The settings service
+# is the only writer/reader; agents still hold nothing.
+
+# The two common-tenant ("fallback") secrets. Containers only — the platform's
+# real qoder PAT and openrouter key are seeded out-of-band by an operator, so
+# no value lands in state (same rule as substrate_token.tf / secrets.tf). The
+# secret_id must equal secret_manager.common_secret_id()'s default so the
+# resolver finds them with no env override; the env below is repoint-only.
+resource "google_secret_manager_secret" "common_qoder_token" {
+  project   = var.project_id
+  secret_id = "archagentix--common--qoder-token"
+  labels    = merge(local.common_labels, { component = "settings" })
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.services]
+}
+
+resource "google_secret_manager_secret" "common_openrouter_key" {
+  project   = var.project_id
+  secret_id = "archagentix--common--openrouter-key"
+  labels    = merge(local.common_labels, { component = "settings" })
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.services]
+}
+
+# settings-sa always reads the fallback secrets (a run resolves them when a
+# tenant has no BYOK value, whether or not collection is enabled). Scoped to
+# these two ids, not project-wide.
+resource "google_secret_manager_secret_iam_member" "settings_common_fallback_read" {
+  for_each = toset([
+    google_secret_manager_secret.common_qoder_token.secret_id,
+    google_secret_manager_secret.common_openrouter_key.secret_id,
+  ])
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.settings.email}"
+}
+
+# Per-tenant secrets are named at run time, so they cannot be pre-created and
+# scoped per-secret — the create+add grant has to be project-level, which is
+# broader than the substrate accessor pattern above. Narrower than
+# roles/secretmanager.admin (no delete / no setIamPolicy); gated OFF by default
+# so a deployment that has not seeded the fallback never carries it.
+resource "google_project_iam_custom_role" "tenant_secret_writer" {
+  count = var.secure_token_collection_enabled ? 1 : 0
+
+  project     = var.project_id
+  role_id     = "sec_token_writer"
+  title       = "Symphony tenant secret writer"
+  description = "Create and append versions to per-tenant archagentix--* Secret Manager secrets (secure-token collection), plus read them back. Project-level by necessity: org secret ids are derived at run time."
+  permissions = [
+    "secretmanager.secrets.create",
+    "secretmanager.secrets.get",
+    "secretmanager.secrets.list",
+    "secretmanager.secretVersions.add",
+    "secretmanager.secretVersions.access",
+  ]
+}
+
+resource "google_project_iam_member" "settings_tenant_secret_writer" {
+  count   = var.secure_token_collection_enabled ? 1 : 0
+  project = var.project_id
+  role    = google_project_iam_custom_role.tenant_secret_writer[0].name
+  member  = "serviceAccount:${google_service_account.settings.email}"
+}
+
 resource "google_cloud_run_v2_service" "settings" {
   project  = var.project_id
   name     = var.settings_service_name
@@ -233,6 +310,20 @@ resource "google_cloud_run_v2_service" "settings" {
         }
       }
 
+      # Platform "common tenant" fallback secret ids for the secure-token
+      # collection flow. Equal to the resolver's built-in defaults; emitted so an
+      # operator can repoint the fallback without a code change. These name a
+      # Secret Manager secret (not a credential), so a plaintext env is safe —
+      # the value itself is never here, only the pointer.
+      env {
+        name  = "QODER_COMMON_SECRET_ID"
+        value = google_secret_manager_secret.common_qoder_token.secret_id
+      }
+      env {
+        name  = "OPENROUTER_COMMON_SECRET_ID"
+        value = google_secret_manager_secret.common_openrouter_key.secret_id
+      }
+
       resources {
         limits = {
           cpu    = var.cloud_run_service_cpu
@@ -255,6 +346,8 @@ resource "google_cloud_run_v2_service" "settings" {
     google_kms_crypto_key_iam_member.settings_org_secrets,
     google_secret_manager_secret_iam_member.settings_internal_token,
     google_secret_manager_secret_iam_member.settings_managed_secrets,
+    google_secret_manager_secret_iam_member.settings_common_fallback_read,
+    google_project_iam_member.settings_tenant_secret_writer,
   ]
 }
 
