@@ -76,6 +76,9 @@ func (d *Driver) Args() []string {
 	return append(args, d.runtime.ExtraArgs...)
 }
 
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
 func (d *Driver) SupportsAttachments() bool { return true }
 
 // Run launches the CLI, streams its answer, tool calls, and per-step token usage, and returns a

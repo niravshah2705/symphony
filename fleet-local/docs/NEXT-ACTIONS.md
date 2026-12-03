@@ -265,9 +265,13 @@ the upstream heals them all, whereas renaming would have moved `FLEET_MODELS`,
   fetched** — an actor's egress is a capability, and a signed URL into another
   tenant's storage is exactly the address model-generated code should not be talked
   into opening; the prompt says the file was referenced and is unreachable here.
-  `qoder`, `deepagent` and `deepseek` declare `SupportsAttachments()`; every other
-  driver gets `attachments.Describe()` in the prompt text, so an upload is never
-  silently ignored — the user is told the runtime cannot open it. The A2A executor
+  **Every** driver now declares `SupportsAttachments()` and runs its turn through
+  `attachments.Prepare`, so no harness silently degrades to `attachments.Describe()` (which stays
+  as the fallback for a future driver that truly has no filesystem). No CLI attachment flag is
+  passed: `codex exec -i`, `opencode run -f` and pi's `@files` exist on a laptop's current build but
+  drift from the pinned image, and an unknown option ends the turn. `internal/attachmentstest`
+  proves the wiring per driver — declaring support without calling `Prepare` is the silent failure,
+  because the executor stops describing the file the moment support is declared. The A2A executor
   no longer rejects a multi-part message ("exactly one user text part" was the old
   hard gate) and caps one turn at 20 MB per file and in total.
   **Not shipped:** a Go adapter change reaches no actor until
