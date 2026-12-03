@@ -33,10 +33,35 @@ function makeRes() {
 test('normalizes requested accessible organization/project and defaults safely', () => {
   assert.deepEqual(normalizeValidatedContext(DATA, {
     organizationId: 'org-2', projectId: 'project-2',
-  }), { organizationId: 'org-2', projectId: 'project-2' });
+  }), { organizationId: 'org-2', projectId: 'project-2', isDefaultProject: false });
   assert.deepEqual(normalizeValidatedContext({
     organizations: [{ id: 'org-1', projects: [{ id: 'project-1' }] }],
-  }), { organizationId: 'org-1', projectId: 'project-1' });
+  }), { organizationId: 'org-1', projectId: 'project-1', isDefaultProject: false });
+});
+
+test('the default-project verdict is read from the org service, not the request', () => {
+  const freeTier = {
+    organizations: [{
+      id: 'org-1',
+      is_default: true,
+      projects: [{ id: 'project-1', is_default: true }, { id: 'project-2' }],
+    }],
+  };
+  assert.equal(normalizeValidatedContext(freeTier, {
+    organizationId: 'org-1', projectId: 'project-1',
+  }).isDefaultProject, true);
+  // A single-project organization is defaulted without losing the verdict.
+  assert.equal(normalizeValidatedContext({
+    organizations: [{ id: 'org-1', projects: [{ id: 'project-1', is_default: true }] }],
+  }, {}).isDefaultProject, true);
+  // A caller that asks for its own paid project in the same organization does not
+  // inherit the lock, and one that claims the flag by header is ignored.
+  assert.equal(normalizeValidatedContext(freeTier, {
+    organizationId: 'org-1', projectId: 'project-2',
+  }).isDefaultProject, false);
+  assert.equal(normalizeValidatedContext({
+    organizations: [{ id: 'org-1', projects: [{ id: 'project-1' }] }],
+  }, { organizationId: 'org-1', projectId: 'project-1', isDefaultProject: true }).isDefaultProject, false);
 });
 
 test('rejects a project from another organization', () => {
@@ -78,9 +103,33 @@ test('middleware forwards selection to org service and attaches validated contex
   let nexted = false;
   await middleware(req, res, () => { nexted = true; });
   assert.equal(nexted, true);
-  assert.deepEqual(req.fleetContext, { organizationId: 'org-2', projectId: 'project-2' });
+  assert.deepEqual(req.fleetContext, { organizationId: 'org-2', projectId: 'project-2', isDefaultProject: false });
   assert.equal(call[1], '/api/v1/me/context');
-  assert.deepEqual(call[2].context, { organizationId: 'org-2', projectId: 'project-2', llmGateway: '', traceparent: '' });
+  assert.deepEqual(call[2].context, { organizationId: 'org-2', projectId: 'project-2', isDefaultProject: false, llmGateway: '', traceparent: '' });
+});
+
+test('middleware attaches the default-project verdict for the selected pair', async () => {
+  const middleware = createContextValidationMiddleware({
+    orgUrl: 'http://org',
+    callJson: async () => ({
+      status: 200,
+      data: {
+        organizations: [{
+          id: 'org-1',
+          is_default: true,
+          projects: [{ id: 'project-1', is_default: true }, { id: 'project-2' }],
+        }],
+      },
+    }),
+  });
+  const res = makeRes();
+  const req = makeReq({
+    authorization: 'Bearer user',
+    'x-ai-fleet-organization-id': 'org-1',
+    'x-ai-fleet-project-id': 'project-2',
+  });
+  await middleware(req, res, () => {});
+  assert.equal(req.fleetContext.isDefaultProject, false, 'only the selected project is judged');
 });
 
 test('middleware fails closed when authoritative context is unavailable', async () => {

@@ -67,11 +67,13 @@ function lastUserMessage(messages: unknown): Obj | undefined {
 }
 
 // Attachments v1: an image/document part with inline bytes or a URL becomes an
-// A2A FilePart — the controller stores it with the task and the harness adapter
-// decides whether its model can see it (claude/codex accept vision input; a
-// stdout harness ignores what it cannot render). A provider file id is refused:
-// resolving one needs the provider's own storage, which the proxy-less local
-// stack has no credential for.
+// A2A file part — `raw`/`url` with `mediaType`+`filename`, the spelling kagent's
+// Go SDK unmarshals (see kagent/a2a.ts). The controller stores it with the task
+// and the runtime turns it into model content
+// (go/adk/pkg/models/openai_responses.go: image/* → input_image, other files →
+// input_file); a harness whose model cannot see it ignores what it was not given.
+// A provider file id is refused: resolving one needs the provider's own storage,
+// which the proxy-less local stack has no credential for.
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const ALLOWED_ATTACHMENT_MIME = new Set([
   'image/png',
@@ -83,7 +85,7 @@ const ALLOWED_ATTACHMENT_MIME = new Set([
   'text/csv',
 ]);
 
-function fileFromMediaPart(part: Obj): NonNullable<A2APart['file']> {
+function fileFromMediaPart(part: Obj): A2APart {
   const source = isObj(part.source) ? part.source : undefined;
   const kind = source ? str(source.type) : undefined;
   const value = source ? str(source.value) : undefined;
@@ -93,7 +95,7 @@ function fileFromMediaPart(part: Obj): NonNullable<A2APart['file']> {
   const metadata = isObj(part.metadata) ? part.metadata : undefined;
   const name = metadata ? str(metadata.filename) : undefined;
   const mimeType = str(source.mimeType) ?? 'application/octet-stream';
-  if (kind === 'url') return { uri: value, mimeType, ...(name ? { name } : {}) };
+  if (kind === 'url') return { url: value, mediaType: mimeType, ...(name ? { filename: name } : {}) };
   if (kind === 'data') {
     if (!ALLOWED_ATTACHMENT_MIME.has(mimeType)) {
       throw new A2ARequestError(400, `attachment type "${mimeType}" is not supported`, { reason: 'attachment_type_unsupported' });
@@ -102,7 +104,7 @@ function fileFromMediaPart(part: Obj): NonNullable<A2APart['file']> {
     if (Math.floor((value.length * 3) / 4) > MAX_ATTACHMENT_BYTES) {
       throw new A2ARequestError(413, 'an attachment is larger than 5 MB', { reason: 'attachment_too_large' });
     }
-    return { bytes: value, mimeType, ...(name ? { name } : {}) };
+    return { raw: value, mediaType: mimeType, ...(name ? { filename: name } : {}) };
   }
   throw new A2ARequestError(400, 'attachments must carry their bytes inline or as a URL', { reason: 'attachment_reference_unsupported' });
 }
@@ -125,7 +127,7 @@ function contentParts(content: unknown): A2APart[] {
       continue;
     }
     if (type === 'image' || type === 'audio' || type === 'video' || type === 'document') {
-      parts.push({ file: fileFromMediaPart(raw) });
+      parts.push(fileFromMediaPart(raw));
       continue;
     }
     throw new A2ARequestError(400, `unsupported content part type "${type ?? 'unknown'}"`, { reason: NON_TEXT_CONTENT });

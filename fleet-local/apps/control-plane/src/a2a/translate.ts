@@ -69,6 +69,48 @@ function answersOf(...candidates: unknown[]): string {
   return found.filter((text) => text !== '').join('');
 }
 
+// One text container from the wire, named. An artifact is keyed by its A2A
+// artifactId — positionally when a binding omits it — because the terminal task
+// frame replays every artifact in full, and the only way to tell that replay
+// from a new chunk is the id the streamed chunk carried.
+export interface WireTextGroup {
+  key: string;
+  text: string;
+  /**
+   * This frame states the container's whole text rather than extending it, so what
+   * was already spoken from it is a replay. A2A says so two ways: the terminal task
+   * carries every artifact in full, and an artifact-update WITHOUT `append` sets the
+   * artifact instead of appending to it — which is exactly how kagent closes a
+   * streamed answer: `mock `, `reply`, then the same artifactId again holding
+   * `mock reply`. Absent on containers this rule does not cover (a message, a status
+   * message), where the reader falls back to the view.
+   */
+  snapshot?: boolean;
+}
+
+// The same text as `answersOf` / `thoughtsOf`, split per container so a reader
+// can dedupe one artifact's replay without swallowing another's equally-worded
+// output.
+function textGroups(thought: boolean, artifacts: unknown, parts: unknown, statusParts: unknown, artifactsSnapshot: boolean): WireTextGroup[] {
+  const groups: WireTextGroup[] = [];
+  if (Array.isArray(artifacts)) {
+    artifacts.forEach((item, index) => {
+      const container = isObj(item) ? item : {};
+      const nested = Array.isArray(container.parts) ? container.parts : [container];
+      const text = thought ? thoughtsOf(nested) : answersOf(nested);
+      if (text) groups.push({ key: `artifact:${str(container.artifactId) ?? index}`, text, snapshot: artifactsSnapshot });
+    });
+  }
+  for (const [key, container] of [
+    ['message', parts],
+    ['status', statusParts],
+  ] as const) {
+    const text = Array.isArray(container) ? (thought ? thoughtsOf(container) : answersOf(container)) : '';
+    if (text) groups.push({ key, text });
+  }
+  return groups;
+}
+
 export type FrameView = 'task' | 'status-update' | 'artifact-update' | 'message' | 'rpc-error' | 'unknown';
 
 // Tool calls ride the same containers thoughts do: artifact lists and bare part
@@ -112,21 +154,24 @@ export interface WireFile {
   name?: string;
 }
 
-// An A2A FilePart in either JSON spelling: the REST binding's discriminated
-// `{kind:"file", file:{…}}`, and the proto-JSON oneof with the file fields flat
-// on the part. Read tolerantly like every other frame field.
+// An A2A FilePart in any of its JSON spellings. a2a-go — what the kagent runtime
+// marshals with — flattens the part: bytes ride `raw` (base64) and a link rides
+// `url`, with `mediaType` and `filename` as siblings. The REST binding nests them
+// in `{kind:"file", file:{…}}` and the proto-JSON oneof names the byte field
+// `bytes`. Read tolerantly like every other frame field: a file the browser never
+// sees is a deliverable the agent produced and nobody can open.
 function readFilePart(part: Obj): WireFile | undefined {
-  const file = isObj(part.file) ? part.file : str(part.kind) === 'file' ? part : undefined;
-  if (!file) return undefined;
-  const bytes = str(file.bytes);
-  const uri = str(file.uri) ?? str(file.url);
+  const nested = isObj(part.file) ? part.file : str(part.kind) === 'file' ? part : undefined;
+  const file = nested ?? part;
+  const bytes = str(file.bytes) ?? (nested ? undefined : str(part.raw));
+  const uri = str(file.uri) ?? str(file.url) ?? (nested ? undefined : str(part.url));
   if (bytes === undefined && uri === undefined) return undefined;
   const out: WireFile = {};
   if (bytes !== undefined) out.bytes = bytes;
   if (uri !== undefined) out.uri = uri;
-  const mimeType = str(file.mimeType) ?? str(file.mime_type);
+  const mimeType = str(file.mimeType) ?? str(file.mime_type) ?? str(part.mediaType);
   if (mimeType) out.mimeType = mimeType;
-  const name = str(file.name);
+  const name = str(file.name) ?? str(part.filename);
   if (name) out.name = name;
   return out;
 }
@@ -178,14 +223,30 @@ export interface WireFrame {
   statusMessage?: string;
   /** Text of the parts marked as model reasoning in this frame. */
   thought?: string;
+  /** The same reasoning text, grouped per source container — see `answers`. */
+  thoughts?: WireTextGroup[];
   /** Text of the answer parts in this frame (artifacts / a message reply). */
   answer?: string;
+  /**
+   * The same answer text, grouped per source container. The AG-UI encoder reads
+   * this to suppress the terminal task's replay of an artifact it already
+   * streamed chunk by chunk; `answer` alone cannot tell the two apart.
+   */
+  answers?: WireTextGroup[];
   /**
    * This frame carried at least one agent-produced part. Text is only what WE
    * can read: a coding agent answering with a raw/url part produces output
    * without producing answer text, and must not be reported as an empty turn.
    */
   producesOutput?: boolean;
+  /**
+   * The agent itself said something: an artifact or a bare Message reply, NOT the
+   * status.message of a task state. A runtime that refuses a request can publish its
+   * refusal as a status message (go/harness/runtime/a2a/executor.go), and that must
+   * not read as "the turn produced output" — it is what marks a never-started run as
+   * never-started even when the refusal is self-describing.
+   */
+  agentOutput?: boolean;
   /**
    * Tool invocations carried by this frame's data parts (kagent's function_call
    * / function_response convention). The AG-UI encoder turns these into the
@@ -280,13 +341,21 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const artifacts = view === 'task' ? node.artifacts : view === 'artifact-update' ? [node.artifact] : undefined;
   const parts = view === 'message' ? node.parts : undefined;
   const statusParts = status && isObj(status.message) ? status.message.parts : undefined;
-  const thought = thoughtsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
+  // Only `append: true` extends an artifact; an update without it — and the terminal
+  // task, which lists every artifact in full — states the whole container.
+  const artifactsSnapshot = view !== 'artifact-update' || node.append !== true;
+  const answerGroups = textGroups(false, artifacts, parts, statusParts, artifactsSnapshot);
+  const thoughtGroups = textGroups(true, artifacts, parts, statusParts, artifactsSnapshot);
+  if (thoughtGroups.length > 0) frame.thoughts = thoughtGroups;
+  const thought = thoughtGroups.map((group) => group.text).join('');
   if (thought) frame.thought = thought;
   // An agent may answer through an artifact, a bare Message reply, or the status
   // message of the task — all three count as "the turn produced output".
-  const answer = answersOf(artifacts ?? [], parts ?? [], statusParts ?? []);
+  if (answerGroups.length > 0) frame.answers = answerGroups;
+  const answer = answerGroups.map((group) => group.text).join('');
   if (answer) frame.answer = answer;
   if (carriesParts(artifacts) || carriesParts(parts) || carriesParts(statusParts)) frame.producesOutput = true;
+  if (carriesParts(artifacts) || carriesParts(parts)) frame.agentOutput = true;
   const tools = toolsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
   if (tools.length > 0) frame.toolCalls = tools;
   const files = filesOf(artifacts ?? [], parts ?? [], statusParts ?? []);

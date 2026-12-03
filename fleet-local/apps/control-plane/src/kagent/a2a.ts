@@ -14,12 +14,19 @@ export interface FleetIdentity {
   conversationId?: string;
 }
 
-// The A2A Part oneof, in the JSON form the controller accepts. Text is what a
-// turn says; file is what it hands over (base64 `bytes` or a `uri` reference),
-// per go's a2a Part (Text/Raw/Data/URL — FilePart carries the url/bytes pair).
+// The A2A Part in the spelling the controller's Go SDK decodes (a2a-go v2):
+// exactly one of `text` / `raw` / `data` / `url` flattened onto the part, with
+// `mediaType` and `filename` beside it. A file is therefore `raw` (base64 bytes)
+// or `url` (a link the provider fetches itself) — NOT the REST/proto `{file:{…}}`
+// object, whose keys the unmarshaller does not look at: it counts text/raw/data/
+// url, finds none, and refuses the whole turn with
+// "unknown part content type: [file]" (a2a/json.go Part.UnmarshalJSON).
 export interface A2APart {
   text?: string;
-  file?: { bytes?: string; uri?: string; name?: string; mimeType?: string };
+  raw?: string;
+  url?: string;
+  mediaType?: string;
+  filename?: string;
 }
 
 export interface A2AMessage {
@@ -95,12 +102,21 @@ export async function sendMessage(namespace: string, name: string, headers: Reco
 }
 
 // Long-running: no client timeout. Returns the raw response so the caller pipes
-// the SSE body straight through to the browser.
-export function streamMessage(namespace: string, name: string, headers: Record<string, string>, message: A2AMessage): Promise<Response> {
+// the SSE body straight through to the browser. `signal` is the browser's own
+// disconnect: without it an abandoned reader leaves this fetch open, and the
+// agent keeps producing into a stream nobody is watching.
+export function streamMessage(
+  namespace: string,
+  name: string,
+  headers: Record<string, string>,
+  message: A2AMessage,
+  signal?: AbortSignal,
+): Promise<Response> {
   return fetch(agentUrl(namespace, name), {
     method: 'POST',
     headers: { ...headers, Accept: 'text/event-stream' },
     body: JSON.stringify(envelope('SendStreamingMessage', { message })),
+    ...(signal ? { signal } : {}),
   });
 }
 

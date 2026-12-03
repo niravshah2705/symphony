@@ -60,8 +60,11 @@ and the CLI's contract for it is unconfirmed.
 | MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
+| Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
 | Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
 | In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
+| Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
 Notes:
 - The `stream-mapped` cells come from the pinned-CLI fixtures in
@@ -87,6 +90,20 @@ Notes:
   locally against the pinned images (a second turn on the bound thread re-opened it, with the
   transcript growing 2→4 and 3→5 events); the in-cluster `sessions` row proves the bind, not the
   replay.
+- `Attached files reach the agent` is ONE mechanism, not ten: `attachments.Prepare` writes the upload
+  to `<workspace>/.fleet/attachments/<name>` (mode `0600`, browser-supplied name sanitised) and
+  appends the workspace-relative path to the prompt, and every driver now runs its turn through it.
+  No driver passes a native attachment flag — `codex exec -i`, `opencode run -f` and pi's `@files`
+  exist on the versions installed on a dev laptop, but those drift from the image this repo pins
+  (`opencode` 2.1.4 local against 1.19.6 pinned) and an option the pinned CLI rejects ends the turn.
+  The row claims only what is proven here: the bytes reach the sandbox. Whether an *image* reaches
+  the model is a second question, answered by each CLI's own file tool and unverified per CLI.
+  A part that arrived as a URL only is never fetched (an actor's egress is a capability),
+  and one turn is capped at 20 MB per file and in total by the executor.
+  `go/harness/internal/attachmentstest` is what proves the wiring per driver — a driver that declared
+  support without calling `Prepare` would silently drop the upload, because the executor stops
+  describing the file the moment support is declared. Claude and Codex are wired through the same
+  helper but are untested at driver level: those two `internal/driver` packages have no test harness.
 - Claude `✅`/`◑` cells come from the checked lists in `go/harness/claude/README.md:21-31,99-104`
   (streaming over A2A, built-in tools, shared local subagents, standalone+plugin skills, HTTP/SSE
   MCP whole-server, HITL MCP approval; **not yet**: per-tool MCP selection, dedicated/nested subagents).
@@ -261,6 +278,57 @@ A runnable, real example (using an already-working runtime) is
 — a tenant-namespaced `Harness`+`Agent` with LiteLLM egress. `renderAgentCrd` renders only the
 `Agent` + a `harnessRef` reference (`packages/shared-core/src/agent/kagent.js:107-172`); it does not
 emit a `Harness` CR.
+
+## 6. Cross-session memory (claude-mem) per harness
+
+Memory is one shared worker behind a project-pinning guard (`fleet-local/deploy/claude-mem/`), and each
+harness reaches it over two independent paths. A harness can have either, both, or neither:
+
+- **Recall** = the bound `RemoteMCPServer` (the guard's MCP path). It needs only whatever MCP support the
+  driver already has, so it follows the `MCP — remote servers` cell above and nothing else. Nothing in
+  the control plane injects memory text into a turn: the model calls `search`/`session_start_context`
+  itself.
+- **Capture** = claude-mem's own lifecycle hooks, which must live **inside the runtime image** because
+  they run at the harness's session boundaries. That requires a Node or bun runtime in the image and a
+  file the CLI reads hooks from, so it is the scarcer of the two.
+
+| Harness | Capture | Why |
+|---|---|---|
+| Qoder | ◑ | The only image that ships the hook client today: `go/harness/qoder/Dockerfile` clones claude-mem at the tag the memory image clones (`v17.1.1`), copies `hook-service.cjs` + `bun-runner.js` to `/opt/claude-mem/scripts/`, puts bun at `/usr/local/bin/bun`, and registers `/data/.qoder/hooks/hooks.json` (qodercli's home-scope `<configDir>/hooks/hooks.json`; `$HOME=/data`). Marked `◑` because the image behaviour is measured and the in-cluster two-turn recall is not yet. |
+| Claude Code, Codex | ⛔ | alpine + musl CLI, no node/bun to run the hook client. Codex additionally needs an interactive hook-trust decision a headless actor cannot make. |
+| DeepAgent | ⛔ | python-slim: no JS runtime for the hook client. |
+| DeepSeek | ⛔ | `dsh` has hook *events* in its types and a "hooks bridges" plugin in `docs/subsystems/shell.md`, but no documented hooks file and no hook keys in `dsh --profile headless --dump-config-schema`. Ship it once the bridge from a dsh turn to `SessionStart`/`UserPromptSubmit`/… is identified. |
+| OpenCode, Gemini CLI, Pi, Kilo, Goose | ⛔ | no hook layer added to these images. |
+
+Two properties the platform depends on, both from the pinned client rather than from inference:
+
+- **Capture can never fail or break a turn.** Every registered event exits `0` printing
+  `{"continue":true}` with the worker's port closed (measured in `qoder-runtime:memhooks` as uid 65532),
+  and delivery runs on a 250 ms budget. A memory outage costs memory, never the turn — which is the
+  point: the earlier BFF-side adapter wrote into the user's message and got `TASK_STATE_FAILED`, billing
+  runs that executed nothing.
+- **Only some events are durable.** `observation`, `file_edit` and `summarize` are *live handoffs* —
+  `src/shared/observer-work-policy.ts:6` + `src/cli/live-observer-event.ts:10` ("no disk outbox,
+  background child, or delivery retry"), so an unreachable worker drops them. `session_end`,
+  `subagent_stop`, `advisor_calls` and `deliverables` go through the spool outbox
+  (`src/cli/spool-hook-event.ts:224-234`) and are retried. Hence `SessionEnd` is the load-bearing capture
+  event, and the outbox is kept out of the Actor snapshot by `CLAUDE_MEM_DATA_DIR=/tmp/claude-mem`.
+- **The observer needs a provider.** With `CLAUDE_MEM_OBSERVER_ENABLED=false` the worker records sessions
+  and prompts — a captured prompt is recallable — but an ingested tool event is consumed without writing
+  an `observations` row (`docs/remote-worker-capture.md:84-87`: "An acknowledgement proves durable
+  capture handoff, not observer success"). Full capture value needs
+  `CLAUDE_MEM_PROVIDER=openai-compatible` pointed at in-cluster LiteLLM, which is an operator opt-in.
+
+No credential is in any of these images. The hook reads the inert egress placeholder from the Harness
+`spec.env` and sends it as the ingest bearer; kagent's `EgressPolicy` substitutes the tenant's guard
+token on that one origin. `PreToolUse` is deliberately unregistered: it would put a network hop inside
+the metered stream window on every tool call.
+
+The pack is also a row on the plugin track —
+[`PLUGIN_SUPPORT_MATRIX.md`](./PLUGIN_SUPPORT_MATRIX.md) carries `claude-mem` at 17.1.1 with the memory
+skills that *do* mount as a bundle, and
+`requirements.appliedTo` naming this image layer as the capture path. Read that row for what an agent
+gets from an OCI mount; read this section for what a harness can actually capture.
 
 ## PR-2 boundary
 

@@ -1072,6 +1072,24 @@ type": a turn the PLATFORM broke (`upstream_error`, `no_events`) is written off
 with 0 seconds and never re-swept; a turn the agent answered wrongly, the user
 cancelled, or the browser abandoned does bill, because that compute happened.
 
+**A turn whose reader died is reaped, not left open.** `turn_started_at` is when the
+CURRENT turn began — `started_at` is the conversation's, so a row that has been open
+for days with a turn that started ten seconds ago is indistinguishable from a leak.
+The sweeper closes a turn still `running` past `TURN_CEILING_SECONDS` (the transport's
+own `upstream-timeout=1800s` plus a 900s settle margin) as `upstream_error` with the
+reason "the turn outlived the stream reading it". Without it a row orphaned by a
+rollout, an eviction, or an OOM is never metered — the sweeper only reads settled rows —
+and it holds that org's offboarding gate open forever, because `waitForIdleSessions`
+waits for zero `running` sessions. The reap writes no measurement: the elapsed window is
+time the platform lost, not compute an agent ran. The symptom to recognise is
+`select id, started_at, turn_started_at from sessions where status = 'running'`
+returning a row older than 45 minutes. Two shapes produce that row, and only one of
+them is the reaper's: a browser that disconnects **during agent silence** (a thinking
+agent sends no frames for a minute at a time) must be caught by `watch.signal`, which
+aborts the upstream read and settles `client_abort` — polling `request.raw.aborted`
+between frames misses it entirely; a turn whose reader died with the process is what
+the reaper exists for.
+
 **Task ids are not tenant-scoped upstream**, so `tasks/*` never trusts the
 client's project id: the facade resolves the id through its own `sessions` row
 (`findSessionByTask`) and confirms the task's `contextId` against
@@ -1169,14 +1187,16 @@ script now waits for `/healthz` (bounded by `READY_WAIT`) instead of a fixed
 > deploy/litellm` — the `openrouter/*` wildcard group reads
 > `os.environ/OPENROUTER_API_KEY`, so one rotation covers every model).
 > `/api/v1/models` answers 200 with a dead key, so only a generation call proves
-> it. What that rotation exposed is a **retired model id**: the `claude` catalog
-> entry points at `openrouter/anthropic/claude-sonnet-4`, which OpenRouter no
-> longer serves. Fixing it means moving `deploy/litellm/values-base.yaml`
-> (`model_list`) and `deploy/bff/configmap.yaml` (`FLEET_MODELS`) together —
-> LiteLLM matches `model_name` verbatim, so a slug fixed in only one of them
-> still fails, just with a different error. Until then the `claude` option in the
-> chat model selector is a known-broken path: it now shows its 404 inline and
-> bills nothing, which is the correct behaviour, not a fix.
+> it. What that rotation exposed was a **retired model id**: `claude-sonnet-4`
+> pointed at `openrouter/anthropic/claude-sonnet-4`, which OpenRouter no longer
+> serves. **Fixed** in `deploy/litellm/values-base.yaml` — the upstream `model:`
+> is now `openrouter/anthropic/claude-sonnet-4.6` and `model_name` deliberately
+> stays `claude-sonnet-4`, because LiteLLM matches `model_name` verbatim and every
+> provisioned tenant's ModelConfig already carries that name. Renaming it instead
+> would have meant moving `FLEET_MODELS` and every stored ModelConfig together.
+> A `helm upgrade` of the gateway is what applies it (a BFF roll does not touch
+> the proxy config). Until that upgrade lands the `claude` option still shows its
+> 404 inline and bills nothing, which is the correct behaviour, not a fix.
 
 ---
 

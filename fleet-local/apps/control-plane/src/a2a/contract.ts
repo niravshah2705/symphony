@@ -86,9 +86,21 @@ const MODEL_UNAVAILABLE =
 // only honest thing for the user is "retry".
 const RUN_NOT_STARTED = /input was not accepted|session becomes available/i;
 
+// The harness runtimes reject a request they cannot map onto a turn, and say so in
+// their own words (go/harness/runtime/a2a/executor.go). Nothing of the user's was
+// read, so nothing of the user's was run — the same class as RUN_NOT_STARTED, listed
+// separately because these sentences describe a shape the BFF sent, not a cold actor.
+const RUNTIME_REJECTED =
+  /^harness runtime (?:accepts|requires)|^task ID and context ID are required$|^A2A request message is required$/i;
+
 export function isPlatformFault(reason: string | undefined): boolean {
   if (reason === undefined || reason === '') return false;
-  return PLATFORM_FAULT.test(reason) || MODEL_UNAVAILABLE.test(reason) || RUN_NOT_STARTED.test(reason);
+  return (
+    PLATFORM_FAULT.test(reason) ||
+    MODEL_UNAVAILABLE.test(reason) ||
+    RUN_NOT_STARTED.test(reason) ||
+    RUNTIME_REJECTED.test(reason)
+  );
 }
 
 export function classifyState(raw: unknown): StateClass {
@@ -136,6 +148,38 @@ export interface StreamEndInput {
    * reason does, and it is still billable compute.
    */
   answered?: boolean;
+  /**
+   * False when the AGENT produced nothing: no artifact and no message reply. Unlike
+   * `answered`, a failed task's status.message does not count — a runtime that refuses a
+   * request writes its refusal into exactly that field, so counting it would let a
+   * rejection disguise itself as a turn that ran.
+   */
+  agentOutput?: boolean;
+  /** Wall-clock seconds the turn was open, measured by the caller. */
+  elapsedSeconds?: number;
+}
+
+// A turn that was over before it could have started: the harness runtimes validate the
+// request before they touch a model, and a rejection that never got as far as an
+// explanation lands as a bare TASK_STATE_FAILED. Proven live — SUBMITTED then FAILED in
+// 0.08s, with no status.message and no artifact, billed as if the agent had run. Three
+// facts have to hold together, because each alone describes a real run: the agent said
+// NOTHING (no artifact, no reply), the wire said nothing about why, and the whole turn was
+// too short to have issued a request. A refusal with words of its own stays 'failed' and
+// is billed — those words are the agent's own output, and the write-off belongs to
+// isPlatformFault. The window is what keeps this honest: a silent failure after five
+// minutes of tool calls did burn compute, however little the user saw.
+const NEVER_STARTED_WINDOW = 5;
+const NEVER_STARTED = 'the agent refused the request before it started — nothing ran; retry';
+
+function neverStarted(input: StreamEndInput): boolean {
+  return (
+    input.agentOutput === false &&
+    (input.failureMessage === undefined || input.failureMessage === '') &&
+    input.elapsedSeconds !== undefined &&
+    input.elapsedSeconds >= 0 &&
+    input.elapsedSeconds <= NEVER_STARTED_WINDOW
+  );
 }
 
 export interface Settlement {
@@ -159,6 +203,9 @@ export function classifyStreamEnd(input: StreamEndInput): Settlement {
   if (state && (TERMINAL.has(state) || PAUSED.has(state))) {
     const outcome = outcomeForState(state);
     if (outcome === 'failed') {
+      // Evidence first: a refusal that produced no agent output inside the window never
+      // started, whatever the reason text says about itself.
+      if (neverStarted(input)) return { outcome: 'upstream_error', reason: NEVER_STARTED };
       const reason = truncate(input.failureMessage ?? 'the agent reported a failure');
       if (isPlatformFault(input.failureMessage)) return { outcome: 'upstream_error', reason };
       return { outcome, reason };

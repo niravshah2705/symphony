@@ -1,6 +1,7 @@
 import { config } from '../../config.ts';
 import { helmUpgradeInstall } from '../../clients/k8s.ts';
 import { mintQoderToken } from '../../credentials/qoderTokens.ts';
+import { ensureTenantGuardToken } from '../../memory/tenantToken.ts';
 import { assertNamesFit } from '../names.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import { buildTenantValues } from '../tenant-values.ts';
@@ -61,6 +62,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
       deepseekAdapterCommand: config.deepseekAdapterCommand,
       deepseekModelKeyEnv: config.deepseekModelKeyEnv,
       deepseekModelBaseUrlEnv: config.deepseekModelBaseUrlEnv,
+      claudeMemUrl: config.claudeMemUrl,
     },
   });
 
@@ -70,6 +72,10 @@ export const workflowStep: StepExecutor = async (ctx) => {
   // 'skipped' rather than throwing, so onboarding never blocks on a credential the
   // platform does not hold.
   await mintQoderToken({ namespace: naming.namespace, secretName, orgId: ctx.orgId });
+  // Same ordering rule for the memory guard: the RemoteMCPServer in the values document
+  // references this Secret key as its `authorization` header, so the key must exist
+  // before the release does.
+  await ensureTenantGuardToken({ namespace: naming.namespace, secretName, orgId: ctx.orgId, projectId });
 
   await helmUpgradeInstall({
     release: naming.release,

@@ -23,6 +23,11 @@ export type TenantMode = 'legacy' | 'shared' | 'dedicated';
 
 export const SHARED_NAMESPACE = 'tenant-common';
 export const litellmSecretKey = 'key';
+// The claude-mem guard credential (deploy/claude-mem/guard.mjs) rides in the same
+// per-tenant Secret: the RemoteMCPServer names the key, the substrate egress gateway
+// substitutes the header. Lowercase because that is how the CRD compares it.
+export const memoryGuardSecretKey = 'MEMORY_GUARD_TOKEN';
+export const memoryGuardHeader = 'authorization';
 export const keyAlias = (orgId: string, projectId: string) => `fleet:${orgId}:${projectId}`;
 
 export interface OrgNamingInput {
@@ -165,6 +170,37 @@ export function assertNamesFit(naming: TenantNaming, catalog: readonly { id: str
     err.statusCode = 400;
     throw err;
   }
+}
+
+// The per-model agent beside a project's provisioned one, read from the name that
+// already exists rather than from a slug: the wizard installs
+// `<slug>-agent-<model>-worker`, the platform provisioner installs
+// `agent-<model>-worker` or `agent-<model>-worker-<project>` in a `tenant-<uuid>`
+// namespace. Only the middle segment is the model, so swapping it is what keeps a
+// model choice on every shape.
+function modelSegment(baseName: string): { start: number; end: number } | undefined {
+  const dash = baseName.indexOf('-agent-');
+  const start = dash === -1 ? 0 : dash + 1;
+  if (!baseName.startsWith('agent-', start)) return undefined;
+  const worker = baseName.indexOf('-worker', start);
+  const model = baseName.slice(start + 'agent-'.length, worker);
+  // An empty model is the legacy single agent `<tenant>-agent-worker`: it is not
+  // named per model, so there is no sibling to dial and no model to read back.
+  if (worker === -1 || model === '') return undefined;
+  return { start: start + 'agent-'.length, end: worker };
+}
+
+export function modelAgent(baseName: string, modelId: string): string {
+  const segment = modelSegment(baseName);
+  if (!segment) return baseName;
+  return `${baseName.slice(0, segment.start)}${modelId}${baseName.slice(segment.end)}`;
+}
+
+// The model id an agent name carries, which is how a conversation with no explicit
+// choice learns what actually ran.
+export function agentModel(baseName: string): string | undefined {
+  const segment = modelSegment(baseName);
+  return segment ? baseName.slice(segment.start, segment.end) : undefined;
 }
 
 // LiteLLM model list for teams/keys: the catalog verbatim plus the OpenRouter

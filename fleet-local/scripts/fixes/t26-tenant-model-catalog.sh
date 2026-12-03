@@ -169,6 +169,22 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
     echo "  naming mismatch for org $slug: pod says $got_names, _naming.sh says $want_names — not upgrading" >&2
     exit 1
   }
+  # The guard token before the release that references it. buildTenantValues binds the
+  # claude-mem RemoteMCPServer to <secret>.MEMORY_GUARD_TOKEN, and a header pointing at a
+  # key the Secret does not have fails closed at the gateway with nothing naming it. Gated
+  # on the document: with memory disabled the render carries no binding, and minting a key
+  # nobody references would leave a credential in the tenant Secret the operator never asked for.
+  if [ "$(jq -r '[ .mcp[]? | select(.name=="claude-mem") ] | length' <<<"$derived")" != "0" ]; then
+    k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
+      const [orgId, projectId, namespace, secretName] = process.argv.slice(1);
+      const { ensureTenantGuardToken } = await import("/app/apps/control-plane/dist/memory/tenantToken.js");
+      if (!await ensureTenantGuardToken({ namespace, secretName, orgId, projectId })) {
+        throw new Error("the rendered document binds the claude-mem guard, but this process has memory disabled");
+      }
+    ' "$orgId" "$projId" "$ns" "$secret" </dev/null
+    echo "  guard token ensured in $secret"
+  fi
+
   cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
   vals=$(catalog_merge "$cur" "$derived" "$OWNED")
   if [ "$(jq -r 'length' <<<"$SEL_BYO")" != "0" ]; then

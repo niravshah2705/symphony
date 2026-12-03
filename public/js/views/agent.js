@@ -79,6 +79,12 @@ export function invalidate() {
   coverageCache = null;
   coverageInFlight = null;
   coverageFilter = 'all';
+  // A workspace switch changes whose persona and which graphs the picker reads,
+  // and a chosen agent from the previous tenant must not scope a message here.
+  chatAgentsCache = null;
+  chatAgentsInFlight = null;
+  chatAgentsError = null;
+  chosenChatAgent = null;
 }
 
 function agentRouteActive() {
@@ -1293,10 +1299,14 @@ async function ensureEulaAccepted() {
   }
 }
 
-async function resolveOmniboxRequest(text) {
+async function resolveOmniboxRequest(text, agentOverride = null) {
   const router = await loadOmniboxRouter();
   let routed;
+  let agentRefusal = null;
   const activeProj = resolveActiveProject();
+  // Whichever agent the person is standing on: the live picker, or the step a
+  // stored message was originally addressed to.
+  const target = agentOverride && agentOverride.nodeId ? agentOverride : chosenChatAgent;
   // Anonymous visitors get BASIC RAG: the server router (POST /agent/message)
   // needs workspace:write, so for a public session we classify in the browser
   // and use only the public reviewed-documentation search endpoint. This
@@ -1310,17 +1320,32 @@ async function resolveOmniboxRequest(text) {
         input: text,
         projectId: activeProj.projectId,
         projectName: activeProj.projectName,
+        ...(target ? { workflowId: target.workflowId, agentId: target.nodeId } : {}),
       });
     } catch (error) {
-      // Keep the workspace useful during a planner restart. The same deterministic
-      // classifier runs in the browser as a no-mutation fallback; server routing
-      // remains the authoritative pre-model safety gate during normal operation.
-      routed = {
-        route: router.classifyOmniboxIntent(text),
-        enrichment: null,
-        offline: true,
-        warning: error.message || 'The server router was unavailable, so a local no-action route was used.',
-      };
+      // A refusal against the chosen agent is an answer, not a network blip: it
+      // means a gate moved, a grant changed, or that step has no runtime bound.
+      // Downgrading it to unscoped routing would run the message somewhere the
+      // person did not ask, so the choice is dropped and the reason is shown.
+      if (target && error && error.payload && error.payload.code) {
+        agentRefusal = {
+          code: error.payload.code,
+          detail: error.payload.detail || error.message || 'That workflow agent cannot take this message.',
+        };
+        chosenChatAgent = null;
+        chatAgentsCache = null;
+        routed = { route: { intent: 'general', input: text, answer: agentRefusal.detail }, enrichment: null };
+      } else {
+        // Keep the workspace useful during a planner restart. The same deterministic
+        // classifier runs in the browser as a no-mutation fallback; server routing
+        // remains the authoritative pre-model safety gate during normal operation.
+        routed = {
+          route: router.classifyOmniboxIntent(text),
+          enrichment: null,
+          offline: true,
+          warning: error.message || 'The server router was unavailable, so a local no-action route was used.',
+        };
+      }
     }
   }
   const route = routed.route || router.classifyOmniboxIntent(text);
@@ -1328,6 +1353,11 @@ async function resolveOmniboxRequest(text) {
     route,
     warning: routed.warning || null,
   };
+
+  // The named agent said no. Nothing downstream may run: not the EULA prompt,
+  // not a classifier-chosen intent, because the person asked a specific step and
+  // the only honest answer is the refusal.
+  if (agentRefusal) return { ...base, agentRefused: agentRefusal, payload: {} };
 
   // Gate "actual work" behind EULA acceptance for signed-in users. RAG questions
   // fall through untouched. Anonymous visitors are not prompted here — they hit
@@ -1521,6 +1551,7 @@ function routedCopy(result) {
   if (result.requiresAuthentication) {
     return 'Sign in to use private workspace data or start Agent work. Public access remains limited to reviewed ADLC documentation.';
   }
+  if (result.agentRefused) return result.agentRefused.detail;
   if (route.intent === 'knowledge') {
     if (result.public) {
       return payload.results?.length
@@ -1558,7 +1589,7 @@ function renderRoutedConversation(result, railBody) {
   const { route } = result;
   const links = result.requiresAuthentication
     ? [{ label: 'Sign in to continue', href: '#/settings' }]
-    : route.intent === 'build'
+    : result.agentRefused || route.intent === 'build'
       ? []
       : [{ label: route.intent === 'implementation' ? 'Review task' : 'Open result', action: () => showRailResult(railBody, result) }];
   if (route.intent === 'troubleshooting' && !result.requiresAuthentication) {
@@ -1578,7 +1609,10 @@ function renderStoredAssistant(stored, railBody) {
   const intent = stored.intent || 'general';
   const links = (stored.input && intent !== 'build') ? [{ label: 'Open result', action: async () => {
     try {
-      showRailResult(railBody, await resolveOmniboxRequest(stored.input));
+      // Re-run against the step that answered originally, not whatever the
+      // picker happens to hold now: a historical "Open result" re-asks the same
+      // agent, and the gateway re-authorizes it (the gate may have moved).
+      showRailResult(railBody, await resolveOmniboxRequest(stored.input, stored.agent));
     } catch (error) {
       toast(error.message, 'err');
     }
@@ -1587,6 +1621,9 @@ function renderStoredAssistant(stored, railBody) {
   message.dataset.agentIntent = intent;
   const body = message.querySelector('.message-copy');
   if (stored.label) body.prepend(el('span', { class: `intent-route-chip tone-${chipTone(intent)}` }, stored.label));
+  if (stored.agent && stored.agent.name) {
+    body.prepend(el('span', { class: 'intent-route-chip tone-blue' }, stored.agent.name));
+  }
   if (stored.warning) body.append(el('p', { class: 'intent-warning' }, stored.warning));
   return message;
 }
@@ -1615,7 +1652,20 @@ function compactAssistant(userText, result) {
     label: route.label || '',
     warning: result.warning || '',
     input: userText,
+    ...(chatAgentRef(result) ? { agent: chatAgentRef(result) } : {}),
   };
+}
+
+/**
+ * The identity the gateway resolved for this turn. Stored on both messages so a
+ * re-opened thread says which workflow step answered, rather than reading as a
+ * general-router reply. Taken from the response and never from the picker: the
+ * server is what decided the agent was reachable.
+ */
+function chatAgentRef(result) {
+  const agent = result && result.agent;
+  if (!agent || !agent.workflowId || !agent.nodeId) return null;
+  return { workflowId: agent.workflowId, nodeId: agent.nodeId, name: agent.name };
 }
 
 async function persistTurn(userText, result, generation, conversationId) {
@@ -1634,7 +1684,7 @@ async function persistTurn(userText, result, generation, conversationId) {
       }
     }
     await api.appendConversationMessages(targetConversationId, [
-      { role: 'user', text: userText },
+      { role: 'user', text: userText, ...(chatAgentRef(result) ? { agent: chatAgentRef(result) } : {}) },
       compactAssistant(userText, result),
     ]);
     if (agentRouteActive()) void refreshThreadRail();
@@ -2613,6 +2663,109 @@ function emptyRail(title, copy) {
   return el('div', { class: 'empty-rail' }, [el('strong', {}, title), el('p', {}, copy)]);
 }
 
+/* ------------------------- workflow agents offered in chat ------------------------- */
+
+/**
+ * The agent list comes from the stored workflow graphs, and the gateway decides
+ * who is in it: this view never re-implements the persona grant or the gate
+ * verdict, because a picker that widens itself in the browser is an access bug
+ * rather than a display one. The payload is cheap and changes only when an
+ * author edits a graph or a reviewer scores a gate, so it is cached for the
+ * session with an explicit refresh.
+ */
+let chatAgentsCache = null;
+let chatAgentsInFlight = null;
+let chatAgentsError = null;
+// The chosen agent scopes the next omnibox message. Cleared whenever it stops
+// being defensible: a refresh that no longer lists it is the server telling us
+// a gate moved or a grant changed, and silently falling back to unscoped
+// routing would send a message meant for one agent to whatever the classifier
+// decides.
+let chosenChatAgent = null;
+
+function fetchChatAgents({ refresh = false } = {}) {
+  if (chatAgentsCache && !refresh) return Promise.resolve(chatAgentsCache);
+  if (!chatAgentsInFlight) {
+    chatAgentsInFlight = api.getChatAgents()
+      .then((payload) => {
+        chatAgentsCache = payload && Array.isArray(payload.workflows) ? payload : { workflows: [] };
+        chatAgentsError = null;
+        const stillOffered = chatAgentsFlat(chatAgentsCache).some((agent) => (
+          chosenChatAgent && agent.workflowId === chosenChatAgent.workflowId && agent.nodeId === chosenChatAgent.nodeId
+        ));
+        if (chosenChatAgent && !stillOffered) chosenChatAgent = null;
+        return chatAgentsCache;
+      })
+      .catch((error) => {
+        chatAgentsError = error && error.message ? error.message : 'The workflow agent list could not be read.';
+        return chatAgentsCache || { workflows: [] };
+      })
+      .finally(() => { chatAgentsInFlight = null; });
+  }
+  return chatAgentsInFlight;
+}
+
+function chatAgentsFlat(payload) {
+  return (payload.workflows || []).flatMap((graph) => (graph.agents || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
+}
+
+function chatExcludedFlat(payload) {
+  return (payload.workflows || []).flatMap((graph) => (graph.excluded || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
+}
+
+function chatAgentChip(agent, host) {
+  const chosen = chosenChatAgent && chosenChatAgent.workflowId === agent.workflowId && chosenChatAgent.nodeId === agent.nodeId;
+  const button = el('button', {
+    type: 'button',
+    class: chosen ? 'chat-agent-chip chosen' : 'chat-agent-chip',
+    'aria-pressed': String(Boolean(chosen)),
+    title: `${agent.backend === 'kagent' ? 'Published kagent step' : 'Substrate step'} · ${agent.category || 'Custom'} · from ${agent.workflowName}`,
+  }, [
+    el('strong', {}, agent.name),
+    el('small', {}, chosen ? 'asked by name' : agent.category || ''),
+  ]);
+  button.addEventListener('click', () => {
+    chosenChatAgent = chosen ? null : { workflowId: agent.workflowId, nodeId: agent.nodeId, name: agent.name };
+    renderCurrentRail(host);
+  });
+  return button;
+}
+
+function chatAgentsSection(host) {
+  const payload = chatAgentsCache;
+  const body = el('div', { class: 'rail-chat-agents' });
+  if (!payload) {
+    body.append(el('p', { class: 'muted' }, 'Loading the workflow agents you may talk to…'));
+    fetchChatAgents().then(() => renderCurrentRail(host));
+  } else {
+    const offered = chatAgentsFlat(payload);
+    const blocked = chatExcludedFlat(payload);
+    if (!offered.length && !blocked.length) {
+      body.append(el('p', { class: 'muted' }, 'No workflow step is offered in chat yet. An author ticks “Offer this agent in the chat picker” on an agent node in the designer.'));
+    }
+    if (offered.length) {
+      body.append(el('div', { class: 'chat-agent-chips' }, offered.map((agent) => chatAgentChip(agent, host))));
+      body.append(el('p', { class: 'muted' }, chosenChatAgent
+        ? `Messages are sent to ${chosenChatAgent.name}. Clear the chip to route them normally.`
+        : 'Pick an agent to send the next message to that step instead of the general router.'));
+    }
+    if (blocked.length) {
+      body.append(el('details', { class: 'chat-agent-blocked' }, [
+        el('summary', {}, `Not available right now (${blocked.length})`),
+        el('ul', {}, blocked.map((agent) => el('li', {}, [el('strong', {}, agent.name), el('span', {}, ` — ${agent.detail}`)]))),
+      ]));
+    }
+    if (chatAgentsError) body.append(el('p', { class: 'muted' }, chatAgentsError));
+    const refresh = el('button', { type: 'button', class: 'rail-action-link' }, 'Refresh after a gate is scored');
+    refresh.addEventListener('click', () => {
+      chatAgentsCache = null;
+      renderCurrentRail(host);
+    });
+    body.append(refresh);
+  }
+  return [el('div', { class: 'rail-section-label' }, 'Workflow agents in chat'), body];
+}
+
 function renderAgentRail(host, status, analysis) {
   clear(host);
   if (analysis) {
@@ -2651,6 +2804,7 @@ function renderAgentRail(host, status, analysis) {
       ['Acting as', safe.assumedRole ? safe.assumedRole.name : 'No role selected'],
       ['Labels', (safe.enrichLabels || []).join(', ') || 'Any'],
     ]),
+    ...chatAgentsSection(host),
     el('a', { class: 'rail-action-link', href: '#/settings' }, 'Change workspace settings')
   );
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/niravshah2705/symphony/go/harness/deepagent/config"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -93,6 +94,11 @@ func (d *Driver) Args(continuationID string) []string {
 	return args
 }
 
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
+func (d *Driver) SupportsAttachments() bool { return true }
+
 // modelArgument adds the provider prefix the CLI requires. A model id such as
 // "openrouter/deepseek/deepseek-chat:free" is not provider-qualified: its colon
 // trails the first slash, so the prefix check must be positional.
@@ -121,8 +127,15 @@ type streamLine struct {
 // covers the subcommands (agents/threads/doctor), and its two real event seams are
 // the hooks-v2 descriptor and --acp (an ACP server over stdio), neither of which is
 // a stdout transcript.
+//
+// The prompt is the one prepared by attachments.Prepare, so an attached file is on
+// disk in the workspace and named in the text the CLI reads.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("deepagent prompt is required")
 	}
 	continuation := turn.ContinuationID
@@ -132,7 +145,9 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args(turn.ContinuationID)...)
+	// --stdin takes the task on stdin, which is what runs one turn and exits; -r
+	// resumes the thread when the caller carried one.
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args(continuation)...)
 	utils.ConfigureProcessGroup(cmd)
 	// A canceled turn must take the CLI's shell tools with it, and a child that
 	// outlives its parent's pipes must not wedge the readers.
@@ -157,7 +172,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	}
 	// Feed the prompt then close stdin so the CLI runs one turn and exits.
 	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
+		_, _ = io.WriteString(stdin, prompt)
 		_ = stdin.Close()
 	}()
 

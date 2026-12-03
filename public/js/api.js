@@ -379,6 +379,14 @@ export const api = {
     `/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/publish`,
     { method: 'POST' },
   ),
+  // Which agents the stored graphs offer in chat for THIS caller: the gateway
+  // applies the persona grant and the upstream gate verdict, so the rail never
+  // decides access in the browser. The collection form is what the agent view
+  // uses, because there a person picks an agent rather than a workflow first.
+  getChatAgents: () => request('/workflows/chat-agents'),
+  getWorkflowChatAgents: (workflowId) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/chat-agents`,
+  ),
 
   // Projects
   getProjects: () => request('/projects'),

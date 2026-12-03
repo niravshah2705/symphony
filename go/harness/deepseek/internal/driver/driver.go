@@ -14,6 +14,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/deepseek/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -95,14 +96,24 @@ func (d *Driver) Args(continuationID string) []string {
 	return args
 }
 
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
+func (d *Driver) SupportsAttachments() bool { return true }
+
 // Run launches one headless turn and streams its events: the answer, the tool
 // calls, and per-step token usage, all from the --json projection in
 // agentstream's deepseek dialect. The stream is the source of truth for whether
 // the turn succeeded — dsh exits 0 even when the provider rejected the request —
 // while a non-zero exit is a launch or argument failure whose whole story is on
-// stderr, so the two cases report differently.
+// stderr, so the two cases report differently. The prompt is the one prepared by
+// attachments.Prepare, so an attached file is on disk and named in the text.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("dsh prompt is required")
 	}
 
@@ -131,7 +142,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, fmt.Errorf("start dsh: %w", err)
 	}
 	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
+		_, _ = io.WriteString(stdin, prompt)
 		// Closing the input ends the task, which is what the profile waits for.
 		_ = stdin.Close()
 	}()

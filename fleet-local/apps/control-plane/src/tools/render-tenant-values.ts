@@ -86,6 +86,7 @@ export function renderTenantValues(request: RenderRequest) {
       deepseekAdapterCommand: config.deepseekAdapterCommand,
       deepseekModelKeyEnv: config.deepseekModelKeyEnv,
       deepseekModelBaseUrlEnv: config.deepseekModelBaseUrlEnv,
+      claudeMemUrl: config.claudeMemUrl,
     },
   });
 }

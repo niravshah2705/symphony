@@ -98,8 +98,114 @@ test('every parsed frame reaches the sink, split chunks and all', async () => {
   assert.deepEqual([started.threadId, started.runId], ['thread-1', 'run-1']);
 });
 
-test('the task and context handles the wire revealed are what the run is closed with', async () => {
+// Observed live on the codex harness: three artifact-update chunks on one
+// artifactId, then the COMPLETED task carrying that same artifact assembled.
+// Reading both is what put "Hi! How can I help you today?" in the bubble twice.
+test('the terminal task replays a streamed artifact without doubling the answer', async () => {
   const blocks = [
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-1', parts: [{ text: 'Hi! ' }] } } }),
+    frame({ artifactUpdate: { ...TASK, append: true, artifact: { artifactId: 'art-1', parts: [{ text: 'How can I' }] } } }),
+    frame({ artifactUpdate: { ...TASK, append: true, artifact: { artifactId: 'art-1', parts: [{ text: ' help you today?' }] } } }),
+    frame({ task: { id: 'task-9', contextId: 'ctx-9', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [{ artifactId: 'art-1', parts: [{ text: 'Hi! How can I help you today?' }] }] } }),
+  ];
+  const { events } = await run(blocks);
+  const deltas = events
+    .filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['Hi! ', 'How can I', ' help you today?'], 'the replay contributes no text');
+  assert.equal(deltas.join(''), 'Hi! How can I help you today?');
+});
+
+// Observed live on the kagent harness (mock worker, tenant-991a315d): the answer
+// streams as `mock ` then `reply`, and the runtime closes by writing the WHOLE
+// artifact again — same artifactId, no `append`, which in A2A sets the artifact
+// rather than extending it — before the terminal task replays it a second time.
+// Reading that restatement as a chunk is what tripled the answer in the bubble.
+test('an artifact restated without append is not spoken again', async () => {
+  const blocks = [
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-m', parts: [{ text: 'mock ' }] } } }),
+    frame({ artifactUpdate: { ...TASK, append: true, artifact: { artifactId: 'art-m', parts: [{ text: 'reply' }] } } }),
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-m', parts: [{ text: 'mock reply' }] } } }),
+    frame({ task: { id: 'task-9', contextId: 'ctx-9', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [{ artifactId: 'art-m', parts: [{ text: 'mock reply' }] }] } }),
+  ];
+  const { events } = await run(blocks);
+  const deltas = events
+    .filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['mock ', 'reply']);
+  assert.equal(deltas.join(''), 'mock reply');
+});
+
+// The same replay on the reasoning channel: thought parts stream, then the
+// terminal task carries the whole artifact again.
+test('the terminal task replays streamed reasoning without doubling the thought', async () => {
+  const thought = (artifactId: string, text: string, append?: boolean) =>
+    frame({
+      artifactUpdate: {
+        ...TASK,
+        ...(append === undefined ? {} : { append }),
+        artifact: { artifactId, parts: [{ text, metadata: { 'kagent.dev/a2a/thought': true } }] },
+      },
+    });
+  const blocks = [
+    thought('art-t', 'thinking '),
+    thought('art-t', 'hard', true),
+    frame({
+      task: {
+        id: 'task-9',
+        contextId: 'ctx-9',
+        status: { state: 'TASK_STATE_COMPLETED' },
+        artifacts: [{ artifactId: 'art-t', parts: [{ text: 'thinking hard', metadata: { 'kagent.dev/a2a/thought': true } }] }],
+      },
+    }),
+  ];
+  const { frames, events } = await run(blocks);
+  assert.equal(frames[0]?.thought, 'thinking ', 'the marker part is reasoning, not the answer');
+  assert.equal(frames[0]?.answer, undefined);
+  const deltas = events
+    .filter((event) => event.type === 'REASONING_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['thinking ', 'hard']);
+});
+
+// The replay test above must not be bought by swallowing a genuine repeat: on a
+// chunk frame the text is an append, whatever it happens to spell.
+test('an agent that repeats itself verbatim keeps the repeat', async () => {
+  const blocks = [
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-1', parts: [{ text: 'ok' }] } } }),
+    frame({ artifactUpdate: { ...TASK, append: true, artifact: { artifactId: 'art-1', parts: [{ text: 'ok' }] } } }),
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_COMPLETED' } } }),
+  ];
+  const { events } = await run(blocks);
+  const deltas = events
+    .filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['ok', 'ok']);
+});
+
+test('a second artifact that reuses earlier wording is still spoken in full', async () => {  const blocks = [
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-1', parts: [{ text: 'yes' }] } } }),
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-2', parts: [{ text: 'yes' }] } } }),
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_COMPLETED' } } }),
+  ];
+  const { events } = await run(blocks);
+  const deltas = events
+    .filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['yes', 'yes']);
+});
+
+test('an answer that only arrives on the terminal task is not swallowed', async () => {
+  const blocks = [
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_WORKING' } } }),
+    frame({ task: { id: 'task-9', contextId: 'ctx-9', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [{ artifactId: 'art-1', parts: [{ text: 'final only' }] }] } }),
+  ];
+  const { events, types } = await run(blocks);
+  assert.deepEqual(types(), ['RUN_STARTED', 'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'RUN_FINISHED']);
+  assert.equal(events.filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')[0]?.delta, 'final only');
+});
+
+test('the task and context handles the wire revealed are what the run is closed with', async () => {  const blocks = [
     frame({ artifactUpdate: { ...TASK, artifact: { parts: [{ text: 'output' }] } } }),
     frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_COMPLETED' } } }),
   ];
@@ -269,6 +375,33 @@ test('an abort after a terminal state does not cancel', async () => {
   assert.deepEqual(cancelled, []);
 });
 
+// The stuck-row bug: `aborted` is only read between frames, so a client that
+// leaves while the agent is thinking — no frames for a minute at a time, which is
+// the normal shape of a codex run — parked this loop indefinitely. The row stayed
+// 'running', the seconds it burned were never metered, and the UI showed a
+// conversation that never ended. The signal must break the READ.
+test('a client that leaves during agent silence still settles', async () => {
+  const controller = new AbortController();
+  const silent = new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+  const cancelled: string[] = [];
+  const pumping = pumpTurn({
+    upstream: silent,
+    session: row(),
+    thoughts: false,
+    aborted: () => controller.signal.aborted,
+    signal: controller.signal,
+    onCancel: async (taskId) => {
+      cancelled.push(taskId);
+    },
+  } as Pump);
+  // Nothing on this stream will ever wake the loop, so only the abort can end it.
+  const hung = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('pump still reading after the client left')), 2000));
+  controller.abort();
+  const settlement = await Promise.race([pumping, hung]);
+  assert.equal(settlement.outcome, 'client_abort');
+  assert.deepEqual(cancelled, [], 'no task id was ever seen, so there is nothing to cancel');
+});
+
 test('a cancel the upstream refuses settles the turn anyway', async () => {
   const blocks = [frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_WORKING' } } })];
   const logs: string[] = [];
@@ -297,4 +430,20 @@ test('a stream that ends mid-turn, before any terminal state, is a platform faul
   const { settlement, types } = await run(blocks);
   assert.equal(settlement.outcome, 'upstream_error');
   assert.deepEqual(types(), ['RUN_STARTED', 'RUN_ERROR']);
+});
+
+// The live shape of the bug: SUBMITTED, then a bare TASK_STATE_FAILED carrying neither an
+// explanation nor any output, two frames and a tenth of a second after the turn opened.
+test('a refusal the agent never explained settles as a write-off, and says so', async () => {
+  const blocks = [
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_SUBMITTED' } } }),
+    frame({ statusUpdate: { ...TASK, status: { state: 'TASK_STATE_FAILED' } } }),
+  ];
+  const { settlement, types, events } = await run(blocks);
+  assert.equal(settlement.outcome, 'upstream_error', 'compute that was never issued is never billed');
+  assert.match(settlement.reason ?? '', /before it started/);
+  assert.deepEqual(types(), ['RUN_STARTED', 'RUN_ERROR']);
+  const error = events[1] as { message?: string; code?: string };
+  assert.equal(error.code, 'upstream_error');
+  assert.match(error.message ?? '', /retry/, 'the human is told to retry, not shown an empty bubble');
 });

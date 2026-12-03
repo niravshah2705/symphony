@@ -26,7 +26,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:fa2b15cb3bf18dfc1e20939a347c8b695f8b2beb52f9488824be7611ab4ceacb"
+        "digest": "sha256:17defbd8fcf5044c4533487a8cf68fdee208603223f25cee1b5550555060e5dc"
       },
       "versions": [
         { "version": "2.2.3", "releasedAt": "2026-11-17", "commit": "3f14a103a8694e51c1df9a806217a6d0b5f7a6f7" }
@@ -112,7 +112,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:78edcf2d298e9990820a46688326fb21015b6b8772db803a6f46aac881125b5a"
+        "digest": "sha256:bdafe1ee422b0d5a383193e058e6b627bfba7632d4d42c692b2d1149141672bf"
       },
       "versions": [
         { "version": "0.6.16", "releasedAt": "2026-11-14", "commit": "39b723ceebf81474d0557c1fecd01eddab585563" }
@@ -198,7 +198,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:bb87d9e8c29a1a3d572856722916d6352dec947676a40189540ad6807eafd511"
+        "digest": "sha256:5ea57b0afecfd9ceb0e7ad1abe51bc5c594699ab280529b9fbca57c7b72a3411"
       },
       "versions": [
         { "version": "7.0.2", "releasedAt": "2026-11-03", "commit": "22f0b463e7a5e579904dd6211a520321035526f7" }
@@ -274,7 +274,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:b6086276b2404cdade0970fa530c3758dba3d193157f2feebc4ab28ced44b301",
+        "digest": "sha256:19d115e558cd03660c61a5e7d1932e08f44cd77243742314d7948123331f0068",
         "synthesized": true
       },
       "versions": [
@@ -346,7 +346,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": true,
-        "digest": "sha256:bfb96a7ad556da7d0a0337509bd2a122f2934c58fae269b9810799df3a268333",
+        "digest": "sha256:a081d8b3151357b426140b6d9a02764f939375a420319c192058b3377ab0635f",
         "synthesized": true
       },
       "versions": [
@@ -425,7 +425,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": true,
-        "digest": "sha256:20dbc9345e24a497563a2161c573bdacd3088ce802eea101d45d092807ffd945"
+        "digest": "sha256:d77b8f42ea6366923fd7832fba3196c078d1120fbaf0657bb15f27b2f6e816b8"
       },
       "versions": [
         { "version": "2.4.0", "releasedAt": "2026-11-11", "commit": "b3f1285965a1337b3821e4423da03b65d70ee423" }
@@ -522,7 +522,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:5c1f08d40380897262635e7755f43d4eb5e54005c88513de2946a3ff63d40718"
+        "digest": "sha256:8c67e09575206e3ea3c10ab669dad851dbc6b17966c6ec6f4088c3d569b336aa"
       },
       "versions": [
         { "version": "2.0.0", "releasedAt": "2026-11-11", "commit": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92" }
@@ -594,7 +594,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:4c5eb571b42b543e8f5fc7fee73266035b1f4aacb4a8c587335458debdbb8e75"
+        "digest": "sha256:914b4e6f209fbe563aef183c5c91f99929f95ffce8fa1f7b8404a87e8580eb81"
       },
       "versions": [
         { "version": "0.1.1", "releasedAt": "2026-11-06", "commit": "dea7761de06ce5b51c177ebb9bba0469f24af5a4" }
@@ -663,6 +663,107 @@
           "blockedOn": "go/harness/antigravity/Dockerfile",
           "limitations": [
             "Antigravity is EGM's first-party target (`agy plugin install`), but the kagent engine enum has no antigravity, so it needs a byo runtime image before it can hold a cell."
+          ]
+        }
+      }
+    },
+    {
+      "id": "claude-mem",
+      "label": "Claude Mem",
+      "upstream": {
+        "repository": "thedotmack/claude-mem",
+        "url": "https://github.com/thedotmack/claude-mem.git",
+        "release": "17.1.1",
+        "releasedAt": "2026-11-29",
+        "commit": "8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc",
+        "license": "Apache-2.0",
+        "versionSource": "package.json"
+      },
+      "bundle": {
+        "version": "17.1.1",
+        "image": "ghcr.io/niravshah2705/symphony/claude-mem-plugin",
+        "dockerfile": "deploy/kagent/claude-mem/Dockerfile.claude-mem-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/claude-mem/claude-mem-codex.yaml",
+          "claude": "deploy/kagent/claude-mem/claude-mem-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": false,
+        "digest": "sha256:9de65b88b18a231caf3112d5548e646368df3d04e5d9ddd462cdd3ab0b5af84f"
+      },
+      "versions": [
+        { "version": "17.1.1", "releasedAt": "2026-11-29", "commit": "8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc" }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/claude-mem.svg",
+        "href": "/icons/plugins/claude-mem.svg"
+      },
+      "skills": [
+        { "name": "mem-search", "enabled": true },
+        { "name": "knowledge-agent", "enabled": true },
+        { "name": "handoff", "enabled": true },
+        { "name": "smart-explore", "enabled": true },
+        { "name": "learn-codebase", "enabled": true },
+        { "name": "pathfinder", "enabled": true }
+      ],
+      "requirements": {
+        "packages": [ "git", "node>=22", "bun>=1.3" ],
+        "dockerfile": [
+          "ARG CLAUDE_MEM_VERSION=v17.1.1",
+          "RUN git clone --depth 1 --branch \"${CLAUDE_MEM_VERSION}\" https://github.com/thedotmack/claude-mem.git /tmp/claude-mem && mkdir -p /opt/claude-mem/scripts && cp /tmp/claude-mem/plugin/scripts/hook-service.cjs /tmp/claude-mem/plugin/scripts/bun-runner.js /opt/claude-mem/scripts/ && rm -rf /tmp/claude-mem && mkdir -p /data/.qoder/hooks && chown -R 65532:65532 /data /opt/claude-mem",
+          "COPY --from=claude-mem-bun /usr/local/bin/bun /usr/local/bin/bun",
+          "COPY harness/qoder/claude-mem/hooks.json /data/.qoder/hooks/hooks.json"
+        ],
+        "writablePaths": [ ".qoder/hooks/" ],
+        "appliedTo": "go/harness/qoder/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Before re-deriving context, recall it: when a claude-mem memory server is bound to this agent, search past sessions with search, then timeline, then get_observations, and prefer smart_search/smart_outline over reading whole files while exploring. Close a long task with handoff so the next session starts from a written state. Do not claim memory was written by this bundle: capture is the harness's lifecycle hooks, which live in the runtime image.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "17.1.1",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The bundle mounts memory prompts only. Capture is claude-mem's lifecycle hooks, which a bundle cannot install: they run from the harness's own config directory and need a JS runtime, and the codex runtime image is alpine with a musl CLI and no node or bun (docs/HARNESS_CAPABILITY_MATRIX.md section 6), so a codex session is recall-only.",
+            "The bundle carries no mcp.json, so recall depends on a RemoteMCPServer bound to the memory guard. Without that binding the skills name tools that are not present."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "17.1.1",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The bundle mounts memory prompts only. Capture is claude-mem's lifecycle hooks, which a bundle cannot install: they run from the harness's own config directory and need a JS runtime, and the claude runtime image is alpine with a musl CLI and no node or bun (docs/HARNESS_CAPABILITY_MATRIX.md section 6), so a claude session is recall-only.",
+            "The bundle carries no mcp.json, so recall depends on a RemoteMCPServer bound to the memory guard. Without that binding the skills name tools that are not present."
+          ]
+        },
+        "qodercli": {
+          "status": "declared",
+          "engine": "byo",
+          "version": "17.1.1",
+          "cliKey": "qodercli",
+          "mcp": false,
+          "runtimeImage": "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b",
+          "limitations": [
+            "The one column where capture exists, and it exists in the image rather than the bundle: go/harness/qoder/Dockerfile bakes hook-service.cjs, bun-runner.js and bun, and registers /data/.qoder/hooks/hooks.json. The pinned runtime digest predates that layer, so the cell is live only on an image rebuilt from it.",
+            "No committed four-CR manifest: scripts/gen-kagent-manifests.js passes no workload image or entrypoint, which buildCrSet requires of the byo engine, so a byo cell has no generated manifest until that pipeline exists. Apply it from the tenant chart instead, which renders the hook env and the egress grant together.",
+            "smart-explore's AST tools depend on the memory service provisioning a tree-sitter CLI on first use; where that fetch is blocked the skill falls back to ordinary file reads."
+          ]
+        },
+        "dsh": {
+          "status": "unsupported",
+          "engine": "byo",
+          "cliKey": "dsh",
+          "mcp": false,
+          "blockedOn": "go/harness/dsh/Dockerfile",
+          "limitations": [
+            "dsh has hook events in its types and a hooks-bridges plugin in its own docs, but no hooks file a runtime image can register and no hook keys in dsh --profile headless --dump-config-schema, so capture has nothing to attach to. Recall works today through the bound RemoteMCPServer, which is not a bundle concern."
           ]
         }
       }

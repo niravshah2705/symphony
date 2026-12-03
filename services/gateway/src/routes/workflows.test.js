@@ -15,6 +15,8 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { createWorkflowsRouter } = require('./workflows');
 const wfStore = require('@software-factory/shared-core/workflow/store');
+const globalStore = require('@software-factory/shared-core/workflow/global-store');
+const { renderAgentCrd } = require('@software-factory/shared-core/agent/kagent');
 
 const IDENTITIES = {
   builder: { authenticated: true, mode: 'firebase', role: 'operator', user: { sub: 'uid-builder', email: 'build@t.test' } },
@@ -22,11 +24,17 @@ const IDENTITIES = {
   admin: { authenticated: true, mode: 'firebase', role: 'admin', user: { sub: 'uid-admin', email: 'admin@t.test' } },
 };
 
-function buildApp({ identity = IDENTITIES.builder, kagentAdapter = null, substrateAdapter = null } = {}) {
+function buildApp({ identity = IDENTITIES.builder, kagentAdapter = null, substrateAdapter = null, context = null } = {}) {
   const app = express();
   app.use(express.json());
-  const state = { identity };
-  app.use((req, _res, next) => { req.auth = state.identity; next(); });
+  const state = { identity, context };
+  app.use((req, _res, next) => {
+    req.auth = state.identity;
+    // The shape createContextValidationMiddleware attaches: the org service's
+    // verdict, which is the only route by which `isDefaultProject` can arrive.
+    if (state.context) req.fleetContext = Object.freeze(state.context);
+    next();
+  });
   app.use('/api/workflows', createWorkflowsRouter({ kagentAdapter, substrateAdapter }));
   return { app, state };
 }
@@ -456,5 +464,332 @@ test('reset re-copies the platform defaults over tenant edits', async () => {
     assert.equal(reset.status, 200);
     assert.deepEqual(reset.body.workflows.map((w) => w.id).sort(), ['default-adlc', 'default-quickstart']);
     assert.equal(wfStore.getWorkflow('gw-flow'), null);
+  } finally { server.close(); }
+});
+
+/**
+ * The two reads the chat picker is built from. What matters here is that the
+ * answer differs by caller: the same graph, served to a Builder and to an Org
+ * Admin, must list different agents — because the persona comes from the verified
+ * uid and not from anything the request carried.
+ */
+const pickable = (passRate, id = 'pick-flow') => ({
+  id, name: 'Picker flow',
+  nodes: [
+    { id: 'g1', kind: 'gate', name: 'Specs gate', gateConfig: { id: 'gc', title: 'Specs', cards: [{ id: 'c1', title: 'Readiness', items: ['a'], threshold: 80, passRate }] } },
+    { id: 's1', kind: 'agent', refId: 'coding', name: 'Build', chat: true, backend: 'substrate', x: 0, y: 0 },
+    { id: 's2', kind: 'agent', refId: 'planning', name: 'Plan', chat: true, x: 60, y: 0 },
+    { id: 's3', kind: 'agent', refId: 'launch', name: 'Launch', chat: true, x: 120, y: 0 },
+    { id: 's4', kind: 'agent', refId: 'testing', name: 'Test', x: 180, y: 0 },
+  ],
+  edges: [{ id: 'e1', source: 'g1', target: 's2' }],
+});
+
+test('GET /:id/chat-agents answers for the caller persona, not the request', async () => {
+  const { app, state } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'GET', '/api/workflows');
+    // Only an admin may save this graph: it references a Launch agent, which the
+    // Builder save gate refuses. The picker read below is the point.
+    state.identity = IDENTITIES.admin;
+    const created = await call(url, 'POST', '/api/workflows', { body: pickable(null) });
+    assert.equal(created.status, 201, created.body && created.body.error);
+
+    state.identity = IDENTITIES.builder;
+    const asBuilder = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.equal(asBuilder.status, 200);
+    assert.deepEqual(asBuilder.body.agents.map((a) => a.nodeId), ['s1']);
+    assert.deepEqual(asBuilder.body.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['s2', 'gate_unassessed'], ['s3', 'persona_denied'],
+    ]);
+    assert.equal(asBuilder.body.persona, 'builder');
+    assert.equal(asBuilder.body.revision, created.body.revision);
+    assert.equal(asBuilder.body.agents[0].crdName, 'pick-flow-s1');
+    assert.ok(!asBuilder.body.excluded.some((a) => a.nodeId === 's4'), 'an un-offered node is silent');
+
+    state.identity = IDENTITIES.admin;
+    const asAdmin = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.deepEqual(asAdmin.body.agents.map((a) => a.nodeId), ['s1']);
+    assert.deepEqual(asAdmin.body.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['s2', 'gate_unassessed'], ['s3', 'persona_denied'],
+    ], 'the admin ROLE may save the graph, but the picker reads the admin PERSONA — which defaults to builder');
+
+    // Score the gate through the same API a reviewer uses, and the list widens.
+    const scored = await call(url, 'PUT', '/api/workflows/pick-flow', {
+      body: { ...pickable(95), revision: asAdmin.body.revision },
+    });
+    assert.equal(scored.status, 200, scored.body && scored.body.error);
+
+    state.identity = IDENTITIES.builder;
+    const after = await call(url, 'GET', '/api/workflows/pick-flow/chat-agents');
+    assert.deepEqual(after.body.agents.map((a) => a.nodeId), ['s1', 's2'],
+      'a passed gate unlocks the step downstream of it for the persona that may use it');
+    assert.deepEqual(after.body.excluded.map((a) => a.nodeId), ['s3']);
+
+    assert.equal((await call(url, 'GET', '/api/workflows/nope/chat-agents')).status, 404);
+  } finally { server.close(); }
+});
+
+test('GET /chat-agents aggregates the tenant, offering what is reachable and explaining the rest', async () => {
+  const { app, state } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'GET', '/api/workflows');
+    state.identity = IDENTITIES.admin;
+    await call(url, 'POST', '/api/workflows', { body: pickable(95, 'pick-2') });
+    state.identity = IDENTITIES.builder;
+    const list = await call(url, 'GET', '/api/workflows/chat-agents');
+    assert.equal(list.status, 200);
+    const ids = list.body.workflows.map((w) => w.id);
+    assert.ok(ids.includes('pick-2'));
+    assert.ok(ids.includes('default-adlc'), 'the platform graphs offer their own starts on a fresh tenant');
+    assert.ok(ids.includes('default-quickstart'));
+    const flow = list.body.workflows.find((w) => w.id === 'pick-2');
+    assert.deepEqual(flow.agents.map((a) => a.nodeId), ['s1', 's2']);
+    assert.equal(list.body.persona, 'builder');
+    const quickstart = list.body.workflows.find((w) => w.id === 'default-quickstart');
+    assert.deepEqual(quickstart.agents.map((a) => a.nodeId), ['qs-plan'],
+      'a builder with nothing scored yet still has one agent they can talk to');
+    const adlc = list.body.workflows.find((w) => w.id === 'default-adlc');
+    assert.deepEqual(adlc.agents, [], 'every ADLC offer sits outside the Builder persona on a fresh tenant');
+    assert.deepEqual(adlc.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['ideation', 'persona_denied'], ['monitoring', 'persona_denied'],
+    ], 'a step the persona may not use never reports gate state — the denial is the whole answer');
+
+    await call(url, 'PUT', '/api/workflows/me/persona', { body: { persona: 'sre' } });
+    const asSre = await call(url, 'GET', '/api/workflows/chat-agents');
+    const sreAdlc = asSre.body.workflows.find((w) => w.id === 'default-adlc');
+    assert.deepEqual(sreAdlc.excluded.map((a) => [a.nodeId, a.reason]), [
+      ['ideation', 'persona_denied'], ['monitoring', 'gate_unassessed'],
+    ], 'the same node becomes an explained refusal once the persona holds it: the Specs Gate has no scores yet');
+  } finally { server.close(); }
+});
+
+// ------------------------------------------------- platform lane, lock, materialize
+
+const LANE = 'full-lifecycle';
+
+function fakeKagentClient() {
+  const applied = [];
+  return {
+    applied,
+    enabled: () => true,
+    render: renderAgentCrd,
+    capabilities: async () => ({ harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [] }),
+    publishProfile: async () => ({ ok: true }),
+    apply: async (doc) => { applied.push(doc); return { created: true }; },
+  };
+}
+
+test('the merged read shows the platform lane, and a new project forks it', async () => {
+  globalStore.seedGlobalWorkflows({ force: true });
+  const client = fakeKagentClient();
+  const { app } = buildApp({
+    identity: IDENTITIES.admin,
+    kagentAdapter: client,
+    context: { organizationId: 'org-1', projectId: 'proj-new', isDefaultProject: false },
+  });
+  const { server, url } = await start(app);
+  try {
+    const list = await call(url, 'GET', '/api/workflows');
+    assert.equal(list.status, 200);
+    const lane = list.body.workflows.find((w) => w.id === LANE);
+    assert.ok(lane, 'the shared lane reads as if it were stored in this project');
+    assert.equal(lane.scope, 'global');
+    assert.equal(lane.locked, true);
+    assert.equal(lane.canEdit, false);
+    assert.equal(list.body.locked, false);
+
+    const globalsOnly = await call(url, 'GET', '/api/workflows?scope=global');
+    assert.deepEqual(globalsOnly.body.workflows.map((w) => w.id), [LANE]);
+    const tenantOnly = await call(url, 'GET', '/api/workflows?scope=tenant');
+    assert.equal(tenantOnly.body.workflows.some((w) => w.id === LANE), false);
+
+    // Forking the lane is the customize path for a new project.
+    const fork = await call(url, 'POST', `/api/workflows/${LANE}/duplicate`, { body: { name: 'Our pipeline' } });
+    assert.equal(fork.status, 201);
+    assert.equal(fork.body.locked, undefined);
+    assert.notEqual(fork.body.id, LANE);
+
+    // The shared document is never claimed by a tenant write.
+    const steal = await call(url, 'PUT', `/api/workflows/${LANE}`, { body: graph({ id: LANE, name: 'Mine' }) });
+    assert.equal(steal.status, 409);
+    assert.equal(steal.body.code, 'workflow_reserved_id');
+    assert.equal(globalStore.getGlobalWorkflow(LANE).name !== 'Mine', true);
+  } finally { server.close(); }
+});
+
+test('the default project cannot modify the workflow through any route', async () => {
+  globalStore.seedGlobalWorkflows({ force: true });
+  const client = fakeKagentClient();
+  const { app } = buildApp({
+    identity: IDENTITIES.admin,
+    kagentAdapter: client,
+    context: { organizationId: 'org-1', projectId: 'proj-default', isDefaultProject: true },
+  });
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'GET', '/api/workflows');
+    // A tenant graph that predates the verdict, written straight to the store.
+    wfStore.putWorkflow(graph({ id: 'legacy-flow', name: 'Legacy' }));
+
+    const list = await call(url, 'GET', '/api/workflows');
+    assert.equal(list.body.locked, true);
+    const lane = list.body.workflows.find((w) => w.id === LANE);
+    assert.deepEqual(lane.binding, { workflowId: LANE, source: 'global', locked: true });
+    assert.equal(list.body.workflows.find((w) => w.id === 'legacy-flow').canEdit, false);
+
+    const refusals = [
+      ['PUT', '/api/workflows/legacy-flow', graph({ id: 'legacy-flow', name: 'Edited' })],
+      ['POST', '/api/workflows', graph({ id: 'new-flow' })],
+      ['DELETE', '/api/workflows/legacy-flow', null],
+      ['POST', '/api/workflows/legacy-flow/duplicate', { name: 'Copy' }],
+      ['POST', '/api/workflows/reset', {}],
+      ['POST', '/api/workflows/import', { workflows: [graph({ id: 'imported-flow' })] }],
+      ['PUT', '/api/workflows/agents/coding', { name: 'Rewritten coder', category: 'Coding', backend: 'substrate' }],
+    ];
+    for (const [method, path, body] of refusals) {
+      const res = await call(url, method, path, body ? { body } : {});
+      assert.equal(res.status, 403, `${method} ${path} answered ${res.status}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'workflow_locked', `${method} ${path}`);
+    }
+    assert.equal(wfStore.getWorkflow('legacy-flow').name, 'Legacy', 'the graph is byte-identical after the refusals');
+    assert.equal(wfStore.getWorkflow('new-flow'), null);
+    assert.equal(wfStore.getWorkflow('imported-flow'), null);
+
+    // Publishing a node is not a workflow edit: the lane still runs, and the
+    // operator still has to be able to place it.
+    const publish = await call(url, 'POST', `/api/workflows/${LANE}/nodes/code/publish`);
+    assert.equal(publish.status, 200);
+
+    // ...and materializing the lane places this project's own CRs in its namespace.
+    const done = await call(url, 'POST', `/api/workflows/${LANE}/materialize`);
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.equal(done.body.ok, true);
+    assert.equal(done.body.graphId, LANE);
+    assert.equal(client.applied.some((doc) => doc.kind === 'Harness'), true);
+    const binding = wfStore.getWorkflowBinding('proj-default');
+    assert.equal(binding.locked, true, 'the row remembers the org verdict');
+    assert.equal(binding.workflowId, LANE);
+    assert.ok(binding.namespace);
+    assert.equal(wfStore.getWorkflow('full-lifecycle'), null, 'no per-project copy of the graph was written');
+  } finally { server.close(); }
+});
+
+test('materialize reports an unconfigured cluster instead of guessing', async () => {
+  const { app } = buildApp({ context: { organizationId: 'org-1', projectId: 'proj-x' } });
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'POST', '/api/workflows', { body: graph({ id: 'unplaced-flow' }) });
+    const res = await call(url, 'POST', '/api/workflows/unplaced-flow/materialize');
+    assert.equal(res.status, 503);
+    assert.equal(res.body.code, 'kagent_not_configured');
+    const runtime = await call(url, 'POST', '/api/workflows/runtime/ensure');
+    assert.equal(runtime.status, 503);
+  } finally { server.close(); }
+});
+
+test('platform lanes are authored by a global admin only', async () => {
+  globalStore.seedGlobalWorkflows({ force: true });
+  const { app, state } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    const lane = globalStore.getGlobalWorkflow(LANE);
+    const denied = await call(url, 'PUT', `/api/workflows/global/${LANE}`, { body: lane });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.code, 'access_denied');
+
+    state.identity = IDENTITIES.admin;
+    const written = await call(url, 'PUT', `/api/workflows/global/${LANE}`, {
+      body: { ...lane, name: 'Full lifecycle - Ideation to Deploy', revision: lane.revision },
+      headers: { 'if-match': String(lane.revision) },
+    });
+    assert.equal(written.status, 200, JSON.stringify(written.body));
+    assert.equal(written.body.locked, true, 'a global write cannot unlock the lane');
+    assert.equal(written.body.scope, 'global');
+
+    // The examples list stays disjoint from the platform ids, or a tenant seed
+    // would shadow the shared lane by id.
+    const clash = await call(url, 'PUT', '/api/workflows/defaults/workflows', {
+      body: { value: [lane] },
+    });
+    assert.equal(clash.status, 400);
+    assert.match(clash.body.error, /platform workflow ids/);
+  } finally { server.close(); }
+});
+
+test('an anonymous caller gets the frozen demo surface and nothing else', async () => {
+  const express = require('express');
+  const { publicWorkflowsHandler } = require('./workflows');
+  const app = express();
+  const state = { auth: { authenticated: false, mode: 'firebase', role: 'public', user: null } };
+  app.use((req, _res, next) => { req.auth = state.auth; next(); });
+  app.get('/api/workflows', publicWorkflowsHandler);
+  app.use('/api/workflows', (_req, res) => res.status(401).json({ error: 'Authentication required' }));
+  const { server, url } = await start(app);
+  try {
+    const res = await call(url, 'GET', '/api/workflows');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.readOnly, true);
+    assert.equal(res.body.scope, 'demo');
+    assert.equal(res.body.namespace, 'demo');
+    assert.equal(res.body.workflows.length, 1);
+    assert.equal(res.body.workflows[0].id, LANE);
+    assert.equal(res.body.workflows[0].nodes.every((node) => node.kind !== 'agent' || node.harness === 'claude-code'), true);
+    assert.equal(res.body.workflows[0].canEdit, false);
+    assert.equal(res.body.canAdminDefaults, false);
+
+    state.auth = IDENTITIES.builder;
+    assert.equal((await call(url, 'GET', '/api/workflows')).status, 401, 'a signed-in caller reaches the tenant router');
+  } finally { server.close(); }
+});
+
+// The picker reads through the project's merged view, the same seam publish and
+// materialize use. Two consequences worth pinning: the default project is locked
+// for writes and still gets a full agent list, and a platform-lane id resolves
+// here instead of 404-ing the way a tenant-only read would.
+test('a project locked to the shared lane still gets its chat agents', async () => {
+  globalStore.seedGlobalWorkflows({ force: true });
+  const ORG = { organizationId: 'org-locked-lane' };
+
+  // Draw the graph from a project that may write, so the read below is testing the
+  // picker and not the lock.
+  const author = buildApp({ identity: IDENTITIES.admin, context: { ...ORG, projectId: 'proj-open', isDefaultProject: false } });
+  const authorServer = await start(author.app);
+  try {
+    await call(authorServer.url, 'GET', '/api/workflows');
+    const saved = await call(authorServer.url, 'POST', '/api/workflows', { body: pickable(95, 'pick-lane') });
+    assert.equal(saved.status, 201);
+  } finally { authorServer.server.close(); }
+
+  const { app, state } = buildApp({
+    identity: IDENTITIES.admin,
+    context: { ...ORG, projectId: 'proj-default', isDefaultProject: true },
+  });
+  const { server, url } = await start(app);
+  try {
+    const refused = await call(url, 'POST', '/api/workflows', { body: pickable(95, 'pick-other') });
+    assert.equal(refused.status, 403, 'the default project may not write — even as an admin');
+    assert.equal(refused.body.code, 'workflow_locked');
+
+    state.identity = IDENTITIES.builder;
+    // Explicit, because an earlier test in this file moves uid-builder to 'sre' and
+    // the persona record is the same durable row a real tenant would keep.
+    await call(url, 'PUT', '/api/workflows/me/persona', { body: { persona: 'builder' } });
+    const collection = await call(url, 'GET', '/api/workflows/chat-agents');
+    assert.equal(collection.status, 200, 'the lock refuses writes, not reads');
+    const mine = collection.body.workflows.find((w) => w.id === 'pick-lane');
+    assert.deepEqual(mine.agents.map((a) => a.nodeId), ['s1', 's2'], 'so the graph drawn next door is still listed here');
+    assert.equal(
+      collection.body.workflows.some((w) => w.id === LANE),
+      false,
+      'the lane contributes nothing while it offers no node, so the filter drops it',
+    );
+
+    const lane = await call(url, 'GET', `/api/workflows/${LANE}/chat-agents`);
+    assert.equal(lane.status, 200, 'a global lane id resolves through the merged view');
+    assert.equal(lane.body.workflowId, LANE);
+    assert.deepEqual([lane.body.agents, lane.body.excluded], [[], []]);
   } finally { server.close(); }
 });

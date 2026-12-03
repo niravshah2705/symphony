@@ -142,6 +142,13 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS turn integer NOT NULL DEFAULT 1;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS metered_seconds double precision;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS metered_outcome text;
 
+-- When the CURRENT turn began. started_at is the conversation's, so a row that has
+-- been open for hours with a turn that started ten seconds ago is indistinguishable
+-- from one no longer streaming — and only the second kind is a leak. The sweeper
+-- needs the difference: it reaps a turn that has been running past the transport's
+-- own ceiling, which is the case where the reader died with the process.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS turn_started_at timestamptz NOT NULL DEFAULT now();
+
 -- Rows metered before this migration already invoiced their wall clock; mark
 -- them fully billed so the delta logic never re-bills history. Idempotent: after
 -- the first pass billed_seconds equals meter_seconds (or the legacy duration).
@@ -152,6 +159,8 @@ UPDATE sessions
 -- The facade's conversation handle is the A2A contextId (not a BFF-private
 -- session id), so continuing a conversation looks the context up directly.
 CREATE INDEX IF NOT EXISTS sessions_context_idx ON sessions (project_id, kagent_session_id);
+-- The reaper's whole working set is the rows still streaming, which is a handful.
+CREATE INDEX IF NOT EXISTS sessions_running_idx ON sessions (turn_started_at) WHERE status = 'running';
 
 -- The AG-UI leg's conversation handle is the client's threadId, which arrives on
 -- every turn while the contextId is still unknown (a first turn has none). It is

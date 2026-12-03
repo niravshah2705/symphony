@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Workflow designer persistence API (schema v2 — agent substrate + kagent).
+ * Workflow designer persistence API (schema v3 — agent substrate + kagent).
  *
  * Mounted (in index.js) behind requireAuthenticated + requirePermission
  * ('workspace') + requireOrganizationContext, so every handler runs inside the
@@ -14,9 +14,12 @@
 const express = require('express');
 const { asyncHandler } = require('@software-factory/shared-core/util');
 const wfStore = require('@software-factory/shared-core/workflow/store');
+const globalStore = require('@software-factory/shared-core/workflow/global-store');
+const materialize = require('@software-factory/shared-core/workflow/materialize');
 const { PERSONAS, personaAllowsCategory } = require('@software-factory/shared-core/workflow/model');
 const { globalCatalog } = require('@software-factory/shared-core/agent/global-catalog');
-const { cleanContextId } = require('../request-context');
+const { cleanContextId, requestContext } = require('../request-context');
+const { demoSurface } = require('@software-factory/shared-core/workflow/demo');
 
 function callerUid(req) {
   const user = req.auth && req.auth.user;
@@ -32,14 +35,47 @@ function isGlobalAdmin(req) {
 function callerContext(req) {
   const uid = callerUid(req);
   const personaRecord = wfStore.getUserPersona(uid);
+  const { projectId, isDefaultProject } = requestContext(req);
+  const isAdmin = isGlobalAdmin(req);
   return {
     uid,
     actor: (req.auth && req.auth.user && (req.auth.user.email || req.auth.user.name)) || uid,
     persona: personaRecord.persona,
     displayName: personaRecord.displayName,
     grants: wfStore.personaGrants(),
-    isAdmin: isGlobalAdmin(req),
+    isAdmin,
+    projectId,
+    isDefaultProject,
+    // Passed to every store mutation. Assembling it here, once, is what keeps a
+    // handler from shipping a guard that silently omits the project.
+    guard: { projectId, isAdmin, isDefaultProject },
   };
+}
+
+/** Store refusal code -> HTTP status. An unknown code stays a 400, like a validation error. */
+const STORE_STATUS = {
+  workflow_locked: 403,
+  workflow_reserved_id: 409,
+  workflow_not_found: 404,
+  invalid_workflow_id: 400,
+  kagent_not_configured: 503,
+};
+
+function storeFailure(res, result, fallbackError) {
+  const status = STORE_STATUS[result.code] || 400;
+  return res.status(status).json({
+    error: result.error || fallbackError || 'Workflow could not be saved.',
+    code: result.code,
+    errors: result.errors,
+  });
+}
+
+/** The kagent client the CR writer needs; the module adapter exposes it as `client`. */
+function kagentClient(kagentAdapter) {
+  if (!kagentAdapter) return null;
+  if (typeof kagentAdapter.apply === 'function') return kagentAdapter;
+  if (typeof kagentAdapter.client === 'function') return kagentAdapter.client();
+  return null;
 }
 
 function denyPersona(res, violations) {
@@ -60,6 +96,20 @@ function workflowId(req) {
   return cleanContextId(String(req.params.id || ''));
 }
 
+/**
+ * The graph a chat read should be answered from, for the caller's project.
+ *
+ * Same seam the publish and materialize routes use: a project that borrows the
+ * shared lane gets the merged view — its binding overrides applied — so the agent
+ * list names the runtime that would actually answer, not the tenant's stale copy.
+ */
+function chatScopeGraph(req, ctx, id) {
+  return wfStore.getEffectiveWorkflow(id, {
+    projectId: ctx.projectId,
+    isDefaultProject: ctx.isDefaultProject,
+  });
+}
+
 function expectedRevision(req) {
   const header = req.get('if-match');
   const raw = header != null && header !== '' ? header : (req.body && req.body.revision);
@@ -72,6 +122,18 @@ function bodyOf(req) {
   return req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
 }
 
+/**
+ * The anonymous designer surface, for mounting BEFORE the auth gate in index.js.
+ * A signed-in caller falls through to the tenant router below; an unauthenticated
+ * one gets the frozen demo projection, which has no store behind it and therefore
+ * nothing to leak or mutate. GET-only by construction (index.js mounts it with
+ * app.get), so this cannot be a write path for public traffic.
+ */
+function publicWorkflowsHandler(req, res, next) {
+  if (req.auth && req.auth.authenticated) return next();
+  return res.set('Cache-Control', 'no-store').json(demoSurface());
+}
+
 function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null } = {}) {
   const router = express.Router();
 
@@ -81,11 +143,26 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     // has not imported yet, and lazy seeding would answer that read with
     // platform examples, so the import would never find an empty collection.
     const migrate = String(req.query.migrate || '') === '1';
+    // `?scope=` selects the read view: 'all' (default) is the tenant's own graphs
+    // plus the platform lanes merged as if the lane were stored here, 'tenant' is
+    // the historical tenant-only list, 'global' is the platform set alone.
+    const scope = ['tenant', 'global'].includes(String(req.query.scope || '')) ? String(req.query.scope) : 'all';
     wfStore.seedTenantFromDefaults({ seedGraphs: !migrate });
     const ctx = callerContext(req);
     res.set('Cache-Control', 'no-store').json({
-      workflows: wfStore.listWorkflows(),
+      workflows: wfStore.listWorkflowsMerged({
+        projectId: ctx.projectId,
+        scope,
+        isDefaultProject: ctx.isDefaultProject,
+      }),
       agents: wfStore.listAgentProfiles(),
+      scope,
+      locked: Boolean(ctx.isDefaultProject || (ctx.projectId && (wfStore.getWorkflowBinding(ctx.projectId) || {}).locked)),
+      // Where this project's lane actually runs — the atespace its CRs were placed in,
+      // null until something has been materialized. Surfaced because "read-only" reads
+      // like a permissions problem unless the screen can also say which namespace the
+      // shared lane is deployed to.
+      namespace: (ctx.projectId && (wfStore.getWorkflowBinding(ctx.projectId) || {}).namespace) || null,
       persona: ctx.persona,
       displayName: ctx.displayName,
       grants: ctx.grants,
@@ -102,8 +179,8 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     const exists = wfStore.getWorkflow(graph.id);
     if (exists) return res.status(409).json({ error: 'Workflow id already exists.', code: 'already_exists', workflow: exists });
     if (!assertGraphPersona(res, ctx, graph)) return undefined;
-    const result = wfStore.putWorkflow(graph, { expectedRevision: 0, actor: ctx.actor });
-    if (result.error) return res.status(400).json({ error: result.error, errors: result.errors });
+    const result = wfStore.putWorkflow(graph, { expectedRevision: 0, actor: ctx.actor, guard: ctx.guard });
+    if (result.error) return storeFailure(res, result);
     return res.status(201).json(result.workflow);
   }));
 
@@ -112,35 +189,46 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     const id = workflowId(req);
     const graph = { ...bodyOf(req), id };
     if (!assertGraphPersona(res, ctx, graph)) return undefined;
-    const result = wfStore.putWorkflow(graph, { expectedRevision: expectedRevision(req), actor: ctx.actor });
+    const result = wfStore.putWorkflow(graph, { expectedRevision: expectedRevision(req), actor: ctx.actor, guard: ctx.guard });
     if (result.conflict) {
       return res.status(409).json({ error: 'revision_conflict', code: 'revision_conflict', workflow: result.workflow });
     }
-    if (result.error) return res.status(400).json({ error: result.error, errors: result.errors });
+    if (result.error) return storeFailure(res, result);
     return res.json(result.workflow);
   }));
 
   router.delete('/:id', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
     const id = workflowId(req);
-    const result = wfStore.deleteWorkflow(id);
+    const result = wfStore.deleteWorkflow(id, { guard: ctx.guard });
+    // A lock refusal is not a missing graph: 404 would tell a caller the lane does
+    // not exist, and 400 would hide the reason the store already named.
+    if (result.code) return storeFailure(res, result);
     if (!result.ok) return res.status(404).json({ error: result.error });
     return res.json({ ok: true, id });
   }));
 
   router.post('/:id/duplicate', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
-    const source = wfStore.getWorkflow(workflowId(req));
+    // The merged read is what makes the platform lane duplicable: a new project
+    // customizes the fixed workflow by forking it into its own scope, and the copy
+    // is where it edits the components. An id that only exists globally still 404s.
+    const source = wfStore.getEffectiveWorkflow(workflowId(req), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
     if (!source) return res.status(404).json({ error: 'Workflow was not found.' });
     if (!assertGraphPersona(res, ctx, source)) return undefined;
-    const result = wfStore.duplicateWorkflow(source.id, { name: bodyOf(req).name, actor: ctx.actor });
-    if (result.error) return res.status(400).json({ error: result.error });
+    const result = wfStore.duplicateWorkflow(source.id, { name: bodyOf(req).name, actor: ctx.actor, guard: ctx.guard });
+    if (result.error) return storeFailure(res, result);
     return res.status(201).json(result.workflow);
   }));
 
   router.post('/reset', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
-    const { workflows } = wfStore.resetTenantToDefaults({ actor: ctx.actor });
-    return res.json({ ok: true, workflows });
+    const result = wfStore.resetTenantToDefaults({ actor: ctx.actor, guard: ctx.guard });
+    if (result.error) return storeFailure(res, result);
+    return res.json({ ok: true, workflows: result.workflows });
   }));
 
   // One-time carry-over of graphs designed in the localStorage (v1) designer.
@@ -156,10 +244,14 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     if (Array.isArray(supplied)) {
       for (const graph of supplied) if (!assertGraphPersona(res, ctx, graph)) return undefined;
     }
-    const result = wfStore.importV1Workflows(supplied);
-    if (!result.ok && !result.skipped) return res.status(400).json({ error: result.reason });
+    const result = wfStore.importV1Workflows(supplied, { guard: ctx.guard });
+    if (!result.ok && !result.skipped) return storeFailure(res, result, result.reason);
     if (result.skipped && !result.workflows.length) return res.status(400).json({ error: result.reason });
-    return res.json({ imported: result.imported || 0, skipped: Boolean(result.skipped), workflows: wfStore.listWorkflows() });
+    return res.json({
+      imported: result.imported || 0,
+      skipped: Boolean(result.skipped),
+      workflows: wfStore.listWorkflowsMerged({ projectId: ctx.projectId, isDefaultProject: ctx.isDefaultProject }),
+    });
   }));
 
   // ------------------------------------------------------------ agent profiles
@@ -170,16 +262,24 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
 
   router.post('/agents', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
-    const result = wfStore.upsertAgentProfile(bodyOf(req), { actor: ctx.actor });
-    if (result.error) return res.status(400).json({ error: result.error, errors: result.errors });
+    const result = wfStore.upsertAgentProfile(bodyOf(req), {
+      actor: ctx.actor,
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (result.error) return storeFailure(res, result);
     return res.status(201).json(result.profile);
   }));
 
   router.put('/agents/:id', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
     const input = { ...bodyOf(req), id: workflowId(req) };
-    const result = wfStore.upsertAgentProfile(input, { actor: ctx.actor });
-    if (result.error) return res.status(400).json({ error: result.error, errors: result.errors });
+    const result = wfStore.upsertAgentProfile(input, {
+      actor: ctx.actor,
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (result.error) return storeFailure(res, result);
     return res.json(result.profile);
   }));
 
@@ -262,7 +362,14 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
   // its location in the graph and the profile is what gets published.
   router.post('/:id/nodes/:nodeId/publish', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
-    const graph = wfStore.getWorkflow(cleanContextId(String(req.params.id || '')));
+    // Through the merged view, because the lane this node belongs to is a platform
+    // graph: a tenant-only lookup would 404 on exactly the workflow the default
+    // project is required to run, and publishing its agents is the one thing a
+    // locked project still has to be able to do.
+    const graph = wfStore.getEffectiveWorkflow(cleanContextId(String(req.params.id || '')), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
     if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
     const nodeId = cleanContextId(String(req.params.nodeId || ''));
     const node = (graph.nodes || []).find((candidate) => candidate.id === nodeId);
@@ -299,6 +406,128 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     return res.status(outcome.ok ? 200 : 502).json({ ...outcome, workflowId: graph.id, nodeId: node.id, backend: 'substrate' });
   }));
 
+  // Every graph the caller can reach, aggregated for the chat picker. The agent
+  // view has no workflow selected — a person chooses an agent, not a workflow and
+  // then an agent — so the rail lists across the collection in one request.
+  // Merged, not tenant-only: a project pinned to the shared lane must still see
+  // the agents it is allowed to talk to. A graph with nothing offered and nothing
+  // to explain is dropped.
+  router.get('/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const workflows = wfStore
+      .listWorkflowsMerged({ projectId: ctx.projectId, isDefaultProject: ctx.isDefaultProject })
+      .map((graph) => {
+        const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+        return { id: graph.id, name: graph.name, revision: graph.revision, agents, excluded };
+      })
+      .filter((graph) => graph.agents.length || graph.excluded.length);
+    return res.set('Cache-Control', 'no-store').json({ persona: ctx.persona, workflows });
+  }));
+
+  // The agent list the chat picker is built from, for one saved workflow.
+  //
+  // Computed server-side and never assembled from the browser's filtered copy:
+  // the persona comes from the verified uid, and the gate verdicts come from the
+  // stored cards. `excluded` carries a reason per unavailable node so the rail
+  // can say why an agent is missing instead of showing a shorter list.
+  router.get('/:id/chat-agents', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const graph = chatScopeGraph(req, ctx, workflowId(req));
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+    return res.set('Cache-Control', 'no-store').json({
+      workflowId: graph.id,
+      revision: graph.revision,
+      persona: ctx.persona,
+      agents,
+      excluded,
+    });
+  }));
+
+  // ------------------------------------------- per-tenant CR materialization
+
+  // A graph is data; the CRs are what makes it run. Because the lane is shared and
+  // the Harness/ModelConfig it references must pre-exist in the namespace the Agent
+  // is created in, "use this workflow in my project" is a placement step: this writes
+  // the project's own Agent + Harness + ModelConfig into the org's tenant namespace,
+  // named with the project prefix. No new Kubernetes Namespace is created — the
+  // project is a name prefix inside the org's tenant namespace, and the workflow
+  // document itself is never copied per tenant.
+  router.post('/:id/materialize', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const client = kagentClient(kagentAdapter);
+    if (!client || !client.enabled()) {
+      return res.status(503).json({ error: 'The kagent control plane is not configured.', code: 'kagent_not_configured' });
+    }
+    // Read through the merged view so the project's binding overrides are what lands,
+    // and a default project is handed the locked lane rather than a private copy.
+    const graph = wfStore.getEffectiveWorkflow(workflowId(req), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    // The default project's row is what records where its lane runs; pinning it here
+    // keeps `locked` true in storage instead of only in this request's verdict.
+    if (ctx.isDefaultProject) wfStore.ensureDefaultProjectBinding(ctx.projectId, { actor: ctx.actor });
+    const body = bodyOf(req);
+    const outcome = await materialize.materializeWorkflowCrs({
+      graph,
+      projectId: ctx.projectId,
+      organizationId: requestContext(req).organizationId,
+      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      client,
+      actor: ctx.actor,
+      ensureRuntime: body.ensureRuntime !== false,
+      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+    });
+    if (!outcome.ok) return storeFailure(res, outcome, outcome.error);
+    return res.json({ ...outcome, binding: wfStore.getWorkflowBinding(ctx.projectId) });
+  }));
+
+  // The runtime half alone — Harness + ModelConfig — for an operator who wants the
+  // references in place before publishing Agents one node at a time.
+  router.post('/runtime/ensure', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const client = kagentClient(kagentAdapter);
+    if (!client || !client.enabled()) {
+      return res.status(503).json({ error: 'The kagent control plane is not configured.', code: 'kagent_not_configured' });
+    }
+    const body = bodyOf(req);
+    const graph = body.workflowId
+      ? wfStore.getEffectiveWorkflow(cleanContextId(String(body.workflowId)), {
+        projectId: ctx.projectId,
+        isDefaultProject: ctx.isDefaultProject,
+      })
+      : null;
+    if (body.workflowId && !graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const outcome = await materialize.ensureTenantRuntime({
+      graph,
+      projectId: ctx.projectId,
+      organizationId: requestContext(req).organizationId,
+      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      client,
+      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+    });
+    if (!outcome.ok) return storeFailure(res, outcome, outcome.error);
+    return res.json(outcome);
+  }));
+
+  // ---------------------------------------------- platform-global workflow API
+
+  // The shared lanes, for the operator surface that authors them. Reading is the
+  // same merged list with `?scope=global`; this writes them, and only a platform
+  // admin may — a tenant admin's `isAdmin` is org-scoped and never reaches here.
+  router.put('/global/:id', asyncHandler(async (req, res) => {
+    if (!isGlobalAdmin(req)) return res.status(403).json({ error: 'Platform workflows require the global admin role.', code: 'access_denied' });
+    const graph = { ...bodyOf(req), id: workflowId(req), scope: 'global', locked: true };
+    const result = globalStore.putGlobalWorkflow(graph, { expectedRevision: expectedRevision(req), actor: callerUid(req) });
+    if (result.conflict) {
+      return res.status(409).json({ error: 'revision_conflict', code: 'revision_conflict', workflow: result.workflow });
+    }
+    if (result.error) return storeFailure(res, result);
+    return res.json(result.workflow);
+  }));
+
   // ---------------------------------------------- platform-global defaults API
 
   router.get('/defaults', asyncHandler(async (req, res) => {
@@ -316,4 +545,4 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
   return router;
 }
 
-module.exports = { createWorkflowsRouter, callerUid, expectedRevision };
+module.exports = { createWorkflowsRouter, publicWorkflowsHandler, callerUid, expectedRevision };

@@ -5,6 +5,7 @@ import {
   getWorkspaceContext,
 } from '../workspace-context.js';
 import { api } from '../api.js';
+import { getAuthenticationState } from '../auth.js';
 import { createWorkflowSync } from '../workflow-sync.mjs';
 import * as workflowCaps from '../workflow-capabilities.mjs';
 import { gateConfigFrom, gateSummaryText, gateVerdict } from '../workflow-gate.mjs';
@@ -108,9 +109,8 @@ const APPROVER_ROLES = Object.freeze([
   ['HUMAN_REVIEWER', 'Human Reviewer'],
 ]);
 
-const AGENT_CATEGORIES = Object.freeze([
-  'Planning', 'Engineering', 'Quality', 'Operations', 'Research', 'Commercial', 'Customer', 'Data', 'Governance',
-]);
+// The category vocabulary is served data, not a list this view keeps: see
+// `categoryChoices` in the designer closure.
 
 let fieldSequence = 0;
 let flushPendingDesignerSave = null;
@@ -391,7 +391,13 @@ export async function renderWorkflows(view) {
   onDesignerReconnect = null;
   const workspace = getWorkspaceContext();
   const organization = activeWorkspaceOrganization(workspace);
-  if (!organization) {
+  const session = getAuthenticationState();
+  // No organization and no session is the demo visitor: the gateway answers an
+  // anonymous GET /api/workflows with the frozen platform lane bound to the
+  // claude-code harness in the `demo` namespace, so the canvas renders it read-only
+  // instead of showing an organization picker to someone who has no organization.
+  const demoView = !organization && !session.authenticated;
+  if (!organization && !demoView) {
     clear(view).append(el('section', { class: 'workflow-page workflow-empty-state' }, [
       el('div', { class: 'workflow-empty' }, [
         icon('graph', { size: 28 }),
@@ -403,10 +409,17 @@ export async function renderWorkflows(view) {
     return;
   }
 
-  const canEdit = String(organization.role || '').toUpperCase() === 'ORG_ADMIN';
+  // Two different answers, deliberately kept apart. `orgCanEdit` is whether this caller
+  // may write ANYTHING for this organization; editability of the graph under the cursor
+  // is per workflow — a platform lane is read-only even for an org admin, and so is every
+  // graph in the locked default project. `canEdit` tracks the active graph and is what
+  // the canvas, palette, and inspector gate on.
+  const orgCanEdit = organization ? String(organization.role || '').toUpperCase() === 'ORG_ADMIN' : false;
+  let canEdit = orgCanEdit;
   const storage = browserStorage();
   const sync = createWorkflowSync({
-    client: api, model: designerModel, storage, organizationId: organization.id, canWrite: canEdit,
+    client: api, model: designerModel, storage,
+    organizationId: organization ? organization.id : '', canWrite: orgCanEdit,
   });
   // The graph and the platform catalog arrive together, deliberately: a node
   // card labels its model family from the served records, so painting the
@@ -442,10 +455,70 @@ export async function renderWorkflows(view) {
   let statusHost = null;
   let summaryHost = null;
   let saveButton = null;
+  let pageSection = null;
+  let lockBanner = null;
+  let scopeBadge = null;
+  let projectButtons = [];
   let dirty = false;
 
   function currentWorkflow() {
     return workflowById(state, state.activeWorkflowId);
+  }
+
+  /**
+   * Re-derive `canEdit` from the graph now on the canvas and repaint the chrome that
+   * depends on it. Switching workflows must not leave the previous graph's affordances
+   * live: the platform lane is selectable precisely so an operator can read it.
+   */
+  function syncEditability() {
+    const workflow = currentWorkflow();
+    canEdit = orgCanEdit && Boolean(workflow) && !sync.isLocked(workflow.id);
+    updateChrome();
+    return canEdit;
+  }
+
+  function readOnlyReason() {
+    if (demoView) {
+      return 'Demo workflow, shown read-only. Sign in to compose your own lane; the demo runs the claude-code harness in the demo namespace.';
+    }
+    if (!orgCanEdit) return 'Read-only organization view. An organization admin can edit these workflows.';
+    if (sync.isProjectLocked()) {
+      const where = sync.context().namespace ? ` Its components run in ${sync.context().namespace}.` : '';
+      return `This project runs the locked platform workflow: nobody edits it, so every project starts from the same lane.${where} Create a new project to change its components.`;
+    }
+    return 'Platform workflow: shared by every project, so it cannot be edited here. Duplicate it to change this project\'s components.';
+  }
+
+  /** The switcher names the scope before the graph is selected: a platform lane reads
+   * differently, and an operator should not have to click into it to find that out. */
+  function workflowLabel(workflow) {
+    const tags = [];
+    if (workflow.scope === 'global') tags.push(demoView ? 'demo' : 'platform');
+    else if (workflow.exampleId) tags.push('example');
+    if (workflow.scope !== 'global' && sync.isLocked(workflow.id)) tags.push('read-only');
+    return tags.length ? `${workflow.name} · ${tags.join(' · ')}` : workflow.name;
+  }
+
+  function updateChrome() {
+    const workflow = currentWorkflow();
+    if (pageSection) {
+      pageSection.classList.toggle('is-readonly', !canEdit);
+      pageSection.setAttribute('aria-readonly', String(!canEdit));
+      pageSection.dataset.editable = String(canEdit);
+    }
+    if (lockBanner) {
+      lockBanner.hidden = canEdit;
+      const message = lockBanner.querySelector('span');
+      if (message) message.textContent = readOnlyReason();
+    }
+    if (scopeBadge) {
+      const global = workflow && workflow.scope === 'global';
+      scopeBadge.hidden = !global;
+      if (global) scopeBadge.textContent = demoView ? 'Demo · platform lane' : 'Platform lane · read-only';
+    }
+    const projectLocked = sync.isProjectLocked();
+    for (const button of projectButtons) button.disabled = !orgCanEdit || projectLocked;
+    if (saveButton) saveButton.disabled = !canEdit;
   }
 
   function setSaveStatus(message, tone = '') {
@@ -629,7 +702,7 @@ export async function renderWorkflows(view) {
     if (!workflowSelect) return;
     workflowSelect.replaceChildren(...state.workflows.map((workflow) => option(
       workflow.id,
-      workflow.exampleId ? `${workflow.name} · example` : workflow.name,
+      workflowLabel(workflow),
       workflow.id === state.activeWorkflowId,
     )));
   }
@@ -653,7 +726,8 @@ export async function renderWorkflows(view) {
     persist = true,
   } = {}) {
     state = nextState;
-    if (persist) schedulePersist();
+    syncEditability();
+    if (persist && canEdit) schedulePersist();
     if (controls) renderWorkflowOptions();
     if (palette) renderPalette();
     if (canvas) renderCanvas();
@@ -678,6 +752,7 @@ export async function renderWorkflows(view) {
     state = { ...state, activeWorkflowId: workflow.id };
     selected = { kind: 'workflow', id: workflow.id };
     connectSource = '';
+    syncEditability();
     if (canEdit) schedulePersist();
     renderWorkflowOptions();
     renderCanvas();
@@ -1512,9 +1587,9 @@ export async function renderWorkflows(view) {
     }
     renderRows();
 
-    const caps = capabilities.peek(organization.id);
-    if (!caps) {
-      capabilities.load(organization.id).then((value) => {
+    const caps = capabilities.peek(organization?.id);
+    if (organization && !caps) {
+      capabilities.load(organization?.id).then((value) => {
         // A refusal is not a redraw: it changes one sentence, and the section
         // already says it. Redrawing on every refusal would replace the
         // inspector while the operator is typing into it.
@@ -1531,7 +1606,7 @@ export async function renderWorkflows(view) {
     const reread = el('button', { type: 'button', class: 'workflow-caps-reread' }, 'Read the cluster again');
     reread.addEventListener('click', () => {
       reread.disabled = true;
-      capabilities.load(organization.id, { force: true }).finally(() => {
+      capabilities.load(organization?.id, { force: true }).finally(() => {
         reread.disabled = false;
         if (selected.kind === 'node' && selected.id === node.id) renderInspector();
       });
@@ -1593,8 +1668,11 @@ export async function renderWorkflows(view) {
     }
 
     const publishResult = el('div', { class: 'workflow-publish-result', role: 'status' }, '');
+    // Publishing is gated on the ROLE, not the graph's editability: the locked default
+    // project still has to place its Agents, and the gateway keeps that path open for
+    // exactly the same reason (rendering a runtime changes no graph).
     const publishButton = el('button', {
-      type: 'button', class: 'btn primary', disabled: !canEdit,
+      type: 'button', class: 'btn primary', disabled: !orgCanEdit,
       title: node.backend === 'kagent'
         ? 'Render this node as an Agent CR in the kagent namespace'
         : 'Publish the profile behind this node as a substrate actor',
@@ -1603,7 +1681,7 @@ export async function renderWorkflows(view) {
       publishButton.disabled = true;
       publishResult.textContent = 'Saving the graph, then rendering…';
       publishNode(node, currentWorkflow().id, publishResult).finally(() => {
-        publishButton.disabled = !canEdit;
+        publishButton.disabled = !orgCanEdit;
       });
     });
 
@@ -1757,6 +1835,30 @@ export async function renderWorkflows(view) {
     ])];
   }
 
+  /**
+   * The one place an author says "this step is something you can talk to".
+   *
+   * Nothing is offered by default: a v2 graph has no `chat` field at all, so the
+   * picker starts empty and is populated by intent. The checkbox is an opt-in,
+   * not a grant — the gateway re-derives persona and gate state on every read, so
+   * ticking this here cannot widen who sees the agent.
+   */
+  function chatOfferSection(node) {
+    const box = el('input', { type: 'checkbox', disabled: !canEdit });
+    box.checked = node.chat === true;
+    box.addEventListener('change', () => updateSelectedNode({ chat: box.checked || undefined }));
+    return [el('section', { class: 'workflow-inspector-section' }, [
+      el('h3', {}, 'Chat'),
+      el('label', { class: 'workflow-check' }, [
+        box,
+        el('span', {}, 'Offer this agent in the chat picker'),
+      ]),
+      el('p', { class: 'muted' }, 'It appears in the agent view only for someone whose persona is granted this '
+        + 'agent\'s category, and only once every decision gate upstream of it has passed. Saving the graph never '
+        + 'changes who may use it.'),
+    ])];
+  }
+
   function nodeInspector(node) {
     const workflow = currentWorkflow();
     const name = textInput(node.name || nodeLabel(node, state), { maxlength: '100', disabled: !canEdit });
@@ -1792,7 +1894,10 @@ export async function renderWorkflows(view) {
         });
         body.push(edit);
       }
-      if (node.kind === 'agent') body.push(...agentRuntimeSection(node));
+      if (node.kind === 'agent') {
+        body.push(...agentRuntimeSection(node));
+        body.push(...chatOfferSection(node));
+      }
     }
 
     const dependency = el('select', { disabled: !canEdit }, [
@@ -1854,9 +1959,41 @@ export async function renderWorkflows(view) {
     ];
   }
 
+  /**
+   * The categories a profile may be tagged with.
+   *
+   * This used to be a hardcoded list of nine that disagreed with the platform
+   * catalog: "DevOps / deployment", "Requirements" and every tenant-created
+   * category were missing, so editing such a profile reset its category to the
+   * first option and a rename quietly relabelled the agent — after which the
+   * palette hid it, because the persona grant named the category it used to
+   * have. The vocabulary is now the union of what the personas are granted and
+   * what this tenant's profiles already carry, run through the same synonym map
+   * the gateway applies on save so the two sides cannot disagree.
+   *
+   * Persona filtering belongs to the palette, not this select: an Org Admin
+   * grants categories, and a Builder tagging a profile they cannot use is
+   * visible the moment they look for it.
+   */
+  function categoryChoices(current) {
+    const names = new Set();
+    for (const table of [designerModel.DEFAULT_PERSONA_GRANTS, grants].filter(Boolean)) {
+      for (const key of designerModel.PERSONAS) {
+        for (const category of designerModel.allowedCategoriesForPersona(key, table) || []) {
+          names.add(designerModel.normalizeCategory(category));
+        }
+      }
+    }
+    for (const profile of getAgentCatalog(state)) names.add(designerModel.normalizeCategory(profile.category));
+    const chosen = designerModel.normalizeCategory(current || 'Custom');
+    if (!names.has(chosen)) names.add(chosen);
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }
+
   function agentProfileForm(existing = null) {
     const name = textInput(existing?.name, { required: true, maxlength: '80', placeholder: 'e.g. Accessibility reviewer' });
-    const category = el('select', {}, AGENT_CATEGORIES.map((value) => option(value, value, value === existing?.category)));
+    const chosenCategory = designerModel.normalizeCategory(existing?.category || 'Custom');
+    const category = el('select', {}, categoryChoices(existing?.category).map((value) => option(value, value, value === chosenCategory)));
     const description = textArea(existing?.description, { maxlength: '300', rows: '3', placeholder: 'Short palette description' });
     const purpose = textArea(existing?.purpose, { maxlength: '800', rows: '4', placeholder: 'What decision or outcome does this agent own?' });
     const inputs = textArea(lines(existing?.inputs), { maxlength: '1200', rows: '3', placeholder: 'One expected input per line' });
@@ -2038,7 +2175,7 @@ export async function renderWorkflows(view) {
   function mount() {
     workflowSelect = el('select', { 'aria-label': 'Active workflow' });
     workflowSelect.addEventListener('change', () => activateWorkflow(workflowSelect.value));
-    const newWorkflowButton = el('button', { type: 'button', disabled: !canEdit }, 'New blank');
+    const newWorkflowButton = el('button', { type: 'button', disabled: !orgCanEdit }, 'New blank');
     newWorkflowButton.addEventListener('click', () => {
       const workflow = createWorkflow({ name: 'Untitled workflow', description: 'A new organization ADLC workflow.' });
       const result = upsertWorkflow(state, workflow);
@@ -2047,7 +2184,7 @@ export async function renderWorkflows(view) {
       selected = { kind: 'workflow', id: workflow.id };
       acceptState(result.state, { palette: false, canvas: true, inspector: true });
     });
-    const duplicateButton = el('button', { type: 'button', disabled: !canEdit }, 'Duplicate');
+    const duplicateButton = el('button', { type: 'button', disabled: !orgCanEdit }, 'Duplicate');
     duplicateButton.addEventListener('click', () => {
       const source = currentWorkflow();
       const copy = cloneWorkflow(source, { name: `${source.name} copy`, exampleId: null });
@@ -2057,13 +2194,17 @@ export async function renderWorkflows(view) {
       selected = { kind: 'workflow', id: copy.id };
       acceptState(result.state, { palette: false, canvas: true, inspector: true });
     });
-    const resetButton = el('button', { type: 'button', disabled: !canEdit }, 'Reset examples');
+    const resetButton = el('button', { type: 'button', disabled: !orgCanEdit }, 'Reset examples');
     resetButton.addEventListener('click', () => {
       selected = { kind: 'confirm-reset', id: '' };
       renderInspector();
       designer?.classList.remove('is-palette-open');
       designer?.classList.add('is-inspector-open');
     });
+    // The three buttons that act on the organization's collection rather than the graph
+    // under the cursor: a locked lane still permits a new workflow or a copy of itself,
+    // which is how a project customizes without touching what everyone shares.
+    projectButtons = [newWorkflowButton, duplicateButton, resetButton];
     saveButton = el('button', {
       type: 'button', class: 'btn primary', disabled: !canEdit,
       title: 'Save this workflow to the organization database',
@@ -2071,15 +2212,25 @@ export async function renderWorkflows(view) {
     saveButton.addEventListener('click', () => { saveNow(); });
     statusHost = el('span', { class: 'workflow-toolbar-status', role: 'status', 'aria-live': 'polite' }, 'Loading…');
     summaryHost = el('span', { class: 'workflow-summary' });
+    scopeBadge = el('span', { class: 'workflow-scope-badge', hidden: true });
+    lockBanner = el('div', { class: 'workflow-readonly-banner', role: 'note', hidden: canEdit }, [
+      icon('info', { size: 16 }), el('span', {}, readOnlyReason()),
+    ]);
     paletteHost = el('aside', { class: 'workflow-panel workflow-palette', 'aria-label': 'Agent palette' });
     canvasHost = el('section', { class: 'workflow-canvas-shell', 'aria-label': 'Workflow canvas' });
     inspectorHost = el('aside', { class: 'workflow-panel workflow-inspector', 'aria-label': 'Workflow inspector' });
     designer = el('div', { class: 'workflow-designer' }, [paletteHost, canvasHost, inspectorHost]);
     const header = el('header', { class: 'workflow-header' }, [
       el('div', { class: 'workflow-header-copy' }, [
-        el('span', { class: 'workflow-eyebrow' }, 'Local ADLC prototype'),
-        el('div', { class: 'workflow-title-row' }, [el('h1', { class: 'workflow-title' }, `${organization.name} workflows`), el('span', { class: 'workflow-prototype-badge' }, 'Does not execute')]),
-        el('p', {}, 'Compose curated and custom agents, execution contexts, and human decisions. Disconnected lanes are valid independent workflows.'),
+        el('span', { class: 'workflow-eyebrow' }, demoView ? 'Demo workflow' : 'Local ADLC prototype'),
+        el('div', { class: 'workflow-title-row' }, [
+          el('h1', { class: 'workflow-title' }, organization ? `${organization.name} workflows` : 'Platform workflow'),
+          scopeBadge,
+          el('span', { class: 'workflow-prototype-badge' }, 'Does not execute'),
+        ]),
+        el('p', {}, demoView
+          ? 'Analyze, plan, code, deploy, observe on the claude-code harness — the lane every project starts from, shown read-only. Sign in to compose your own.'
+          : 'Compose curated and custom agents, execution contexts, and human decisions. Disconnected lanes are valid independent workflows.'),
         summaryHost,
       ]),
       el('div', { class: 'workflow-toolbar' }, [
@@ -2087,15 +2238,13 @@ export async function renderWorkflows(view) {
         statusHost,
       ]),
     ]);
-    clear(view).append(el('section', {
+    pageSection = el('section', {
       class: `workflow-page${canEdit ? '' : ' is-readonly'}`,
       'aria-readonly': String(!canEdit),
-      dataset: { organizationId: organization.id, editable: String(canEdit) },
+      dataset: { organizationId: organization ? organization.id : 'demo', editable: String(canEdit) },
     }, [
       header,
-      !canEdit ? el('div', { class: 'workflow-readonly-banner', role: 'note' }, [
-        icon('info', { size: 16 }), el('span', {}, 'Read-only organization view. An organization admin can edit these workflows.'),
-      ]) : null,
+      lockBanner,
       loaded.source === 'offline' ? el('div', { class: 'workflow-recovery-banner', role: 'status' }, [
         icon('info', { size: 16 }),
         el('span', {}, 'Working offline — showing the draft saved on this device. Edits resume syncing when the connection returns.'),
@@ -2104,12 +2253,16 @@ export async function renderWorkflows(view) {
         icon('info', { size: 16 }),
         el('span', {}, `${hiddenProfiles.length} step${hiddenProfiles.length === 1 ? '' : 's'} reference${hiddenProfiles.length === 1 ? 's' : ''} an agent profile this canvas does not know (${hiddenProfiles.join(', ')}) and ${hiddenProfiles.length === 1 ? 'is' : 'are'} hidden. Saving rewrites the graph without ${hiddenProfiles.length === 1 ? 'it' : 'them'} — have an administrator publish the missing profile first.`),
       ]) : null,
-      !storage ? el('div', { class: 'workflow-recovery-banner', role: 'status' }, [
+      !storage && organization ? el('div', { class: 'workflow-recovery-banner', role: 'status' }, [
         icon('info', { size: 16 }),
         el('span', {}, 'This browser will not store a local draft, so unsaved edits are lost if the tab closes.'),
       ]) : null,
       designer,
-    ]));
+    ]);
+    clear(view).append(pageSection);
+    // Chrome last: the canvas was painted with the load-time flags, and the active
+    // graph's editability is what the toolbar and banner must reflect on first paint.
+    syncEditability();
     renderWorkflowOptions();
     renderPalette();
     renderCanvas();
