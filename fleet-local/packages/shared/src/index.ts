@@ -138,23 +138,24 @@ export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
   runtime: 'qoder',
 };
 
-// DeepAgent and DeepSeek are marked experimental: their images publish, their
-// adapters now read a BYO bundle, but no tenant has canaried a turn through a
-// `byo` Harness for either one yet. `experimental` is what stops onboarding from
-// waiting on an agent that may never go Ready and keeps it out of the chat picker.
+// `experimental` is what stops onboarding from waiting on an agent that may never
+// go Ready and keeps it out of the chat picker, so a row carries it until a turn
+// returns through it in-cluster.
 //
-// The two rows are gated on different things, and the configmap digests say which:
-// deepagent's flag is waiting on the in-cluster turn itself, while deepseek cannot be
-// canaried until the pinned image carries the profile patch — a build whose argv is
-// `--profile headless` alone boots and streams, but its profile dials the provider
-// route it ships with, so the LiteLLM origin and the tenant's substituted key are never
-// addressed and the turn ends in MISSING_CREDENTIAL.
+// deepagent has: one settled on the shared tenant against the digest pinned in
+// `deploy/bff/configmap.yaml`, which is the row's only gate.
+//
+// deepseek has a second one, and it is the image rather than the turn. A build whose
+// argv stops at `--profile headless` boots, streams, and ends in MISSING_CREDENTIAL
+// for the provider route that profile ships with — `deepseek-official`, never the
+// tenant's LiteLLM origin, so no EgressPolicy substitution is ever addressed. Only the
+// profile patch this branch's driver passes puts the gateway in front of the CLI, so the
+// row cannot be proven until a build carrying it is published.
 export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'deepagent',
   label: 'Nemotron 550B (DeepAgent runtime)',
   model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
   runtime: 'deepagent',
-  experimental: true,
 };
 
 export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {

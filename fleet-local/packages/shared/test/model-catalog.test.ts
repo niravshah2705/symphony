@@ -56,11 +56,12 @@ test('the shipped catalog carries no byo runtime by default', () => {
   assert.equal(QODER_CATALOG_ENTRY.experimental, undefined);
 });
 
-// DeepAgent and DeepSeek have never canaried a turn through a byo Harness, so they
-// render but are never waited on and stay out of the picker until they are proven.
-test('the deepagent and deepseek entries are gated and experimental', () => {
+// deepagent settled a turn through a byo Harness in-cluster, so it is offered like
+// every other runtime. deepseek is still gated, and on the image rather than the turn:
+// a build without the profile patch dials the provider route its profile ships with.
+test('the deepagent row is proven and the deepseek row is gated', () => {
   assert.equal(DEEPAGENT_CATALOG_ENTRY.runtime, 'deepagent');
-  assert.equal(DEEPAGENT_CATALOG_ENTRY.experimental, true);
+  assert.equal(DEEPAGENT_CATALOG_ENTRY.experimental, undefined);
   assert.equal(DEEPSEEK_CATALOG_ENTRY.runtime, 'deepseek');
   assert.equal(DEEPSEEK_CATALOG_ENTRY.experimental, true);
 });

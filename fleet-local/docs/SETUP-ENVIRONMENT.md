@@ -178,10 +178,12 @@ in `DEEP*_MODEL_KEY_ENV` (default `OPENAI_API_KEY`) and the LiteLLM root in
 `DEEP*_MODEL_BASE_URL_ENV` (default `OPENAI_BASE_URL`), and the gateway substitutes the tenant's own
 virtual key — Secret key `key` — on the exact in-cluster origin (`new URL(LITELLM_URL).origin`). `_helpers.tpl`
 allows `key` on that origin alone, so the same Secret key can never be handed to a third-party host;
-`values.yaml`'s credential-name list passes the inert value through and rejects any real one. Both
-entries stay `"experimental": true`: their images publish and their adapters read a BYO bundle, but no
-tenant has canaried a turn through either, and that flag is what keeps onboarding from waiting on an
-agent that may never go `Ready`.
+`values.yaml`'s credential-name list passes the inert value through and rejects any real one.
+`deepagent` settled a turn through exactly this path on the live cluster, so its catalog row is
+offered like any other. `deepseek` stays `"experimental": true` on an image gate rather than a turn
+gate: a build whose argv stops at `--profile headless` boots, streams, and fails
+`MISSING_CREDENTIAL` for the provider route that profile ships with, so nothing dials the LiteLLM
+origin until a published image carries the profile patch.
 
 Two keys live in the tenant Secret and only one of them is long-lived. The operator seeds
 **`QODER_PAT`** (`scripts/fixes/t32-qoder-harness.sh`, Secret → stdin, never argv). The control plane —

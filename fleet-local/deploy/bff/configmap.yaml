@@ -65,10 +65,12 @@ data:
   # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
   # one in-cluster origin. Setting a digest appends the catalog entry and renders the
   # harness, so an empty value is what keeps a runtime from being offered with no image
-  # behind it; these two are pinned, and they stay `"experimental": true` — so onboarding
-  # renders but does not wait on them and the chat picker hides them — until a tenant
-  # canaries a turn through each (a new org renders them — t26 leaves a BYO row as the release
-  # has it — then `-check` in the actor, then the flag flips in packages/shared).
+  # behind it; these two are pinned. deepagent has canaried a turn in-cluster, so its row is
+  # un-flagged in packages/shared — onboarding waits on it and the chat picker offers it. deepseek
+  # stays `"experimental": true` because no published image can settle a turn through it yet, which
+  # is the case the flag exists for. The rule is unchanged: render but do not wait until a tenant
+  # canaries a turn (a new org renders them — t26 leaves a BYO row as the release has it — then
+  # `-check` in the actor, then the flag flips in packages/shared).
   # These are the index digests of the builds that carry config.FromADK. The version
   # strings are unchanged from #376's, and that is the trap: build-runtime-images.yml
   # rebuilds on a Dockerfile/CSV change only, so #376's adapter-only diff published

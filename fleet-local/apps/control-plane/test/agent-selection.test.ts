@@ -132,7 +132,8 @@ test('readyAgentNames is the subset intersection, in catalog order', () => {
     'demo-agent-qoder-worker',
   ]);
   // An experimental row survives selection: it is rendered, only never waited on.
-  assert.deepEqual(readyAgentNames(legacy, selectCatalog(fullCatalog, ['mock', 'deepagent'])), [
+  // deepseek is the exemplar because deepagent's turn settled and cleared the flag.
+  assert.deepEqual(readyAgentNames(legacy, selectCatalog(fullCatalog, ['mock', 'deepseek'])), [
     'demo-agent-mock-worker',
   ]);
 });
@@ -149,10 +150,14 @@ test('a subset that excludes the catalog default binds the first selected agent'
 
 test('the picker offers exactly the selected, proven rows', () => {
   assert.deepEqual(
-    chatModels(selectCatalog(fullCatalog, ['mock', 'deepagent'])).map((m) => m.id),
+    chatModels(selectCatalog(fullCatalog, ['mock', 'deepseek'])).map((m) => m.id),
     ['mock'],
   );
-  assert.deepEqual(chatModels(selectCatalog(fullCatalog, [])).map((m) => m.id).length, fullCatalog.length - 2);
+  assert.deepEqual(
+    chatModels(selectCatalog(fullCatalog, ['mock', 'deepagent'])).map((m) => m.id),
+    ['mock', 'deepagent'],
+  );
+  assert.deepEqual(chatModels(selectCatalog(fullCatalog, [])).map((m) => m.id).length, fullCatalog.length - 1);
 });
 
 // The A2A card resolves the same default the attach step wrote. Both read org.agent_ids,

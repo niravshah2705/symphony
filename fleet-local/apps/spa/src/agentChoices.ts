@@ -47,13 +47,12 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   {
     id: 'deepagent',
     label: 'Nemotron 550B (DeepAgent runtime)',
-    note: 'Rendered, but not waited on and not in the chat picker until its canary passes.',
-    experimental: true,
+    note: 'A turn settled through it in-cluster, so onboarding waits on it and the picker offers it.',
   },
   {
     id: 'deepseek',
     label: 'DeepSeek Chat (DeepSeek runtime)',
-    note: 'Rendered, but not waited on and not in the chat picker until its canary passes.',
+    note: 'Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
     experimental: true,
   },
   {

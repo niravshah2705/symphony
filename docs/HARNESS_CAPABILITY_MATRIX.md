@@ -13,9 +13,9 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | Status | Meaning | Verified how |
 |---|---|---|
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
-| `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator, no durable HITL, no resume. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
+| `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator and no durable HITL. Resume is per-runtime — see the capability row, since it depends on whether the CLI will re-open its own session from an id. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
 | `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key → **cannot run in-cluster yet**. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. `qoder`, `deepagent` and `deepseek` are in-cluster regardless, through the generic `byo` Harness mount (see the note under §1); the other five publish an image with no mount and no catalog row, so nothing renders them. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -51,7 +51,7 @@ and the CLI's contract for it is unconfirmed.
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
 | HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
-| Session / continuation resume | ✅ | ✅ | ◑ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Session / continuation resume | ✅ | ✅ | ✅ (CLI thread) | ✅ (CLI session) | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
 | Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Skills | ✅ (+ plugin skills) | ✅ (plugin-selected) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
@@ -60,8 +60,8 @@ and the CLI's contract for it is unconfirmed.
 | MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ◑ (`byo` Harness, uncanaried) | ◑ (`byo` Harness, uncanaried) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
+| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
 
 Notes:
 - The `stream-mapped` cells come from the pinned-CLI fixtures in
@@ -73,9 +73,20 @@ Notes:
   event: those become a usage-only `ModelCall` (counters, no `chat` span and no timing), which is
   what gemini and goose do. opencode/kilo report per `step_finish`, and no opencode/kilo/dsh event
   ever names the model, so the executor labels those calls with the configured model.
-- `⛔` on resume and HITL is structural, not missing polish: these drivers start a fresh process per
-  turn, bind their own continuation id (`agentstream.OwnSessionSink`), and never hand a tool call
-  back for approval — the CLI runs it unattended inside the sandbox instead.
+- `⛔` on HITL is structural, not missing polish: these drivers start a fresh process per turn and
+  never hand a tool call back for approval — the CLI runs it unattended inside the sandbox instead.
+- `⛔` on resume means the same fresh process, and that alone does not decide the cell: what decides
+  it is whether the CLI keeps its own session state on disk and will re-open it from an id. DeepAgent
+  and DeepSeek are `✅` for exactly that reason — each binds the continuation **from the CLI's own id**
+  (deepagent from the `Thread: <uuid>` line on stderr, deepseek from the `session` NDJSON event) and
+  replays it on the next turn (`-r <thread>`, `--session-id <id>`) against session files in
+  `DurableDir`. The six remaining `⛔`s are the shape these two had before this branch: each
+  fabricates a uuid when the runtime supplies no continuation id and hands it only to
+  `sink.SessionStarted` — never to the CLI — so replaying it would be a name with no state behind it.
+  Verification boundary: the deepagent in-cluster canary settled a single turn, and resume was proven
+  locally against the pinned images (a second turn on the bound thread re-opened it, with the
+  transcript growing 2→4 and 3→5 events); the in-cluster `sessions` row proves the bind, not the
+  replay.
 - Claude `✅`/`◑` cells come from the checked lists in `go/harness/claude/README.md:21-31,99-104`
   (streaming over A2A, built-in tools, shared local subagents, standalone+plugin skills, HTTP/SSE
   MCP whole-server, HITL MCP approval; **not yet**: per-tool MCP selection, dedicated/nested subagents).
@@ -96,9 +107,9 @@ Notes:
   the same as parity: a `byo` run has no translator, so its model credential arrives
   by EgressPolicy header substitution (for qoder, on Qoder's own bearer origins; for
   deepagent/deepseek, the tenant virtual key on the in-cluster LiteLLM origin) and the
-  Actor is handed an inert placeholder. `qoder` is `✅` because a tenant turn has run
-  through it; `deepagent` and `deepseek` are `◑` because that turn has not been
-  canaried for either, which is also why their catalog entries stay `experimental`.
+  Actor is handed an inert placeholder. `qoder` and `deepagent` are `✅` because a tenant
+  turn has run through each; `deepseek` is `◑` because no published image routes it at the
+  tenant LiteLLM — its row stays `experimental` on that image gate, not on a missing turn.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
