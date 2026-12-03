@@ -292,9 +292,58 @@ a BFF restart mid-build resumes on the same Cloud Build id.
 Shipped and green locally: the root catalog gained `requirements.dockerfileAlpine[]`
 (+ validator + `plugins:check` parity), `packages/shared/src/bundle-bases.ts`
 (all ten `current: true` runtimes), the generator, the GCP client, the routes,
-`mergeTenantBundles`, and the wizard. `cd fleet-local && npm test` = 172 + 30;
+`mergeTenantBundles`, and the wizard. `cd fleet-local && npm test` = 254 + 38;
 `helm template` confirms a `byo` bundle renders `workload.command`, a `claude`
 bundle renders none, and an unpinned image renders zero bundle objects.
+
+**Egress (added in review, 2026-12-03):** a `byo` bundle has no controller
+translator (#376), so its Agent must name an `EgressPolicy` or the model call
+leaves the Actor unauthenticated. `bundleEgressGrants` keys that on the *base*
+runtime — `qoder` for a Qoder-CLI image, `litellm` for anything else, plus the
+`otel` hop every BYO harness advertises (#377) — and `mergeTenantBundles`
+reconciles the policy list in both directions, because the chart fails an Agent
+that names a missing policy and an orphan policy alike. A release that needs the
+`qoder` policy and does not have it is built from `deps.bundleEgress` (the
+origins are config, rendered nowhere in the values); if neither is present the
+apply step throws instead of rendering a worker that fails on its first turn.
+What this does **not** buy: the six non-dispatchable BYO bases also need their
+own model env names (`OPENAI_API_KEY`/`OPENAI_BASE_URL` versus `DEEPSEEK_*`),
+which `BUNDLE_BASES` does not carry. The grant makes the route substitutable, not
+the image configured — flipping `dispatchable: true` for one of them needs that
+column too, plus gate 5 below on a live cluster.
+
+**Identity (after rebase on #392, 2026-12-03):** the bundle builder authenticates
+GCP with a service account JSON **file** (`GCP_SA_KEY_PATH`, mounted from the
+optional `fleet-bff-gcp` Secret), while #392 made the Firestore BYOK intake
+resolve ADC through **Workload Identity**. Two identities on one pod is the shape
+this repo has warned about, so before this ships hosted either bind
+`fleet-bff`'s k8s SA to the builder SA and drop the key file — the client reads
+ADC then, and the AR/Cloud Build scopes are the same — or record why a separate
+key is kept (an isolated Cloud Build identity that no request path can reach).
+Not a blocker on kind, where neither is used.
+
+**Dialability (after rebase on #394, 2026-12-03):** #394 made the picker answer for
+the tenant instead of the platform — `chatModels()` intersects `FLEET_MODELS` with
+the agent names the **onboarding record** wrote down, and `assertTenantModel()`
+refuses an explicit out-of-set choice with `reason: model_unavailable` before it
+dials. A bundle worker is appended to the release after onboarding, so its name is
+never in that record: a `bundle-<runtime>` Harness gets no picker entry, and a
+hand-typed `model: "bundle-claude"` is now refused rather than hanging. That is
+correct behaviour, not collateral — the agent exists but has no model id in the
+catalog, and `agentModel()` reading `<slug>-agent-bundle-<runtime>-worker` yields a
+segment nothing else defines. Gate 2 is therefore a **direct** dial (an A2A/AG-UI
+call at the agent, or `kubectl exec`), not a browser turn, until either the wizard
+registers a catalog row for a built bundle or onboarding re-reads the agent list.
+Deciding which is open product work, and it is the item between "the image built"
+and "an owner can use it".
+
+**Image pin (after #394):** the `QODER_RUNTIME_IMAGE` digest this branch carries is
+the post-#377 build, which predates the attachment work — so a bundle or a catalog
+agent on that image describes an upload instead of placing it. #394 says the same for
+its own drivers: nothing reaches an actor until
+`.github/workflows/build-runtime-images.yml` runs with `rebuild: all` and the digests
+in `deploy/bff/configmap.yaml` and the chart's `harness.yaml` move with
+`runtime-images.csv`. Bumping them is gate 1's sibling, not this branch's edit.
 
 **Not done — needs a cluster and a GCP project (the gates below are the only
 proof that counts):**
@@ -303,9 +352,10 @@ proof that counts):**
    confirm the run resumes and the GCP console shows exactly **one** build for
    that key.
 2. `kubectl -n org-<slug> get harness bundle-claude -o yaml` shows a
-   `<region>-docker.pkg.dev/...@sha256:` ref, then chat one turn against
-   `bundle-claude-worker` — and inside it `graphify --version`, which is the
-   actual question this feature answers.
+   `<region>-docker.pkg.dev/...@sha256:` ref, then turn one against
+   `bundle-claude-worker` **directly** (see Dialability above — the picker does not
+   offer it) — and inside it `graphify --version`, which is the actual question this
+   feature answers.
 3. Negative: an AR repo with no `allUsers` reader must fail **`verify`**, not
    pass `apply`; a `kind` run with no mirror must fail `mirror` with the
    copy-pasteable command and then succeed after `scripts/bundle-mirror.sh`.
@@ -313,3 +363,10 @@ proof that counts):**
    wizard marks them buildable-but-not-runnable. Decide whether to hide them
    once kagent gains the engine keys, and whether the per-org concurrent-build
    cap (`submit` spends real Cloud Build seconds) is needed after owners click it.
+5. Confirm the BYO grant on a running tenant: a bundle whose base dials LiteLLM
+   must complete a chat turn with `kubectl -n org-<slug> get agent
+   <slug>-bundle-<runtime>-worker -o yaml` showing
+   `.spec.egressPolicyRefs`, and the `EgressPoliciesApplied` condition turning
+   True. No pack has a `qodercli` matrix column yet, so a `qoder`-base bundle
+   cannot be selected today — that half of the grant is unit- and
+   `helm template`-verified only until the catalog grades a pack against it.

@@ -288,6 +288,7 @@ test('the byo models inherit the tenant LiteLLM endpoint', () => {
 const bundleImage = `us-central1-docker.pkg.dev/p/r/claude-bundle@sha256:${'e'.repeat(64)}`;
 const bundle = (over: Partial<BundleHarnessValue> = {}): BundleHarnessValue => ({
   name: 'bundle-claude',
+  runtime: 'claude',
   type: 'claude',
   image: bundleImage,
   model: catalog[1]?.id ?? catalog[0].id,
@@ -311,7 +312,7 @@ test('a bundle appends a harness, a template and a worker without touching the c
 });
 
 test('a byo bundle carries its adapter command and an unpinned image carries nothing', () => {
-  const v = input({ bundles: [bundle({ name: 'bundle-goose', type: 'byo', adapter: '/usr/local/bin/goose-runtime' })] });
+  const v = input({ bundles: [bundle({ name: 'bundle-goose', runtime: 'goose', type: 'byo', adapter: '/usr/local/bin/goose-runtime' })] });
   assert.deepEqual(v.harnesses.at(-1)?.command, ['/usr/local/bin/goose-runtime']);
 
   // The CRD rejects a tag, and it does so after helm has mutated the release, so an
@@ -321,21 +322,118 @@ test('a byo bundle carries its adapter command and an unpinned image carries not
   assert.equal(tagged.templates.some((t) => t.name === 'bundle-claude-coding'), false);
   assert.equal(tagged.agents.some((a) => a.name === 'bundle-claude-worker'), false);
 
-  assert.throws(() => mergeTenantBundles({}, [bundle({ type: 'byo' })], 'org-uuid'), /needs its adapter command/);
+  assert.throws(() => mergeTenantBundles({}, [bundle({ runtime: 'goose', type: 'byo' })], 'org-uuid'), /needs its adapter command/);
+});
+
+// A BYO image has no controller translator to compile the model route for it (#376
+// says the same of deepagent/deepseek), so the Agent must name the EgressPolicy that
+// substitutes the tenant key. Without it the release renders and the first turn fails.
+test('a byo bundle grants the egress its base needs and a native engine needs none', () => {
+  const litellmBase = input({
+    bundles: [bundle({ name: 'bundle-goose', runtime: 'goose', type: 'byo', adapter: '/usr/local/bin/goose-runtime' })],
+  });
+  assert.deepEqual(litellmBase.agents.at(-1)?.egress, ['litellm', 'otel']);
+  assert.ok(litellmBase.egress.some((e) => e.name === 'litellm'), 'the policy the worker names must exist in the same document');
+  assert.equal(
+    litellmBase.egress.find((e) => e.name === 'litellm')?.destinations[0].origin,
+    'http://litellm.litellm.svc.cluster.local:4000',
+  );
+  assert.equal(litellmBase.harnesses.at(-1)?.env?.some((e) => e.name === 'QODER_JOB_TOKEN'), false);
+
+  const qoderBase = input({
+    bundles: [bundle({ name: 'bundle-qoder', runtime: 'qoder', type: 'byo', adapter: '/usr/local/bin/qoder-runtime', model: 'qoder' })],
+  });
+  assert.deepEqual(qoderBase.agents.at(-1)?.egress, ['qoder', 'otel']);
+  // qodercli refuses to start with no QODER_JOB_TOKEN, and must never be handed a live
+  // one: the value here is the inert envelope the gateway substitutes over.
+  const qoderEnv = (qoderBase.harnesses.at(-1)?.env ?? []) as { name: string; value: string }[];
+  assert.equal(qoderEnv.find((e) => e.name === 'QODER_JOB_TOKEN')?.value, qoderJobTokenPlaceholder());
+
+  assert.equal(input({ bundles: [bundle()] }).agents.at(-1)?.egress, undefined, 'the claude engine compiles its own route');
+  assert.equal(
+    input({ bundles: [bundle({ name: 'bundle-codex', runtime: 'codex', type: 'codex' })] }).agents.at(-1)?.egress,
+    undefined,
+  );
+});
+
+// The chart fails a release that carries a policy no agent references, so a document
+// whose qoder bundle was the only referencer must lose it again.
+test('a bundle needing the qoder policy adds it, and losing the bundle removes it', () => {
+  const without = input({ catalog: catalog.filter((m) => m.runtime !== 'qoder') });
+  assert.equal(without.egress.some((e) => e.name === 'qoder'), false);
+  const withBundle = input({
+    catalog: catalog.filter((m) => m.runtime !== 'qoder'),
+    bundles: [bundle({ name: 'bundle-qoder', runtime: 'qoder', type: 'byo', adapter: '/usr/local/bin/qoder-runtime' })],
+  });
+  assert.ok(withBundle.egress.some((e) => e.name === 'qoder'), 'the gate must widen with the agent that names it');
 });
 
 test('merging onto a live release replaces the bundle entries and nothing else', () => {
+  const deepagent = bundle({
+    name: 'bundle-deepagent',
+    runtime: 'deepagent',
+    type: 'byo',
+    adapter: '/usr/local/bin/deepagent-runtime',
+  });
   const live = {
     models: [{ name: 'openai-gpt-4o-mini' }, { name: 'claude-sonnet-4-5' }],
-    harnesses: [{ name: 'app', type: 'kagent' }, { name: 'bundle-claude', type: 'byo', image: 'old@sha256:' + '0'.repeat(64) }],
-    templates: [{ name: 'assistant', modelConfig: 'openai-gpt-4o-mini' }, { name: 'bundle-claude-coding', modelConfig: 'claude-sonnet-4-5' }],
-    agents: [{ name: 'assistant', template: 'assistant', harness: 'app' }, { name: 'bundle-claude-worker', template: 'bundle-claude-coding', harness: 'bundle-claude' }],
+    litellm: {
+      baseUrl: 'http://litellm.litellm.svc.cluster.local:4000/v1',
+      apiKeySecret: 'litellm-demo-default',
+      apiKeySecretKey: 'key',
+    },
+    harnesses: [{ name: 'app', type: 'kagent' }, { name: 'bundle-deepagent', type: 'byo', image: 'old@sha256:' + '0'.repeat(64) }],
+    templates: [{ name: 'assistant', modelConfig: 'openai-gpt-4o-mini' }, { name: 'bundle-deepagent-coding', modelConfig: 'claude-sonnet-4-5' }],
+    agents: [{ name: 'assistant', template: 'assistant', harness: 'app' }, { name: 'bundle-deepagent-worker', template: 'bundle-deepagent-coding', harness: 'bundle-deepagent' }],
   };
-  const merged = mergeTenantBundles(live, [bundle({ type: 'byo', adapter: '/usr/local/bin/claude-runtime' })], 'org-uuid') as typeof live;
-  assert.deepEqual(merged.harnesses.map((h) => h.name), ['app', 'bundle-claude'], 'one entry per bundle, replaced not appended');
+  const merged = mergeTenantBundles(live, [deepagent], 'org-uuid') as typeof live & { egress: { name: string }[] };
+  assert.deepEqual(merged.harnesses.map((h) => h.name), ['app', 'bundle-deepagent'], 'one entry per bundle, replaced not appended');
   assert.equal(merged.harnesses[1].image, bundleImage, 'the stale image is gone');
-  assert.deepEqual(merged.templates.map((t) => t.name), ['assistant', 'bundle-claude-coding']);
-  assert.deepEqual(merged.agents.map((a) => a.name), ['assistant', 'bundle-claude-worker']);
+  assert.deepEqual(merged.templates.map((t) => t.name), ['assistant', 'bundle-deepagent-coding']);
+  assert.deepEqual(merged.agents.map((a) => a.name), ['assistant', 'bundle-deepagent-worker']);
+  // The live document predates this bundle's grant, so the policy its worker names is
+  // built from the release's own litellm section rather than trusted to be there.
+  assert.deepEqual(merged.egress.map((e) => e.name).sort(), ['litellm', 'otel']);
+  assert.deepEqual((merged.agents[1] as { egress?: string[] }).egress, ['litellm', 'otel']);
+});
+
+// Both directions of the chart's referential check have to survive a merge: a worker
+// naming a policy that is absent fails, and an orphan policy fails just as hard.
+test('a merge refuses what it cannot make coherent', () => {
+  const byo = bundle({ name: 'bundle-deepagent', runtime: 'deepagent', type: 'byo', adapter: '/usr/local/bin/deepagent-runtime' });
+  const noLitellm = { models: [{ name: 'm' }], harnesses: [], templates: [], agents: [] };
+  assert.throws(() => mergeTenantBundles(noLitellm, [byo], 'org-uuid'), /names no litellm section/);
+
+  const qoder = bundle({ name: 'bundle-qoder', runtime: 'qoder', type: 'byo', adapter: '/usr/local/bin/qoder-runtime' });
+  const qoderSrc = {
+    qoderApiKeyEnv: 'QODER_API_KEY',
+    qoderBearerOrigins: ['https://openapi.qoder.sh'],
+    qoderGrantOrigins: ['https://*.qoder.sh'],
+  };
+  const live = {
+    models: [{ name: 'm' }],
+    litellm: { baseUrl: 'http://litellm:4000/v1', apiKeySecret: 's', apiKeySecretKey: 'key' },
+    harnesses: [{ name: 'app', type: 'kagent' }],
+    templates: [{ name: 'assistant', modelConfig: 'm' }],
+    // A catalog BYO agent already names litellm: its policy must survive a merge that
+    // has nothing to do with it.
+    agents: [{ name: 'deep-worker', template: 'assistant', harness: 'app', egress: ['litellm', 'otel'] }],
+    egress: [{ name: 'litellm', destinations: [{ origin: 'http://litellm:4000' }] }],
+  };
+  // The Qoder origins are config and are rendered nowhere in a values document, so a
+  // release that needs the policy and lacks it cannot have it derived from itself.
+  assert.throws(() => mergeTenantBundles(live, [qoder], 'org-uuid'), /qoder EgressPolicy/);
+
+  const granted = mergeTenantBundles(live, [qoder], 'org-uuid', qoderSrc) as typeof live;
+  assert.deepEqual(granted.egress.map((e) => e.name).sort(), ['litellm', 'otel', 'qoder']);
+
+  const dropped = mergeTenantBundles(granted, [bundle()], 'org-uuid', qoderSrc) as typeof live;
+  assert.deepEqual(
+    dropped.egress.map((e) => e.name),
+    ['litellm', 'otel'],
+    'the bundle that needed qoder is gone, so its grant goes with it: a policy no agent names fails the chart and is a credential path nobody examined',
+  );
+  assert.deepEqual(dropped.agents[0].egress, ['litellm', 'otel'], 'the catalog agent keeps its own grants');
 });
 
 test('a merge falls back to a model the release has, and renders no template when it has none', () => {

@@ -66,7 +66,7 @@ const fleetOrgAttr = (orgId: string) => ({ name: 'OTEL_RESOURCE_ATTRIBUTES', val
 export const orgEnvironment = (orgId: string) => [...OTEL_ENV, fleetOrgAttr(orgId)];
 
 /**
- * One built bundle, as the render needs it. `type` and `adapter` come from
+ * One built bundle, as the render needs it. `type`, `runtime` and `adapter` come from
  * BUNDLE_BASES at the call site rather than being derived here: this module is a
  * pure function of its inputs and must not gain a dependency on the runtime table,
  * which would make the sync script and onboarding able to disagree silently.
@@ -74,19 +74,38 @@ export const orgEnvironment = (orgId: string) => [...OTEL_ENV, fleetOrgAttr(orgI
 export interface BundleHarnessValue {
   name: string;
   type: 'claude' | 'codex' | 'byo';
+  /** The `runtime` column of go/harness/runtime-images.csv, not the chart engine: two
+   *  runtimes share `byo` and they do not dial the same place, which is what `egress`
+   *  needs to know. See bundleEgressGrant. */
+  runtime: string;
   image: string;
   adapter?: string;
   /** The model this bundle's agent talks to; defaults to the catalog's first entry. */
   model?: string;
 }
 
-/** What the `qoder` policy needs and a live values document does not carry: the
- *  origins are config, rendered nowhere in the release. */
-export interface QoderEgressSource {
-  qoderApiKeyEnv: string;
-  qoderBearerOrigins: readonly string[];
-  qoderGrantOrigins: readonly string[];
-}
+/**
+ * The model route a bundle's worker needs, or none.
+ *
+ * A `claude`/`codex` bundle keeps its native engine, so kagent's translator compiles
+ * the model route and the agent needs no grant — the same reason the catalog's
+ * claude/codex workers carry none. A `byo` bundle has no translator (docs/RUNTIME_IMAGES.md,
+ * and #376's deepagent/deepseek mounts), so the model call only reaches its endpoint
+ * if the Agent names the policy that substitutes the tenant's key at the gateway:
+ * Qoder dials Qoder, everything else dials the in-cluster LiteLLM. Without this the
+ * render still succeeds — the failure is `EgressPolicyNotFound` on the Agent, at the
+ * first chat turn.
+ */
+export const bundleEgressGrant = (b: BundleHarnessValue): 'qoder' | 'litellm' | undefined =>
+  b.type !== 'byo' ? undefined : b.runtime === 'qoder' ? 'qoder' : 'litellm';
+
+/** What a worker actually names: the model route plus `otel`, the telemetry hop every
+ *  BYO harness advertises through its env (#377). Both writers must agree, because the
+ *  chart refuses a missing reference and an orphan one alike. */
+export const bundleEgressGrants = (b: BundleHarnessValue): string[] => {
+  const model = bundleEgressGrant(b);
+  return model ? [model, 'otel'] : [];
+};
 
 export interface TenantValuesConfig {
   snapshotRoot: string;
@@ -134,6 +153,73 @@ export const harnessName = (runtime?: string) =>
             ? 'deepseek'
             : 'app';
 
+/** What the Qoder EgressPolicy needs: the origins, and the Secret key holding the job token. */
+export interface QoderEgressSource {
+  qoderApiKeyEnv: string;
+  qoderBearerOrigins: readonly string[];
+  qoderGrantOrigins: readonly string[];
+}
+
+/**
+ * The Qoder policy. Which origins those are was measured, not guessed: capture of one
+ * successful 1.1.92 turn shows `Bearer jt-...` on openapi.qoder.sh (userinfo) and
+ * center.qoder.sh (region/endpoint election, metrics), while the model call on the
+ * elected api*.qoder.sh carries a locally-built `Bearer COSY.<envelope>` derived from
+ * that userinfo — so the model hosts need a plain grant, and authenticating them would
+ * substitute over a signature and break it.
+ *
+ * kagent refuses `authentication` on a wildcard origin ("authentication requires an
+ * exact HTTP(S) origin"), which is why the grant list stays wildcard-only.
+ */
+export const qoderEgressPolicy = (secretName: string, src: QoderEgressSource) => ({
+  name: 'qoder',
+  destinations: [
+    ...[...new Set(src.qoderBearerOrigins)].map((origin) => ({
+      origin,
+      authentication: {
+        header: 'authorization',
+        prefix: 'Bearer ',
+        secretRef: { name: secretName, key: src.qoderApiKeyEnv },
+      },
+    })),
+    ...src.qoderGrantOrigins
+      .filter((origin) => !src.qoderBearerOrigins.includes(origin))
+      .map((origin) => ({ origin })),
+  ],
+});
+
+/**
+ * The in-cluster LiteLLM policy, for the BYO runtimes that have no controller
+ * translator to compile the key for them. This is the tenant's own virtual key
+ * (Secret key "key"), and it is substituted on exactly the origin it belongs to: the
+ * chart refuses Secret key "key" on any other destination. An EgressPolicy destination
+ * is an origin with no path, while the ModelConfig baseUrl carries /v1, so URL.origin
+ * is what the CRD pattern accepts.
+ */
+export const litellmEgressPolicy = (secretName: string, key: string, litellmUrl: string) => ({
+  name: 'litellm',
+  destinations: [
+    {
+      origin: new URL(litellmUrl).origin,
+      authentication: {
+        header: 'authorization',
+        prefix: 'Bearer ',
+        secretRef: { name: secretName, key },
+      },
+    },
+  ],
+});
+
+/**
+ * The telemetry hop a BYO Actor reports to. Granted explicitly rather than resting on
+ * the substrate's pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO
+ * harness advertises OTEL_EXPORTER_OTLP_ENDPOINT through its env, so the dependency is
+ * named where it is created. One policy for every BYO agent, because the chart refuses
+ * an egress entry no agent references. No `authentication`: the collector takes no
+ * credential, and a header rewrite on a path that sends none is a 400.
+ */
+export const otelEgressPolicy = () => ({ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] });
+
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, orgSlug, projectId, secretName, cfg } = input;
   const ns = orgNamespace(orgSlug);
@@ -165,10 +251,19 @@ export function buildTenantValues(input: TenantValuesInput) {
     { name: keyEnv, value: EGRESS_KEY_PLACEHOLDER },
     { name: baseUrlEnv, value: `${cfg.litellmUrl}/v1` },
   ];
-  // An EgressPolicy destination is an origin with no path, while the ModelConfig
-  // baseUrl carries /v1; URL.origin is what the CRD pattern accepts.
-  const litellmOrigin = new URL(cfg.litellmUrl).origin;
-  const hasByoLitellm = hasDeepagent || hasDeepseek;
+  // A policy exists exactly when some agent names it: the chart fails a release whose
+  // agent references a missing policy AND one that carries a policy no agent uses, so
+  // widening these gates has to follow the same set the agents get below.
+  const bundleGrants = new Set(
+    renderable(input.bundles ?? [])
+      .map(bundleEgressGrant)
+      .filter((g): g is 'qoder' | 'litellm' => g !== undefined),
+  );
+  const hasByoLitellm = hasDeepagent || hasDeepseek || bundleGrants.has('litellm');
+  const needsQoderPolicy = hasQoder || bundleGrants.has('qoder');
+  // Every BYO worker names `otel` too (bundleEgressGrants), and a BYO worker exists
+  // exactly when one of the two model gates is open — so the same condition.
+  const needsOtel = needsQoderPolicy || hasByoLitellm;
 
   return {
     namespace: ns,
@@ -280,64 +375,10 @@ export function buildTenantValues(input: TenantValuesInput) {
     // origins that carry a bearer credential — the Secret key the gateway substitutes
     // on every call. This is the only place a tenant credential is named for a BYO
     // runtime, and it is named as a reference, so the value never reaches the Actor.
-    //
-    // Which origins those are was measured, not guessed: capture of one successful
-    // 1.1.92 turn shows `Bearer jt-...` on openapi.qoder.sh (userinfo) and
-    // center.qoder.sh (region/endpoint election, metrics), while the model call on the
-    // elected api*.qoder.sh carries a locally-built `Bearer COSY.<envelope>` derived
-    // from that userinfo — so the model hosts need a plain grant, and authenticating
-    // them would substitute over a signature and break it.
-    //
-    // kagent refuses `authentication` on a wildcard origin ("authentication requires an
-    // exact HTTP(S) origin"), which is why the grant list stays wildcard-only.
     egress: [
-      ...(hasQoder
-        ? [
-            {
-              name: 'qoder',
-              destinations: [
-                ...[...new Set(cfg.qoderBearerOrigins)].map((origin) => ({
-                  origin,
-                  authentication: {
-                    header: 'authorization',
-                    prefix: 'Bearer ',
-                    secretRef: { name: secretName, key: cfg.qoderApiKeyEnv },
-                  },
-                })),
-                ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
-              ],
-            },
-          ]
-        : []),
-      // The in-cluster LiteLLM origin, for the BYO runtimes that have no controller
-      // translator to compile the key for them. This is the tenant's own virtual key
-      // (Secret key "key"), and it is substituted on exactly the origin it belongs to:
-      // the chart refuses Secret key "key" on any other destination.
-      ...(hasByoLitellm
-        ? [
-            {
-              name: 'litellm',
-              destinations: [
-                {
-                  origin: litellmOrigin,
-                  authentication: {
-                    header: 'authorization',
-                    prefix: 'Bearer ',
-                    secretRef: { name: secretName, key: litellmSecretKey },
-                  },
-                },
-              ],
-            },
-          ]
-        : []),
-      // The telemetry hop is granted explicitly instead of resting on the substrate's
-      // pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO harness
-      // advertises OTEL_EXPORTER_OTLP_ENDPOINT unconditionally through orgEnv, so the
-      // dependency is named where it is created. One policy for all three BYO agents,
-      // because the chart refuses an egress entry no agent references. No
-      // `authentication`: the collector takes no credential, and a header rewrite on a
-      // path that sends none is a 400.
-      ...(hasQoder || hasByoLitellm ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
+      ...(needsQoderPolicy ? [qoderEgressPolicy(secretName, cfg)] : []),
+      ...(hasByoLitellm ? [litellmEgressPolicy(secretName, litellmSecretKey, cfg.litellmUrl)] : []),
+      ...(needsOtel ? [otelEgressPolicy()] : []),
     ],
     mcp: [WEBFETCH_MCP],
     templates: [
@@ -367,7 +408,11 @@ export function bundleHarnessValue(b: BundleHarnessValue, orgEnv: { name: string
     type: b.type,
     image: b.image,
     ...(b.type === 'byo' ? { command: [b.adapter!] } : {}),
-    env: orgEnv,
+    // A qoder-base bundle needs the same inert envelope the catalog's qoder Harness
+    // carries: qodercli refuses to run when QODER_JOB_TOKEN is absent, and it must not
+    // be handed a live token, which would freeze into the ActorTemplate and never
+    // rotate. The EgressPolicy above substitutes the real job token per call.
+    env: bundleEgressGrant(b) === 'qoder' ? [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }] : orgEnv,
   };
 }
 
@@ -400,11 +445,15 @@ export const bundleTemplates = (bundles: readonly BundleHarnessValue[], modelIds
 
 export const bundleAgents = (bundles: readonly BundleHarnessValue[], modelIds: readonly string[]) => {
   if (!modelIds[0]) return [];
-  return renderable(bundles).map((b) => ({
-    name: `${b.name}-worker`,
-    template: `${b.name}-coding`,
-    harness: b.name,
-  }));
+  return renderable(bundles).map((b) => {
+    const egress = bundleEgressGrants(b);
+    return {
+      name: `${b.name}-worker`,
+      template: `${b.name}-coding`,
+      harness: b.name,
+      ...(egress.length ? { egress } : {}),
+    };
+  });
 };
 
 /**
@@ -417,23 +466,55 @@ export const bundleAgents = (bundles: readonly BundleHarnessValue[], modelIds: r
  * The model id comes from the document's own `models` list rather than the caller's
  * config, because the release is the thing being kept coherent: a template that
  * names a model the release does not have fails the chart's referential check.
+ *
+ * `egress` is reconciled the same way, because the chart checks it in both
+ * directions: an agent naming a policy that is not there fails, and a policy no
+ * agent names fails too. So the entry list is rebuilt from what the merged agents
+ * actually reference — a bundle that moved off a BYO base stops carrying the grant,
+ * and one that moved onto it gains the policy. `qoder` cannot be derived from the
+ * release (its origins are config, not rendered anywhere in the values), so a
+ * document that needs it and lacks it throws rather than rendering an Agent that
+ * reports EgressPolicyNotFound at the first chat turn; `litellm` rides on the
+ * release's own `litellm` section, which the chart requires anyway, and `otel` on a
+ * constant.
  */
 export function mergeTenantBundles(
   values: Record<string, unknown>,
   bundles: readonly BundleHarnessValue[],
   orgId: string,
+  qoder?: QoderEgressSource,
 ) {
   const named = <T extends { name?: string }>(key: string) =>
     Array.isArray(values[key]) ? (values[key] as T[]) : [];
   const kept = <T extends { name?: string }>(key: string) =>
     named<T>(key).filter((entry) => !String(entry.name ?? '').startsWith('bundle-'));
   const modelIds = named<{ name: string }>('models').map((m) => String(m.name));
+  const harnesses = [...kept('harnesses'), ...bundleHarnesses(bundles, orgEnvironment(orgId))];
+  const agents = [...kept<{ name: string; egress?: string[] }>('agents'), ...bundleAgents(bundles, modelIds)];
+  const wanted = new Set(agents.flatMap((a) => a.egress ?? []));
+  const litellm = (values.litellm ?? {}) as { apiKeySecret?: string; apiKeySecretKey?: string; baseUrl?: string };
+
+  const existing = named<{ name: string }>('egress').filter((p) => wanted.has(String(p.name ?? '')));
+  const have = new Set(existing.map((p) => String(p.name)));
+  const secretName = litellm.apiKeySecret ?? '';
+  if (wanted.has('litellm') && !have.has('litellm')) {
+    if (!secretName || !litellm.baseUrl) throw new Error('a bundle needs the litellm EgressPolicy but this release names no litellm section to build it from');
+    existing.push(litellmEgressPolicy(secretName, litellm.apiKeySecretKey ?? litellmSecretKey, litellm.baseUrl));
+  }
+  if (wanted.has('qoder') && !have.has('qoder')) {
+    if (!secretName || !qoder) throw new Error('a bundle needs the qoder EgressPolicy but this release has none and no Qoder origins were passed to build it from');
+    existing.push(qoderEgressPolicy(secretName, qoder));
+  }
+  // `otel` needs neither: the collector origin is a constant of this module, not a
+  // config input or a release field, so it is always rebuildable.
+  if (wanted.has('otel') && !have.has('otel')) existing.push(otelEgressPolicy());
 
   return {
     ...values,
-    harnesses: [...kept('harnesses'), ...bundleHarnesses(bundles, orgEnvironment(orgId))],
+    harnesses,
     templates: [...kept('templates'), ...bundleTemplates(bundles, modelIds)],
-    agents: [...kept('agents'), ...bundleAgents(bundles, modelIds)],
+    agents,
+    egress: existing,
   };
 }
 

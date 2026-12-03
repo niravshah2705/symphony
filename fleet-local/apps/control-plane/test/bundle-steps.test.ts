@@ -11,14 +11,17 @@ process.env.BUNDLE_STAGE_BUCKET ??= 'fleet-bundle-stage';
 
 const { BUNDLE_STEPS } = await import('@fleet-local/shared');
 const { bundleExecutors, runTarget, validateBundleSelection } = await import('../src/bundle/steps.ts');
+const { qoderJobTokenPlaceholder } = await import('../src/onboarding/tenant-values.ts');
 const { runMachine } = await import('../src/onboarding/machine.ts');
 
 type Executors = Record<string, (ctx: unknown) => Promise<Record<string, unknown>>>;
 type Values = {
   models: { name: string }[];
-  harnesses: { name: string; type: string; image?: string; command?: string[] }[];
+  litellm: { apiKeySecret: string; apiKeySecretKey: string; baseUrl: string };
+  harnesses: { name: string; type: string; image?: string; command?: string[]; env?: { name: string; value: string }[] }[];
   templates: { name: string; modelConfig: string }[];
-  agents: { name: string; template: string; harness: string }[];
+  agents: { name: string; template: string; harness: string; egress?: string[] }[];
+  egress?: { name: string }[];
 };
 
 const ctx = {
@@ -37,6 +40,11 @@ const MIRRORED = 'sha256:' + 'c'.repeat(64);
 // referential check, so an empty list must render no template at all.
 const liveValues = (): Values => ({
   models: [{ name: 'claude-sonnet' }, { name: 'gpt-mini' }],
+  litellm: {
+    apiKeySecret: 'litellm-demo-default',
+    apiKeySecretKey: 'key',
+    baseUrl: 'http://litellm.litellm.svc.cluster.local:4000/v1',
+  },
   harnesses: [
     { name: 'app', type: 'kagent' },
     { name: 'claude', type: 'claude', image: `ghcr.io/x/claude-harness@${BASE}` },
@@ -91,6 +99,11 @@ function harness(depsOverride: Record<string, unknown> = {}) {
     current: async () => f.recorded,
     sleep: async () => {},
     chartPath: '/charts/kagent-tenant',
+    bundleEgress: {
+      qoderApiKeyEnv: 'QODER_API_KEY',
+      qoderBearerOrigins: ['https://openapi.qoder.sh', 'https://center.qoder.sh'],
+      qoderGrantOrigins: ['https://*.qoder.sh'],
+    },
     modelCatalog: [
       { id: 'claude-sonnet', label: 'Sonnet', model: 'anthropic/claude-sonnet', runtime: 'claude' },
       { id: 'gpt-mini', label: 'Mini', model: 'openai/gpt-4o-mini', runtime: 'other' },
@@ -231,6 +244,40 @@ test('a kind-mode mirror names the host command, and resumes on its own digest',
 
   const applied = await done.executors.apply({ ...ctx, results: { ...r, mirror: mirrored } });
   assert.match(applied.image as string, new RegExp(`@${MIRRORED}$`));
+});
+
+// A qoder-base bundle is the case the live release cannot answer for itself: its
+// EgressPolicy origins are config, and the stored row says only "qoder". So the deps
+// carry them into the merge, and a release that needs the policy without being able to
+// build it is refused rather than rendered into an Agent that fails its first turn.
+test('apply carries the qoder origins from deps into the merged release', async () => {
+  const repo = 'us-docker.pkg.dev/fleet-demo/fleet-bundles/qoder-bundle';
+  const results = {
+    plan: { runtime: 'qoder', plugins: [{ id: 'graphify', version: '1' }] },
+    base: { baseDigest: BASE },
+    generate: { key: 'qoder:abc123def456', dockerfileSha: 'sha' },
+    mirror: { pullRepo: repo, pullDigest: BUILT },
+  };
+  const stored = async () => [{ runtime: 'qoder', image: `${repo}@${BUILT}` }];
+  const ctxOf = { ...ctx, results };
+
+  const { f, executors } = harness({ current: stored });
+  await executors.apply(ctxOf);
+  const values = f.upgraded[0];
+  assert.deepEqual(values.egress?.map((e) => e.name).sort(), ['otel', 'qoder'], 'the policies the worker names are written in the same release');
+  assert.deepEqual(values.agents.find((a) => a.name === 'bundle-qoder-worker')?.egress, ['qoder', 'otel']);
+  const harnessEntry = values.harnesses.find((h) => h.name === 'bundle-qoder')!;
+  assert.deepEqual(harnessEntry.command, ['/usr/local/bin/qoder-runtime'], 'a byo base names its adapter command');
+  assert.equal(
+    harnessEntry.env?.find((e) => e.name === 'QODER_JOB_TOKEN')?.value,
+    qoderJobTokenPlaceholder(),
+    'the CLI gets the inert envelope the gateway substitutes over, never a live token',
+  );
+
+  await assert.rejects(
+    () => harness({ current: stored, bundleEgress: undefined }).executors.apply(ctxOf),
+    /qoder EgressPolicy/,
+  );
 });
 
 test('verify turns an unpullable image into a named step failure', async () => {

@@ -6,7 +6,7 @@ import { arDigest, buildId, buildRequest, bundlePackage, bundleTag, createTarGz,
 import { upsertBundleBuild } from '../db/bundle.ts';
 import { listBundleBuilds } from '../db/bundle.ts';
 import { bundleAgentName, bundleHarnessName, bundlePullProbe, helmRelease, orgNamespace } from '../onboarding/names.ts';
-import { mergeTenantBundles } from '../onboarding/tenant-values.ts';
+import { mergeTenantBundles, type QoderEgressSource } from '../onboarding/tenant-values.ts';
 import type { StepExecutor } from '../onboarding/machine.ts';
 import { bundleHarnessInputs } from './harness.ts';
 import { renderBundleDockerfile, type BundleEntry } from './dockerfile.ts';
@@ -46,6 +46,9 @@ export interface BundleDeps {
   sleep: (ms: number) => Promise<void>;
   chartPath: string;
   modelCatalog: readonly ModelCatalogEntry[];
+  /** What a qoder-base bundle's EgressPolicy needs, and what no live release can
+   *  tell us: the origins are config, not rendered values. */
+  bundleEgress: QoderEgressSource;
   pollIntervalMs: number;
   timeoutMs: number;
 }
@@ -68,6 +71,11 @@ export const defaultDeps = (): BundleDeps => ({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   chartPath: config.tenantChartPath,
   modelCatalog: config.modelCatalog,
+  bundleEgress: {
+    qoderApiKeyEnv: config.qoderApiKeyEnv,
+    qoderBearerOrigins: config.qoderBearerOrigins,
+    qoderGrantOrigins: config.qoderGrantOrigins,
+  },
   pollIntervalMs: 15_000,
   timeoutMs: config.bundleBuildTimeoutMs,
 });
@@ -341,6 +349,7 @@ export function bundleExecutors(sel: BundleSelection, deps: BundleDeps = default
       live,
       bundleHarnessInputs(await deps.current(ctx.orgId), deps.modelCatalog),
       ctx.orgId,
+      deps.bundleEgress,
     );
     await deps.upgrade({ release, chart: deps.chartPath, namespace: ns, values });
     return { release, namespace: ns, image, harness: bundleHarnessName(runtime), agent: bundleAgentName(ctx.orgSlug, runtime) };

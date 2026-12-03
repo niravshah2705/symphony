@@ -31,6 +31,6 @@ export function bundleHarnessInputs(
     // Prefer a catalog model that runs on this harness: a claude bundle pointed at
     // an OpenAI-wire ModelConfig talks to LiteLLM in a shape the adapter rejects.
     const model = catalog.find((m) => m.runtime === base.runtime)?.id ?? catalog[0]?.id;
-    return [{ name: bundleHarnessName(b.runtime), type: base.harnessType, image: b.image, adapter: bundleAdapter(base), model }];
+    return [{ name: bundleHarnessName(b.runtime), runtime: base.runtime, type: base.harnessType, image: b.image, adapter: bundleAdapter(base), model }];
   });
 }
