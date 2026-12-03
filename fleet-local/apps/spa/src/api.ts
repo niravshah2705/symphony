@@ -113,4 +113,17 @@ export const api = {
     ),
   closeSession: (orgId: string, sessionId: string) =>
     json<{ session: Session }>(`/api/orgs/${orgId}/sessions/${sessionId}/close`, { method: 'POST' }),
+  // Owner-only secure credentials. The value is collected client-side-encrypted at
+  // secrets.archagentix.com and posted here as {shareId, keyMaterial}; the server
+  // decrypts, burns, and stores it. Status is masked to 'tenant' | 'platform' | 'none'.
+  getSecureCredentials: (orgId: string) =>
+    json<{ credentials: Array<{ provider: 'qoder' | 'openrouter'; source: 'tenant' | 'platform' | 'none' }> }>(
+      `/api/orgs/${orgId}/secure-credential`,
+    ),
+  setSecureCredential: (orgId: string, provider: 'qoder' | 'openrouter', shareId: string, keyMaterial: string) =>
+    json<{ provider: string; configured: boolean; source: string }>(`/api/orgs/${orgId}/secure-credential`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, shareId, keyMaterial }),
+    }),
 };

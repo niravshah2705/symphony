@@ -147,6 +147,23 @@ export const config = {
   // expired token; the interval only has to be well under the 24h lifetime.
   qoderTokenSkewSeconds: Number(opt('QODER_TOKEN_SKEW_SECONDS', '21600')),
   qoderTokenIntervalSeconds: Number(opt('QODER_TOKEN_INTERVAL_SECONDS', '300')),
+  // Secure-token collection (app.fleet.dev → secrets.archagentix.com). The drop
+  // box writes AES-256-GCM ciphertext to a Firestore collection in the platform's
+  // GCP project; the control plane reads + burns that single share with ADC and
+  // decrypts it in-process (the key travels only in the pop-up's postMessage, never
+  // through a form field or the DB). Empty project ⇒ collection is disabled.
+  secretsFirestoreProject: opt('SECRETS_FIRESTORE_PROJECT', opt('GOOGLE_CLOUD_PROJECT', '')),
+  secretsShareCollection: opt('SECRETS_SHARE_COLLECTION', 'secret_shares'),
+  // Secret key each credential occupies in the per-org tenant Secret. Qoder's PAT
+  // (the long-lived secret the rotation loop exchanges into QODER_API_KEY);
+  // OpenRouter's key overrides the shared platform key for this org's LiteLLM team.
+  qoderCredentialSecretKey: opt('QODER_PAT_SECRET_KEY', 'QODER_PAT'),
+  openrouterCredentialSecretKey: opt('OPENROUTER_CREDENTIAL_SECRET_KEY', 'OPENROUTER_API_KEY'),
+  // The platform "common tenant" Secret an org falls back to when it carries no
+  // BYOK value. Read-only here (status only) — the LiteLLM gateway already dials
+  // OpenRouter with this Secret's OPENROUTER_API_KEY, so it is the effective source.
+  platformSecretName: opt('PLATFORM_SECRET_NAME', 'litellm-fleet-secrets'),
+  platformSecretNamespace: opt('PLATFORM_SECRET_NAMESPACE', 'litellm'),
   modelCatalog: withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), {
     qoder: qoderRuntimeImage,
     deepagent: deepagentRuntimeImage,

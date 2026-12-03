@@ -26,6 +26,16 @@ var COLLECTION = 'secret_shares';
 var db = null;
 var auth = null;
 
+// Secure-collection handoff (?consume=<provider>&parent=<origin>). The platform SPA
+// opens this page as a POP-UP; after the browser encrypts a one-time, link-only
+// share, the {id, keyMaterial} is posted to window.opener so the credential never
+// lands in a platform form field. The key is delivered to a fixed allowlist of
+// origins only — an unlisted ?parent= is refused, so the fragment can never be
+// broadcast to whatever page opened the window.
+var CONSUME = null;
+var ALLOWED_PROVIDERS = { qoder: true, openrouter: true };
+var CONSUME_PARENTS = ['https://platform.archagentix.com', 'https://app.fleet.dev'];
+
 function $(id) { return document.getElementById(id); }
 
 function show(id) {
@@ -61,6 +71,7 @@ function boot() {
       auth = firebase.auth();
       wireForm();
       wireAuth();
+      if (!initConsume()) return;
       route();
       window.addEventListener('hashchange', route);
     })
@@ -70,6 +81,60 @@ function boot() {
 }
 
 var authConfig = null;
+
+// ---------- secure-collection handoff (consume mode) ----------
+
+// Returns true to continue normal routing, false if the page is now in consume mode
+// or the request was refused (error view shown).
+function initConsume() {
+  var params = new URLSearchParams(location.search);
+  var provider = params.get('consume');
+  if (!provider) return true;
+  if (!ALLOWED_PROVIDERS[provider]) {
+    fail('Unknown provider for secure collection.');
+    return false;
+  }
+  var parentOrigin = null;
+  try { parentOrigin = new URL(params.get('parent')).origin; } catch (_) { parentOrigin = null; }
+  if (!parentOrigin || CONSUME_PARENTS.indexOf(parentOrigin) === -1) {
+    fail('This secure-collection request came from an origin that is not allowed.');
+    return false;
+  }
+  if (!window.opener) {
+    fail('Open this page from the app (a pop-up), not a direct link.');
+    return false;
+  }
+  CONSUME = { provider: provider, parentOrigin: parentOrigin };
+  enterConsumeMode();
+  return true;
+}
+
+// Force a link-only, one-time share (a passphrase would strand it: the server has
+// no passphrase to open it) and retarget the form toward the handoff.
+function enterConsumeMode() {
+  show('view-create');
+  var secret = $('secret');
+  if (secret) secret.placeholder = 'Paste your ' + CONSUME.provider + ' key';
+  var pass = $('passphrase');
+  if (pass) pass.hidden = true;
+  var passLabel = document.querySelector('label[for="passphrase"]');
+  if (passLabel) passLabel.hidden = true;
+  var oneTime = $('one-time');
+  if (oneTime) {
+    oneTime.checked = true;
+    oneTime.disabled = true;
+    var check = oneTime.closest('label.check');
+    if (check) check.hidden = true;
+  }
+  var submit = $('create-submit');
+  if (submit) submit.textContent = 'Encrypt & send to the app';
+  var lede = document.querySelector('#view-create .lede');
+  if (lede) {
+    lede.textContent = 'Your key is encrypted in this browser and sent once to the app that ' +
+      'opened this window. It never touches a platform form field, and the platform stores it ' +
+      'encrypted at rest — it cannot read it back to you.';
+  }
+}
 
 // ---------- routing: "/" is create, "#<id>|<key>" is read ----------
 
@@ -129,6 +194,21 @@ async function createShare(event) {
       ownerUid: (auth.currentUser && auth.currentUser.uid) || null,
     });
     await db.collection(COLLECTION).doc(id).set(record);
+
+    if (CONSUME) {
+      // Hand the {id, key} to the app that opened this pop-up, and nothing else.
+      // Never render the link here: the key stays out of this page's visible DOM,
+      // and postMessage targets only the allowlisted origin.
+      window.opener.postMessage({
+        type: 'archagentix:secret-share',
+        provider: CONSUME.provider,
+        id: id,
+        keyMaterial: bytesToB64url(keyMaterial),
+      }, CONSUME.parentOrigin);
+      $('result').hidden = true;
+      window.close();
+      return;
+    }
 
     var link = location.origin + location.pathname + '#' + id + '|' + bytesToB64url(keyMaterial);
     $('share-link').value = link;

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends
 from app.authz.guards import ProjectContext, require_org_admin, require_project_admin
 from app.authz.principal import Principal
 from app.core.database import Uow, get_session
+from app.schemas.qoder_tokens import SecureTokenProvider, SecureTokenRequest, SecureTokenStatus
 from app.schemas.secrets import SecretsResponse, SecretsUpdate, SelectionUpdate
 from app.services import secrets_service
 
@@ -19,6 +20,36 @@ router = APIRouter(prefix="/settings/org/secrets", tags=["secrets"])
 project_router = APIRouter(
     prefix="/settings/project/{project_id}/secrets", tags=["secrets"]
 )
+# Secure-token collection (secrets.archagentix.com) for qoder + openrouter. Its own
+# prefix so it stays a /settings/... path — the browser gateway 404s /operator/ and
+# /internal/ (services/gateway/src/settings-internal-guard.js). Org-admin gated.
+secure_token_router = APIRouter(prefix="/settings/org/secure-token", tags=["secrets"])
+
+
+@secure_token_router.get("", response_model=SecureTokenStatus)
+async def get_secure_token_status(
+    provider: SecureTokenProvider,
+    principal: Principal = Depends(require_org_admin),
+):
+    return await secrets_service.secure_token_status(principal.org_id, provider)
+
+
+@secure_token_router.post("", response_model=SecureTokenStatus)
+async def put_secure_token(
+    body: SecureTokenRequest,
+    principal: Principal = Depends(require_org_admin),
+    session: Uow = Depends(get_session),
+):
+    return await secrets_service.put_secure_token(session, principal, body)
+
+
+@secure_token_router.delete("", response_model=SecureTokenStatus)
+async def delete_secure_token(
+    provider: SecureTokenProvider,
+    principal: Principal = Depends(require_org_admin),
+    session: Uow = Depends(get_session),
+):
+    return await secrets_service.delete_secure_token(session, principal, provider)
 
 
 @router.get("", response_model=SecretsResponse)
