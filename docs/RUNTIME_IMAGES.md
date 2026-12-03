@@ -149,11 +149,31 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
 
 ## Notes / caveats
 
-- **deepagent/deepseek drivers are a bounded passthrough.** `deepagents-code` and
-  `dsh` have no confirmed machine-readable event protocol (unlike the
-  stream-JSON Claude/Codex drivers), so the driver emits each stdout line as a
-  text delta and maps the exit status to success/failure. Grow the drivers with
-  real tool/usage events once the CLIs' streaming shape is confirmed.
+- **Only the deepagent driver is a bounded passthrough.** `deepagents-code` 0.2.9
+  writes no machine-readable agent event stream: `--json` covers the subcommands
+  (`agents`/`threads`/`doctor`), `-n --json` still prints its status lines to
+  stdout, and the two real event seams are the hooks-v2 descriptor and `--acp`.
+  So that driver emits each stdout line as a text delta and maps the exit status
+  to success/failure.
+- **Every other runtime maps its CLI's own event protocol.** `claude`/`qoder` use
+  Claude Code stream-JSON, and `codex` uses App Server JSON-RPC; the rest use
+  their CLI's documented JSONL: `gemini --output-format stream-json`,
+  `pi --mode json`, `opencode`/`kilo run --format json`,
+  `goose run --output-format stream-json`, `dsh --profile headless --json`.
+  The parsers live in one place, `go/harness/internal/agentstream`, so a runtime
+  produces `execute_tool` spans and token usage instead of an undifferentiated
+  block of text. Each dialect's limits are stated there: gemini and goose report
+  tokens once per run (usage, not a chat span), opencode/kilo and dsh never name
+  the model on the stream, and opencode/kilo write no terminal event, so the end
+  of the stream settles the turn.
+- **Unattended tool approval is deliberate and widened on purpose.** These runs are
+  headless inside the gVisor sandbox, with no one to answer a tool prompt, so the
+  driver passes `--permission-mode bypass_permissions` (qoder),
+  `--approval-mode yolo` (gemini), `--auto` (opencode/kilo),
+  `GOOSE_MODE=auto` (goose), and `--permission-mode danger-full-access` (dsh).
+  Without one of these, every tool the agent reaches for is declined rather than
+  executed. The claude harness makes the same choice with
+  `--dangerously-skip-permissions`.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

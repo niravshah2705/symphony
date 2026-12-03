@@ -109,6 +109,14 @@
         "args": [
          "--config=/conf/otel-collector-config.yaml"
         ],
+        "envFrom": [
+         {
+          "secretRef": {
+           "name": "langfuse-otlp-keys",
+           "optional": true
+          }
+         }
+        ],
         "image": "otel/opentelemetry-collector-contrib:0.163.2@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849",
         "imagePullPolicy": "IfNotPresent",
         "name": "otel-collector",

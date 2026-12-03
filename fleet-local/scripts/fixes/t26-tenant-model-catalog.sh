@@ -93,15 +93,15 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     models: ($models | map(if (.provider == "Anthropic") or .noDefaultHeaders then . else . + { defaultHeaders: { "x-fleet-org-id": $orgId, "x-fleet-project-id": $projId } } end)),
     harnesses: ([{ name: "app", type: "kagent", env: [
       { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-      { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc:4317" },
+      { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
       { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }]
       + (if $hasClaude then [{ name: "claude", type: "claude", image: $cimage, env: [
           { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc:4317" },
+          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
           { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }] else [] end)
       + (if $hasCodex then [{ name: "codex", type: "codex", env: [
           { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc:4317" },
+          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
           { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }] else [] end)),
     mcp: [{ name: "webfetch", url: "http://webfetch.kagent.svc.cluster.local:8087/mcp" }],
     templates: $tmpls,

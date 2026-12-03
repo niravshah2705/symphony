@@ -7,7 +7,16 @@
 import { FLEET_HEADERS, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
 import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
 
-export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
+// OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
+// collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
+// the collector's HTTP listener.
+//
+// The name is the FQDN. CoreDNS serves the cluster.local zone only, so
+// opentelemetry-collector.otel-system.svc resolves purely because a pod's
+// /etc/resolv.conf appends cluster.local as a search domain — and an Actor asks its
+// own resolver, which appends nothing, so the short form is NXDOMAIN even when the
+// EgressPolicy grants it.
+export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc.cluster.local:4318';
 
 // The value a BYO runtime is handed in place of a real credential. Harness
 // spec.env has no valueFrom, so the only way a key reaches the Actor without
@@ -287,6 +296,14 @@ export function buildTenantValues(input: TenantValuesInput) {
             },
           ]
         : []),
+      // The telemetry hop is granted explicitly instead of resting on the substrate's
+      // pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO harness
+      // advertises OTEL_EXPORTER_OTLP_ENDPOINT unconditionally through orgEnv, so the
+      // dependency is named where it is created. One policy for all three BYO agents,
+      // because the chart refuses an egress entry no agent references. No
+      // `authentication`: the collector takes no credential, and a header rewrite on a
+      // path that sends none is a 400.
+      ...(hasQoder || hasByoLitellm ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
     ],
     mcp: [WEBFETCH_MCP],
     templates: catalog.map((m) => ({
@@ -304,8 +321,10 @@ export function buildTenantValues(input: TenantValuesInput) {
       // rather than inferred. A BYO deepagent/deepseek run needs the grant too: it
       // dials the in-cluster LiteLLM that the kagent/codex/claude translators reach
       // through a ModelConfig they compile, and no translator exists for a BYO image.
-      ...(m.runtime === 'qoder' ? { egress: ['qoder'] } : {}),
-      ...(m.runtime === 'deepagent' || m.runtime === 'deepseek' ? { egress: ['litellm'] } : {}),
+      // Every BYO agent also carries `otel`, the policy its harness env's
+      // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
+      ...(m.runtime === 'qoder' ? { egress: ['qoder', 'otel'] } : {}),
+      ...(m.runtime === 'deepagent' || m.runtime === 'deepseek' ? { egress: ['litellm', 'otel'] } : {}),
     })),
     commonLabels: { 'fleet.local/org-id': orgId, 'fleet.local/project-id': projectId },
   };

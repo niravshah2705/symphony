@@ -8,6 +8,7 @@ import {
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import {
+  ACTOR_OTLP,
   buildTenantValues,
   EGRESS_KEY_PLACEHOLDER,
   harnessName,
@@ -86,7 +87,7 @@ test('the qoder model config points at the Qoder endpoint with a Secret referenc
 
 test('the credential is substituted at the gateway, never written into the release', () => {
   const v = input();
-  assert.equal(v.egress.length, 1);
+  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel');
   const policy = v.egress[0];
   assert.equal(policy.name, 'qoder');
   // kagent requires an exact origin for authentication, so only the hosts that send
@@ -103,7 +104,7 @@ test('the credential is substituted at the gateway, never written into the relea
     { origin: 'https://center.qoder.sh', authentication: auth('QODER_API_KEY') },
     { origin: 'https://*.qoder.sh' },
   ]);
-  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.join(','), 'qoder');
+  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.join(','), 'qoder,otel');
 
   // The runtime needs *a* token to put in its header; the gateway swaps the
   // placeholder for the Secret's value outside the sandbox.
@@ -133,6 +134,32 @@ test('a bearer origin that is also in the grant list is authenticated once', () 
     v.egress[0].destinations.map((d) => d.origin),
     ['https://openapi.qoder.sh', 'https://*.qoder.sh'],
   );
+});
+
+// The gateway matches a granted origin against the Host the exporter sends, so the env
+// value and the policy entry must be the same string — a port or a trailing label
+// drifting apart reads as NXDOMAIN inside the Actor, not as a denial. One policy covers
+// every BYO runtime, because each harness env advertises the endpoint through orgEnv.
+test('the OTLP endpoint the Actor is given is the origin the policy grants', () => {
+  const v = input();
+  const env = v.harnesses.find((h) => h.name === 'qoder')?.env ?? [];
+  assert.equal(env.find((e) => e.name === 'OTEL_EXPORTER_OTLP_ENDPOINT')?.value, ACTOR_OTLP);
+  assert.deepEqual(v.egress.find((e) => e.name === 'otel')?.destinations, [{ origin: ACTOR_OTLP }]);
+  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.includes('otel'), true);
+});
+
+test('every byo runtime is granted the collector, and only the byo ones', () => {
+  const v = input({ catalog: byoCatalog });
+  for (const name of ['qoder-worker', 'deepagent-worker', 'deepseek-worker']) {
+    assert.equal(v.agents.find((a) => a.name === name)?.egress?.includes('otel'), true, `${name} lost the telemetry grant`);
+  }
+  for (const name of ['claude-worker', 'codex-worker']) {
+    assert.equal(
+      (v.agents.find((a) => a.name === name)?.egress ?? []).includes('otel'),
+      false,
+      `${name} reaches the collector through the substrate pod-network route, not a policy`,
+    );
+  }
 });
 
 test('a qoder catalog entry with no image renders no qoder objects', () => {
@@ -195,7 +222,7 @@ test('deepagent and deepseek bind a byo harness on their pinned images', () => {
     assert.equal(harnessName(name), name);
     const agent = v.agents.find((a) => a.name === `${name}-worker`);
     assert.equal(agent?.harness, name);
-    assert.equal(agent?.egress?.join(','), 'litellm');
+    assert.equal(agent?.egress?.join(','), 'litellm,otel');
   }
 });
 
@@ -239,7 +266,7 @@ test('the litellm policy substitutes the tenant virtual key on the in-cluster or
 test('a byo runtime with no image renders no harness, agent, or egress grant', () => {
   const v = input({ catalog: byoCatalog, cfg: cfg({ deepagentRuntimeImage: '', deepseekRuntimeImage: '' }) });
   assert.equal(v.harnesses.map((h) => h.name).join(','), 'app,claude,codex,custom-claude,qoder');
-  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder');
+  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel');
   assert.equal(v.agents.some((a) => /deepagent|deepseek/.test(a.name)), false);
   assert.equal(v.models.some((m) => /deepagent|deepseek/.test(m.name)), false);
 });

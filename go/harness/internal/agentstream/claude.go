@@ -1,7 +1,6 @@
-package driver
+package agentstream
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -21,6 +20,9 @@ import (
 )
 
 type parser struct {
+	// dialect names the CLI in the errors this parser reports, because several CLIs
+	// speak this stream and only one of them is Claude Code.
+	dialect               string
 	emitted               map[string]string
 	currentMessageID      string
 	activeBlock           *contentBlockRef
@@ -46,8 +48,8 @@ type parser struct {
 	retried *runtime.ModelCall
 	// startUsage holds the session's token totals per model when this process started, and
 	// emittedUsage sums the calls emitted since. A nil startUsage is unknown, so no UsageOnly event is sent.
-	startUsage   map[string]modelUsage
-	emittedUsage map[string]modelUsage
+	startUsage   map[string]ModelUsage
+	emittedUsage map[string]ModelUsage
 }
 
 const agentToolName = "Agent"
@@ -76,9 +78,9 @@ func (u claudeUsage) apply(call *runtime.ModelCall) {
 	call.ReasoningOutputTokens = u.OutputTokensDetails.ThinkingTokens
 }
 
-// modelUsage is one model's entry in Claude Code's session totals (result.modelUsage). Unlike
+// ModelUsage is one model's entry in Claude Code's session totals (result.modelUsage). Unlike
 // ModelCall.InputTokens, its InputTokens leaves out the cache read and cache write tokens.
-type modelUsage struct {
+type ModelUsage struct {
 	InputTokens              int64 `json:"inputTokens"`
 	OutputTokens             int64 `json:"outputTokens"`
 	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
@@ -86,7 +88,7 @@ type modelUsage struct {
 	ThinkingTokens           int64 `json:"thinkingTokens"`
 }
 
-func (u *modelUsage) add(call *runtime.ModelCall) {
+func (u *ModelUsage) add(call *runtime.ModelCall) {
 	u.InputTokens += call.InputTokens - call.CacheReadTokens - call.CacheWriteTokens
 	u.OutputTokens += call.OutputTokens
 	u.CacheReadInputTokens += call.CacheReadTokens
@@ -94,8 +96,8 @@ func (u *modelUsage) add(call *runtime.ModelCall) {
 	u.ThinkingTokens += call.ReasoningOutputTokens
 }
 
-func (u modelUsage) plus(o modelUsage) modelUsage {
-	return modelUsage{u.InputTokens + o.InputTokens, u.OutputTokens + o.OutputTokens,
+func (u ModelUsage) plus(o ModelUsage) ModelUsage {
+	return ModelUsage{u.InputTokens + o.InputTokens, u.OutputTokens + o.OutputTokens,
 		u.CacheReadInputTokens + o.CacheReadInputTokens, u.CacheCreationInputTokens + o.CacheCreationInputTokens,
 		u.ThinkingTokens + o.ThinkingTokens}
 }
@@ -110,12 +112,13 @@ func (u claudeUsage) merge(delta claudeUsage) claudeUsage {
 	return u
 }
 
-func newParser(now func() time.Time) *parser {
+func newParser(dialect string, now func() time.Time) *parser {
 	return &parser{
+		dialect: dialect,
 		emitted: map[string]string{}, tools: map[string]string{},
 		emittedToolCalls: map[string]struct{}{}, emittedResults: map[string]struct{}{},
 		now: now, streamedMessages: map[string]struct{}{}, snapshots: map[string]snapshotCall{}, callStart: map[string]time.Time{},
-		emittedUsage: map[string]modelUsage{},
+		emittedUsage: map[string]ModelUsage{},
 	}
 }
 
@@ -235,21 +238,42 @@ type contentBlockRef struct {
 	index     int
 }
 
-func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage map[string]modelUsage, seed *DeferredTool, emit func(Event) error) error {
+// Input configures one stream parse.
+type Input struct {
+	// Dialect names the CLI in error messages. Empty means "claude".
+	Dialect string
+	// MaxEventBytes bounds one stream line, so a runaway process cannot exhaust memory.
+	MaxEventBytes int
+	// StartUsage holds the session's token totals per model when the process started, so the
+	// stream's own totals can be reported as a delta. A nil map means unknown: no UsageOnly
+	// event is emitted. Read it from the CLI's persisted session before starting the process.
+	StartUsage map[string]ModelUsage
+	// Seed is a deferred tool whose execution this stream replays, so its call is not
+	// re-emitted. Nil for an ordinary turn.
+	Seed *DeferredTool
+}
+
+// ParseClaude reads a Claude Code stream-json transcript — one JSON object per line, with
+// type system|stream_event|assistant|user|result — and emits the events as they become known.
+//
+// The CLIs derived from Claude Code (qodercli among them) emit this same vocabulary, so a
+// driver selects a dialect by naming it in Input; the wire contract is the Claude Code one.
+func ParseClaude(ctx context.Context, r io.Reader, in Input, emit func(Event) error) error {
+	maxEventBytes := in.MaxEventBytes
 	if maxEventBytes <= 0 {
 		return fmt.Errorf("max event bytes must be positive")
 	}
 	done := make(chan struct{})
 	defer close(done)
 	var arrived time.Time
-	p := newParser(func() time.Time { return arrived })
-	p.startUsage = startUsage
-	if seed != nil {
-		p.tools[seed.ID] = seed.Name
-		p.emittedToolCalls[seed.ID] = struct{}{}
+	p := newParser(cmp.Or(in.Dialect, "claude"), func() time.Time { return arrived })
+	p.startUsage = in.StartUsage
+	if in.Seed != nil {
+		p.tools[in.Seed.ID] = in.Seed.Name
+		p.emittedToolCalls[in.Seed.ID] = struct{}{}
 	}
 	emit = p.countEmitted(emit)
-	for item := range readStamped(r, maxEventBytes, done) {
+	for item := range readStamped(r, maxEventBytes, done, p.dialect) {
 		arrived = item.arrived
 		if len(bytes.TrimSpace(item.line)) > 0 {
 			if parseErr := p.parseLine(ctx, item.line, emit); parseErr != nil {
@@ -261,62 +285,16 @@ func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage 
 		}
 		if item.err != nil {
 			// A closed pipe is how an abandoned process ends, and its open call still happened.
-			return errors.Join(fmt.Errorf("read Claude event: %w", item.err), p.flushCalls(emit))
+			return errors.Join(fmt.Errorf("read %s event: %w", p.dialect, item.err), p.flushCalls(emit))
 		}
 	}
 	if err := p.flushCalls(emit); err != nil {
 		return err
 	}
 	if !p.terminal {
-		return fmt.Errorf("claude process exited without a terminal result event")
+		return fmt.Errorf("%s process exited without a terminal result event", p.dialect)
 	}
 	return nil
-}
-
-// waitingLines bounds the queue between the reader and parser. Beyond this limit,
-// reading pauses and later lines receive their timestamp when reading resumes.
-const waitingLines = 64
-
-type stampedLine struct {
-	line    []byte
-	arrived time.Time
-	err     error
-}
-
-// readStamped timestamps each line before queuing it for parsing.
-// The bounded queue still applies backpressure when the consumer falls behind.
-func readStamped(r io.Reader, max int, done <-chan struct{}) <-chan stampedLine {
-	lines := make(chan stampedLine, waitingLines)
-	go func() {
-		defer close(lines)
-		reader := bufio.NewReaderSize(r, min(max+1, 64*1024))
-		for {
-			line, err := readBoundedLine(reader, max)
-			select {
-			case lines <- stampedLine{line: line, arrived: time.Now(), err: err}:
-			case <-done:
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return lines
-}
-
-func readBoundedLine(r *bufio.Reader, max int) ([]byte, error) {
-	var line []byte
-	for {
-		fragment, err := r.ReadSlice('\n')
-		if len(line)+len(fragment) > max {
-			return nil, fmt.Errorf("claude event exceeds %d bytes", max)
-		}
-		line = append(line, fragment...)
-		if err != bufio.ErrBufferFull {
-			return line, err
-		}
-	}
 }
 
 func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) error) error {
@@ -329,7 +307,7 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		Result    string          `json:"result"`
 		Event     json.RawMessage `json:"event"`
 		// ModelUsage is the session's totals so far, including subagents and earlier processes.
-		ModelUsage map[string]modelUsage `json:"modelUsage"`
+		ModelUsage map[string]ModelUsage `json:"modelUsage"`
 		Message    json.RawMessage       `json:"message"`
 		StopReason string                `json:"stop_reason"`
 		Deferred   *DeferredTool         `json:"deferred_tool_use"`
@@ -341,12 +319,16 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		ToolUseResult   json.RawMessage `json:"tool_use_result"`
 		RequestID       string          `json:"request_id"`
 		Timestamp       string          `json:"timestamp"`
-		// Claude Code writes a failed request as a "<synthetic>" assistant message with these set.
+		// A failed request is a "<synthetic>" assistant message with IsAPIErrorMessage set in
+		// Claude Code; a derived CLI names only the error on the same envelope.
 		IsAPIErrorMessage bool   `json:"is_api_error_message"`
 		Error             string `json:"error"`
+		// ErrorMessage and Errors carry the reason of a failed result, which has no result text.
+		ErrorMessage string   `json:"error_message"`
+		Errors       []string `json:"errors"`
 	}
 	if err := json.Unmarshal(line, &envelope); err != nil {
-		return fmt.Errorf("decode Claude event: %w", err)
+		return fmt.Errorf("decode %s event: %w", p.dialect, err)
 	}
 	switch envelope.Type {
 	case "system":
@@ -365,12 +347,15 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		return p.parseStreamEvent(envelope.Event, envelope.ParentToolUseID != "", emit)
 	case "assistant":
 		lineTime := p.lineTime(envelope.Timestamp)
-		if envelope.IsAPIErrorMessage {
+		// A rejected request is reported by failCall, so its message contributes text only:
+		// holding it as a snapshot would count the same call twice.
+		failed := envelope.IsAPIErrorMessage || envelope.Error != ""
+		if failed {
 			if err := p.failCall(envelope.ParentToolUseID, envelope.Error, lineTime, emit); err != nil {
 				return err
 			}
 		}
-		return p.parseAssistant(envelope.Message, envelope.ParentToolUseID, envelope.RequestID, lineTime, emit)
+		return p.parseAssistant(envelope.Message, envelope.ParentToolUseID, envelope.RequestID, lineTime, failed, emit)
 	case "user":
 		lineTime := p.lineTime(envelope.Timestamp)
 		// A prompt or tool result: that thread's next model call starts here.
@@ -392,14 +377,19 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		p.terminal = true
 		if envelope.StopReason == "tool_deferred" {
 			if envelope.IsError || envelope.Subtype != "success" || envelope.Deferred == nil || envelope.Deferred.ID == "" || envelope.Deferred.Name == "" || envelope.SessionID == "" {
-				return fmt.Errorf("invalid Claude deferred result")
+				return fmt.Errorf("invalid %s deferred result", p.dialect)
 			}
 			return emit(Event{Kind: EventDeferred, SessionID: envelope.SessionID, Deferred: envelope.Deferred})
 		}
 		if envelope.IsError || envelope.Subtype != "success" {
-			message := envelope.Result
+			// A failed run names its reason in "result" (Claude Code) or in the error fields
+			// (a derived CLI, whose error result has no result text at all).
+			message := cmp.Or(envelope.Result, envelope.ErrorMessage)
+			if len(envelope.Errors) > 0 {
+				message = cmp.Or(message, envelope.Errors[0])
+			}
 			if message == "" {
-				message = "Claude execution failed"
+				message = p.dialect + " execution failed"
 			}
 			return emit(Event{Kind: EventFailed, SafeMessage: message})
 		}
@@ -421,13 +411,13 @@ func (p *parser) countEmitted(emit func(Event) error) func(Event) error {
 
 // emitUnreportedUsage emits, per model, the tokens in the session totals that no call reported,
 // such as the final output of subagent calls.
-func (p *parser) emitUnreportedUsage(ctx context.Context, totals map[string]modelUsage, emit func(Event) error) error {
+func (p *parser) emitUnreportedUsage(ctx context.Context, totals map[string]ModelUsage, emit func(Event) error) error {
 	if p.startUsage == nil || len(totals) == 0 {
 		return nil
 	}
-	emittedUsage := map[string]modelUsage{}
+	emittedUsage := map[string]ModelUsage{}
 	for model, usage := range p.emittedUsage {
-		if usage == (modelUsage{}) {
+		if usage == (ModelUsage{}) {
 			continue
 		}
 		key, ok := totalsKey(model, totals)
@@ -461,7 +451,7 @@ func (p *parser) emitUnreportedUsage(ctx context.Context, totals map[string]mode
 
 // totalsKey finds the totals entry of a response model. The totals use the requested name, such as
 // claude-sonnet-4-5, and a response can name the dated model, such as claude-sonnet-4-5-20250929.
-func totalsKey(model string, totals map[string]modelUsage) (string, bool) {
+func totalsKey(model string, totals map[string]ModelUsage) (string, bool) {
 	if _, ok := totals[model]; ok {
 		return model, true
 	}
@@ -502,7 +492,7 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 		return nil
 	}
 	if err := json.Unmarshal(raw, &event); err != nil {
-		return fmt.Errorf("decode Claude stream event: %w", err)
+		return fmt.Errorf("decode %s stream event: %w", p.dialect, err)
 	}
 	switch event.Type {
 	case "message_start":
@@ -550,7 +540,7 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 				return fmt.Errorf("claude tool_use start requires an id and name")
 			}
 			if previous := p.tools[event.ContentBlock.ID]; previous != "" && previous != event.ContentBlock.Name {
-				return fmt.Errorf("claude tool_use %q changed name from %q to %q", event.ContentBlock.ID, previous, event.ContentBlock.Name)
+				return fmt.Errorf("%s tool_use %q changed name from %q to %q", p.dialect, event.ContentBlock.ID, previous, event.ContentBlock.Name)
 			}
 			p.tools[event.ContentBlock.ID] = event.ContentBlock.Name
 		}
@@ -568,7 +558,7 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 	return nil
 }
 
-func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, lineTime time.Time, emit func(Event) error) error {
+func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, lineTime time.Time, failed bool, emit func(Event) error) error {
 	var message struct {
 		ID      string `json:"id"`
 		Content []struct {
@@ -584,7 +574,7 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 		Usage      claudeUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &message); err != nil {
-		return fmt.Errorf("decode Claude assistant message: %w", err)
+		return fmt.Errorf("decode %s assistant message: %w", p.dialect, err)
 	}
 	if message.ID != "" {
 		p.currentMessageID = message.ID
@@ -595,7 +585,7 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 		p.openCall.RequestID = cmp.Or(p.openCall.RequestID, requestID)
 	}
 	// Claude Code writes "<synthetic>" messages itself, without a model call.
-	unstreamed := message.ID != "" && !streamed && message.Model != "<synthetic>"
+	unstreamed := !failed && message.ID != "" && !streamed && message.Model != "<synthetic>"
 	if unstreamed {
 		// Claude Code sends a main-thread call all at once only when streaming failed, so its
 		// token count is final. A subagent's count can still grow, so it stays partial.
@@ -643,10 +633,10 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 			}
 		case "tool_use":
 			if content.ID == "" || content.Name == "" {
-				return fmt.Errorf("claude assistant tool_use requires an id and name")
+				return fmt.Errorf("%s assistant tool_use requires an id and name", p.dialect)
 			}
 			if previous := p.tools[content.ID]; previous != "" && previous != content.Name {
-				return fmt.Errorf("claude tool_use %q changed name from %q to %q", content.ID, previous, content.Name)
+				return fmt.Errorf("%s tool_use %q changed name from %q to %q", p.dialect, content.ID, previous, content.Name)
 			}
 			p.tools[content.ID] = content.Name
 			if _, emitted := p.emittedToolCalls[content.ID]; emitted {
@@ -678,7 +668,7 @@ func (p *parser) parseUser(ctx context.Context, raw, toolUseResult json.RawMessa
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &message); err != nil {
-		return fmt.Errorf("decode Claude user message: %w", err)
+		return fmt.Errorf("decode %s user message: %w", p.dialect, err)
 	}
 	for _, content := range message.Content {
 		if content.Type != "tool_result" {
@@ -686,15 +676,15 @@ func (p *parser) parseUser(ctx context.Context, raw, toolUseResult json.RawMessa
 		}
 		name := p.tools[content.ToolUseID]
 		if content.ToolUseID == "" || name == "" {
-			return fmt.Errorf("claude tool_result references unknown tool_use id %q", content.ToolUseID)
+			return fmt.Errorf("%s tool_result references unknown tool_use id %q", p.dialect, content.ToolUseID)
 		}
 		if _, emitted := p.emittedResults[content.ToolUseID]; emitted {
-			return fmt.Errorf("claude tool_result for %q was emitted more than once", content.ToolUseID)
+			return fmt.Errorf("%s tool_result for %q was emitted more than once", p.dialect, content.ToolUseID)
 		}
 		var result any
 		if len(content.Content) != 0 && string(content.Content) != "null" {
 			if err := json.Unmarshal(content.Content, &result); err != nil {
-				return fmt.Errorf("decode Claude tool_result %q content: %w", content.ToolUseID, err)
+				return fmt.Errorf("decode %s tool_result %q content: %w", p.dialect, content.ToolUseID, err)
 			}
 		}
 		p.emittedResults[content.ToolUseID] = struct{}{}

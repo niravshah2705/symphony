@@ -36,16 +36,16 @@ func OwnsEnvironment(name string) bool {
 }
 
 type Config struct {
-	MaxContentLength *int64                 `json:"max_content_length,omitempty"`
-	ControlPlaneURL  string                 `json:"control_plane_url"`
-	LogLevel         string                 `json:"log_level,omitempty"`
-	Version          int                    `json:"version"`
-	Executable       string                 `json:"executable"`
-	ExpectedVersion  string                 `json:"expected_version"`
-	StrictVersion    bool                   `json:"strict_version"`
-	Model            string                 `json:"model,omitempty"`
-	SystemPrompt     string                 `json:"system_prompt,omitempty"`
-	ExtraArgs        []string               `json:"extra_args,omitempty"`
+	MaxContentLength *int64   `json:"max_content_length,omitempty"`
+	ControlPlaneURL  string   `json:"control_plane_url"`
+	LogLevel         string   `json:"log_level,omitempty"`
+	Version          int      `json:"version"`
+	Executable       string   `json:"executable"`
+	ExpectedVersion  string   `json:"expected_version"`
+	StrictVersion    bool     `json:"strict_version"`
+	Model            string   `json:"model,omitempty"`
+	SystemPrompt     string   `json:"system_prompt,omitempty"`
+	ExtraArgs        []string `json:"extra_args,omitempty"`
 	// RuntimeTelemetry carries the compiler-owned span identity and content
 	// capture policy. It is absent for standalone runs.
 	RuntimeTelemetry     tracing.RuntimeTelemetry `json:"runtime_telemetry,omitzero"`
@@ -75,6 +75,12 @@ func Parse(b []byte) (Config, error) {
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return Config{}, fmt.Errorf("decode config: trailing JSON value")
+	}
+	// Rejected here rather than in Validate: the guard is about a compiler-authored
+	// strict document promising a flag that does not exist, while an ADK bundle always
+	// carries the template's instruction (FromADK drops it) and shares Validate.
+	if strings.TrimSpace(cfg.SystemPrompt) != "" {
+		return Config{}, fmt.Errorf("system_prompt is not supported: deepagents-code has no such option, so instructions belong to a named agent in ~/.deepagents")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -138,7 +144,8 @@ func FromADK(b []byte) (Config, error) {
 		cfg.LogLevel = doc.Runtime.LogLevel
 	}
 	if doc.Agent != nil {
-		cfg.SystemPrompt = doc.Agent.Instruction
+		// doc.Agent.Instruction is dropped: deepagents-code takes no system-prompt flag,
+		// so the driver forwards the task text and nothing would ever read it.
 		if doc.Agent.Model != nil {
 			cfg.Model = doc.Agent.Model.Model
 		}

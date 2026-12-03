@@ -96,6 +96,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Executable) == "" {
 		return fmt.Errorf("executable is required")
 	}
+	if strings.TrimSpace(c.SystemPrompt) != "" {
+		return fmt.Errorf("system_prompt is not supported: the kilo CLI has no such option, so instructions belong to a named agent in its config")
+	}
 	if c.StrictVersion && strings.TrimSpace(c.ExpectedVersion) == "" {
 		return fmt.Errorf("expected_version is required when strict_version is enabled")
 	}
