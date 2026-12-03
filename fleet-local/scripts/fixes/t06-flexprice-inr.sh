@@ -1,20 +1,30 @@
 #!/usr/bin/env bash
 # T-06: ensure the seeded Flexprice plan has an INR usage price so INR/MONTHLY
 # subscriptions validate ("No prices match the subscription criteria" otherwise).
-# Idempotent: skips if a published INR price already exists on the plan.
+# Idempotent: skips if the plan already carries an INR price.
+#
+# scripts/seed-flexprice.sh creates this price as part of the seed, so this script is the
+# repair for a plan that predates the seed or lost its INR line. Both read the plan id and
+# credentials from the cluster via _flexprice.sh — never a literal.
 set -euo pipefail
-CTX=${KCTX:-kind-flexprice-local}
-PLAN_ID=${PLAN_ID:-plan_01M7T6D75Z1STVQ8JXMY5SP3Z0}
-METER_ID=${METER_ID:-meter_01M7T5PH095CNDN4751F9566G7}   # LLM Passthrough Cost (reported_cost SUM)
+cd "$(dirname "$0")/../.."
+source scripts/fixes/_flexprice.sh
+
+resolve_flexprice
+PLAN_ID=$FP_PLAN
 AMOUNT=${AMOUNT:-83}                                      # USD x 1.10 margin at ~INR 83/USD
 
-FP_KEY=$(kubectl --context "$CTX" -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_API_KEY")].value}')
-FP_ENV=$(kubectl --context "$CTX" -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_ENVIRONMENT_ID")].value}')
-API=http://api.flexprice.local
-H=(-H "x-api-key: $FP_KEY" -H "X-Environment-ID: $FP_ENV" -H 'content-type: application/json')
-R=(--resolve api.flexprice.local:80:127.0.0.1)
+# The INR line meters passthrough cost, so it must point at the passthrough meter of THIS
+# database. A meter id copied from another cluster resolves to nothing and the price is
+# created against a meter that collects no events — silently unbilled.
+METER_ID=${METER_ID:-$(curl -sS "${R[@]}" -G "$API/v1/meters" "${H[@]}" \
+  --data-urlencode 'limit=200' | jq -r '(.meters // .items // [])[]
+    | select(.name=="LLM Passthrough Cost (untagged)") | .id' | head -1)}
+if [ -z "$METER_ID" ]; then
+  echo "no meter named 'LLM Passthrough Cost (untagged)' — run scripts/seed-flexprice.sh first" >&2
+  exit 1
+fi
 
-existing=$(curl -sS "${R[@]}" "$API/v1/prices/$PLAN_ID" "${H[@]}" 2>/dev/null || true)
 if curl -sS "${R[@]}" "$API/v1/plans/$PLAN_ID" "${H[@]}" | grep -q '"currency":"inr"'; then
   echo "INR price already present on $PLAN_ID — nothing to do"; exit 0
 fi

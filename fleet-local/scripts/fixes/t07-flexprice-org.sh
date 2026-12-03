@@ -3,17 +3,14 @@
 # org against the live API, exactly as the BFF onboarding step does. Use to validate
 # config or manually complete the step. Idempotent (find-or-create everywhere).
 # Usage: t07-flexprice-org.sh <ORG_UUID> <ORG_NAME> [PLAN_ID]
+#   PLAN_ID defaults to the live fleet-bff-config value — the same one the BFF step reads.
 set -euo pipefail
-CTX=${KCTX:-kind-flexprice-local}
+cd "$(dirname "$0")/../.."
 ORG=${1:?usage: $0 <org-uuid> <org-name> [plan-id]}
 NAME=${2:?org name required}
-PLAN=${3:-plan_01M7T6D75Z1STVQ8JXMY5SP3Z0}
-
-FP_KEY=$(kubectl --context "$CTX" -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_API_KEY")].value}')
-FP_ENV=$(kubectl --context "$CTX" -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_ENVIRONMENT_ID")].value}')
-API=http://api.flexprice.local
-H=(-H "x-api-key: $FP_KEY" -H "X-Environment-ID: $FP_ENV" -H 'content-type: application/json')
-R=(--resolve api.flexprice.local:80:127.0.0.1)
+source scripts/fixes/_flexprice.sh
+resolve_flexprice
+PLAN=${3:-$FP_PLAN}
 
 echo "== 1. customer (external_id = bare org uuid) =="
 CUST=$(curl -sS "${R[@]}" "$API/v1/customers?external_id=$ORG&limit=1" "${H[@]}" | jq -r '(.items // .customers // .data // [])[0].id // empty')
@@ -23,7 +20,10 @@ fi
 echo "customer=$CUST"
 
 echo "== 2. INR prepaid wallet =="
-WALLET=$(curl -sS "${R[@]}" "$API/v1/wallets?customer_id=$CUST&limit=10" "${H[@]}" | jq -r '(.items // .wallets // .data // [])[] | select((.currency|ascii_downcase)=="inr" and .wallet_status=="active") | .id' | head -1)
+# select by .customer_id because Flexprice accepts customer_id on /v1/wallets and ignores
+# it: the response is every wallet in the environment, and taking the first INR one hands
+# this org another tenant's wallet (and this top-up credits that tenant's balance).
+WALLET=$(curl -sS "${R[@]}" "$API/v1/wallets?customer_id=$CUST&limit=100" "${H[@]}" | jq -r --arg c "$CUST" '(.items // .wallets // .data // [])[] | select(.customer_id==$c and (.currency|ascii_downcase)=="inr" and .wallet_status=="active") | .id' | head -1)
 if [ -z "$WALLET" ]; then
   WALLET=$(curl -sS "${R[@]}" -X POST "$API/v1/wallets" "${H[@]}" -d "{\"customer_id\":\"$CUST\",\"currency\":\"INR\",\"wallet_type\":\"PRE_PAID\",\"conversion_rate\":1}" | jq -r .id)
 fi

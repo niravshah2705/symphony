@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { runOnboarding, idempotencyKey, type StepExecutor } from '../src/onboarding/machine.ts';
 import { ONBOARDING_STEPS, type ModelCatalogEntry, type OnboardingStepId, type StepState } from '@fleet-local/shared';
 import { readyAgentNames } from '../src/onboarding/steps/agent.ts';
+import { resolveNaming } from '../src/onboarding/names.ts';
 import { chatModels } from '../src/routes/chat.ts';
+
+const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
 
 const ctx = {
   orgId: 'org-uuid',
@@ -11,6 +14,7 @@ const ctx = {
   orgName: 'Demo',
   userId: 'user-uuid',
   userEmail: 'nirav@example.com',
+  dedicatedPool: false,
 };
 
 type States = Partial<Record<OnboardingStepId, StepState>>;
@@ -172,10 +176,20 @@ const gatingCatalog: ModelCatalogEntry[] = [
 ];
 
 test('the agent step waits only for non-experimental agents', () => {
-  assert.deepEqual(readyAgentNames('demo', gatingCatalog), ['demo-agent-mock-worker']);
-  assert.deepEqual(readyAgentNames('demo', gatingCatalog.map((m) => ({ ...m, experimental: false }))), [
-    'demo-agent-mock-worker',
-    'demo-agent-qoder-worker',
+  // A legacy org (slug !== id) keeps the `<slug>-` prefix, which is what the live
+  // releases were built with; the names come from naming, never from a template here.
+  const legacy = resolveNaming({ orgId: 'org-uuid', orgSlug: 'demo' });
+  assert.deepEqual(readyAgentNames(legacy, gatingCatalog), ['demo-agent-mock-worker']);
+  assert.deepEqual(
+    readyAgentNames(legacy, gatingCatalog.map((m) => ({ ...m, experimental: false }))),
+    ['demo-agent-mock-worker', 'demo-agent-qoder-worker'],
+  );
+  // The same catalog in the two new modes: shared carries the uuid token, dedicated
+  // is bare — and neither may collide with another org's agent in tenant-common.
+  const shared = resolveNaming({ orgId: UUID, orgSlug: UUID });
+  assert.deepEqual(readyAgentNames(shared, gatingCatalog), ['agent-mock-worker-60c90971']);
+  assert.deepEqual(readyAgentNames(resolveNaming({ orgId: UUID, orgSlug: UUID, dedicatedPool: true }), gatingCatalog), [
+    'agent-mock-worker',
   ]);
 });
 
@@ -183,4 +197,25 @@ test('the chat picker hides experimental models and sends no runtime', () => {
   const rows = chatModels(gatingCatalog);
   assert.deepEqual(rows, [{ id: 'mock', label: 'Mock GPT (offline)', model: 'mock-gpt', default: true }]);
   assert.equal('runtime' in (rows[0] as object), false);
+});
+// Why runOrgOnboarding resets stale rows before it starts (onboarding/run.ts): a step
+// interrupted by a control-plane restart is left as 'running', and the selector will not
+// pick a running step up again — so the wizard spins forever and no retry can finish the
+// org. 'pending' is the state the reset writes, and it is resumable.
+test('a step left as running by a dead process is never resumed, pending is', async () => {
+  const done = Object.fromEntries(
+    ONBOARDING_STEPS.map((def) => [def.id, { step: def.id, status: 'done', attempt: 1, idempotencyKey: '', result: { ok: def.id } }]),
+  ) as States;
+  const blocked = { ...done, agent: { step: 'agent', status: 'running', attempt: 1, idempotencyKey: '' } as StepState };
+
+  const stuck = harness(ok, blocked);
+  const stuckRun = await runOnboarding(stuck.deps);
+  assert.deepEqual(stuck.calls, [], 'a running step must not be re-entered');
+  assert.equal(stuckRun.complete, false);
+  assert.equal(stuckRun.states.agent?.status, 'running', 'the row is left exactly as found');
+
+  const resumed = harness(ok, { ...blocked, agent: { step: 'agent', status: 'pending', attempt: 1, idempotencyKey: '' } });
+  const resumedRun = await runOnboarding(resumed.deps);
+  assert.deepEqual(resumed.calls, ['agent']);
+  assert.equal(resumedRun.complete, true);
 });

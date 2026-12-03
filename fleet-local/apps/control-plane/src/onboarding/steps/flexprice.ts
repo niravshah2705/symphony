@@ -14,9 +14,9 @@ export const flexpriceStep: StepExecutor = async (ctx) => {
   const externalId = customerId(ctx.orgId);
   const customer = await flexprice.findOrCreateCustomer(externalId, ctx.orgName);
 
-  // findWallet returns the first wallet of any currency; the plan prices are INR,
-  // so match on currency or create one (Flexprice allows one active wallet per
-  // currency+type; a stale USD-only wallet must not block top-up).
+  // listWallets is scoped to this customer (the API does not scope it — see the client).
+  // Match on currency or create one: the plan prices are INR and a stale USD-only wallet
+  // must not block the top-up.
   const wallets = await flexprice.listWallets(customer.id);
   const wallet = wallets.find((w) => (w.currency ?? '').toLowerCase() === 'inr') ?? (await flexprice.createWallet(customer.id));
 

@@ -63,15 +63,18 @@ export const flexprice = {
       body: { customer_id: customerId, currency: 'INR', wallet_type: 'PRE_PAID', conversion_rate: 1 },
     });
   },
+  // Flexprice honours customer_id on /v1/subscriptions, /v1/invoices and
+  // external_id on /v1/customers, but NOT on /v1/wallets: the query is accepted and
+  // ignored, so the list returns every wallet in the environment. Onboarding takes the
+  // first INR wallet it sees, which means without this filter a new org is handed the
+  // wallet created for whichever tenant was onboarded first — and its opening top-up
+  // credits that tenant's balance instead of its own.
   async listWallets(customerId: string): Promise<Wallet[]> {
     const res = await fetchJson<ListResponse<Wallet>>(
-      url(`/v1/wallets?customer_id=${encodeURIComponent(customerId)}&limit=10`),
+      url(`/v1/wallets?customer_id=${encodeURIComponent(customerId)}&limit=100`),
       { headers: headers() },
     );
-    return items(res);
-  },
-  async findWallet(customerId: string): Promise<Wallet | undefined> {
-    return (await this.listWallets(customerId))[0];
+    return items(res).filter((w) => w.customer_id === customerId);
   },
   topupWallet(walletId: string, amount: number, idempotencyKey: string) {
     return fetchJson<{ invoice_id?: string }>(url(`/v1/wallets/${walletId}/top-up`), {
