@@ -187,7 +187,7 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 |---|---|---|---|
 | OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | `opencode.json` provider keys via `{env:…}`; OpenAI/Anthropic-compatible base URLs |
 | Gemini CLI | `gemini` | no env: the adapter writes `{"general":{"enableAutoUpdate":false}}` to `$GEMINI_CLI_HOME/.gemini/settings.json` (the CLI treats `GEMINI_CLI_HOME` as the user's home, so a file beside that directory is never read) | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GEMINI_SYSTEM_MD` (instruction file the adapter materializes); `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
-| Pi | `pi` | `PI_SKIP_VERSION_CHECK` — set; it short-circuits `checkForNewPiVersion`, the fetch a self-update starts from | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
+| Pi | `pi` | `PI_OFFLINE` + `PI_SKIP_VERSION_CHECK` — both set. pi's own `--offline` flag is only a writer for these two (`main.js`: `args.includes("--offline") \|\| isTruthyEnvFlag(process.env.PI_OFFLINE)` → sets both), and `tools-manager.js` reads `PI_OFFLINE` alone, so the version-check name on its own would still let the managed-tool downloads through | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
 | Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
 | Kilo | `kilo` | none: no update-control name exists in `@kilocode/cli`'s bundle | `@kilocode/cli`; Claude/OpenAI-compat provider env *(low confidence)* |
 | Goose | `goose` | none: `goose update` is a subcommand the adapter never runs, and no version-check env exists | `GOOSE_PROVIDER`, `GOOSE_MODEL`; overrides `~/.config/goose/config.yaml` |
@@ -205,6 +205,15 @@ an untrusted directory both prints `Approval mode overridden to "default"` and e
 `$GEMINI_CLI_HOME/.gemini/settings.json` is reported by that exact path, `GEMINI_SYSTEM_MD` pointing at a
 missing file fails the turn with `missing system prompt file`, and a run with all four in place reaches the
 `init` event and stops only at the fake API key.
+The same pass over the remaining scaffolds turned up two facts worth keeping. `pi` reads an
+update-control name the adapter had not been setting: `PI_OFFLINE`, which is what `--offline`
+writes and what `tools-manager.js` consults on its own — so `PI_SKIP_VERSION_CHECK` alone silenced
+the version lookup and left the managed-tool downloads live. And scanning a bundle for a name is
+only valid at the path the CLI actually ships: `deepagents-code` is a uv tool
+(`/usr/local/share/uv/tools/deepagents-code`), not a node module, so a `node_modules` scan reports
+that path missing rather than the names absent — all five `DEEPAGENTS_*` names are read, at the uv
+root. `dsh` is the inverse case: 500 hits for `DSH_HOME` and none for the `DSH_VERSION` its
+Dockerfile sets, which is an image label, not a knob.
 
 Each runtime now has a `go/harness/runtime-images.csv` row (`current: true`, one pinned version), a
 `resolve_url` entry in `scripts/verify-runtime-images.sh`, and a `Production()` config that sets

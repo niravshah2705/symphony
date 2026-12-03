@@ -41,9 +41,11 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 		}
 	}
 	// The image pins a pi version; skip the release lookup pi would otherwise make
-	// for a self-update, which it cannot complete from inside the sandbox.
+	// for a self-update, which it cannot complete from inside the sandbox, and the
+	// managed-tool downloads it makes independently of that lookup.
 	environment := append([]string{}, input.Environment...)
 	environment = setEnv(environment, config.DisableUpdatesEnvName, "1")
+	environment = setEnv(environment, config.OfflineEnvName, "1")
 	return driver.New(driver.Config{
 		Runtime:     cfg,
 		Workspace:   input.Workspace,

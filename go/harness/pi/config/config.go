@@ -20,18 +20,23 @@ const (
 	// fails a turn if `--version` does not report it.
 	PinnedPiVersion = "1.7.0"
 	// DisableUpdatesEnvName is the name pi reads to skip the release lookup that
-	// precedes a self-update: checkForNewPiVersion returns early when it is set,
-	// which is also what pi's own --offline flag does. pi reads no other update
-	// variable, so the pinned image plus Validate's version assertion still carries
-	// the guarantee that the CLI is the installed build.
+	// precedes a self-update: checkForNewPiVersion returns early when it is set.
+	// pi reads no other update variable, so the pinned image plus Validate's version
+	// assertion still carries the guarantee that the CLI is the installed build.
 	DisableUpdatesEnvName = "PI_SKIP_VERSION_CHECK"
+	// OfflineEnvName is the superset: pi's own --offline flag is just a writer for it
+	// (main.js sets PI_OFFLINE and PI_SKIP_VERSION_CHECK together when either the flag
+	// or the env is truthy), and tools-manager.js reads PI_OFFLINE alone to refuse the
+	// managed-binary downloads. So this name is what keeps an ungranted outbound fetch
+	// out of the sandbox; the version-check name above is the narrower one.
+	OfflineEnvName = "PI_OFFLINE"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Pi runtime configuration. Harness authors cannot override these values.
 func OwnsEnvironment(name string) bool {
 	switch name {
-	case DisableUpdatesEnvName:
+	case DisableUpdatesEnvName, OfflineEnvName:
 		return true
 	default:
 		return false
