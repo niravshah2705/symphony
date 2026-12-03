@@ -1,0 +1,21 @@
+# Agent Plugins 1.0.0 bundle for the claude-mem row of ../plugins.csv.
+#
+# Data only: Substrate mounts this image read-only and kagent reads plugin.json
+# and skills/ out of it, so there is nothing to run and no base layer to carry.
+# A pack's software requirement therefore belongs in the harness runtime image
+# (go/harness/<cli>/Dockerfile), never here.
+#
+# For claude-mem that split is the whole point. Upstream's capture mechanism is
+# a set of lifecycle hooks, and a bundle cannot install them: hooks run from the
+# harness's own config directory, and this image is FROM scratch, so a hook file
+# copied in here is inert data with no shell to run it. The live hook path is
+# baked into go/harness/qoder/Dockerfile, and the catalog
+# row's requirements.appliedTo names exactly that file.
+FROM scratch
+
+COPY bundle/. /
+
+LABEL org.opencontainers.image.title="claude-mem-plugin" \
+      org.opencontainers.image.description="kagent plugin bundle: claude-mem memory skills, repackaged from upstream at a pinned commit" \
+      org.opencontainers.image.source="https://github.com/niravshah2705/symphony/tree/main/deploy/kagent/claude-mem" \
+      org.opencontainers.image.licenses="Apache-2.0"

@@ -63,7 +63,7 @@ intentional. Integrating them behind `substratePlannerImage` /
 | opencode | `ghcr.io/niravshah2705/symphony/opencode-runtime` | npm `opencode-ai` (global install; node:22-slim base) |
 | gemini | `ghcr.io/niravshah2705/symphony/gemini-runtime` | npm `@google/gemini-cli` (global install; node:22-slim base) |
 | pi | `ghcr.io/niravshah2705/symphony/pi-runtime` | npm `@earendil-works/pi-coding-agent` (global install; node:22-slim base) |
-| qoder | `ghcr.io/niravshah2705/symphony/qoder-runtime` | npm `@qoder-ai/qodercli` (global install; provides the `qodercli` bin) |
+| qoder | `ghcr.io/niravshah2705/symphony/qoder-runtime` | npm `@qoder-ai/qodercli` (global install; provides the `qodercli` bin) + the claude-mem hook client (`/opt/claude-mem/scripts`, bun, `/data/.qoder/hooks/hooks.json`) — see [HARNESS_CAPABILITY_MATRIX.md §6](./HARNESS_CAPABILITY_MATRIX.md#6-cross-session-memory-claude-mem-per-harness) |
 | kilo | `ghcr.io/niravshah2705/symphony/kilo-runtime` | npm `@kilocode/cli` (global install; node:22-slim base) |
 | goose | `ghcr.io/niravshah2705/symphony/goose-runtime` | `aaif-goose/goose` release tarball, per-arch `goose-<arch>-unknown-linux-gnu.tar.gz` (ubuntu base) |
 

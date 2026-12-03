@@ -275,6 +275,12 @@ No credential is in any of these images. The hook reads the inert egress placeho
 token on that one origin. `PreToolUse` is deliberately unregistered: it would put a network hop inside
 the metered stream window on every tool call.
 
+The pack is also a row on the plugin track —
+[`PLUGIN_SUPPORT_MATRIX.md`](./PLUGIN_SUPPORT_MATRIX.md) carries `claude-mem` at 17.1.1 with the memory
+skills that *do* mount as a bundle, and
+`requirements.appliedTo` naming this image layer as the capture path. Read that row for what an agent
+gets from an OCI mount; read this section for what a harness can actually capture.
+
 ## PR-2 boundary
 
 `opencode`, `pi`, `qoder` already appear in the **SDK/artifact catalog**

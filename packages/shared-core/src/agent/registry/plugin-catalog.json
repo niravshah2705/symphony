@@ -666,6 +666,107 @@
           ]
         }
       }
+    },
+    {
+      "id": "claude-mem",
+      "label": "Claude Mem",
+      "upstream": {
+        "repository": "thedotmack/claude-mem",
+        "url": "https://github.com/thedotmack/claude-mem.git",
+        "release": "17.1.1",
+        "releasedAt": "2026-11-29",
+        "commit": "8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc",
+        "license": "Apache-2.0",
+        "versionSource": "package.json"
+      },
+      "bundle": {
+        "version": "17.1.1",
+        "image": "ghcr.io/niravshah2705/symphony/claude-mem-plugin",
+        "dockerfile": "deploy/kagent/claude-mem/Dockerfile.claude-mem-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/claude-mem/claude-mem-codex.yaml",
+          "claude": "deploy/kagent/claude-mem/claude-mem-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": false,
+        "digest": null
+      },
+      "versions": [
+        { "version": "17.1.1", "releasedAt": "2026-11-29", "commit": "8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc" }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/claude-mem.svg",
+        "href": "/icons/plugins/claude-mem.svg"
+      },
+      "skills": [
+        { "name": "mem-search", "enabled": true },
+        { "name": "knowledge-agent", "enabled": true },
+        { "name": "handoff", "enabled": true },
+        { "name": "smart-explore", "enabled": true },
+        { "name": "learn-codebase", "enabled": true },
+        { "name": "pathfinder", "enabled": true }
+      ],
+      "requirements": {
+        "packages": [ "git", "node>=22", "bun>=1.3" ],
+        "dockerfile": [
+          "ARG CLAUDE_MEM_VERSION=v17.1.1",
+          "RUN git clone --depth 1 --branch \"${CLAUDE_MEM_VERSION}\" https://github.com/thedotmack/claude-mem.git /tmp/claude-mem && mkdir -p /opt/claude-mem/scripts && cp /tmp/claude-mem/plugin/scripts/hook-service.cjs /tmp/claude-mem/plugin/scripts/bun-runner.js /opt/claude-mem/scripts/ && rm -rf /tmp/claude-mem && mkdir -p /data/.qoder/hooks && chown -R 65532:65532 /data /opt/claude-mem",
+          "COPY --from=claude-mem-bun /usr/local/bin/bun /usr/local/bin/bun",
+          "COPY harness/qoder/claude-mem/hooks.json /data/.qoder/hooks/hooks.json"
+        ],
+        "writablePaths": [ ".qoder/hooks/" ],
+        "appliedTo": "go/harness/qoder/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Before re-deriving context, recall it: when a claude-mem memory server is bound to this agent, search past sessions with search, then timeline, then get_observations, and prefer smart_search/smart_outline over reading whole files while exploring. Close a long task with handoff so the next session starts from a written state. Do not claim memory was written by this bundle: capture is the harness's lifecycle hooks, which live in the runtime image.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "17.1.1",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The bundle mounts memory prompts only. Capture is claude-mem's lifecycle hooks, which a bundle cannot install: they run from the harness's own config directory and need a JS runtime, and the codex runtime image is alpine with a musl CLI and no node or bun (docs/HARNESS_CAPABILITY_MATRIX.md section 6), so a codex session is recall-only.",
+            "The bundle carries no mcp.json, so recall depends on a RemoteMCPServer bound to the memory guard. Without that binding the skills name tools that are not present."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "17.1.1",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The bundle mounts memory prompts only. Capture is claude-mem's lifecycle hooks, which a bundle cannot install: they run from the harness's own config directory and need a JS runtime, and the claude runtime image is alpine with a musl CLI and no node or bun (docs/HARNESS_CAPABILITY_MATRIX.md section 6), so a claude session is recall-only.",
+            "The bundle carries no mcp.json, so recall depends on a RemoteMCPServer bound to the memory guard. Without that binding the skills name tools that are not present."
+          ]
+        },
+        "qodercli": {
+          "status": "declared",
+          "engine": "byo",
+          "version": "17.1.1",
+          "cliKey": "qodercli",
+          "mcp": false,
+          "runtimeImage": "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8",
+          "limitations": [
+            "The one column where capture exists, and it exists in the image rather than the bundle: go/harness/qoder/Dockerfile bakes hook-service.cjs, bun-runner.js and bun, and registers /data/.qoder/hooks/hooks.json. The pinned runtime digest predates that layer, so the cell is live only on an image rebuilt from it.",
+            "No committed four-CR manifest: scripts/gen-kagent-manifests.js passes no workload image or entrypoint, which buildCrSet requires of the byo engine, so a byo cell has no generated manifest until that pipeline exists. Apply it from the tenant chart instead, which renders the hook env and the egress grant together.",
+            "smart-explore's AST tools depend on the memory service provisioning a tree-sitter CLI on first use; where that fetch is blocked the skill falls back to ordinary file reads."
+          ]
+        },
+        "dsh": {
+          "status": "unsupported",
+          "engine": "byo",
+          "cliKey": "dsh",
+          "mcp": false,
+          "blockedOn": "go/harness/dsh/Dockerfile",
+          "limitations": [
+            "dsh has hook events in its types and a hooks-bridges plugin in its own docs, but no hooks file a runtime image can register and no hook keys in dsh --profile headless --dump-config-schema, so capture has nothing to attach to. Recall works today through the bound RemoteMCPServer, which is not a bundle concern."
+          ]
+        }
+      }
     }
   ]
 }

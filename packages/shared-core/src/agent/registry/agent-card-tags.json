@@ -9,6 +9,7 @@
     "graphify": ["research", "engineering", "quality"],
     "code-review-graph": ["quality", "security", "engineering"],
     "hallmark": ["quality", "testing"],
+    "claude-mem": ["coding", "engineering", "research"],
     "security-audit": ["security", "compliance"]
   }
 }
