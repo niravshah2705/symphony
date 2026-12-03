@@ -115,6 +115,48 @@ test('inspectFrame reads agent-produced files in both JSON spellings', () => {
   );
 });
 
+test('inspectFrame marks a container whole when the frame does not append to it', () => {
+  const chunk = (text: string, append?: boolean) =>
+    JSON.stringify({
+      artifactUpdate: { taskId: 't1', contextId: 'c1', ...(append === undefined ? {} : { append }), artifact: { artifactId: 'a1', parts: [{ text }] } },
+    });
+  // `append: true` extends, so a reader must not treat it as a restatement; the
+  // update without it carries the assembled artifact, and so does the task frame.
+  assert.deepEqual(inspectFrame(chunk('mock '))?.answers, [{ key: 'artifact:a1', text: 'mock ', snapshot: true }]);
+  assert.deepEqual(inspectFrame(chunk('reply', true))?.answers, [{ key: 'artifact:a1', text: 'reply', snapshot: false }]);
+  assert.deepEqual(inspectFrame(chunk('mock reply'))?.answers, [{ key: 'artifact:a1', text: 'mock reply', snapshot: true }]);
+  const task = inspectFrame('{"task":{"id":"t1","contextId":"c1","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"artifactId":"a1","parts":[{"text":"mock reply"}]}]}}');
+  assert.deepEqual(task?.answers, [{ key: 'artifact:a1', text: 'mock reply', snapshot: true }]);
+  // A message is not an artifact container, so nothing is asserted about it here.
+  assert.deepEqual(inspectFrame('{"message":{"messageId":"m1","role":"ROLE_AGENT","parts":[{"text":"hi"}]}}')?.answers, [{ key: 'message', text: 'hi' }]);
+});
+
+// This is the spelling that actually arrives: kagent's runtime marshals parts with
+// a2a-go, which flattens the oneof onto the part — bytes on `raw`, a link on `url`
+// — and puts mediaType/filename beside them. Reading only the nested `file` object
+// made every agent-produced file invisible to the browser.
+test('inspectFrame reads the flat a2a-go file spelling the runtime emits', () => {
+  const inline = JSON.stringify({
+    artifactUpdate: {
+      taskId: 't1',
+      contextId: 'c1',
+      artifact: { artifactId: 'a1', parts: [{ raw: 'aGVsbG8=', mediaType: 'image/png', filename: 'shot.png' }] },
+    },
+  });
+  assert.deepEqual(inspectFrame(inline)?.files, [{ bytes: 'aGVsbG8=', mimeType: 'image/png', name: 'shot.png' }]);
+  assert.equal(inspectFrame(inline)?.answer, undefined, 'raw bytes are not answer text');
+
+  const linked = JSON.stringify({
+    artifactUpdate: { taskId: 't1', artifact: { parts: [{ url: 'https://x/y.pdf', mediaType: 'application/pdf' }] } },
+  });
+  assert.deepEqual(inspectFrame(linked)?.files, [{ uri: 'https://x/y.pdf', mimeType: 'application/pdf' }]);
+
+  // A text part carries no file keys, and a flat file part must not be mistaken
+  // for one: the union is exactly one of text/raw/data/url.
+  const text = JSON.stringify({ artifactUpdate: { taskId: 't1', artifact: { parts: [{ text: 'hi' }] } } });
+  assert.equal(inspectFrame(text)?.files, undefined);
+});
+
 test('inspectFrame separates thinking from the answer', () => {
   const thought = { text: 'let me check the file', metadata: { [THOUGHT_PART_KEY]: true } };
   const answer = { text: 'the answer' };

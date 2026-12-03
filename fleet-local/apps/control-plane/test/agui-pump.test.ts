@@ -116,6 +116,26 @@ test('the terminal task replays a streamed artifact without doubling the answer'
   assert.equal(deltas.join(''), 'Hi! How can I help you today?');
 });
 
+// Observed live on the kagent harness (mock worker, tenant-991a315d): the answer
+// streams as `mock ` then `reply`, and the runtime closes by writing the WHOLE
+// artifact again — same artifactId, no `append`, which in A2A sets the artifact
+// rather than extending it — before the terminal task replays it a second time.
+// Reading that restatement as a chunk is what tripled the answer in the bubble.
+test('an artifact restated without append is not spoken again', async () => {
+  const blocks = [
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-m', parts: [{ text: 'mock ' }] } } }),
+    frame({ artifactUpdate: { ...TASK, append: true, artifact: { artifactId: 'art-m', parts: [{ text: 'reply' }] } } }),
+    frame({ artifactUpdate: { ...TASK, artifact: { artifactId: 'art-m', parts: [{ text: 'mock reply' }] } } }),
+    frame({ task: { id: 'task-9', contextId: 'ctx-9', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [{ artifactId: 'art-m', parts: [{ text: 'mock reply' }] }] } }),
+  ];
+  const { events } = await run(blocks);
+  const deltas = events
+    .filter((event) => event.type === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => (event as { delta?: string }).delta);
+  assert.deepEqual(deltas, ['mock ', 'reply']);
+  assert.equal(deltas.join(''), 'mock reply');
+});
+
 // The same replay on the reasoning channel: thought parts stream, then the
 // terminal task carries the whole artifact again.
 test('the terminal task replays streamed reasoning without doubling the thought', async () => {
@@ -353,6 +373,33 @@ test('an abort after a terminal state does not cancel', async () => {
   });
   assert.equal(settlement.outcome, 'completed', 'a run that finished is not an abort');
   assert.deepEqual(cancelled, []);
+});
+
+// The stuck-row bug: `aborted` is only read between frames, so a client that
+// leaves while the agent is thinking — no frames for a minute at a time, which is
+// the normal shape of a codex run — parked this loop indefinitely. The row stayed
+// 'running', the seconds it burned were never metered, and the UI showed a
+// conversation that never ended. The signal must break the READ.
+test('a client that leaves during agent silence still settles', async () => {
+  const controller = new AbortController();
+  const silent = new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+  const cancelled: string[] = [];
+  const pumping = pumpTurn({
+    upstream: silent,
+    session: row(),
+    thoughts: false,
+    aborted: () => controller.signal.aborted,
+    signal: controller.signal,
+    onCancel: async (taskId) => {
+      cancelled.push(taskId);
+    },
+  } as Pump);
+  // Nothing on this stream will ever wake the loop, so only the abort can end it.
+  const hung = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('pump still reading after the client left')), 2000));
+  controller.abort();
+  const settlement = await Promise.race([pumping, hung]);
+  assert.equal(settlement.outcome, 'client_abort');
+  assert.deepEqual(cancelled, [], 'no task id was ever seen, so there is nothing to cancel');
 });
 
 test('a cancel the upstream refuses settles the turn anyway', async () => {

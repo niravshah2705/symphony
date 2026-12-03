@@ -2,7 +2,7 @@ import { actorComputeEventId, customerId } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { isOutcome, settlementPolicy, type Outcome } from '../a2a/contract.ts';
 import { flexprice } from '../clients/flexprice.ts';
-import { listUnmeteredSettled, markMetered, type SessionRow } from '../db/sessions.ts';
+import { abandonStaleTurns, listUnmeteredSettled, markMetered, type SessionRow } from '../db/sessions.ts';
 import { getUser } from '../db/users.ts';
 import { recordActorSeconds } from './otlp.ts';
 
@@ -61,14 +61,35 @@ export function buildActorComputeEvent(s: SessionRow, rawUser: string): ActorCom
   };
 }
 
+// The ceiling one turn may legitimately stay open for. The ingress and the
+// oauth2-proxy both carry upstream-timeout=1800s, so no stream the platform is
+// still reading can outlive that; the margin keeps a slow final settle from being
+// reaped while it is being written.
+export const TURN_CEILING_SECONDS = 1800 + 900;
+
+export function staleTurnCutoff(now: Date, ceilingSeconds = TURN_CEILING_SECONDS): Date {
+  return new Date(now.getTime() - ceilingSeconds * 1000);
+}
+
+// The outcome a reaped turn settles as. It is passed INTO the write rather than
+// spelled in the SQL so that the row the reaper closes and the policy that decides
+// its billing can never drift apart — one spelling, checked by test/metering-policy.
+export const ABANDONED_OUTCOME: Outcome = 'upstream_error';
+
 // Replaces the absent symphony orchestrator: on a settled turn, emit the measured
 // compute seconds to Flexprice (fleet.actor_compute, dedup by event_id) and to
 // Prometheus via OTLP. Retries are safe — the event_id is deterministic and
 // metered_at is only stamped once the emit succeeded.
-//
-// A turn the platform broke is acknowledged with 0 seconds rather than left
-// un-metered: it must not be billed, and it must not re-enter every sweep.
 export async function sweepOnce(): Promise<number> {
+  // Reap before listing, so a row closed here is accounted by this same pass and
+  // the org's offboarding gate — which waits for zero running sessions — clears.
+  const abandoned = await abandonStaleTurns(staleTurnCutoff(new Date()), ABANDONED_OUTCOME);
+  for (const s of abandoned) {
+    // Any of the three handles may be null — a row created before the A2A ids
+    // were stamped has none of them, and the session id alone still identifies it.
+    const conversation = s.thread_id ?? s.kagent_session_id ?? s.kagent_task_id ?? 'no handle';
+    console.warn(`sweeper: closed an abandoned turn ${s.id} (org ${s.org_id}, conversation ${conversation})`);
+  }
   const sessions = await listUnmeteredSettled();
   let metered = 0;
   for (const s of sessions) {

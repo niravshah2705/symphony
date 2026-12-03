@@ -76,19 +76,29 @@ function answersOf(...candidates: unknown[]): string {
 export interface WireTextGroup {
   key: string;
   text: string;
+  /**
+   * This frame states the container's whole text rather than extending it, so what
+   * was already spoken from it is a replay. A2A says so two ways: the terminal task
+   * carries every artifact in full, and an artifact-update WITHOUT `append` sets the
+   * artifact instead of appending to it — which is exactly how kagent closes a
+   * streamed answer: `mock `, `reply`, then the same artifactId again holding
+   * `mock reply`. Absent on containers this rule does not cover (a message, a status
+   * message), where the reader falls back to the view.
+   */
+  snapshot?: boolean;
 }
 
 // The same text as `answersOf` / `thoughtsOf`, split per container so a reader
 // can dedupe one artifact's replay without swallowing another's equally-worded
 // output.
-function textGroups(thought: boolean, artifacts: unknown, parts: unknown, statusParts: unknown): WireTextGroup[] {
+function textGroups(thought: boolean, artifacts: unknown, parts: unknown, statusParts: unknown, artifactsSnapshot: boolean): WireTextGroup[] {
   const groups: WireTextGroup[] = [];
   if (Array.isArray(artifacts)) {
     artifacts.forEach((item, index) => {
       const container = isObj(item) ? item : {};
       const nested = Array.isArray(container.parts) ? container.parts : [container];
       const text = thought ? thoughtsOf(nested) : answersOf(nested);
-      if (text) groups.push({ key: `artifact:${str(container.artifactId) ?? index}`, text });
+      if (text) groups.push({ key: `artifact:${str(container.artifactId) ?? index}`, text, snapshot: artifactsSnapshot });
     });
   }
   for (const [key, container] of [
@@ -144,21 +154,24 @@ export interface WireFile {
   name?: string;
 }
 
-// An A2A FilePart in either JSON spelling: the REST binding's discriminated
-// `{kind:"file", file:{…}}`, and the proto-JSON oneof with the file fields flat
-// on the part. Read tolerantly like every other frame field.
+// An A2A FilePart in any of its JSON spellings. a2a-go — what the kagent runtime
+// marshals with — flattens the part: bytes ride `raw` (base64) and a link rides
+// `url`, with `mediaType` and `filename` as siblings. The REST binding nests them
+// in `{kind:"file", file:{…}}` and the proto-JSON oneof names the byte field
+// `bytes`. Read tolerantly like every other frame field: a file the browser never
+// sees is a deliverable the agent produced and nobody can open.
 function readFilePart(part: Obj): WireFile | undefined {
-  const file = isObj(part.file) ? part.file : str(part.kind) === 'file' ? part : undefined;
-  if (!file) return undefined;
-  const bytes = str(file.bytes);
-  const uri = str(file.uri) ?? str(file.url);
+  const nested = isObj(part.file) ? part.file : str(part.kind) === 'file' ? part : undefined;
+  const file = nested ?? part;
+  const bytes = str(file.bytes) ?? (nested ? undefined : str(part.raw));
+  const uri = str(file.uri) ?? str(file.url) ?? (nested ? undefined : str(part.url));
   if (bytes === undefined && uri === undefined) return undefined;
   const out: WireFile = {};
   if (bytes !== undefined) out.bytes = bytes;
   if (uri !== undefined) out.uri = uri;
-  const mimeType = str(file.mimeType) ?? str(file.mime_type);
+  const mimeType = str(file.mimeType) ?? str(file.mime_type) ?? str(part.mediaType);
   if (mimeType) out.mimeType = mimeType;
-  const name = str(file.name);
+  const name = str(file.name) ?? str(part.filename);
   if (name) out.name = name;
   return out;
 }
@@ -320,8 +333,11 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const artifacts = view === 'task' ? node.artifacts : view === 'artifact-update' ? [node.artifact] : undefined;
   const parts = view === 'message' ? node.parts : undefined;
   const statusParts = status && isObj(status.message) ? status.message.parts : undefined;
-  const answerGroups = textGroups(false, artifacts, parts, statusParts);
-  const thoughtGroups = textGroups(true, artifacts, parts, statusParts);
+  // Only `append: true` extends an artifact; an update without it — and the terminal
+  // task, which lists every artifact in full — states the whole container.
+  const artifactsSnapshot = view !== 'artifact-update' || node.append !== true;
+  const answerGroups = textGroups(false, artifacts, parts, statusParts, artifactsSnapshot);
+  const thoughtGroups = textGroups(true, artifacts, parts, statusParts, artifactsSnapshot);
   if (thoughtGroups.length > 0) frame.thoughts = thoughtGroups;
   const thought = thoughtGroups.map((group) => group.text).join('');
   if (thought) frame.thought = thought;

@@ -97,12 +97,14 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   const fileKey = (file: WireFile): string =>
     file.uri ?? `${file.name ?? ''}|${file.mimeType ?? ''}|${file.bytes?.length ?? 0}|${file.bytes?.slice(0, 64) ?? ''}`;
 
-  // Answer and reasoning text ride the same replay: kagent streams an artifact
-  // chunk by chunk, then repeats the assembled artifact on the terminal task
-  // frame. Only that snapshot is read as the whole container — on a chunk frame
-  // the text is an append by definition, so an agent that says "ok" and then
-  // "ok" again keeps both words. Keyed per container, because a second artifact
-  // that opens with the first one's wording is new text, not a replay.
+  // Answer and reasoning text ride the same replay: kagent streams an artifact chunk
+  // by chunk, then restates it — once as an artifact-update on the SAME artifactId
+  // without `append` (which sets the artifact, per A2A) and again assembled on the
+  // terminal task frame. `inspectFrame` marks a container whole when a frame does not
+  // `append: true` to it, and a whole container only speaks what the chunks missed. An
+  // append chunk is never a replay, so an agent that says "ok" and then "ok" again
+  // keeps both words; a second artifact with the first one's wording is a new container
+  // and is spoken in full.
   const spokenText = new Map<string, string>();
   const newText = (key: string, text: string, snapshot: boolean): string => {
     const spoken = spokenText.get(key) ?? '';
@@ -248,7 +250,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
 
       // Reasoning first, then the answer: opening the answer closes the thought.
       for (const group of textGroups(frame.thoughts, frame.thought, 'thought')) {
-        const delta = newText(`t:${group.key}`, group.text, snapshot);
+        const delta = newText(`t:${group.key}`, group.text, group.snapshot ?? snapshot);
         if (!delta) continue;
         out.push(...openReasoning());
         out.push({ type: EventType.REASONING_MESSAGE_CONTENT, messageId: reasoningId, delta });
@@ -280,7 +282,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       // say it again on RUN_ERROR. Failed state outranks "it is text".
       if (!failure) {
         for (const group of textGroups(frame.answers, frame.answer)) {
-          const delta = newText(`a:${group.key}`, group.text, snapshot);
+          const delta = newText(`a:${group.key}`, group.text, group.snapshot ?? snapshot);
           if (!delta) continue;
           out.push(...openText());
           textSpoken = true;
