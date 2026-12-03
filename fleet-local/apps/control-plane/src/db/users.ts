@@ -37,6 +37,8 @@ export interface UserOrg {
   role: string;
   status: OrgStatus;
   dedicated_pool: boolean;
+  /** The create-time agent restriction; empty means the org was given the whole catalog. */
+  agent_ids: string[];
 }
 
 // A deleted org carries no rows here by construction: the teardown's last step
@@ -50,7 +52,7 @@ export type UserOrgView = UserOrg & { mode: TenantMode };
 
 export async function orgsForUser(userId: string): Promise<UserOrgView[]> {
   const res = await query<UserOrg>(
-    `SELECT o.id, o.slug, o.name, m.role, o.status, o.dedicated_pool
+    `SELECT o.id, o.slug, o.name, m.role, o.status, o.dedicated_pool, o.agent_ids
        FROM org_members m JOIN orgs o ON o.id = m.org_id
       WHERE m.user_id = $1
       ORDER BY o.created_at`,

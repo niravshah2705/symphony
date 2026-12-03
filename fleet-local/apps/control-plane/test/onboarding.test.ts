@@ -15,6 +15,9 @@ const ctx = {
   userId: 'user-uuid',
   userEmail: 'nirav@example.com',
   dedicatedPool: false,
+  // Empty = the whole catalog: the restriction only exists when an org was created with
+  // some boxes unticked.
+  agentIds: [],
 };
 
 type States = Partial<Record<OnboardingStepId, StepState>>;
@@ -146,7 +149,8 @@ test('resume retries a previously failed step with a fresh attempt budget', asyn
   assert.equal(states.org?.attempt, 1);
 });
 
-test('an independent step still runs when a sibling fails', async () => {  const executors = {
+test('an independent step still runs when a sibling fails', async () => {
+  const executors = {
     ...ok,
     namespace: async () => {
       throw new Error('ns boom');

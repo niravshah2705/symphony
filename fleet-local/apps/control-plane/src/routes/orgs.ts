@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireAuth } from '../auth/plugin.ts';
 import { assertMember, orgsForUser } from '../db/users.ts';
 import { addMember, createOrg, findOrgById, orgNameTaken, setOrgStatus } from '../db/orgs.ts';
+import { normalizeAgentSelection } from '@fleet-local/shared';
 import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
@@ -86,9 +87,26 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/orgs', { preHandler: requireAuth }, async (request, reply) => {
-    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean };
+    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean; agents?: string[] };
     if (!body.name?.trim()) return refused(reply, 400, 'name is required');
     const dedicatedPool = body.dedicatedPool === true;
+    // The create dialog's agent list is fixed in the SPA while the catalog is configured
+    // per deployment (FLEET_MODELS plus a BYO row only when its image is set). Validating
+    // here is what turns that drift into one loud 400 instead of an org silently missing
+    // the agent the operator ticked.
+    let agentIds: string[] = [];
+    if (body.agents !== undefined) {
+      if (!Array.isArray(body.agents)) return refused(reply, 400, 'agents must be a list of catalog ids');
+      const selection = normalizeAgentSelection(body.agents, config.modelCatalog);
+      if (selection.unknown.length > 0) {
+        return refused(
+          reply,
+          400,
+          `this cluster has no agent named ${selection.unknown.join(', ')} — it offers ${config.modelCatalog.map((m) => m.id).join(', ')}`,
+        );
+      }
+      agentIds = selection.ids;
+    }
     // Nothing user-typed names a cluster object any more — the id is a uuid the DB mints
     // — so a double submit cannot be caught by a slug conflict. The name is what a
     // second click collides on, and it is the only thing the operator recognises.
@@ -108,7 +126,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
           'run scripts/setup/s07b-shared-tenant.sh (or create the organisation with a dedicated worker pool)',
       );
     }
-    const org = await createOrg(body.name.trim(), dedicatedPool);
+    const org = await createOrg(body.name.trim(), dedicatedPool, agentIds);
     await addMember(org.id, request.fleetUser!.id, 'owner');
     return reply.code(201).send({ org });
   });
@@ -152,7 +170,15 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     const send = (event: string, data: unknown) => reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     try {
       const { states, complete } = await runOrgOnboarding(
-        { orgId, orgSlug: org.slug, orgName: org.name, dedicatedPool: org.dedicated_pool, userId: user.id, userEmail: user.email },
+        {
+          orgId,
+          orgSlug: org.slug,
+          orgName: org.name,
+          dedicatedPool: org.dedicated_pool,
+          agentIds: org.agent_ids,
+          userId: user.id,
+          userEmail: user.email,
+        },
         ({ state }) => send('step', state),
       );
       send('done', { complete, states });
@@ -203,7 +229,15 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     };
     try {
       const { states, complete } = await runOrgOffboarding(
-        { orgId, orgSlug: org.slug, orgName: org.name, dedicatedPool: org.dedicated_pool, userId: user.id, userEmail: user.email },
+        {
+          orgId,
+          orgSlug: org.slug,
+          orgName: org.name,
+          dedicatedPool: org.dedicated_pool,
+          agentIds: org.agent_ids,
+          userId: user.id,
+          userEmail: user.email,
+        },
         ({ state }) => send('step', state),
       );
       // An incomplete run leaves the org in offboarding: still gated, still visible

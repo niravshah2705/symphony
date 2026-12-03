@@ -10,9 +10,11 @@ export interface OrgRow {
   name: string;
   status: OrgStatus;
   dedicated_pool: boolean;
+  /** Catalog ids this org was restricted to at create; empty means the whole catalog. */
+  agent_ids: string[];
 }
 
-const COLS = 'id, slug, name, status, dedicated_pool';
+const COLS = 'id, slug, name, status, dedicated_pool, agent_ids';
 
 export async function findOrgById(id: string): Promise<OrgRow | undefined> {
   return one<OrgRow>(`SELECT ${COLS} FROM orgs WHERE id = $1`, [id]);
@@ -44,7 +46,11 @@ async function tokenTaken(token: string): Promise<boolean> {
 // user input names a cluster object any more. onboarding/names.ts turns the id into the
 // namespace/release/Secret/object names, so a row alone reproduces every name — which is
 // what lets offboarding rebuild them without reading the projects table.
-export async function createOrg(name: string, dedicatedPool = false): Promise<OrgRow> {
+export async function createOrg(
+  name: string,
+  dedicatedPool = false,
+  agentIds: readonly string[] = [],
+): Promise<OrgRow> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const id = randomUUID();
     if (await tokenTaken(orgToken(id))) continue;
@@ -52,9 +58,9 @@ export async function createOrg(name: string, dedicatedPool = false): Promise<Or
     // Postgres deduces ONE type per numbered parameter — `$1, $1` fails with
     // "inconsistent types deduced for parameter $1" before a row is ever written.
     const row = await one<OrgRow>(
-      `INSERT INTO orgs (id, slug, name, dedicated_pool) VALUES ($1::uuid, $1::text, $2, $3)
+      `INSERT INTO orgs (id, slug, name, dedicated_pool, agent_ids) VALUES ($1::uuid, $1::text, $2, $3, $4::text[])
        RETURNING ${COLS}`,
-      [id, name, dedicatedPool],
+      [id, name, dedicatedPool, agentIds],
     );
     if (row) return row;
   }

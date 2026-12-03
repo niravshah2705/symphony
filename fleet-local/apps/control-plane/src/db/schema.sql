@@ -27,6 +27,14 @@ ALTER TABLE orgs ADD COLUMN IF NOT EXISTS status_updated_at timestamptz NOT NULL
 -- identifies them as legacy and leaves their names alone.
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS dedicated_pool boolean NOT NULL DEFAULT false;
 
+-- Which catalog rows this org's onboarding renders. Like dedicated_pool it is decided
+-- before any cluster object exists, and it is a RESTRICTION rather than a snapshot of
+-- the catalog: '{}' means the whole catalog, so the orgs created before this column —
+-- and every create where all the boxes were ticked — still receive a row added to
+-- FLEET_MODELS later. shared/selectCatalog turns the column into the org's catalog on
+-- every read; nothing else may re-derive it.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS users (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email       text NOT NULL UNIQUE,

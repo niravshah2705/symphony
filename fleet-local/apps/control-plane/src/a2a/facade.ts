@@ -18,7 +18,7 @@
 
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { ModelCatalogEntry } from '@fleet-local/shared';
+import { selectCatalog, type ModelCatalogEntry } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { findOrgById } from '../db/orgs.ts';
 import { findProjectById } from '../db/projects.ts';
@@ -100,7 +100,22 @@ async function projectAgent(ctx: FacadeContext): Promise<ProjectAgent> {
   if (!project.agent_name || !project.agent_namespace) {
     throw new A2ARequestError(409, 'project onboarding incomplete', { reason: 'onboarding_incomplete' });
   }
-  return resolveAgent(org, project, defaultEntry().id);
+  return defaultProjectAgent(org, project);
+}
+
+// The catalog as this org sees it: the picker, the turn, and the namespace must agree, or
+// a resolved agent name has no object behind it and the failure surfaces as an upstream
+// controller error the facade can only relay.
+function orgCatalog(org: OrgRow): ModelCatalogEntry[] {
+  return selectCatalog(config.modelCatalog, org.agent_ids);
+}
+
+// Where a new conversation lands: the org's default row, or — when the org declined the
+// catalog's `default` entry at create — the first row it actually has. An org's card and
+// its no-modelId turn must both resolve here, so neither can name an Agent that was never
+// rendered into the namespace.
+export function defaultProjectAgent(org: OrgRow, project: ProjectRow): ProjectAgent {
+  return resolveAgent(org, project, defaultEntry(orgCatalog(org)).id);
 }
 
 // The project row is the record of what onboarding actually installed, so its namespace
@@ -156,7 +171,7 @@ export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ se
   if (!project || project.org_id !== ctx.orgId) throw new A2ARequestError(404, 'project not found');
   const org = await findOrgById(ctx.orgId);
   if (!org) throw new A2ARequestError(404, 'org not found');
-  const catalog = config.modelCatalog;
+  const catalog = orgCatalog(org);
 
   // The model rides on message.metadata (the A2A Message has no other field for
   // it) and nothing else: there is no header fallback, so a choice cannot arrive

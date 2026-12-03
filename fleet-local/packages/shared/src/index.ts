@@ -187,6 +187,46 @@ export function withByoCatalog(
   return out;
 }
 
+// The catalog one org was provisioned from. `ids` is a restriction and not a
+// snapshot: empty means the whole catalog, so an org created before a runtime
+// existed still receives it, and a create that ticked everything stores nothing.
+// Order always comes from `catalog`, never from the submitted selection, so the
+// render contract is identical for two orgs that selected the same rows differently.
+export function selectCatalog(
+  catalog: readonly ModelCatalogEntry[],
+  ids: readonly string[],
+): ModelCatalogEntry[] {
+  if (ids.length === 0) return [...catalog];
+  const picked = catalog.filter((m) => ids.includes(m.id));
+  // An org with no rows has no Agent for `attach` to bind and no model to offer in
+  // the picker, which is a worse failure than provisioning a row it declined. So a
+  // selection that matches nothing — every id retired from the catalog, or a hand
+  // written row — falls back to the whole catalog instead of returning [].
+  return picked.length > 0 ? picked : [...catalog];
+}
+
+// Validate a create-time selection against the live catalog: dedupe, keep the ids
+// the deployment actually has, report the rest so the route can name both halves
+// in its 400. A fixed UI list against a configurable catalog drifts silently
+// otherwise, and the silent version is an org missing an agent the operator ticked.
+export function normalizeAgentSelection(
+  submitted: readonly string[],
+  catalog: readonly ModelCatalogEntry[],
+): { ids: string[]; unknown: string[] } {
+  const known = new Set(catalog.map((m) => m.id));
+  const ids: string[] = [];
+  const unknown: string[] = [];
+  for (const value of submitted) {
+    const id = typeof value === 'string' ? value.trim() : '';
+    if (!id || ids.includes(id)) continue;
+    if (known.has(id)) ids.push(id);
+    else unknown.push(id);
+  }
+  // Full coverage is stored as empty rather than as the id list, so a row added to
+  // the catalog later reaches an org that asked for everything.
+  return { ids: ids.length === known.size ? [] : ids, unknown };
+}
+
 export function encodeBaggage(entries: Record<string, string | undefined>): string {
   return Object.entries(entries)
     .filter(([, v]) => v !== undefined && v !== '')

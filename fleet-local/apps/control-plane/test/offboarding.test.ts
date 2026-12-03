@@ -15,6 +15,9 @@ const ctx = {
   userId: 'user-uuid',
   userEmail: 'nirav@example.com',
   dedicatedPool: false,
+  // Empty = the whole catalog: the restriction only exists when an org was created with
+  // some boxes unticked.
+  agentIds: [],
 };
 
 type States = Partial<Record<OffboardingStepId, StepState<OffboardingStepId>>>;

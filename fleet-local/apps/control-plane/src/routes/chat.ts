@@ -2,10 +2,11 @@ import type { FastifyInstance } from 'fastify';
 import { requireAuth } from '../auth/plugin.ts';
 import { config } from '../config.ts';
 import { assertMember } from '../db/users.ts';
+import { findOrgById } from '../db/orgs.ts';
 import { findProjectById } from '../db/projects.ts';
 import { getSession, settleTurn } from '../db/sessions.ts';
 import { a2aHeaders, agentCard, makeTraceparent } from '../kagent/a2a.ts';
-import type { ModelCatalogEntry } from '@fleet-local/shared';
+import { selectCatalog, type ModelCatalogEntry } from '@fleet-local/shared';
 
 // The picker's rows. An experimental entry is rendered in the tenant but not
 // offered: selecting it would fail the turn instead of degrading the others, and
@@ -23,7 +24,10 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
     await assertMember(orgId, request.fleetUser!.id);
     const project = await findProjectById(projectId);
     if (!project || project.org_id !== orgId) return reply.code(404).send({ error: 'project not found' });
-    return { models: chatModels(config.modelCatalog) };
+    // The org's own subset: offering a model whose Agent was declined at create would
+    // send the turn to the controller for a name that does not exist in the namespace.
+    const org = await findOrgById(orgId);
+    return { models: chatModels(selectCatalog(config.modelCatalog, org?.agent_ids ?? [])) };
   });
 
   app.get('/api/orgs/:orgId/projects/:projectId/agent-card', { preHandler: requireAuth }, async (request, reply) => {

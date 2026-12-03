@@ -16,6 +16,10 @@ export interface StepContext<S extends string = OnboardingStepId> {
   // shared namespace and a private tenant-<uuid> one, and the choice is made before any
   // cluster object exists to infer it from.
   dedicatedPool: boolean;
+  // Persisted on the org row for the same reason: it is decided at create, before any
+  // Agent exists to infer it from, and a resumed run must provision what the first
+  // attempt was told to. Empty means the whole catalog.
+  agentIds: readonly string[];
   userId: string;
   userEmail: string;
   // Results of already-completed steps, keyed by step id (e.g. project uuid,

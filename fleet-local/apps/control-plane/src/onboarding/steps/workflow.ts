@@ -4,6 +4,7 @@ import { mintQoderToken } from '../../credentials/qoderTokens.ts';
 import { assertNamesFit } from '../names.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import { buildTenantValues } from '../tenant-values.ts';
+import { selectCatalog } from '@fleet-local/shared';
 import type { StepExecutor } from '../machine.ts';
 
 // Diagram 3 (+P6/P7/P8/P9): install the tenant's kagent execution surface from
@@ -29,16 +30,19 @@ export const workflowStep: StepExecutor = async (ctx) => {
   if (secretName !== naming.secret) {
     throw new Error(`workflow step: key step produced Secret "${secretName}", naming says "${naming.secret}"`);
   }
+  // The org's own catalog: every object below is rendered from what it was given at
+  // create, so no step can provision an agent another step waits on.
+  const catalog = selectCatalog(config.modelCatalog, ctx.agentIds);
   // Names before mutation: an over-long catalog id must not be discovered after the
   // Secret is minted and the substrate release is patched, when unwinding it is a job
   // in its own right.
-  assertNamesFit(naming, config.modelCatalog);
+  assertNamesFit(naming, catalog);
 
   const values = buildTenantValues({
     orgId: ctx.orgId,
     naming,
     projectId,
-    catalog: config.modelCatalog,
+    catalog,
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,

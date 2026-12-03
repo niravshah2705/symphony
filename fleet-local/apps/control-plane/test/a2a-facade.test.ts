@@ -17,6 +17,9 @@ const org = (over: Partial<OrgRow> = {}): OrgRow => ({
   name: 'Demo',
   status: 'active',
   dedicated_pool: false,
+  // Empty = the whole catalog, which is what every org created before the agent
+  // checkboxes stored. The restricted case lives in agent-selection.test.ts.
+  agent_ids: [],
   ...over,
 });
 const project = (over: Partial<ProjectRow> = {}): ProjectRow => ({
