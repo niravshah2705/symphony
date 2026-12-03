@@ -112,8 +112,11 @@ else
   # strand online models in 401 forever. Also repairs a key that was patched
   # in with echo — trailing \n in the Secret becomes a control character in
   # the upstream Authorization header and aiohttp rejects every call.
-  # Never printed.
-  STORED_OR=$(kc -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.OPENROUTER_API_KEY}' | base64 -d)
+  # Never printed. The x sentinel is load-bearing: command substitution strips
+  # trailing newlines, so a bare read makes a key stored as "<key>\n" compare
+  # equal to its own trimmed form and this branch silently does nothing.
+  STORED_OR=$(kc -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.OPENROUTER_API_KEY}' | base64 -d; printf x)
+  STORED_OR=${STORED_OR%x}
   STORED_OR_CLEAN=$(printf %s "$STORED_OR" | tr -d ' \t\r\n')
   if [ -n "$STORED_OR" ] && [ "$STORED_OR" != "$STORED_OR_CLEAN" ]; then
     kc -n litellm patch secret litellm-fleet-secrets -p \

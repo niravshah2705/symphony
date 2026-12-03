@@ -69,6 +69,38 @@ function answersOf(...candidates: unknown[]): string {
   return found.filter((text) => text !== '').join('');
 }
 
+// One text container from the wire, named. An artifact is keyed by its A2A
+// artifactId — positionally when a binding omits it — because the terminal task
+// frame replays every artifact in full, and the only way to tell that replay
+// from a new chunk is the id the streamed chunk carried.
+export interface WireTextGroup {
+  key: string;
+  text: string;
+}
+
+// The same text as `answersOf` / `thoughtsOf`, split per container so a reader
+// can dedupe one artifact's replay without swallowing another's equally-worded
+// output.
+function textGroups(thought: boolean, artifacts: unknown, parts: unknown, statusParts: unknown): WireTextGroup[] {
+  const groups: WireTextGroup[] = [];
+  if (Array.isArray(artifacts)) {
+    artifacts.forEach((item, index) => {
+      const container = isObj(item) ? item : {};
+      const nested = Array.isArray(container.parts) ? container.parts : [container];
+      const text = thought ? thoughtsOf(nested) : answersOf(nested);
+      if (text) groups.push({ key: `artifact:${str(container.artifactId) ?? index}`, text });
+    });
+  }
+  for (const [key, container] of [
+    ['message', parts],
+    ['status', statusParts],
+  ] as const) {
+    const text = Array.isArray(container) ? (thought ? thoughtsOf(container) : answersOf(container)) : '';
+    if (text) groups.push({ key, text });
+  }
+  return groups;
+}
+
 export type FrameView = 'task' | 'status-update' | 'artifact-update' | 'message' | 'rpc-error' | 'unknown';
 
 // Tool calls ride the same containers thoughts do: artifact lists and bare part
@@ -178,8 +210,16 @@ export interface WireFrame {
   statusMessage?: string;
   /** Text of the parts marked as model reasoning in this frame. */
   thought?: string;
+  /** The same reasoning text, grouped per source container — see `answers`. */
+  thoughts?: WireTextGroup[];
   /** Text of the answer parts in this frame (artifacts / a message reply). */
   answer?: string;
+  /**
+   * The same answer text, grouped per source container. The AG-UI encoder reads
+   * this to suppress the terminal task's replay of an artifact it already
+   * streamed chunk by chunk; `answer` alone cannot tell the two apart.
+   */
+  answers?: WireTextGroup[];
   /**
    * This frame carried at least one agent-produced part. Text is only what WE
    * can read: a coding agent answering with a raw/url part produces output
@@ -280,11 +320,15 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const artifacts = view === 'task' ? node.artifacts : view === 'artifact-update' ? [node.artifact] : undefined;
   const parts = view === 'message' ? node.parts : undefined;
   const statusParts = status && isObj(status.message) ? status.message.parts : undefined;
-  const thought = thoughtsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
+  const answerGroups = textGroups(false, artifacts, parts, statusParts);
+  const thoughtGroups = textGroups(true, artifacts, parts, statusParts);
+  if (thoughtGroups.length > 0) frame.thoughts = thoughtGroups;
+  const thought = thoughtGroups.map((group) => group.text).join('');
   if (thought) frame.thought = thought;
   // An agent may answer through an artifact, a bare Message reply, or the status
   // message of the task — all three count as "the turn produced output".
-  const answer = answersOf(artifacts ?? [], parts ?? [], statusParts ?? []);
+  if (answerGroups.length > 0) frame.answers = answerGroups;
+  const answer = answerGroups.map((group) => group.text).join('');
   if (answer) frame.answer = answer;
   if (carriesParts(artifacts) || carriesParts(parts) || carriesParts(statusParts)) frame.producesOutput = true;
   const tools = toolsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
