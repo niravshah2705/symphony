@@ -7,6 +7,11 @@ export const tenantId = (orgSlug: string) => orgSlug;
 export const helmRelease = (orgSlug: string) => `${orgSlug}-kagent-tenant`;
 export const litellmSecretName = (orgSlug: string, projectSlug: string) => `litellm-${orgSlug}-${projectSlug}`;
 export const litellmSecretKey = 'key';
+// The claude-mem guard credential (deploy/claude-mem/guard.mjs) rides in the same
+// per-tenant Secret: the RemoteMCPServer names the key, the substrate egress gateway
+// substitutes the header. Lowercase because that is how the CRD compares it.
+export const memoryGuardSecretKey = 'MEMORY_GUARD_TOKEN';
+export const memoryGuardHeader = 'authorization';
 export const keyAlias = (orgId: string, projectId: string) => `fleet:${orgId}:${projectId}`;
 
 // The chart renders <tenant.id>-agent-<name>; P6 renders one agent per catalog

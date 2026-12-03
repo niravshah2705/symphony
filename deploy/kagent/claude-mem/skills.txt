@@ -1,0 +1,21 @@
+# claude-mem skills carried by the bundle. Upstream ships thirty under
+# plugin/skills/; this allowlist is the subset whose instructions a sandboxed
+# actor can actually follow: prompts that use the bound memory server's tools
+# (search / timeline / get_observations) or read the repository.
+#
+# The rest are excluded because they name a surface the actor does not have:
+#   how-it-works, timeline-report, weekly-digests, request-progress  shell out to
+#     the `claude-mem` CLI or `bun`, or read ~/.claude-mem;
+#   backup-setup, cloud-sync, ccs-align, screenpipe, owner-goals  drive the host
+#     machine, cmem.ai, or a screen recorder;
+#   babysit, standup, oh-my-issues, agent-cost-report  act on GitHub through gh;
+#   build, do, make-plan, build-and-release, release, version-bump, childhood,
+#     mode-creator, design-is, what-the, wowerpoint  are generic
+#     planning/release/comms prompts, not memory, and superpowers and
+#     agent-skills already publish that genre.
+mem-search
+knowledge-agent
+handoff
+smart-explore
+learn-codebase
+pathfinder

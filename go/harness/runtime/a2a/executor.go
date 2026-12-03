@@ -216,7 +216,22 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 
 		turn, err := e.validateRequest(reqCtx)
 		if err != nil {
-			fail("invalid_request", err)
+			// A refusal the caller cannot read is indistinguishable from a crash, and it
+			// costs the caller real money: the stream ends as a bare TASK_STATE_FAILED, so
+			// the BFF cannot tell a request it shaped wrongly from a run that broke. The
+			// runErr path below publishes the reason as the task's status.message; a request
+			// rejected before any compute was issued deserves the same explanation. A
+			// rejection without a task handle cannot carry one, so it stays an error only.
+			a2alog.Error(ctx, "Harness runtime request rejected", err)
+			result = tracing.Result{TaskState: string(a2atype.TaskStateFailed), Error: "invalid_request"}
+			endInvocation()
+			if reqCtx == nil || reqCtx.TaskID == "" || reqCtx.ContextID == "" {
+				yield(nil, err)
+				return
+			}
+			message := taskMessage(reqCtx, safeFailure(err.Error()))
+			apia2a.SetTimelinePosition(message, sink.nextTimelinePosition())
+			yield(a2atype.NewStatusUpdateEvent(reqCtx, a2atype.TaskStateFailed, message), nil)
 			return
 		}
 		// Capture the current turn's prompt only. A segment that answers an
@@ -869,14 +884,15 @@ func (e *Executor) validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn
 	}
 	// A message is the instruction plus the files it refers to. Text parts are
 	// joined in wire order because the facade sends the caption first and a
-	// runtime may split one answer across parts; file parts become attachments,
-	// and a part that is neither (structured data) is dropped rather than turned
-	// into a file nobody asked for.
+	// runtime may split one answer across parts; a reasoning part describes what
+	// the model already thought, not what it is being asked, so it never re-enters
+	// the prompt; file parts become attachments, and a part that is neither
+	// (structured data) is dropped rather than turned into a file nobody asked for.
 	var texts []string
 	var files []runtime.Attachment
 	total := 0
 	for _, part := range reqCtx.Message.Parts {
-		if part == nil {
+		if part == nil || apia2a.IsThought(part) {
 			continue
 		}
 		if text := part.Text(); text != "" {

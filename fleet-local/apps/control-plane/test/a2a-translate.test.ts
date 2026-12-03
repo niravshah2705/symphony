@@ -299,3 +299,17 @@ test('rewriteAgentCard refuses a card the client could not parse', () => {
   const legacy = rewriteAgentCard({ name: 'a', additionalInterfaces: [{ url: 'http://inside.svc' }] }, 'https://x/y');
   assert.equal((legacy.additionalInterfaces as { url: string }[])[0]?.url, 'https://x/y');
 });
+
+test('a status message is not the agent answering', () => {
+  // The refusal this whole change exists for: FAILED carrying the harness's own sentence.
+  // It counts as output the user can read (producesOutput) and must NOT count as the
+  // agent having run (agentOutput), which is what lets a never-started turn be written off.
+  const refusal = inspectFrame(
+    '{"jsonrpc":"2.0","result":{"statusUpdate":{"taskId":"t","contextId":"c","status":{"state":"TASK_STATE_FAILED","message":{"role":"ROLE_AGENT","parts":[{"text":"harness runtime accepts exactly one user text part"}]}}}}}',
+  );
+  assert.equal(refusal?.state, 'failed');
+  assert.equal(refusal?.producesOutput, true);
+  assert.equal(refusal?.agentOutput, undefined);
+  const answered = inspectFrame('{"jsonrpc":"2.0","result":{"artifactUpdate":{"taskId":"t","artifact":{"parts":[{"text":"a fix"}]}}}}');
+  assert.equal(answered?.agentOutput, true);
+});

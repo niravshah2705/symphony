@@ -26,20 +26,23 @@ available**, not "not filled in yet" — the reason is one of the three limits
 below, and it is recorded in the catalog so the blank is derived rather than
 typed.
 
-| kind | pack | kagent | codex | claude | opencode | dsh |
-|---|---|---|---|---|---|---|
-| plugin | [ecc](../deploy/kagent/ecc-plugin) | | 2.2.3 | 2.2.3 | | |
-| plugin | [agent-skills](https://github.com/addyosmani/agent-skills) | | 0.6.16 | 0.6.16 | | |
-| plugin | [superpowers](https://github.com/obra/superpowers) | | 7.0.2 | 7.0.2 | | |
-| plugin | [spec-kit](https://github.com/github/spec-kit) | | 1.4.2 | 1.4.2 | | |
-| plugin | [graphify](https://github.com/Graphify-Labs/graphify) | 0.9.112 | 0.9.112 | 0.9.112 | | |
-| plugin | [code-review-graph](https://github.com/tirth8205/code-review-graph) | 2.4.0 | 2.4.0 | 2.4.0 | | |
-| plugin | [hallmark](https://github.com/Nutlope/hallmark) | | 2.0.0 | 2.0.0 | | |
-| plugin | [egm](https://github.com/google/elephant-goldfish-model) | | 0.1.1 | 0.1.1 | | |
-| skill | [security-audit](https://github.com/cloudflare/security-audit-skill) | c1c8a8c14710 | c1c8a8c14710 | c1c8a8c14710 | | |
+| kind | pack | kagent | codex | claude | qodercli | opencode | dsh |
+|---|---|---|---|---|---|---|---|
+| plugin | [ecc](../deploy/kagent/ecc-plugin) | | 2.2.3 | 2.2.3 | | | |
+| plugin | [agent-skills](https://github.com/addyosmani/agent-skills) | | 0.6.16 | 0.6.16 | | | |
+| plugin | [superpowers](https://github.com/obra/superpowers) | | 7.0.2 | 7.0.2 | | | |
+| plugin | [spec-kit](https://github.com/github/spec-kit) | | 1.4.2 | 1.4.2 | | | |
+| plugin | [graphify](https://github.com/Graphify-Labs/graphify) | 0.9.112 | 0.9.112 | 0.9.112 | | | |
+| plugin | [code-review-graph](https://github.com/tirth8205/code-review-graph) | 2.4.0 | 2.4.0 | 2.4.0 | | | |
+| plugin | [hallmark](https://github.com/Nutlope/hallmark) | | 2.0.0 | 2.0.0 | | | |
+| plugin | [egm](https://github.com/google/elephant-goldfish-model) | | 0.1.1 | 0.1.1 | | | |
+| plugin | [claude-mem](https://github.com/thedotmack/claude-mem) | | 17.1.1 | 17.1.1 | 17.1.1 | | |
+| skill | [security-audit](https://github.com/cloudflare/security-audit-skill) | c1c8a8c14710 | c1c8a8c14710 | c1c8a8c14710 | | | |
 
-(Columns `deepagent`, `antigravity`, `qodercli`, `pi`, `omp` are in the CSV and
-are blank for every pack today; they are omitted here only so the table fits.)
+(Columns `deepagent`, `antigravity`, `pi`, `omp` are in the CSV and are blank for
+every pack today; they are omitted here only so the table fits. `claude-mem` is
+the first pack to hold the `qodercli` column, and
+[its live half is not in the bundle](#a-packs-live-half-may-not-be-in-the-bundle).)
 
 Legend, from `STATUSES` in
 [`plugin-catalog.js`](../packages/shared-core/src/agent/registry/plugin-catalog.js):
@@ -138,6 +141,34 @@ same string can mean the user's own workspace — EGM's `docs/designs/<feature>.
 is its project output directory, and the 296 KB of the upstream's own design
 notes under that path are deliberately not shipped. The pack composes to 7
 skills, 88 entries and 400 KB.
+
+## A pack's live half may not be in the bundle
+
+`claude-mem` is the row that tests the other edge of the same assumption. Its
+mechanism is not a prompt at all: it is a set of **lifecycle hooks** the CLI runs
+at session boundaries, talking to one shared worker. Neither half is bundle-
+shaped. Hooks fire from the harness's own config directory, so a file copied into
+a bundle is never executed — `bundle-writer.js` copies hook trees as data — and
+the artifact image is `FROM scratch`, so there is no shell to run one in even if
+something looked. Recall, meanwhile, arrives in this platform as a
+`RemoteMCPServer` bound per tenant to the memory guard
+([`fleet-local/deploy/claude-mem/`](../fleet-local/deploy/claude-mem)), which is
+a different object from the `mcp.json` a bundle may declare: that is why the row
+is `bundle.mcp: false` even though the upstream pack is full of MCP tool names.
+
+So the row advertises only what the bundle actually delivers — six memory skills
+out of upstream's thirty, with the exclusions and their reasons in
+[`skills.txt`](../deploy/kagent/claude-mem/skills.txt) — and records the hooks
+where the format can hold them: `requirements.appliedTo` names
+[`go/harness/qoder/Dockerfile`](../go/harness/qoder/Dockerfile), whose claude-mem
+layer is the live capture path (`hook-service.cjs` + `bun-runner.js` + bun, and
+`/data/.qoder/hooks/hooks.json`), and whose pinned runtime digest predates it.
+`claude-mem/qodercli` is therefore the first filled `byo` cell in the matrix, and
+also the first cell with a catalog record and **no committed four-CR manifest**:
+`buildCrSet` requires a digest-pinned workload image and an entrypoint of a `byo`
+engine, `gen-kagent-manifests.js` passes neither, so the generator reports the
+pair as skipped. Applying the pack on that column is the tenant chart's job,
+which renders the hook env and the egress grant together.
 
 ## One version number, checked in four places
 
@@ -301,11 +332,14 @@ python3 deploy/kagent/select-published-rows.py --track plugin --mode changed \
   real: `go/harness/` holds ten per-CLI Dockerfiles,
   [`go/harness/runtime-images.csv`](../go/harness/runtime-images.csv) pins their
   versions and `build-runtime-images.yml` publishes them. What is still missing
-  is the pack-track half — the paths the records actually name
-  (`go/harness/codex-sdk/`, `go/harness/dsh/`) are not among those ten, no
-  matrix cell renders a `byo` engine today, and no build consumes
-  `requirements.dockerfile[]`, so the requirement lines stay reviewed text.
-  Tracked as the runtime-image issue.
+  is the pack-track half. `claude-mem` is the first record whose
+  `requirements.appliedTo` names a Dockerfile that exists and already carries the
+  layer (`go/harness/qoder/Dockerfile`); the earlier rows point at
+  `go/harness/codex-sdk/` and `go/harness/dsh/`, which are not among those ten.
+  No committed manifest renders a `byo` cell — `gen-kagent-manifests.js` passes no
+  workload image or entrypoint, which `buildCrSet` requires of that engine — and
+  no build consumes `requirements.dockerfile[]`, so the requirement lines stay
+  reviewed text. Tracked as the runtime-image issue.
 - **Isolated child agent sessions.** A pack whose workflow dispatches a fresh
   reviewer into a session of its own — EGM's `agents/*.md` prompts — mounts the
   prompts but cannot run them that way. The root manifest we author carries a

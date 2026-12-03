@@ -240,6 +240,14 @@ export interface WireFrame {
    */
   producesOutput?: boolean;
   /**
+   * The agent itself said something: an artifact or a bare Message reply, NOT the
+   * status.message of a task state. A runtime that refuses a request can publish its
+   * refusal as a status message (go/harness/runtime/a2a/executor.go), and that must
+   * not read as "the turn produced output" — it is what marks a never-started run as
+   * never-started even when the refusal is self-describing.
+   */
+  agentOutput?: boolean;
+  /**
    * Tool invocations carried by this frame's data parts (kagent's function_call
    * / function_response convention). The AG-UI encoder turns these into the
    * TOOL_CALL_* sequence; stdout-only harnesses never produce them.
@@ -347,6 +355,7 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const answer = answerGroups.map((group) => group.text).join('');
   if (answer) frame.answer = answer;
   if (carriesParts(artifacts) || carriesParts(parts) || carriesParts(statusParts)) frame.producesOutput = true;
+  if (carriesParts(artifacts) || carriesParts(parts)) frame.agentOutput = true;
   const tools = toolsOf(artifacts ?? [], parts ?? [], statusParts ?? []);
   if (tools.length > 0) frame.toolCalls = tools;
   const files = filesOf(artifacts ?? [], parts ?? [], statusParts ?? []);
