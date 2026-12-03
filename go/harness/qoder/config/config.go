@@ -20,7 +20,7 @@ const (
 	// PinnedQoderVersion is the qodercli release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedQoderVersion = "1.1.92"
+	PinnedQoderVersion = "1.1.97"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "QODER_DISABLE_AUTO_UPDATE"
 )

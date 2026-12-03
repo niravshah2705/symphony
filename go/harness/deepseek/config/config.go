@@ -19,7 +19,7 @@ import (
 const (
 	Version = 1
 	// PinnedDshVersion is the @deepseek-ai/dsh release the image installs.
-	PinnedDshVersion = "0.2.2-rc.4"
+	PinnedDshVersion = "0.2.3-alpha.3"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the pinned version.
 	DisableUpdatesEnvName = "DSH_DISABLE_UPDATES"
 )

@@ -1,7 +1,7 @@
 # Goose (goose) native harness runtime image.
 # EXPERIMENTAL — published via go/harness/runtime-images.csv; no in-cluster kagent translator yet.
 # Build context is the module root:  docker build -f go/harness/goose/Dockerfile go
-#   --build-arg RUNTIME_VERSION=1.60.1
+#   --build-arg RUNTIME_VERSION=1.61.1
 # GOOSE_PROVIDER / GOOSE_MODEL override ~/.config/goose/config.yaml; MCP-native extensions.
 ARG BASE_IMAGE_REGISTRY=cgr.dev
 ARG BUILDPLATFORM
@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
     go build -trimpath -o /goose-runtime ./harness/goose/cmd
 
 FROM ubuntu:24.04
-ARG RUNTIME_VERSION=1.60.1
+ARG RUNTIME_VERSION=1.61.1
 ARG TARGETARCH
 RUN set -eux; \
     apt-get update; \

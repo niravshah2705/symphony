@@ -18,7 +18,7 @@ const (
 	// PinnedPiVersion is the pi release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedPiVersion = "1.5.2"
+	PinnedPiVersion = "1.7.0"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "PI_DISABLE_AUTO_UPDATE"
 )

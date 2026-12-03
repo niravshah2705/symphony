@@ -18,7 +18,7 @@ const (
 	// PinnedKiloVersion is the kilo release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedKiloVersion = "7.8.27"
+	PinnedKiloVersion = "7.8.40"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "KILO_DISABLE_UPDATE"
 )
