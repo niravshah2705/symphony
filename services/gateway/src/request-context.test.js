@@ -22,7 +22,7 @@ test('reads and forwards the exact organization/project context headers', () => 
     'x-ai-fleet-organization-id': 'org-1',
     'x-ai-fleet-project-id': 'project:2',
   });
-  assert.deepEqual(requestContext(request), { organizationId: 'org-1', projectId: 'project:2', llmGateway: '', traceparent: '' });
+  assert.deepEqual(requestContext(request), { organizationId: 'org-1', projectId: 'project:2', isDefaultProject: false, llmGateway: '', traceparent: '' });
   assert.deepEqual(contextHeaders(requestContext(request)), {
     'x-ai-fleet-organization-id': 'org-1',
     'x-ai-fleet-project-id': 'project:2',
@@ -38,7 +38,7 @@ test('drops malformed or unbounded context ids', () => {
   assert.deepEqual(requestContext(req({
     'x-ai-fleet-organization-id': 'bad value\n',
     'x-ai-fleet-project-id': 'x'.repeat(161),
-  })), { organizationId: '', projectId: '', llmGateway: '', traceparent: '' });
+  })), { organizationId: '', projectId: '', isDefaultProject: false, llmGateway: '', traceparent: '' });
 });
 
 test('llm-gateway flag: honored only when the deployment has the gateway enabled', () => {
@@ -69,12 +69,41 @@ test('llm-gateway flag: survives the validated fleetContext branch and forwards'
     fleetContext: { organizationId: 'org-1', projectId: 'p-1' },
   };
   const context = requestContext(request, { llmGatewayEnabled: true });
-  assert.deepEqual(context, { organizationId: 'org-1', projectId: 'p-1', llmGateway: 'langsmith', traceparent: '' });
+  assert.deepEqual(context, { organizationId: 'org-1', projectId: 'p-1', isDefaultProject: false, llmGateway: 'langsmith', traceparent: '' });
   assert.deepEqual(contextHeaders(context), {
     'x-ai-fleet-organization-id': 'org-1',
     'x-ai-fleet-project-id': 'p-1',
     'x-ai-fleet-llm-gateway': 'langsmith',
   });
+});
+
+test('default-project verdict: validated only, never a header and never forwarded', () => {
+  const headers = {
+    'x-ai-fleet-organization-id': 'org-1',
+    'x-ai-fleet-project-id': 'p-1',
+    'x-ai-fleet-default-project': 'true',
+  };
+  // Before context validation the raw branch cannot be told a project is default.
+  const claimed = requestContext(req(headers));
+  assert.equal(claimed.isDefaultProject, false);
+  // Nor may the verdict leak onto a downstream hop, where a service would read
+  // it as an authoritative tenant fact.
+  assert.equal('x-ai-fleet-default-project' in contextHeaders(claimed), false);
+
+  const validated = requestContext({
+    ...req(headers),
+    fleetContext: Object.freeze({ organizationId: 'org-1', projectId: 'p-1', isDefaultProject: true }),
+  });
+  assert.equal(validated.isDefaultProject, true);
+  assert.deepEqual(contextHeaders(validated), {
+    'x-ai-fleet-organization-id': 'org-1',
+    'x-ai-fleet-project-id': 'p-1',
+  });
+  // Anything other than a boolean true is not the verdict.
+  assert.equal(requestContext({
+    ...req({}),
+    fleetContext: { organizationId: 'org-1', projectId: 'p-1', isDefaultProject: 'true' },
+  }).isDefaultProject, false);
 });
 
 test('traceparent: a valid W3C header is read, kept in context and forwarded downstream', () => {

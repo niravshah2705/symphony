@@ -189,3 +189,25 @@ test('unsafe node text is dropped', () => {
   const ok = model.normalizeNode(agentNode({ description: 'plain words only' }));
   assert.equal(ok.description, 'plain words only');
 });
+
+test('global scope and lock survive normalization; anything else stays a plain tenant graph', () => {
+  const plain = model.normalizeWorkflowV2({ id: 'wf', name: 'Tenant', nodes: [agentNode()], edges: [] });
+  assert.equal('scope' in plain, false, 'a tenant graph must not grow a scope field it never asked for');
+  assert.equal('locked' in plain, false);
+
+  const global = model.normalizeWorkflowV2({
+    id: 'full-lifecycle', name: 'Full lifecycle', scope: 'global', locked: true,
+    nodes: [agentNode()], edges: [],
+  });
+  assert.equal(global.scope, 'global');
+  assert.equal(global.locked, true);
+
+  // Only the literal 'global' is a scope, and only `true` is a lock: a client
+  // cannot invent a new scope or smuggle a truthy string past the at-rest flag.
+  const junk = model.normalizeWorkflowV2({
+    id: 'wf2', name: 'Junk', scope: 'tenant', locked: 'yes',
+    nodes: [agentNode()], edges: [],
+  });
+  assert.equal('scope' in junk, false);
+  assert.equal('locked' in junk, false);
+});

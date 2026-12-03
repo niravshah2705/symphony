@@ -168,3 +168,27 @@ agentgateway_virtual_keys = {
 # get the static address, its Certificate, and `agentgateway_ingress_dns` —
 # Terraform prints the A record to create; TLS will not issue before it exists.
 agentgateway_ingress_hostname = ""
+
+# ---------------------------------------------------------------------------
+# Workflow publishing (kagent_rbac.tf)
+# ---------------------------------------------------------------------------
+# The env half of this pair — KAGENT_API_URL, KAGENT_NAMESPACE, KAGENT_TOKEN_FILE
+# — is rendered by the CLOUD RUN root (deploy/gcp/terraform/kagent.tf), not here.
+# This root only grants the Kubernetes verbs, one Role per tenant namespace, so
+# that `POST /api/workflows/:id/materialize` can apply Agents, Harnesses and
+# ModelConfigs into the organization's own atespace.
+#
+# Set this true only once that root points at THIS cluster. Leaving it false
+# costs nothing at deploy time and nothing at run time: publish answers
+# kagent_not_configured instead of a 403 from the API.
+kagent_enabled = false
+
+# The Kubernetes user the grant binds. Empty derives
+# substrate_token_creator_user, the Workload Identity Federation identity the
+# substrate workflow already mints tokens as, so a single-deployer cluster needs
+# no second name. Set it to a dedicated service account email to separate
+# "can publish agents" from "can rotate cluster credentials".
+kagent_publisher_user = ""
+
+# Role / RoleBinding name inside every tenant namespace.
+# kagent_publisher_role_name = "kagent-workflow-publisher"

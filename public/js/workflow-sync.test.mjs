@@ -383,3 +383,67 @@ test('a load that renders every reported step names no hidden profiles', async (
   const { sync } = harness({ payload: { workflows: [graph('wf-a', { revision: 1 })] } });
   assert.deepEqual((await sync.load()).hiddenProfiles, []);
 });
+
+test('a lane the server locked is never sent back, and never blocks the graphs that are writable', async () => {
+  const { sync, calls } = harness({
+    payload: {
+      workflows: [
+        graph('full-lifecycle', { revision: 9, scope: 'global', locked: true, canEdit: false }),
+        graph('wf-b', { revision: 2 }),
+      ],
+    },
+  });
+  const loaded = await sync.load();
+  assert.equal(sync.isLocked('full-lifecycle'), true);
+  assert.equal(sync.isLocked('wf-b'), false, 'the lock is per graph, not a property of the tenant');
+  assert.equal(loaded.state.workflows.find((w) => w.id === 'full-lifecycle').scope, 'global',
+    'the scope has to survive the canvas model so the switcher can badge it');
+
+  const edited = loaded.state.workflows.map((w) => ({ ...w, name: `${w.name} edited` }));
+  const result = await sync.flush({ ...loaded.state, workflows: edited });
+  assert.equal(result.status, 'saved', 'a graph that may not be written must not fail the whole flush');
+  assert.deepEqual(calls.put.map((p) => p.id), ['wf-b']);
+
+  assert.equal(sync.forget('full-lifecycle'), false, 'a locked lane cannot be queued for deletion');
+  await sync.flush({ ...loaded.state, workflows: edited.filter((w) => w.id !== 'full-lifecycle') });
+  assert.deepEqual(calls.deleted, []);
+});
+
+test('an interrupted flush never owes the server a locked lane', async () => {
+  const storage = memoryStorage();
+  const { sync } = harness({
+    storage,
+    payload: {
+      workflows: [
+        graph('full-lifecycle', { revision: 4, scope: 'global', locked: true }),
+        graph('wf-b', { revision: 1 }),
+      ],
+    },
+    client: { put: () => { throw networkError(); } },
+  });
+  const loaded = await sync.load();
+  const edited = loaded.state.workflows.map((w) => ({ ...w, name: `${w.name} edited` }));
+  const result = await sync.flush({ ...loaded.state, workflows: edited });
+  assert.equal(result.status, 'offline');
+  const debt = JSON.parse(storage.getItem(`${model.storageKeyForOrganization(ORG)}.pending`));
+  assert.deepEqual(debt.dirty, ['wf-b'], 'resuming after a reload must not retry a refused write');
+});
+
+test('the locked default project reads as read-only for every graph it holds', async () => {
+  const { sync, calls } = harness({
+    payload: {
+      locked: true,
+      namespace: 'tenant-default',
+      workflows: [graph('full-lifecycle', { revision: 1, scope: 'global' }), graph('wf-local', { revision: 1 })],
+    },
+  });
+  const loaded = await sync.load();
+  assert.equal(sync.isProjectLocked(), true);
+  assert.equal(loaded.context.namespace, 'tenant-default');
+  assert.equal(sync.isLocked('wf-local'), true, 'a project lock locks its own graphs too');
+
+  const edited = loaded.state.workflows.map((w) => ({ ...w, name: `${w.name} edited` }));
+  const result = await sync.flush({ ...loaded.state, workflows: edited });
+  assert.equal(result.status, 'saved');
+  assert.deepEqual([calls.put.length, calls.created.length, calls.deleted.length], [0, 0, 0]);
+});

@@ -458,3 +458,48 @@ variable "agentgateway_virtual_keys" {
     error_message = "agentgateway_virtual_keys keys are organization ids and become ConfigMap entry names: lowercase, DNS-safe."
   }
 }
+
+
+# ---------------------------------------------------------------------------
+# Workflow publishing into tenant namespaces (kagent_rbac.tf)
+# ---------------------------------------------------------------------------
+
+variable "kagent_enabled" {
+  description = <<EOT
+    Grant the control plane the right to apply workflow CRs (Agents, Harnesses,
+    ModelConfigs, prompt ConfigMaps) into every tenant namespace this root
+    provisions. Off by default: publishing is a capability, and a root that grants
+    it without KAGENT_API_URL / KAGENT_TOKEN_FILE pointing at this cluster (see
+    deploy/gcp/terraform/kagent.tf for the env half of the pair) opens a permission
+    nothing uses. terraform plan renders no error for that mistake — the 503 shows
+    up on the first publish, which is why deploy/gcp/kagent-env.test.js holds the
+    env map and this file holds the RBAC against the same resource list.
+EOT
+  type        = bool
+  default     = false
+}
+
+variable "kagent_publisher_user" {
+  description = <<EOT
+    Kubernetes USER the gateway presents when it applies workflow CRs — usually the
+    email of the GCP service account it federates as through Workload Identity
+    Federation. Empty derives substrate_token_creator_user, the identity the
+    substrate workflow already uses, so a single-deployer cluster needs no second
+    name. Subject kind matters here exactly as it does at substrate.tf:641: a GCP SA
+    arriving over WIF is a User, and a `serviceAccount:` subject in the same
+    RoleBinding binds nothing while looking correct in the plan.
+EOT
+  type        = string
+  default     = ""
+}
+
+variable "kagent_publisher_role_name" {
+  description = "Role / RoleBinding name inside each tenant namespace. Namespaced objects, so one name per tenant is not a collision."
+  type        = string
+  default     = "kagent-workflow-publisher"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,62}$", var.kagent_publisher_role_name))
+    error_message = "kagent_publisher_role_name must be a lowercase DNS label; it becomes the Role name in every tenant namespace."
+  }
+}

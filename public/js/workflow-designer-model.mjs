@@ -847,6 +847,11 @@ function normalizeWorkflowInternal(input, options = {}) {
   if (exampleId) workflow.exampleId = exampleId;
   if (input.isExample === true && exampleId) workflow.isExample = true;
   if (sourceExampleId) workflow.sourceExampleId = sourceExampleId;
+  // Mirrors model.js: a platform-authored graph keeps its global scope and its
+  // at-rest lock across a browser round trip, so re-saving a loaded global cannot
+  // quietly downgrade it to an ordinary tenant graph.
+  if (input.scope === 'global') workflow.scope = 'global';
+  if (input.locked === true) workflow.locked = true;
   return workflow;
 }
 
