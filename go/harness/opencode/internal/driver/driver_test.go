@@ -13,18 +13,26 @@ import (
 
 // recordingSink captures the events a driver emits during one turn.
 type recordingSink struct {
-	session string
-	text    strings.Builder
+	session  string
+	sessions int
+	text     strings.Builder
+	calls    []runtime.ToolCall
+	results  []runtime.ToolResult
+	models   []runtime.ModelCall
 }
 
 func (s *recordingSink) SessionStarted(e runtime.SessionStarted) error {
 	s.session = e.ContinuationID
+	s.sessions++
 	return nil
 }
 func (s *recordingSink) TextDelta(e runtime.TextDelta) error { s.text.WriteString(e.Text); return nil }
-func (s *recordingSink) ToolCall(runtime.ToolCall) error     { return nil }
-func (s *recordingSink) ToolResult(runtime.ToolResult) error { return nil }
-func (s *recordingSink) ModelCall(runtime.ModelCall)         {}
+func (s *recordingSink) ToolCall(e runtime.ToolCall) error   { s.calls = append(s.calls, e); return nil }
+func (s *recordingSink) ToolResult(e runtime.ToolResult) error {
+	s.results = append(s.results, e)
+	return nil
+}
+func (s *recordingSink) ModelCall(e runtime.ModelCall) { s.models = append(s.models, e) }
 
 func stubCLI(t *testing.T, body string) string {
 	t.Helper()
@@ -35,47 +43,125 @@ func stubCLI(t *testing.T, body string) string {
 	return path
 }
 
-func TestRunStreamsStdoutAndSucceeds(t *testing.T) {
-	cli := stubCLI(t, `cat >/dev/null; printf 'hello\nworld\n'`)
-	d := New(Config{Runtime: config.Config{
-		Version: config.Version, Executable: cli,
+func newDriver(executable string) *Driver {
+	return New(Config{Runtime: config.Config{
+		Version: config.Version, Executable: executable,
 		MaxEventBytes: 1 << 20, MaxStderrBytes: 1 << 20, InterruptGraceMillis: 1000,
 	}})
+}
+
+// stream is one opencode run --format json turn. These are the captured lines of a pinned run whose
+// model called the bash tool: a tool part arrives only once it has settled, and no event closes the run.
+var stream = strings.Join([]string{
+	`{"type":"step_start","timestamp":1796056383000,"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"step-start"}}`,
+	`{"type":"tool_use","timestamp":1796056387000,"sessionID":"ses_1","part":{"id":"prt_2","sessionID":"ses_1","messageID":"msg_1","type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"main.go\n","metadata":{"exit":0},"time":{"start":1796056385220,"end":1796056387675}}}}`,
+	`{"type":"step_finish","timestamp":1796056388000,"sessionID":"ses_1","part":{"id":"prt_3","reason":"tool-calls","messageID":"msg_1","sessionID":"ses_1","type":"step-finish","tokens":{"total":26,"input":21,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}`,
+	`{"type":"step_start","timestamp":1796056390000,"sessionID":"ses_1","part":{"id":"prt_4","sessionID":"ses_1","messageID":"msg_2","type":"step-start"}}`,
+	`{"type":"text","timestamp":1796056391000,"sessionID":"ses_1","part":{"id":"prt_5","messageID":"msg_2","sessionID":"ses_1","type":"text","text":"listed","time":{"start":1796056391740,"end":1796056391748}}}`,
+	`{"type":"step_finish","timestamp":1796056392000,"sessionID":"ses_1","part":{"id":"prt_6","reason":"stop","messageID":"msg_2","sessionID":"ses_1","type":"step-finish","tokens":{"total":35,"input":33,"output":2,"reasoning":4,"cache":{"read":8,"write":1}}}}`,
+}, "\n") + "\n"
+
+func TestRunMapsToolAndModelCalls(t *testing.T) {
+	cli := stubCLI(t, `printf '%s' `+shellQuote(stream))
 	sink := &recordingSink{}
-	outcome, err := d.Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
+	outcome, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if outcome.Failure != nil || outcome.Pending != nil {
 		t.Fatalf("unexpected outcome: %+v", outcome)
 	}
-	if sink.session == "" {
-		t.Fatal("expected SessionStarted with a continuation ID")
+	if sink.sessions != 1 || sink.session == "" {
+		t.Fatalf("SessionStarted called %d times with %q: the driver binds its own ID, not the CLI's", sink.sessions, sink.session)
 	}
-	if got := sink.text.String(); got != "hello\nworld\n" {
-		t.Fatalf("text deltas = %q, want %q", got, "hello\nworld\n")
+	if len(sink.calls) != 1 || sink.calls[0].ID != "call_1" || sink.calls[0].Name != "bash" {
+		t.Fatalf("tool calls = %+v", sink.calls)
+	}
+	if got := sink.calls[0].Arguments["command"]; got != "ls" {
+		t.Fatalf("tool arguments = %v", sink.calls[0].Arguments)
+	}
+	if len(sink.results) != 1 || sink.results[0].Result != "main.go\n" || sink.results[0].IsError {
+		t.Fatalf("tool results = %+v", sink.results)
+	}
+	if len(sink.models) != 2 {
+		t.Fatalf("model calls = %d, want one per step_finish", len(sink.models))
+	}
+	// The CLI's input count already contains the cache buckets, which is the shared convention.
+	last := sink.models[1]
+	if last.InputTokens != 33 || last.OutputTokens != 2 || last.CacheReadTokens != 8 || last.CacheWriteTokens != 1 || last.ReasoningOutputTokens != 4 {
+		t.Fatalf("usage = %+v", last)
+	}
+	if got := sink.text.String(); got != "listed" {
+		t.Fatalf("text = %q, want %q", got, "listed")
 	}
 }
 
-func TestRunReportsFailureOnNonzeroExit(t *testing.T) {
-	cli := stubCLI(t, `cat >/dev/null; echo boom >&2; exit 3`)
-	d := New(Config{Runtime: config.Config{
-		Version: config.Version, Executable: cli,
-		MaxEventBytes: 1 << 20, MaxStderrBytes: 1 << 20, InterruptGraceMillis: 1000,
-	}})
+func TestArgsRequestJSONFormatAndUnattendedApprovals(t *testing.T) {
+	d := newDriver("opencode")
+	d.runtime.Model = "openai/gpt-5.4-mini"
+	args := strings.Join(d.Args(), " ")
+	for _, want := range []string{"run", "--format json", "--auto", "--model openai/gpt-5.4-mini"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("args %q missing %q", args, want)
+		}
+	}
+	// opencode rejects an unknown option outright, and --system-prompt is not one of its flags.
+	if strings.Contains(args, "--system-prompt") {
+		t.Fatalf("args %q must not contain --system-prompt", args)
+	}
+}
+
+func TestRunPromptTravelsAsTrailingArgument(t *testing.T) {
+	cli := stubCLI(t, `printf '%s\n' "$*" > "$OPENCODE_TEST_ARGV"; printf '%s' `+shellQuote(stream))
+	dir := t.TempDir()
+	t.Setenv("OPENCODE_TEST_ARGV", filepath.Join(dir, "argv.txt"))
+	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "line one\nline two"}, &recordingSink{}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	sent, err := os.ReadFile(filepath.Join(dir, "argv.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(sent); !strings.HasSuffix(got, "line one\nline two\n") {
+		t.Fatalf("argv = %q, want the prompt as the last argument", got)
+	}
+}
+
+func TestRunReportsFailureFromErrorEvent(t *testing.T) {
+	// A retryable APIError is held, so only the last error before the stream ends settles the run.
+	cli := stubCLI(t, `printf '%s\n' '{"type":"error","timestamp":1796056383000,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Missing API key for mock","isRetryable":false}}}'; exit 1`)
 	sink := &recordingSink{}
-	outcome, err := d.Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
+	outcome, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
 	if err != nil {
 		t.Fatalf("Run returned err %v; want a Failure outcome", err)
 	}
-	if outcome.Failure == nil {
-		t.Fatal("expected a Failure outcome for a non-zero exit")
+	if outcome.Failure == nil || outcome.Failure.Message != "Missing API key for mock" {
+		t.Fatalf("outcome = %+v, want the CLI's error message", outcome.Failure)
+	}
+}
+
+func TestRunFailsWhenTheStreamNeverSettles(t *testing.T) {
+	cli := stubCLI(t, `echo boom >&2; exit 3`)
+	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{}); err == nil ||
+		!strings.Contains(err.Error(), "boom") {
+		t.Fatalf("Run error = %v, want the CLI stderr reported", err)
+	}
+}
+
+func TestRunRejectsUnparseableOutput(t *testing.T) {
+	// Plain text is not the pinned CLI's --format json contract, so it must not pass as an answer.
+	cli := stubCLI(t, `printf 'hello\nworld\n'; exit 0`)
+	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{}); err == nil {
+		t.Fatal("expected an error for a stream that is not the CLI's JSONL protocol")
 	}
 }
 
 func TestRunRejectsEmptyPrompt(t *testing.T) {
-	d := New(Config{Runtime: config.Config{Version: config.Version, Executable: "unused"}})
-	if _, err := d.Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
+	if _, err := newDriver("unused").Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
 		t.Fatal("expected an error for an empty prompt")
 	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

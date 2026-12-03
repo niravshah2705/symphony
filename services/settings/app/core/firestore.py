@@ -35,6 +35,14 @@ class Db(Protocol):
         """Create only if absent. Returns False if the doc already exists."""
         ...
     async def delete(self, collection: str, doc_id: str) -> None: ...
+    async def get_raw(self, collection: str, doc_id: str) -> dict | None:
+        """Read a document from an UN-namespaced top-level collection. Used only
+        for cross-service collections the SPA writes without this service's
+        namespace prefix (e.g. ``secret_shares`` on secrets.archagentix.com)."""
+        ...
+    async def delete_raw(self, collection: str, doc_id: str) -> None:
+        """Delete from an UN-namespaced collection (burn after consume)."""
+        ...
     async def query(
         self,
         collection: str,
@@ -93,6 +101,13 @@ class InMemoryDb:
 
     async def delete(self, collection: str, doc_id: str) -> None:
         self._store.get(collection, {}).pop(doc_id, None)
+
+    async def get_raw(self, collection: str, doc_id: str) -> dict | None:
+        # The fake never namespaces, so raw == namespaced read.
+        return await self.get(collection, doc_id)
+
+    async def delete_raw(self, collection: str, doc_id: str) -> None:
+        await self.delete(collection, doc_id)
 
     async def query(
         self,
@@ -190,6 +205,19 @@ class FirestoreDb:
 
     async def delete(self, collection: str, doc_id: str) -> None:
         await self._ref(collection, doc_id).delete()
+
+    def _raw_ref(self, collection: str, doc_id: str):  # type: ignore[no-untyped-def]
+        # Non-namespaced document ref: the top-level collection keeps its literal
+        # name. Only for cross-service collections the SPA writes without this
+        # service's namespace prefix (``secret_shares``).
+        return self._client.collection(collection).document(doc_id)
+
+    async def get_raw(self, collection: str, doc_id: str) -> dict | None:
+        snap = await self._raw_ref(collection, doc_id).get()
+        return snap.to_dict() if snap.exists else None
+
+    async def delete_raw(self, collection: str, doc_id: str) -> None:
+        await self._raw_ref(collection, doc_id).delete()
 
     async def query(
         self,

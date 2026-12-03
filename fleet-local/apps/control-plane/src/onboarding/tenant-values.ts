@@ -4,10 +4,25 @@
 // Agent per catalog entry, plus one Harness per runtime the catalog uses. It is a
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
-import { FLEET_HEADERS, type ModelCatalogEntry } from '@fleet-local/shared';
+import { FLEET_HEADERS, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
 import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
 
-export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
+// OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
+// collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
+// the collector's HTTP listener.
+//
+// The name is the FQDN. CoreDNS serves the cluster.local zone only, so
+// opentelemetry-collector.otel-system.svc resolves purely because a pod's
+// /etc/resolv.conf appends cluster.local as a search domain — and an Actor asks its
+// own resolver, which appends nothing, so the short form is NXDOMAIN even when the
+// EgressPolicy grants it.
+export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc.cluster.local:4318';
+
+// The value a BYO runtime is handed in place of a real credential. Harness
+// spec.env has no valueFrom, so the only way a key reaches the Actor without
+// becoming plaintext in the release is for the CLI to send this inert value and
+// for kagent's EgressPolicy to rewrite the header at the gateway.
+export const EGRESS_KEY_PLACEHOLDER = 'kagent-egress-placeholder';
 
 // What the qodercli inside the Actor is given: a job-token envelope whose token is
 // inert. Verified against the published 1.1.92 bundle —
@@ -18,7 +33,7 @@ export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
 // refuses to run if it is absent ("Not logged in"). expireTime is a far-future
 // constant: the CLI's own expiry check must never trigger a refresh it cannot do.
 export const QODER_TOKEN_PLACEHOLDER_ENV = 'QODER_JOB_TOKEN';
-export const QODER_TOKEN_PLACEHOLDER = 'kagent-egress-placeholder';
+export const QODER_TOKEN_PLACEHOLDER = EGRESS_KEY_PLACEHOLDER;
 export const qoderJobTokenPlaceholder = (token = QODER_TOKEN_PLACEHOLDER) =>
   JSON.stringify({ token, expireTime: 4102444800 });
 
@@ -55,6 +70,14 @@ export interface TenantValuesConfig {
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
   customClaudeImage: string;
+  deepagentRuntimeImage: string;
+  deepagentAdapterCommand: string;
+  deepagentModelKeyEnv: string;
+  deepagentModelBaseUrlEnv: string;
+  deepseekRuntimeImage: string;
+  deepseekAdapterCommand: string;
+  deepseekModelKeyEnv: string;
+  deepseekModelBaseUrlEnv: string;
 }
 
 export interface TenantValuesInput {
@@ -66,22 +89,56 @@ export interface TenantValuesInput {
   cfg: TenantValuesConfig;
 }
 
+// Each BYO runtime owns a Harness named after it; every other runtime (and the
+// default) binds the platform-managed `app` Harness.
 export const harnessName = (runtime?: string) =>
-  runtime === 'claude' ? 'claude' : runtime === 'codex' ? 'codex' : runtime === 'qoder' ? 'qoder' : 'app';
+  runtime === 'claude'
+    ? 'claude'
+    : runtime === 'codex'
+      ? 'codex'
+      : runtime === 'qoder'
+        ? 'qoder'
+        : runtime === 'deepagent'
+          ? 'deepagent'
+          : runtime === 'deepseek'
+            ? 'deepseek'
+            : 'app';
 
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, orgSlug, projectId, secretName, cfg } = input;
   const ns = orgNamespace(orgSlug);
   const id = tenantId(orgSlug);
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
-  // A qoder entry with no image to render is dropped wholesale: an Agent bound to
-  // a Harness that does not exist would fail the chart's referential check with a
+  // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
+  // Harness that does not exist would fail the chart's referential check with a
   // message that does not name the missing image.
-  const catalog = input.catalog.filter((m) => m.runtime !== 'qoder' || cfg.qoderRuntimeImage !== '');
+  const byoImages: Record<ByoRuntime, string> = {
+    qoder: cfg.qoderRuntimeImage,
+    deepagent: cfg.deepagentRuntimeImage,
+    deepseek: cfg.deepseekRuntimeImage,
+  };
+  const catalog = input.catalog.filter(
+    (m) => !m.runtime || !(m.runtime in byoImages) || byoImages[m.runtime as ByoRuntime] !== '',
+  );
   const hasClaude = catalog.some((m) => m.runtime === 'claude');
   const hasCodex = catalog.some((m) => m.runtime === 'codex');
   const hasQoder = catalog.some((m) => m.runtime === 'qoder');
+  const hasDeepagent = catalog.some((m) => m.runtime === 'deepagent');
+  const hasDeepseek = catalog.some((m) => m.runtime === 'deepseek');
   const orgEnv = [...OTEL_ENV, fleetOrgAttr(orgId)];
+  // The OpenAI-compatible BYO runtimes (deepagent, deepseek) reach the model through
+  // the tenant's LiteLLM like the kagent runtime does. Harness spec.env has no
+  // valueFrom, so the Actor is handed the inert key and the EgressPolicy below
+  // substitutes the tenant's virtual key on the LiteLLM origin at the gateway.
+  const byoLitellmEnv = (keyEnv: string, baseUrlEnv: string) => [
+    ...orgEnv,
+    { name: keyEnv, value: EGRESS_KEY_PLACEHOLDER },
+    { name: baseUrlEnv, value: `${cfg.litellmUrl}/v1` },
+  ];
+  // An EgressPolicy destination is an origin with no path, while the ModelConfig
+  // baseUrl carries /v1; URL.origin is what the CRD pattern accepts.
+  const litellmOrigin = new URL(cfg.litellmUrl).origin;
+  const hasByoLitellm = hasDeepagent || hasDeepseek;
 
   return {
     namespace: ns,
@@ -159,11 +216,36 @@ export function buildTenantValues(input: TenantValuesInput) {
             },
           ]
         : []),
+      // deepagent-runtime on a byo Harness: there is no spec.deepagent CRD key and no
+      // controller translator, so the ADK bootstrap document is what the image reads
+      // (go/harness/deepagent/config.Load). Same shape for deepseek below.
+      ...(hasDeepagent
+        ? [
+            {
+              name: 'deepagent',
+              type: 'byo',
+              image: cfg.deepagentRuntimeImage,
+              command: [cfg.deepagentAdapterCommand],
+              env: byoLitellmEnv(cfg.deepagentModelKeyEnv, cfg.deepagentModelBaseUrlEnv),
+            },
+          ]
+        : []),
+      ...(hasDeepseek
+        ? [
+            {
+              name: 'deepseek',
+              type: 'byo',
+              image: cfg.deepseekRuntimeImage,
+              command: [cfg.deepseekAdapterCommand],
+              env: byoLitellmEnv(cfg.deepseekModelKeyEnv, cfg.deepseekModelBaseUrlEnv),
+            },
+          ]
+        : []),
     ],
     // EgressPolicy objects: the outward origins an Agent may reach, and — on the
     // origins that carry a bearer credential — the Secret key the gateway substitutes
-    // on every call. This is the only place the tenant's Qoder credential is named,
-    // and it is named as a reference, so the value never reaches the Actor.
+    // on every call. This is the only place a tenant credential is named for a BYO
+    // runtime, and it is named as a reference, so the value never reaches the Actor.
     //
     // Which origins those are was measured, not guessed: capture of one successful
     // 1.1.92 turn shows `Bearer jt-...` on openapi.qoder.sh (userinfo) and
@@ -174,24 +256,55 @@ export function buildTenantValues(input: TenantValuesInput) {
     //
     // kagent refuses `authentication` on a wildcard origin ("authentication requires an
     // exact HTTP(S) origin"), which is why the grant list stays wildcard-only.
-    egress: hasQoder
-      ? [
-          {
-            name: 'qoder',
-            destinations: [
-              ...[...new Set(cfg.qoderBearerOrigins)].map((origin) => ({
-                origin,
-                authentication: {
-                  header: 'authorization',
-                  prefix: 'Bearer ',
-                  secretRef: { name: secretName, key: cfg.qoderApiKeyEnv },
+    egress: [
+      ...(hasQoder
+        ? [
+            {
+              name: 'qoder',
+              destinations: [
+                ...[...new Set(cfg.qoderBearerOrigins)].map((origin) => ({
+                  origin,
+                  authentication: {
+                    header: 'authorization',
+                    prefix: 'Bearer ',
+                    secretRef: { name: secretName, key: cfg.qoderApiKeyEnv },
+                  },
+                })),
+                ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
+              ],
+            },
+          ]
+        : []),
+      // The in-cluster LiteLLM origin, for the BYO runtimes that have no controller
+      // translator to compile the key for them. This is the tenant's own virtual key
+      // (Secret key "key"), and it is substituted on exactly the origin it belongs to:
+      // the chart refuses Secret key "key" on any other destination.
+      ...(hasByoLitellm
+        ? [
+            {
+              name: 'litellm',
+              destinations: [
+                {
+                  origin: litellmOrigin,
+                  authentication: {
+                    header: 'authorization',
+                    prefix: 'Bearer ',
+                    secretRef: { name: secretName, key: litellmSecretKey },
+                  },
                 },
-              })),
-              ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
-            ],
-          },
-        ]
-      : [],
+              ],
+            },
+          ]
+        : []),
+      // The telemetry hop is granted explicitly instead of resting on the substrate's
+      // pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO harness
+      // advertises OTEL_EXPORTER_OTLP_ENDPOINT unconditionally through orgEnv, so the
+      // dependency is named where it is created. One policy for all three BYO agents,
+      // because the chart refuses an egress entry no agent references. No
+      // `authentication`: the collector takes no credential, and a header rewrite on a
+      // path that sends none is a 400.
+      ...(hasQoder || hasByoLitellm ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
+    ],
     mcp: [WEBFETCH_MCP],
     templates: catalog.map((m) => ({
       name: `${m.id}-coding`,
@@ -205,9 +318,13 @@ export function buildTenantValues(input: TenantValuesInput) {
       template: `${m.id}-coding`,
       harness: harnessName(m.runtime),
       // The Qoder endpoint is a third-party origin, so it is granted explicitly
-      // rather than inferred; every other runtime stays on the in-cluster LiteLLM
-      // grant kagent derives from its ModelConfig.
-      ...(m.runtime === 'qoder' ? { egress: ['qoder'] } : {}),
+      // rather than inferred. A BYO deepagent/deepseek run needs the grant too: it
+      // dials the in-cluster LiteLLM that the kagent/codex/claude translators reach
+      // through a ModelConfig they compile, and no translator exists for a BYO image.
+      // Every BYO agent also carries `otel`, the policy its harness env's
+      // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
+      ...(m.runtime === 'qoder' ? { egress: ['qoder', 'otel'] } : {}),
+      ...(m.runtime === 'deepagent' || m.runtime === 'deepseek' ? { egress: ['litellm', 'otel'] } : {}),
     })),
     commonLabels: { 'fleet.local/org-id': orgId, 'fleet.local/project-id': projectId },
   };

@@ -13,6 +13,12 @@ kind: ServiceAccount
 metadata:
   name: fleet-bff
   namespace: fleet-system
+  # On hosted GKE this SA is annotated with
+  #   iam.gke.io/gcp-service-account: fleet-bff-firestore@<project>.iam.gserviceaccount.com
+  # by scripts/setup/s10-gcp-identity.sh (Workload Identity, so the Admin-SDK ADC can
+  # read/burn secret_shares). The annotation is applied out-of-band and is NOT written
+  # here: the project id is deployment-specific and must not be committed. A bare
+  # `kubectl apply` of this manifest will not strip an annotation the script added.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

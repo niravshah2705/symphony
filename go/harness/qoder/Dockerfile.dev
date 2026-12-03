@@ -1,0 +1,86 @@
+# Qoder (qodercli) native harness runtime — developer-toolchain variant.
+# Same runtime as go/harness/qoder/Dockerfile, plus python, jq, ripgrep,
+# nodejs, and code-review-graph preinstalled.
+# Build context is the module root:  docker build -f go/harness/qoder/Dockerfile.dev go
+#   --build-arg RUNTIME_VERSION=1.1.92
+# QODER_PERSONAL_ACCESS_TOKEN; CANNOT run under egress proxy (fail closed).
+#
+# Verified tool versions in the built image (re-check after any base/arg bump):
+#   qodercli             1.1.92   (ARG RUNTIME_VERSION; npm -g)
+#   Python               3.11.2   (node:22-slim = Debian bookworm apt python3)
+#   jq                   1.6      (bookworm apt)
+#   ripgrep              13.0.0   (bookworm apt)
+#   Node.js              22.23.5  (node:22-slim base)
+#   code-review-graph    2.3.9    (ARG CRG_VERSION; venv /opt/crg, pin matches
+#                                  scripts/gen-code-docs.sh)
+ARG BASE_IMAGE_REGISTRY=cgr.dev
+ARG BUILDPLATFORM
+FROM --platform=$BUILDPLATFORM ${BASE_IMAGE_REGISTRY}/chainguard/go:latest AS builder
+ARG TARGETARCH
+ARG TARGETOS
+
+WORKDIR /workspace
+COPY go.mod go.sum ./
+COPY api/ api/
+COPY adk/ adk/
+COPY core/ core/
+COPY harness/ harness/
+COPY pkg/ pkg/
+RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
+    --mount=type=cache,target=/root/.cache/go-build,rw \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -trimpath -o /qoder-runtime ./harness/qoder/cmd
+
+FROM node:22-slim
+ARG RUNTIME_VERSION=1.1.92
+ARG CRG_VERSION=2.3.9
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates git curl \
+        python3 python3-pip python3-venv \
+        jq ripgrep \
+    # code-review-graph: same pin + igraph dep as scripts/gen-code-docs.sh,
+    # in a dedicated venv (bookworm's pipx 1.1.0 lacks the --with flag).
+    # Build tooling is only needed if igraph has no wheel for this python/arch.
+    && apt-get install -y --no-install-recommends python3-dev build-essential \
+    && python3 -m venv /opt/crg \
+    && /opt/crg/bin/pip install --no-cache-dir igraph "code-review-graph==${CRG_VERSION}" \
+    && ln -s /opt/crg/bin/code-review-graph /usr/local/bin/code-review-graph \
+    && apt-get purge -y --auto-remove python3-dev build-essential \
+    && rm -rf /var/lib/apt/lists/* ~/.cache/pip \
+    && npm install -g @qoder-ai/qodercli@${RUNTIME_VERSION} \
+    && groupadd --system -g 65532 runtime \
+    && useradd --system --uid 65532 --gid runtime --home-dir /data --shell /usr/sbin/nologin runtime \
+    && mkdir -p /data/adapter /data/qoder /data/workspace \
+    && chown -R 65532:65532 /data
+
+COPY --from=builder /qoder-runtime /usr/local/bin/qoder-runtime
+
+ENV QODER_MCP_LAZY=1
+
+# Qoder runtime env, for reference — set at run/deploy time, NOT baked here
+# (except QODER_MCP_LAZY):
+#   QODER_PERSONAL_ACCESS_TOKEN  Personal Access Token created at
+#       qoder.com/account/integrations. Raw credential — qodercli reads it
+#       directly, so it cannot run behind the egress proxy (fail closed);
+#       mount it per-run (docker run -e / secret), never commit it.
+#   QODER_MODEL                  Model tier (or Qoder-native model id) for the
+#       main agent. Values seen in this repo's presets
+#       (packages/shared-core/src/agent/llm-presets.json): 'auto' (Qoder's
+#       server-selected tier, the SDK default) | 'performance' (higher-
+#       capability tier for complex planning/multi-file coding).
+#   QODER_SUBAGENT_MODEL         Same tier/id values as QODER_MODEL, applied to
+#       subagent (Task tool) runs instead of the main agent's model.
+#   QODER_MCP_LAZY=1             Lazy MCP tool loading (env baked in above);
+#       unset/0 to load all MCP tools eagerly.
+
+USER 65532:65532
+WORKDIR /data
+EXPOSE 80 8081
+
+LABEL org.opencontainers.image.source="https://github.com/niravshah2705/symphony"
+LABEL org.opencontainers.image.description="Software Factory Qoder (qodercli) harness runtime with python/jq/ripgrep/nodejs + code-review-graph"
+LABEL org.opencontainers.image.version="${RUNTIME_VERSION}"
+
+ENTRYPOINT ["/usr/local/bin/qoder-runtime"]

@@ -17,7 +17,8 @@
 # user-supplied credentials arrive via exported env vars (see each step header).
 #
 # Usage:
-#   scripts/setup-env.sh                 # run all steps 1..11 (10 is docs, skipped)
+#   scripts/setup-env.sh                 # run all steps 1..11 (10 no-ops unless the
+#                                        # context is GKE — see s10-gcp-identity.sh)
 #   scripts/setup-env.sh --from 6        # resume at step 6 (substrate)
 #   scripts/setup-env.sh --step 3        # only step 3 (litellm)
 #   scripts/setup-env.sh --list
@@ -41,7 +42,7 @@ STEPS=(
   "7:setup/s07-kagent.sh:kagent (helm, trusted-proxy) + load-bearing :8083 NetworkPolicy"
   "8:setup/s08-certificates.sh:mkcert TLS + Google OAuth secret + dbs/bucket (00-prereqs.sh)"
   "9:setup/s09-services.sh:oauth2-proxy + Ingresses + BFF/SPA + Flexprice seed (existing scripts)"
-  "10::auth configuration is DOCUMENTATION: see docs/AUTH-CONFIGURATION.md"
+  "10:setup/s10-gcp-identity.sh:BFF→Firestore Workload Identity for BYOK intake (hosted GKE only; no-op on kind) — auth docs: docs/AUTH-CONFIGURATION.md"
   "11:setup/s11-verify.sh:e2e gate (verify-e2e.sh 12 points + headless wake recipe)"
 )
 

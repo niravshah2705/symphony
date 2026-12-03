@@ -146,6 +146,7 @@ wallet/alerts. No custom enforcement code is deployed.
 | same Secret, key `QODER_PAT` (org-ns) | long-lived Qoder personal access token (`pt-…`) | operator: `QODER_TOKEN=… scripts/fixes/t32-qoder-harness.sh` (Secret → stdin, never argv) | read only by the BFF, never mounted on the Actor; delete the key to disconnect the org |
 | same Secret, keys `QODER_API_KEY` + `QODER_REFRESH_TOKEN` (org-ns) | control-plane-minted 24h job token (`jt-…`) + its refresh token | the BFF (`src/credentials/qoderTokens.ts`) | derived, not seeded: the loop renews inside the last `QODER_TOKEN_SKEW_SECONDS` and records expiry in the Secret's annotations. `EgressPolicy` substitutes `QODER_API_KEY` as `Bearer …` at the gateway |
 | `kagent-rustfs-credentials`, `substrate-postgres-*` (ate-system) | platform stores | substrate installer | do not copy fleet-side |
+| (no k8s Secret) GCP SA `fleet-bff-firestore` | **identity only** — grants the BFF Firestore get+delete on `secret_shares` for BYOK intake | `setup/s10-gcp-identity.sh` (hosted GKE) | holds no stored key: GKE Workload Identity mints the token at pod start; see §7 |
 
 Rotation rule of thumb: delete the Secret, re-run the owning script (all
 idempotent), then `kubectl -n <ns> rollout restart deploy/<app>` where the
@@ -158,3 +159,78 @@ file; `deploy/flexprice/.env` is gitignored and 0600.
 > (regenerates the Secret; the helm upgrade alone will NOT restart the pod, so
 > follow with `kubectl -n litellm rollout restart deploy/litellm`), then refresh
 > `fleet-bff-env` via `scripts/50-bff-spa.sh`.
+
+## 7. BYOK credential intake — BFF → platform Firestore (Workload Identity)
+
+The Credentials tab (owner-only) collects a Qoder PAT / OpenRouter key through
+`secrets.archagentix.com`: the browser AES-256-GCM-encrypts the value and writes
+the ciphertext to the platform Firestore collection `secret_shares/{id}`, handing
+the one-time key back to this window over `postMessage`. The BFF then
+consumes it — read the document, decrypt with the fragment key, and **delete** it
+so the link is single-use — and writes the recovered plaintext straight into the
+org's `fleet-secret` K8s Secret. The plaintext is never logged, echoed, or
+returned. Consumer:
+`apps/control-plane/src/clients/secretShare.ts` (`consume` → read → decrypt → burn).
+
+That read+delete runs against Firestore through the **Node Admin SDK**, which
+authenticates with Application Default Credentials and **bypasses Firestore
+security rules** — so `firestore.rules` is not the boundary here; the GCP IAM
+identity is.
+
+**Why Workload Identity, not a key file.** This is the same rule AGENTS.md states
+for provider credentials: there is no fifth place a secret may live. We do NOT
+mount an ADC JSON into the BFF pod (that would be a long-lived cluster secret
+standing beside the very credentials this flow protects). Instead the k8s SA
+`fleet-system/fleet-bff` is bound to a dedicated GCP SA and GKE mints a short-lived
+token at pod start. Nothing is committed and nothing plaintext is stored.
+
+The identity `scripts/setup/s10-gcp-identity.sh` creates (hosted GKE only — it is a
+no-op on kind, where the consume path can't reach Firestore):
+
+```
+GCP SA   fleet-bff-firestore@<FLEET_GCP_PROJECT>.iam.gserviceaccount.com
+  ├─ projects/<P>/roles/fleetSecretShareConsumer   firestore.documents.get + .delete  (project-level)
+  └─ roles/iam.workloadIdentityUser  →  <cluster-project>.svc.id.goog[fleet-system/fleet-bff]
+k8s SA   fleet-system/fleet-bff   ← annotation iam.gke.io/gcp-service-account:<GCP SA>
+config   fleet-bff-config.SECRETS_FIRESTORE_PROJECT = <FLEET_GCP_PROJECT>   (empty ⇒ feature inert)
+```
+
+Least privilege is deliberate: `get` + `delete` only. The consume path never
+lists, writes, or reads any other collection, so the BFF holds no grant on the
+org vault data that lives in the same database.
+
+**Run it** (after step 9, with `gcloud` authed to the project hosting
+`secret_shares`; inputs via env only). The script is a no-op on kind: there the
+Credentials tab renders and its status read (which uses k8s Secrets) works, but the
+browser-encrypted consume path is inert because `SECRETS_FIRESTORE_PROJECT` is
+empty, so `POST /secure-credential` fails with "collection is not configured":
+
+```bash
+FLEET_GCP_PROJECT=my-platform-project \
+FLEET_GKE_CLUSTER=fleet-prod FLEET_GKE_LOCATION=us-central1 \
+scripts/setup/s10-gcp-identity.sh
+# if the cluster and the Firestore DB are in different projects:
+#   FLEET_CLUSTER_PROJECT=<cluster project>   (defaults to FLEET_GCP_PROJECT)
+```
+
+The script is idempotent (create-if-missing, `add-iam-policy-binding` merges) and
+applies `deploy/bff/rbac.yaml` before annotating, so it works even where step 9
+was run against a different context. It never prints a credential; the token is
+minted by GKE, not by this script.
+
+**Verify:** create a throwaway share at `secrets.archagentix.com`, add it via the
+Credentials tab, and confirm the org Secret's key populated and the
+`secret_shares/{id}` document is gone (burned). A wrong key / expired / already-
+used link and a genuine miss surface identically as a dead link, so nothing leaks
+which shares ever existed.
+
+**Rotate / deprovision:** delete the grant and the identity, then drop the config
+key so the tab goes inert again —
+
+```bash
+gcloud projects remove-iam-policy-binding <P> --member "serviceAccount:<SA>" --role "projects/<P>/roles/fleetSecretShareConsumer"
+gcloud iam service-accounts remove-iam-policy-binding <SA> --role roles/iam.workloadIdentityUser --member "serviceAccount:<cluster>.svc.id.goog[fleet-system/fleet-bff]"
+kubectl --context <CTX> -n fleet-system annotate sa fleet-bff iam.gke.io/gcp-service-account-
+kubectl --context <CTX> -n fleet-system patch cm fleet-bff-config --type merge -p '{"data":{"SECRETS_FIRESTORE_PROJECT":""}}'
+kubectl --context <CTX> -n fleet-system rollout restart deploy/fleet-bff
+```

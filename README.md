@@ -1,7 +1,7 @@
 # Software Factory
 
 <p align="center">
-  <a href="./EULA.md"><img src="https://img.shields.io/badge/license-Proprietary%20(EULA)-red?style=flat-square" alt="License: Proprietary (EULA)"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A5%2022-brightgreen?style=flat-square&logo=node.js&logoColor=white" alt="Node >= 22">
   <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-compatible-green?style=flat-square" alt="MCP compatible"></a>
   <img src="https://img.shields.io/badge/built%20with-deepagents%20%C2%B7%20LangGraph-blue?style=flat-square" alt="Built with deepagents · LangGraph">
@@ -605,12 +605,10 @@ Contributions from authorized collaborators are welcome. Please read:
 - [`SECURITY.md`](./SECURITY.md) — how to report a vulnerability **privately** (please
   don't open public issues for security problems).
 
-Software Factory is proprietary software, so contributions are governed by the
-[EULA](./EULA.md); outside contributors may be asked to sign a CLA.
+Software Factory is MIT-licensed software; contributions fall under the same
+license, and outside contributors may be asked to sign a CLA.
 
 ## License
 
-Software Factory is proprietary software licensed under the terms of the
-[End User License Agreement](./EULA.md). Installing or using it constitutes
-acceptance of that Agreement. Bundled third-party components remain under their
-own licenses (see the dependency manifests).
+Software Factory is licensed under the [MIT License](./LICENSE). Bundled third-party
+components remain under their own licenses (see the dependency manifests).

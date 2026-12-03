@@ -42,6 +42,25 @@ models:
     defaultHeaders:
       x-fleet-org-id: ORG_UUID
       x-fleet-project-id: PROJECT_UUID
+  # deepagent/deepseek are OpenAI-compatible CLIs, so — unlike qoder — they dial the
+  # tenant's LiteLLM and inherit the litellm block above. No controller translator
+  # compiles a key for a byo image, so the credential arrives on the egress policy.
+  - name: deepagent
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: deepseek
+    provider: OpenAI
+    model: openrouter/deepseek/deepseek-chat
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
 harnesses:
   - name: app
     type: kagent
@@ -49,7 +68,7 @@ harnesses:
       - name: OTEL_PROPAGATORS
         value: tracecontext,baggage
       - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://opentelemetry-collector.otel-system.svc:4317
+        value: http://opentelemetry-collector.otel-system.svc.cluster.local:4318
       - name: OTEL_RESOURCE_ATTRIBUTES
         value: fleet.org_id=ORG_UUID
   # Mirrors what apps/control-plane/src/onboarding/tenant-values.ts renders: the BYO
@@ -57,12 +76,34 @@ harnesses:
   # jt-/jrt-/pt- value is rejected, because it is frozen into the Actor snapshot.
   - name: qoder
     type: byo
-    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8
+    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b
     command:
       - /usr/local/bin/qoder-runtime
     env:
       - name: QODER_JOB_TOKEN
         value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
+  # An OpenAI-compatible byo runtime gets the same treatment: the key is the inert
+  # placeholder (name list in _helpers.tpl), and the base URL is plain network config.
+  - name: deepagent
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
+    command:
+      - /usr/local/bin/deepagent-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: deepseek
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
+    command:
+      - /usr/local/bin/deepseek-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
 templates:
   - name: coding
     modelConfig: mock
@@ -74,6 +115,16 @@ templates:
     description: Fleet coding workflow (Qoder runtime)
     systemPrompt: |
       You are a concise coding agent. Plan, then act.
+  - name: deepagent-coding
+    modelConfig: deepagent
+    description: Fleet coding workflow (DeepAgent runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: deepseek-coding
+    modelConfig: deepseek
+    description: Fleet coding workflow (DeepSeek runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
 agents:
   - name: worker
     template: coding
@@ -83,6 +134,21 @@ agents:
     harness: qoder
     egress:
       - qoder
+      - otel
+  - name: deepagent-worker
+    template: deepagent-coding
+    harness: deepagent
+    egress:
+      - litellm
+      - otel
+  - name: deepseek-worker
+    template: deepseek-coding
+    harness: deepseek
+    egress:
+      - litellm
+      - otel
+# Mirrors buildTenantValues: egress entries are only rendered for an agent that
+# references them, since the chart refuses a policy nothing points at.
 # Two bearer origins share one credential; the model hosts the runtime elects at
 # runtime are granted without authentication, because their Authorization is a
 # locally-derived signature the rewrite would invalidate.
@@ -100,6 +166,24 @@ egress:
           secretRef: { name: litellm-demo-default, key: QODER_API_KEY }
       - origin: https://*.qoder.sh
       - origin: https://*.qoder.com
+  # The in-cluster LiteLLM origin is the one destination allowed to carry Secret key
+  # "key", because that is the tenant's own LiteLLM virtual key and it never leaves
+  # the cluster. A BYO runtime has no translator to compile it, so the gateway
+  # substitutes it onto the exact origin the inert placeholder is sent to.
+  - name: litellm
+    destinations:
+      - origin: http://litellm.litellm.svc.cluster.local:4000
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: litellm-demo-default, key: key }
+  # The collector the Actor's OTEL_EXPORTER_OTLP_ENDPOINT names: FQDN because an Actor's
+  # resolver appends no search domain, 4318 because the exporter speaks OTLP/HTTP. No
+  # authentication — the collector takes no credential and a rewrite on a path that sends
+  # none is a 400.
+  - name: otel
+    destinations:
+      - origin: http://opentelemetry-collector.otel-system.svc.cluster.local:4318
 commonLabels:
   fleet.local/org-id: ORG_UUID
   fleet.local/project-id: PROJECT_UUID

@@ -120,9 +120,21 @@ clickhouse:
 Other modes:
 - `standalone` — single-replica StatefulSet rendered by the chart. Works
   out of the box, no operator. Fine for single-node prod, awkward for HA.
+  It also renders `clickhouse.standalone.systemLogs`, a `config.d` override that
+  bounds ClickHouse's own `system.*_log` tables and caps the background merge pool
+  at the container's CPU limit instead of the node's core count. Without it the
+  image merges its own telemetry forever and the pod can pin its CPU quota while
+  serving no queries. See the chart README for the keys and the one-time
+  `DROP` of the renamed `system.*_log_0` orphans an existing install needs.
 - `altinity` — `ClickHouseInstallation` CRD; needs the
   [Altinity operator](https://github.com/Altinity/clickhouse-operator)
-  installed cluster-wide before `helm install`.
+  installed cluster-wide before `helm install`. The same nine system tables are
+  bounded here, but as literals in `server_settings.xml`: this mode has no
+  `systemLogs` key block, and the operator-managed install is the one that runs
+  long enough for an unbounded table to matter. In both modes `opentelemetry_span_log`
+  is bounded inside its `<engine>` clause, not with a sibling `partition_by`: the image
+  declares an engine for that one table, and ClickHouse refuses to start otherwise.
+  See the chart README.
 
 ### Kafka
 
@@ -184,6 +196,24 @@ temporalConfig:
     - name: default
       retention: 72h
 ```
+
+### Probe windows
+
+```yaml
+infra:
+  probes:
+    postgres:     # kafka, redis and clickhouse take the same shape
+      liveness: { timeoutSeconds: 5, failureThreshold: 3 }
+      readiness: { timeoutSeconds: 3, failureThreshold: 3 }
+```
+
+Only these two fields are exposed, and the defaults above are the literals the chart used
+before the keys existed — set nothing and nothing changes. `timeoutSeconds: 0` omits the
+field (that is the historical ClickHouse shape, where the kubelet's 1 s default applied).
+Widen a window in values rather than patching the running StatefulSet: an out-of-band patch
+makes the deployed template differ from the render, so the next `helm upgrade` rewrites four
+pod templates at once and cold-starts every database together. Read the exec-probe warning in
+the chart README before shrinking one.
 
 ## Secrets
 

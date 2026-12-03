@@ -15,10 +15,13 @@
 //      conditioned off in this values shape, but Helm refuses to install a chart
 //      whose declared deps are not vendored. Deleting the block is what
 //      scripts/flexprice-helm.js already does locally.
-//   2. infra probes widened. templates/infra/*.yaml hardcode timeoutSeconds /
-//      failureThreshold with NO values key, and a `set` block reaches values, not
-//      templates. On a loaded node those are not slow answers but timeouts, and a
-//      timeout restarts a healthy database mid-migration.
+//   2. infra probe windows widened. A chart whose templates/infra/*.yaml hardcode
+//      timeoutSeconds / failureThreshold with no values key cannot be tuned from a
+//      `set` block — values do not reach templates. On a loaded node those narrow
+//      windows are not slow answers but timeouts, and a timeout restarts a healthy
+//      database mid-migration. This repo's own chart has since moved both fields to
+//      .Values.infra.probes; staging detects the seam, leaves the template alone and
+//      lets the values file widen (see probeTimings below).
 //   3. nodeSelector/tolerations injected into postgres, kafka and redis. Those
 //      three templates expose no placement keys (clickhouse does), and the GKE
 //      pool is tainted NoSchedule — a pod that neither selects nor tolerates it
@@ -89,6 +92,43 @@ function stripDependencies(yamlText) {
 }
 
 // --- 2. probes --------------------------------------------------------------
+// Two chart shapes reach the same live state, and staging must not lose the widening on
+// either of them:
+//   * a chart whose probe timings are template literals — the upstream checkout pinned in
+//     deploy/flexprice/VERSION — gets them rewritten here, as this script always did;
+//   * a chart that reads .Values.infra.probes (this repo's chart since 1.12.1) is left
+//     alone, because widening a values-driven field with a text rewrite is exactly how
+//     `helm upgrade` came to reset four pod templates in the same second and cold-start
+//     every database: load 187 and a `global_oom` on a single kind node. The widening then
+//     lives in the values file, and the seam is asserted instead so a chart that silently
+//     goes back to literals fails this build rather than a database.
+const PROBE_KEYS = ['liveness', 'readiness'];
+
+function probeTimings(text, file, service) {
+  const seam = (key) => new RegExp(
+    `include "flexprice\\.infraProbeTimings" \\(dict "root" \\$ "service" "${service}" "probe" "${key}"`,
+  ).test(text);
+  // kafka is the only one with a startupProbe, so ask the template rather than a table.
+  const keys = /\bstartupProbe:/.test(text) ? [...PROBE_KEYS, 'startup'] : PROBE_KEYS;
+  if (keys.every(seam)) {
+    // A literal beside the seam would win the argument in an unpredictable order, which is
+    // the same bug in a costume: the values key silently stops meaning anything.
+    const stray = text.split('\n')
+      .filter((l) => /^\s*(timeoutSeconds|failureThreshold):\s*\d/.test(l) && !/infraProbeTimings/.test(l));
+    if (stray.length) {
+      throw new Error(`${file}: ${stray.length} hardcoded probe timing(s) remain beside the `
+        + `infra.probes seam (${stray.map((l) => l.trim()).join(', ')}) — delete them or the values key is a lie`);
+    }
+    note(file, `probe windows read infra.probes.${service}.${keys.join('/')}`, keys.length);
+    return text;
+  }
+  if (keys.some(seam)) {
+    throw new Error(`${file}: ${service} has a partial infra.probes seam (${keys.filter(seam).join(', ')}); `
+      + 'a probe left hardcoded re-rolls its StatefulSet on every upgrade — finish threading it through the helper');
+  }
+  return relaxProbes(text, file);
+}
+
 // Walk the probe blocks by indentation rather than by line number: a chart bump
 // shifts lines, and a shift is exactly the case where a positional patch would
 // silently widen the wrong field.
@@ -204,7 +244,7 @@ if (CHART_VERSION) {
 for (const component of PROBE_FILES) {
   const key = `templates/infra/${component}.yaml`;
   if (!files.has(key)) throw new Error(`missing ${key} in ${SOURCE}`);
-  files.set(key, relaxProbes(files.get(key), key));
+  files.set(key, probeTimings(files.get(key), key, component));
 }
 for (const component of PLACEMENT_FILES) {
   files.set(`templates/infra/${component}.yaml`, injectPlacement(files.get(`templates/infra/${component}.yaml`), component));

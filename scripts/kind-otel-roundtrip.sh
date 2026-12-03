@@ -13,7 +13,16 @@
 # service.name=fleet-billing-probe, which no product code path emits.
 set -uo pipefail
 
-CTX="${KUBE_CONTEXT:-kind-kind}"
+# Same context precedence as scripts/kind-metrics-install.sh: fleet-local builds
+# flexprice-local, the deploy/kagent scripts use kind-kind, and a wrong name here reads as
+# "service not found" on a port-forward rather than as the context mismatch it is.
+CTX="${KUBE_CONTEXT:-}"
+if [ -z "$CTX" ]; then
+  for c in kind-flexprice-local kind-kind; do
+    if kubectl config get-contexts -o name 2>/dev/null | grep -qx "$c"; then CTX="$c"; break; fi
+  done
+fi
+CTX="${CTX:-kind-flexprice-local}"
 PROM_LOCAL_PORT="${PROM_LOCAL_PORT:-19090}"
 OTLP_LOCAL_PORT="${OTLP_LOCAL_PORT:-14318}"
 NS="otel-system"
@@ -36,6 +45,21 @@ jsonq() { # jsonq <node-expr-on-parsed-body>
 }
 
 echo "== kind actor-session metrics round trip (context: $CTX) =="
+
+# OTEL_REPLICAS=0 (fleet-local/scripts/setup/s05-observability.sh) leaves the services with no
+# endpoints, and a port-forward to a service with no ready backend does not error — it waits.
+# Say so before the two port-forwards below, so an off stack reads as "not measuring" rather
+# than as a stall followed by two inconclusive verdicts.
+if [ -z "$(kubectl --context "$CTX" -n "$NS" get endpointslice \
+    -l kubernetes.io/service-name=prometheus \
+    -o 'jsonpath={.items[*].endpoints[*].addresses[*]}' 2>/dev/null)" ]; then
+  echo "FAIL: svc/prometheus has no ready endpoints — otel-system is scaled to 0."
+  echo "The scrape path this proves cannot run while the stack is off"
+  echo "(fleet-local/docs/TROUBLESHOOTING.md T-12). To turn it back on:"
+  echo "  OTEL_REPLICAS=1 bash fleet-local/scripts/setup/s05-observability.sh"
+  exit 1
+fi
+
 start_pf prometheus "$PROM_LOCAL_PORT:9090" /tmp/fleet-probe-prom.log
 start_pf opentelemetry-collector "$OTLP_LOCAL_PORT:4318" /tmp/fleet-probe-otlp.log
 sleep 4

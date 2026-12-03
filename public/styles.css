@@ -195,7 +195,9 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   justify-self: center; min-width: 0; display: flex; align-items: center; gap: 8px;
   color: var(--muted); font-size: 11px;
 }
-.topbar-context > span { color: var(--muted-2); font-size: 11px; font-weight: 600; }
+/* --muted, not --muted-2: the kicker sits on --topbar, where the dimmer label tone
+   measures 4.2:1 and fails AA at this size. --muted-2 stays for settings' dim labels. */
+.topbar-context > span { color: var(--muted); font-size: 11px; font-weight: 600; }
 .topbar-context > span::after { content: '/'; margin-left: 8px; color: var(--border-strong); }
 .topbar-context strong { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .topbar-actions { justify-self: end; display: flex; align-items: center; gap: 10px; }

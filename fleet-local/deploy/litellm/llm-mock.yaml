@@ -29,6 +29,14 @@ spec:
           volumeMounts:
             - name: srv
               mountPath: /srv
+          # 2x the measured cgroup peak (40Mi, 35Mi steady). The request — not the amount — is
+          # the point: without one this pod is QoS BestEffort, the class the node's global_oom
+          # drained first with memory.oom.group set (fleet-local/docs/TROUBLESHOOTING.md T-12).
+          # Requests only, no limit: a limit converts pressure into an OOMKill, and eviction
+          # already ranks by usage over request.
+          resources:
+            requests:
+              memory: 128Mi
           readinessProbe:
             tcpSocket:
               port: 8000
