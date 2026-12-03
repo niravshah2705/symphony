@@ -33,6 +33,12 @@
 #                             build them: qoder/deepagent/deepseek belong to
 #                             t32-qoder-harness.sh and to steps/workflow.ts, and re-stamping a
 #                             running byo Harness from a sync run is how it loses a PAT seed.
+#                             Consequence, learned the hard way: `kubectl patch harness …  image`
+#                             is NOT a way to re-pin a live tenant. The next run of this script
+#                             re-applies the release's own values and reverts the patch (and, until
+#                             FORCE_CONFLICTS=1, fails on the field manager the patch left behind).
+#                             Re-pin at the values level: `helm get values` → set
+#                             .harnesses[] | select(.name==<runtime>).image → helm upgrade -f.
 #
 # What it does per org/project row in fleet_control:
 #   1) LiteLLM /team/update + /key/update  -> models = the DEPLOYMENT catalog + openrouter/*
@@ -90,6 +96,16 @@ rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.age
 # id, so a new-mode org is filtered by its uuid; the name is easier to read:
 #   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
 ORG_FILTER=${ORG_FILTER:-}
+# FORCE_CONFLICTS=1 passes --force-conflicts to the upgrade. It exists for one case: a Harness
+# whose `.spec.workload.image` was set with `kubectl patch` — the short path to canary a re-pinned
+# BYO image without a full re-onboarding — is owned by the `kubectl-patch` field manager, so every
+# later helm apply of it fails with "UPGRADE FAILED: conflict occurred while applying object …
+# conflict with \"kubectl-patch\" … .spec.workload.image". Forcing hands the field back to helm,
+# which is the manager that release expects. Default off: a conflict you did not cause is a fact
+# worth reading, not silently overwriting. A scalar flag string, not an array: bash 3.2 expands
+# an empty "${arr[@]}" under `set -u` as an unbound variable.
+force_conflicts=""
+[ -z "${FORCE_CONFLICTS:-}" ] || force_conflicts="--force-conflicts"
 while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -n "$slug" ] || continue
   if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
@@ -162,7 +178,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   # A _helpers.tpl rejection must be loud and happen BEFORE anything mutates.
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
   echo "  pre-flight render OK"
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install $force_conflicts "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
   echo "helm release $TENANT_RELEASE upgraded"
 
   # 3) every selected, non-experimental Agent Ready (first nemotron/claude golden build
