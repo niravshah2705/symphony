@@ -56,6 +56,30 @@ harnesses:
     env:
       - name: QODER_JOB_TOKEN
         value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
+=======
+  # The OpenAI-compatible BYO runtimes have no controller translator, so the image
+  # reads the ADK bootstrap document and dials the tenant LiteLLM with an inert key
+  # that the `litellm` EgressPolicy rewrites at the gateway.
+  - name: deepagent
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c
+    command:
+      - /usr/local/bin/deepagent-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: deepseek
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:108473c4ee18b1e0dc8155d3ee35c6508f1f06abae02fda9ad6e651de3e4decd
+    command:
+      - /usr/local/bin/deepseek-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
 templates:
   - name: mock-coding
     modelConfig: mock

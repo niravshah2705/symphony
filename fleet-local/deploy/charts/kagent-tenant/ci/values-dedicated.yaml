@@ -28,6 +28,16 @@ models:
 harnesses:
   - name: app
     type: kagent
+  - name: deepagent
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c
+    command:
+      - /usr/local/bin/deepagent-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
 templates:
   - name: mock-coding
     modelConfig: mock

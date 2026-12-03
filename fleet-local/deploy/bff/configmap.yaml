@@ -68,13 +68,18 @@ data:
   # behind it; these two are pinned, and they stay `"experimental": true` — so onboarding
   # renders but does not wait on them and the chat picker hides them — until a tenant
   # canaries a turn through each (a new org renders them — t26 leaves a BYO row as the release
-  # has it — then `-check` in the actor, then the flag flips in packages/shared). These are the
-  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4, the
-  # builds whose config.Load accepts an ADK bundle:
-  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1
-  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e
-  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1"
-  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e"
+  # has it — then `-check` in the actor, then the flag flips in packages/shared).
+  # These are the index digests of the builds that carry config.FromADK. The version
+  # strings are unchanged from #376's, and that is the trap: build-runtime-images.yml
+  # rebuilds on a Dockerfile/CSV change only, so #376's adapter-only diff published
+  # nothing, and its pinned digests (44f0b34…, 3163d8a…) were the pre-ADK 2026-11-20
+  # builds. Booting one against a BYO bundle fails at config load with
+  # `decode config: json: unknown field "runtime"`, the container never opens :8081, and
+  # the golden build dies on the wakeup probe — Ready=False ActorTemplateRetrying, not a
+  # credential problem. Verified by grepping each binary for the ADK branch. Re-run
+  # `rebuild: all` on that workflow after an adapter change, then re-check the digest.
+  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c"
+  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:108473c4ee18b1e0dc8155d3ee35c6508f1f06abae02fda9ad6e651de3e4decd"
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
   DEEPSEEK_ADAPTER_COMMAND: /usr/local/bin/deepseek-runtime
   # The env names each CLI reads for the model endpoint. They are ours to choose
