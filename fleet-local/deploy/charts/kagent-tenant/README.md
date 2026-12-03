@@ -96,10 +96,15 @@ cleanly and then never reconcile:
   and `codex`/`claude` reject `command`/`args`.
 - A `byo` Harness may not put a credential name (`QODER_API_KEY`, `QODER_PAT`,
   `QODER_REFRESH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
-  `LITELLM_API_KEY`) in `env`: `spec.env` has no `valueFrom`, so the value would be
-  plaintext in the release, visible to `helm get values` and every Actor snapshot.
+  `LITELLM_API_KEY`, `DEEPSEEK_API_KEY`) in `env`: `spec.env` has no `valueFrom`, so
+  the value would be plaintext in the release, visible to `helm get values` and every
+  Actor snapshot.
   Reference the Secret from `models[].apiKeySecret` / `apiKeySecretKey` instead;
-  `allowLiteralKey: true` acknowledges the plaintext deliberately. A
+  `allowLiteralKey: true` acknowledges the plaintext deliberately. The one value that
+  is always allowed is the inert `kagent-egress-placeholder`, which is what an
+  OpenAI-compatible `byo` runtime (deepagent, deepseek) is handed so its own client
+  will build a request — the `EgressPolicy` rewrites the header at the gateway, so no
+  secret ever lands in the release. A
   `QODER_JOB_TOKEN` that carries a live `jt-`/`jrt-`/`pt-` value is refused even
   with that acknowledgement — the CLI must be handed the inert envelope, because a
   real token is frozen into the ActorTemplate snapshot and cannot be rotated.
@@ -110,9 +115,13 @@ cleanly and then never reconcile:
   `key` on an exact origin: a policy that grants nothing applies cleanly and then
   never turns `EgressPoliciesApplied` True on the Agent.
 - Within one policy an origin appears once (two entries would leave "which
-  authentication wins" undefined), and `authentication.secretRef.key` must not be
-  `key` — that is the tenant's LiteLLM virtual key, so a third-party origin would
-  be handed the platform's billing credential.
+  authentication wins" undefined), and `authentication.secretRef.key` may be `key`
+  — the tenant's LiteLLM virtual key — only on the destination that *is* the tenant's
+  LiteLLM origin (`litellm.baseUrl`, stripped to `scheme://host:port`). Any other
+  origin would be handed the platform's billing credential. That is how a `byo`
+  runtime with no controller translator (deepagent, deepseek) reaches the model: the
+  in-cluster origin and the virtual key belong together, and the match is exact, so a
+  typo'd host is refused rather than silently granted.
 - Every `egress[]` entry is referenced by at least one agent. A policy nothing
   binds reports Ready while sitting in the namespace as an unexamined grant.
 - `templates[].modelConfig`, `agents[].template`, `agents[].harness` and every

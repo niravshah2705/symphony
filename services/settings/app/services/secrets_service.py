@@ -25,6 +25,8 @@ from app.core.database import Uow
 from app.core.logging import get_logger
 from app.core.timeutils import utcnow
 from app.crypto.vault import get_vault
+from app.errors import ValidationAppError
+from app.services import secret_share
 from app.models.secrets import (
     CUSTOMER_ONLY_SECRET_KEYS,
     SECRET_KEYS,
@@ -49,6 +51,11 @@ from app.schemas.codex_tokens import (
     CodexTokenRotateRequest,
     CodexTokenRotateResponse,
     CodexTokenStatus,
+)
+from app.schemas.qoder_tokens import (
+    SecureTokenProvider,
+    SecureTokenRequest,
+    SecureTokenStatus,
 )
 
 
@@ -104,6 +111,23 @@ _DYNAMIC_MANAGED: dict[str, dict[str, Any]] = {
     key: {"at": 0.0, "value": None, "loaded": False} for key in _DYNAMIC_SECRET_IDS
 }
 
+# Secure-token providers: the two credentials collected via
+# secrets.archagentix.com and stored in Secret Manager (per-tenant secret, with a
+# fixed "common tenant" secret as fallback). Maps the vault/runtime key name to the
+# provider slug used by secret_manager id helpers.
+_SECURE_TOKEN_KEYS: dict[str, str] = {
+    "qoderAccessToken": "qoder",
+    "openrouterApiKey": "openrouter",
+}
+
+# In-process short-TTL memo for the fixed common-tenant secret per provider (shared
+# across all orgs, so one entry each — unlike the per-org tenant secrets). Reuses the
+# same TTL as the dynamic managed cache; a cold/failed read stores None (fail closed).
+_COMMON_TENANT: dict[str, dict[str, Any]] = {
+    provider: {"at": 0.0, "value": None, "loaded": False}
+    for provider in _SECURE_TOKEN_KEYS.values()
+}
+
 # 300s keeps a served token far inside its ~hourly lifetime and lets a transient
 # Secret Manager outage self-heal quickly; overridable for tuning.
 _DEFAULT_DYNAMIC_TTL_SECONDS = 300.0
@@ -122,6 +146,8 @@ def _dynamic_ttl_seconds() -> float:
 def clear_dynamic_managed_cache() -> None:
     """Drop every memoised dynamic value (tests; forces a refetch on next resolve)."""
     for entry in _DYNAMIC_MANAGED.values():
+        entry.update({"at": 0.0, "value": None, "loaded": False})
+    for entry in _COMMON_TENANT.values():
         entry.update({"at": 0.0, "value": None, "loaded": False})
 
 
@@ -152,6 +178,33 @@ async def _prefetch_dynamic_managed(now: float | None = None) -> None:
         entry.update({"at": now, "value": value or None, "loaded": True})
 
 
+async def _prefetch_common_tenant(*, now: float | None = None, ttl: float | None = None) -> None:
+    """Refresh the fixed common-tenant fallback secret per provider (the 'common
+    tenant' value used when an org has no BYOK). Same TTL cache as the dynamic
+    managed keys, so a hot resolve path does not hit SM every call. A miss stores
+    None (that provider then falls through to missing), never raises. Called by the
+    resolve/readiness entry points, kept separate from ``_prefetch_dynamic_managed``
+    so that function stays exactly the substrate-token cache it is tested as."""
+    if not _COMMON_TENANT:
+        return
+    if now is None:
+        now = time.monotonic()
+    if ttl is None:
+        ttl = _dynamic_ttl_seconds()
+    for provider, entry in _COMMON_TENANT.items():
+        if entry["loaded"] and (now - entry["at"]) < ttl:
+            continue
+        try:
+            value = await secret_manager.access_latest(
+                secret_manager.common_secret_id(provider)
+            )
+        except Exception:
+            _logger.warning("common-tenant secret %s could not be resolved", provider)
+            entry.update({"at": now, "value": None, "loaded": True})
+            continue
+        entry.update({"at": now, "value": value or None, "loaded": True})
+
+
 def _managed_value(key: str) -> str | None:
     """The platform-managed value for a key.
 
@@ -169,26 +222,73 @@ def _managed_value(key: str) -> str | None:
     return value or None
 
 
+async def _secure_token_readiness(
+    provider: str, key: str, org_id, legacy_value: str | None
+) -> tuple[bool, str]:
+    """(ready, source) for a secure-token key, mirroring the resolver precedence
+    without returning the value. Per-tenant SM → legacy vault → common SM →
+    (openrouter) managed env. An SM read failure counts as absent, never an error."""
+    if org_id is not None:
+        try:
+            tenant_value = await secret_manager.access_latest(
+                secret_manager.tenant_secret_id(provider, org_id)
+            )
+        except secret_manager.SecretManagerError:
+            tenant_value = None
+        if tenant_value:
+            return True, "tenant"
+        if legacy_value:
+            return True, "customer"
+    common_entry = _COMMON_TENANT[provider]
+    if common_entry["value"]:
+        return True, "common"
+    if key == "openrouterApiKey" and _managed_value(key):
+        return True, "managed"
+    return False, "customer"
+
+
 async def credential_readiness_for_org(
     session: Uow,
     org_id: uuid.UUID | None,
     project_id: uuid.UUID | None = None,
 ) -> dict[str, dict[str, str | bool | None]]:
-    """Return presence/source only for preflight; never decrypt customer values."""
+    """Return presence/source only for preflight; never decrypt customer values.
+
+    Secure-token keys (qoder/openrouter) resolve from Secret Manager (per-tenant →
+    common → env), NOT the vault, so their readiness follows the same precedence.
+    """
+    await _prefetch_dynamic_managed()
+    await _prefetch_common_tenant()
     if org_id is None:
-        return {
-            key: {
-                "ready": False if key in CUSTOMER_ONLY_SECRET_KEYS else bool(_managed_value(key)),
-                "source": "customer" if key in CUSTOMER_ONLY_SECRET_KEYS else "managed",
-            }
-            for key in SECRET_KEYS
-        }
+        readiness: dict[str, dict[str, str | bool | None]] = {}
+        for key in SECRET_KEYS:
+            if key in _SECURE_TOKEN_KEYS:
+                ready, source = await _secure_token_readiness(
+                    _SECURE_TOKEN_KEYS[key], key, None, None
+                )
+                readiness[key] = {"ready": ready, "source": source}
+            else:
+                readiness[key] = {
+                    "ready": False
+                    if key in CUSTOMER_ONLY_SECRET_KEYS
+                    else bool(_managed_value(key)),
+                    "source": "customer"
+                    if key in CUSTOMER_ONLY_SECRET_KEYS
+                    else "managed",
+                }
+        return readiness
     org_vault, project_vault = await _load_resolution_vaults(
         session, org_id, project_id
     )
-    readiness: dict[str, dict[str, str | bool | None]] = {}
+    readiness = {}
     for key in SECRET_KEYS:
         stored = _vault_for_key(org_vault, project_vault, key)
+        if key in _SECURE_TOKEN_KEYS:
+            ready, source = await _secure_token_readiness(
+                _SECURE_TOKEN_KEYS[key], key, org_id, stored.secrets.get(key)
+            )
+            readiness[key] = {"ready": ready, "source": source}
+            continue
         source = stored.selection_for(key)
         ready = (
             key in stored.secrets
@@ -416,6 +516,7 @@ async def resolve_secrets_for_org(
     degrades into a wrong/empty credential.
     """
     await _prefetch_dynamic_managed()
+    await _prefetch_common_tenant()
     org_vault, project_vault = await _load_resolution_vaults(
         session, org_id, project_id
     )
@@ -432,6 +533,11 @@ async def resolve_secrets_for_org(
     resolved: dict[str, ResolvedSecret] = {}
     for key in SECRET_KEYS:
         secrets = selected[key]
+        if key in _SECURE_TOKEN_KEYS:
+            resolved[key] = await _resolve_secure_token(
+                key, org_id, decrypted.get(key)
+            )
+            continue
         if secrets.selection_for(key) == "customer":
             if key in decrypted:
                 resolved[key] = ResolvedSecret(source="customer", value=decrypted[key])
@@ -446,15 +552,63 @@ async def resolve_secrets_for_org(
     )
 
 
+async def _resolve_secure_token(
+    key: str, org_id, legacy_vault_value: str | None
+) -> ResolvedSecret:
+    """Resolve a secure-token key by precedence: per-tenant SM (BYOK) → any legacy
+    vault value → common-tenant SM fallback → (openrouter) managed env → missing.
+
+    Never raises on an SM read failure: a cold/unavailable per-tenant secret just
+    falls through to the next source; only an all-absent result yields ``missing``
+    (proxy fails closed). The S2S ``source`` stays within the existing
+    managed|customer wire contract (BYOK/legacy = customer, platform fallback =
+    managed); the richer tenant/common distinction is surfaced only on the masked
+    browser status route (``SecureTokenStatus``), never on this internal response.
+    """
+    provider = _SECURE_TOKEN_KEYS[key]
+    try:
+        tenant_value = await secret_manager.access_latest(
+            secret_manager.tenant_secret_id(provider, org_id)
+        )
+    except secret_manager.SecretManagerError:
+        tenant_value = None
+    if tenant_value:
+        return ResolvedSecret(source="customer", value=tenant_value)
+    if legacy_vault_value:
+        # One-time migration path: an org that still has a vault value from before
+        # the secure-token flow keeps resolving it until they re-collect via SM.
+        return ResolvedSecret(source="customer", value=legacy_vault_value)
+    common_entry = _COMMON_TENANT[provider]
+    if common_entry["value"]:
+        return ResolvedSecret(source="managed", value=common_entry["value"])
+    if key == "openrouterApiKey":
+        # Backwards-compat: the platform's env-managed OpenRouter key.
+        env_value = _managed_value(key)
+        if env_value:
+            return ResolvedSecret(source="managed", value=env_value)
+    return ResolvedSecret(source="customer", value=None, error="missing")
+
+
 async def resolve_managed_secrets() -> InternalOrgSecretsResponse:
     """INTERNAL S2S ONLY. Resolve the platform-managed keys with NO org (the
     shared stack, where there is no per-org vault). Every key is `managed`, valued
     from the settings service env — same response shape as the per-org resolve so
     the proxy uses one code path."""
     await _prefetch_dynamic_managed()
+    await _prefetch_common_tenant()
     resolved = {}
     for key in SECRET_KEYS:
-        if key in CUSTOMER_ONLY_SECRET_KEYS:
+        if key in _SECURE_TOKEN_KEYS:
+            # Shared stack has no per-org vault/secret: the common-tenant fixed
+            # value IS the platform credential, else the env-managed fallback.
+            provider = _SECURE_TOKEN_KEYS[key]
+            common_value = _COMMON_TENANT[provider]["value"] or _managed_value(key)
+            resolved[key] = ResolvedSecret(
+                source="managed",
+                value=common_value or None,
+                **({"error": "missing"} if not common_value else {}),
+            )
+        elif key in CUSTOMER_ONLY_SECRET_KEYS:
             resolved[key] = ResolvedSecret(
                 source="customer", value=None, error="missing"
             )
@@ -463,6 +617,73 @@ async def resolve_managed_secrets() -> InternalOrgSecretsResponse:
                 source="managed", value=_managed_value(key)
             )
     return InternalOrgSecretsResponse(org_id=None, secrets=resolved)
+
+
+# ---------------------------------------------------------------------------
+# Secure-token collection (secrets.archagentix.com) — the ONLY browser path that
+# writes a tenant's qoder/openrouter value. Recovered plaintext goes straight to
+# that org's Secret Manager secret; it never enters the encrypted vault. The
+# runtime key name (qoderAccessToken / openrouterApiKey) and every downstream
+# consumer stay unchanged — only the SOURCE moves from vault to SM.
+# ---------------------------------------------------------------------------
+async def _read_sm_safe(secret_id: str) -> str | None:
+    """Plaintext of a SM secret's latest version, or None if absent/unreadable.
+    A read failure degrades to absent (never a 500): a missing fallback must not
+    break resolution of every other key."""
+    try:
+        value = await secret_manager.access_latest(secret_id)
+    except secret_manager.SecretManagerError:
+        return None
+    return value or None
+
+
+async def secure_token_status(
+    org_id, provider: SecureTokenProvider  # type: ignore[no-untyped-def]
+) -> SecureTokenStatus:
+    """Masked configured/source view for one provider: tenant BYOK → common → none."""
+    tenant_value = await _read_sm_safe(secret_manager.tenant_secret_id(provider, org_id))
+    if tenant_value:
+        return SecureTokenStatus(provider=provider, configured=True, source="tenant")
+    common_value = await _read_sm_safe(secret_manager.common_secret_id(provider))
+    if common_value:
+        return SecureTokenStatus(provider=provider, configured=True, source="common")
+    return SecureTokenStatus(provider=provider, configured=False, source=None)
+
+
+async def put_secure_token(
+    session: Uow, principal: Principal, body: SecureTokenRequest
+) -> SecureTokenStatus:
+    """Consume a secrets.archagentix.com share and store the value in the org's SM
+    secret. Burns the share (single-use). A malformed/replayed/passphrase share is
+    rejected as a validation error; the org secret is left untouched."""
+    try:
+        plaintext = await secret_share.consume(
+            session.db, body.share_id, body.key_material
+        )
+    except secret_share.SecretShareError as exc:
+        # exc carries no plaintext by construction; safe to log the reason class.
+        _logger.warning("secure token share rejected: %s", type(exc).__name__)
+        raise ValidationAppError("secret share could not be consumed") from exc
+
+    secret_id = secret_manager.tenant_secret_id(body.provider, principal.org_id)
+    await secret_manager.ensure_secret(secret_id)
+    await secret_manager.add_version(secret_id, plaintext)
+    return SecureTokenStatus(
+        provider=body.provider,
+        configured=True,
+        source="tenant",
+        updated_at=utcnow().isoformat(),
+    )
+
+
+async def delete_secure_token(
+    session: Uow, principal: Principal, provider: SecureTokenProvider
+) -> SecureTokenStatus:
+    """Clear the org's BYOK value; the next resolve falls back to the common secret."""
+    await secret_manager.destroy_secret(
+        secret_manager.tenant_secret_id(provider, principal.org_id)
+    )
+    return await secure_token_status(principal.org_id, provider)
 
 
 def _bundle_json(bundle: CodexTokenBundle) -> str:

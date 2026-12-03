@@ -66,6 +66,11 @@ spec:
               containerPort: 9093
               protocol: TCP
           env:
+            {{- with .Values.kafkaConfig.internal.heapOpts }}
+            # Unset renders nothing, which leaves the image default in force: -Xmx1G -Xms1G.
+            - name: KAFKA_HEAP_OPTS
+              value: {{ . | quote }}
+            {{- end }}
             - name: CLUSTER_ID
               value: {{ .Values.kafkaConfig.internal.clusterId | quote }}
             - name: KAFKA_BROKER_ID
@@ -108,8 +113,7 @@ spec:
               port: 9092
             initialDelaySeconds: 120  # Increased from 60
             periodSeconds: 30         # Increased from 10
-            timeoutSeconds: 10        # Increased from 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "kafka" "probe" "liveness") | nindent 12 }}
             successThreshold: 1
           readinessProbe:
             exec:
@@ -121,16 +125,15 @@ spec:
                   kafka-broker-api-versions --bootstrap-server localhost:9092
             initialDelaySeconds: 60   # Increased from 30
             periodSeconds: 10
-            timeoutSeconds: 10        # Increased from 3
-            failureThreshold: 5       # Increased from 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "kafka" "probe" "readiness") | nindent 12 }}
             successThreshold: 1
           startupProbe:              # Add a startup probe
             tcpSocket:
               port: 9092
             initialDelaySeconds: 30
             periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 30     # 30 * 10 = 300 seconds max startup time
+            {{- /* failureThreshold * periodSeconds = the startup budget (30 * 10 = 300 s) */}}
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "kafka" "probe" "startup") | nindent 12 }}
             successThreshold: 1
   {{- if .Values.kafkaConfig.internal.persistence.enabled }}
   volumeClaimTemplates:

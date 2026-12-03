@@ -1,7 +1,7 @@
 # DeepSeek (dsh) native harness runtime image.
 # Build context is the module root:  docker build -f go/harness/deepseek/Dockerfile go
 # Pin the CLI release via the build arg (driven by go/harness/runtime-images.csv):
-#   --build-arg RUNTIME_VERSION=0.2.2-rc.4
+#   --build-arg RUNTIME_VERSION=0.2.3-alpha.3
 # Uses a glibc Node base because @deepseek-ai/dsh pulls native modules
 # (koffi, node-pty) that need a compiled toolchain and glibc prebuilts.
 ARG BASE_IMAGE_REGISTRY=cgr.dev
@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
     go build -trimpath -o /deepseek-runtime ./harness/deepseek/cmd
 
 FROM ${NODE_IMAGE}
-ARG RUNTIME_VERSION=0.2.2-rc.4
+ARG RUNTIME_VERSION=0.2.3-alpha.3
 
 ENV DEBIAN_FRONTEND=noninteractive \
     DSH_DISABLE_UPDATES=1 \

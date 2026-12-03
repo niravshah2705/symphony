@@ -74,7 +74,10 @@ export const state = {
   currentProjectName: unscoped.name,
   activeRoute: '',
   sidebarOpen: false,
-  sidebarCollapsed: read(KEY_SIDEBAR_COLLAPSED) === 'true',
+  // The icon rail is the default: the workspace column it borders is the content,
+  // and a first-time visitor should not have to discover that collapsing helps.
+  // Only an explicit 'false' — someone pressed expand — keeps the rail open.
+  sidebarCollapsed: read(KEY_SIDEBAR_COLLAPSED) !== 'false',
   lastWorkspaceRoute: read(KEY_WORKSPACE_ROUTE) || 'agent',
 };
 

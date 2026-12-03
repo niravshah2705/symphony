@@ -495,6 +495,13 @@ function normalizeWorkflowV2(input) {
   const exampleId = stableId(input.exampleId);
   if (exampleId) workflow.exampleId = exampleId;
   if (input.isExample === true && exampleId) workflow.isExample = true;
+  // Both are optional-when-true so a plain tenant graph keeps the exact shape it
+  // stored before: `scope:'global'` marks the platform-authored copy in the
+  // legacy root, and `locked` is the at-rest refusal that makes a global graph
+  // uneditable from a project. A tenant's *effective* lock comes from its project
+  // binding at read time (workflow/store.js), not from this document.
+  if (input.scope === 'global') workflow.scope = 'global';
+  if (input.locked === true) workflow.locked = true;
   return workflow;
 }
 

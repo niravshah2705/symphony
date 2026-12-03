@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import re
 
 from app.core.config import get_settings
 
@@ -25,6 +27,7 @@ _ACCESS_URL = (
     "https://secretmanager.googleapis.com/v1"
     "/projects/{project}/secrets/{secret}/versions/{version}:access"
 )
+# Secret Manager REST write endpoints (POST against the collection / resource).
 # cloud-platform is the scope Secret Manager's REST API accepts for an ADC-
 # authenticated service account holding secretmanager.secretAccessor.
 _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
@@ -84,3 +87,149 @@ async def access_latest(
     if not project_id:
         raise SecretManagerError("GCP_PROJECT_ID is not configured")
     return await asyncio.to_thread(_access_sync, project_id, secret_id, version, timeout)
+
+
+# ---------------------------------------------------------------------------
+# Write path (secure-token collection) — creates/updates a tenant or common
+# Secret Manager secret. These are the ONLY writers; the settings service reads
+# every credential over ``access_latest`` above. Never log the plaintext.
+# ---------------------------------------------------------------------------
+_CREATE_URL = (
+    "https://secretmanager.googleapis.com/v1"
+    "/projects/{project}/secrets/{secret}"
+)
+_ADD_VERSION_URL = (
+    "https://secretmanager.googleapis.com/v1"
+    "/projects/{project}/secrets/{secret}/versions/:addVersion"
+)
+# Secret Manager id grammar: lowercase letters, digits, hyphens or underscores,
+# 3..255 chars. We keep it narrower ([a-z0-9-]) so a value derived from an org id
+# is always safe.
+_SECRET_ID_RE = re.compile(r"^[a-z0-9_-]{3,255}$")
+_PROVIDER_SLUGS = {"qoder": "qoder-token", "openrouter": "openrouter-key"}
+_COMMON_SECRET_ENV = {
+    "qoder": "QODER_COMMON_SECRET_ID",
+    "openrouter": "OPENROUTER_COMMON_SECRET_ID",
+}
+
+
+def _sanitize_org(org_id: object) -> str:
+    """Coerce an org id to the [a-z0-9-] alphabet the SM id allows, capped so the
+    full id stays within 255 chars. A uuid str has no disallowed chars; anything
+    else is stripped defensively rather than passed through unvalidated."""
+    raw = str(org_id).strip().lower()
+    cleaned = re.sub(r"[^a-z0-9-]", "-", raw).strip("-")
+    return cleaned[:120] or "unknown"
+
+
+def tenant_secret_id(provider: str, org_id: object) -> str:
+    """The per-tenant SM secret holding an org's BYOK value for ``provider``."""
+    slug = _PROVIDER_SLUGS[provider]
+    secret_id = f"archagentix--{slug}--{_sanitize_org(org_id)}"
+    if not _SECRET_ID_RE.match(secret_id):  # pragma: no cover - defensive
+        raise SecretManagerError("derived secret id is invalid")
+    return secret_id
+
+
+def common_secret_id(provider: str) -> str:
+    """The fixed 'common tenant' SM secret used when an org has no BYOK value.
+
+    Overridable per provider via ``QODER_COMMON_SECRET_ID`` /
+    ``OPENROUTER_COMMON_SECRET_ID`` so an operator can repoint the fallback
+    without a code change; default is the ``archagentix--common--<slug>`` name.
+    """
+    override = os.environ.get(_COMMON_SECRET_ENV[provider], "").strip()
+    secret_id = override or f"archagentix--common--{_PROVIDER_SLUGS[provider]}"
+    if not _SECRET_ID_RE.match(secret_id):  # pragma: no cover - defensive
+        raise SecretManagerError("configured common secret id is invalid")
+    return secret_id
+
+
+def _authorized_session():  # type: ignore[no-untyped-def]
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+
+    try:
+        credentials, _ = google.auth.default(scopes=_SCOPES)
+    except Exception as exc:
+        raise SecretManagerError(
+            "could not load application default credentials"
+        ) from exc
+    return AuthorizedSession(credentials)
+
+
+def _ensure_secret_sync(project_id: str, secret_id: str, timeout: float) -> None:
+    session = _authorized_session()
+    url = _CREATE_URL.format(project=project_id, secret=secret_id)
+    try:
+        # A 409 "already exists" is the normal steady state — treat as success.
+        response = session.post(url, json={}, timeout=timeout)
+        if response.status_code == 409:
+            return
+        response.raise_for_status()
+    except SecretManagerError:
+        raise
+    except Exception as exc:
+        raise SecretManagerError("secret create failed") from exc
+
+
+def _add_version_sync(
+    project_id: str, secret_id: str, plaintext: str, timeout: float
+) -> None:
+    session = _authorized_session()
+    url = _ADD_VERSION_URL.format(project=project_id, secret=secret_id)
+    payload = base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
+    try:
+        response = session.post(
+            url, json={"payload": {"data": payload}}, timeout=timeout
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        # Do NOT include response text: an error payload can echo request data.
+        raise SecretManagerError("secret version add failed") from exc
+
+
+async def ensure_secret(
+    secret_id: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> None:
+    """Create the secret (container) if absent; ignore ``already exists``."""
+    project_id = get_settings().gcp_project_id
+    if not project_id:
+        raise SecretManagerError("GCP_PROJECT_ID is not configured")
+    await asyncio.to_thread(_ensure_secret_sync, project_id, secret_id, timeout)
+
+
+async def add_version(
+    secret_id: str, plaintext: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> None:
+    """Add a new version carrying ``plaintext`` as the secret payload."""
+    project_id = get_settings().gcp_project_id
+    if not project_id:
+        raise SecretManagerError("GCP_PROJECT_ID is not configured")
+    await asyncio.to_thread(_add_version_sync, project_id, secret_id, plaintext, timeout)
+
+
+def _destroy_secret_sync(project_id: str, secret_id: str, timeout: float) -> None:
+    session = _authorized_session()
+    url = _CREATE_URL.format(project=project_id, secret=secret_id)
+    try:
+        response = session.delete(url, timeout=timeout)
+        # 404 => already gone: idempotent clear.
+        if response.status_code == 404:
+            return
+        response.raise_for_status()
+    except SecretManagerError:
+        raise
+    except Exception as exc:
+        raise SecretManagerError("secret destroy failed") from exc
+
+
+async def destroy_secret(
+    secret_id: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> None:
+    """Soft-delete the whole secret so the org falls back to the common-tenant value.
+    Idempotent: an already-absent secret is not an error."""
+    project_id = get_settings().gcp_project_id
+    if not project_id:
+        raise SecretManagerError("GCP_PROJECT_ID is not configured")
+    await asyncio.to_thread(_destroy_secret_sync, project_id, secret_id, timeout)

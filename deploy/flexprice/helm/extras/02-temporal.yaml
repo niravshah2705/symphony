@@ -136,7 +136,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              # cgroup peak 309Mi (steady ~180Mi): the request was below the pod's own
+              # usage, which is what makes it an eviction candidate. See
+              # fleet-local/docs/TROUBLESHOOTING.md T-12.
+              memory: 384Mi
             limits:
               cpu: 500m
               memory: 512Mi

@@ -352,10 +352,23 @@ const DEFAULT_STORE = Object.freeze({
   agents: [],
   personaGrants: [],
   userProfiles: {},
+  // Platform-authored workflow graphs, persisted ONLY in the legacy singleton
+  // root (see workflow/global-store.js) and merged into every tenant's read as if
+  // it were locally stored. A separate key rather than the legacy root's
+  // `workflows`: that collection holds real pre-multi-tenant graphs, and reading
+  // it as global would publish one org's private designs to every organization.
+  globalWorkflows: [],
+  // Per-project use of a workflow: id = projectId, holding the referenced graph,
+  // whether it is locked, and the node-level overrides. Lives in the org-rooted
+  // tenant store because a project id is only meaningful inside its organization.
+  workflowBindings: [],
   // When the tenant's graph collection was first filled. Null means "never",
   // so seeding a tenant that deleted every graph is what this timestamp
   // prevents; see `seedTenantFromDefaults` in workflow/store.js.
   workflowGraphsSeededAt: null,
+  // Same seed-once semantics one level up: an operator who deletes the global
+  // graph deliberately must not have it resurrected by the next boot.
+  globalWorkflowsSeededAt: null,
   // Platform-global default overrides (agents/workflows/gate), persisted only
   // in the legacy singleton root — read via readLegacyStore by the defaults API.
   workflowDefaults: {},
@@ -481,8 +494,11 @@ function normalizeStore(parsed) {
     workflows: Array.isArray(source.workflows) ? source.workflows : [],
     agents: Array.isArray(source.agents) ? source.agents : [],
     personaGrants: Array.isArray(source.personaGrants) ? source.personaGrants : [],
+    globalWorkflows: Array.isArray(source.globalWorkflows) ? source.globalWorkflows : [],
+    workflowBindings: Array.isArray(source.workflowBindings) ? source.workflowBindings : [],
     userProfiles: normalizeUserProfiles(source.userProfiles),
     workflowGraphsSeededAt: typeof source.workflowGraphsSeededAt === 'string' ? source.workflowGraphsSeededAt : null,
+    globalWorkflowsSeededAt: typeof source.globalWorkflowsSeededAt === 'string' ? source.globalWorkflowsSeededAt : null,
     workflowDefaults: source.workflowDefaults && typeof source.workflowDefaults === 'object' && !Array.isArray(source.workflowDefaults)
       ? { ...source.workflowDefaults } : {},
     billing: normalizeBilling(source.billing),
@@ -524,7 +540,7 @@ function seedStore() {
 // Top-level keys kept together in one Firestore document (small, singleton) vs.
 // the growing arrays that each become a per-record sub-collection so no single
 // document approaches Firestore's 1 MB limit.
-const STORE_MAIN_KEYS = ['settings', 'businesses', 'assumedRole', 'agentConfig', 'eula', 'billing', 'userProfiles', 'workflowDefaults', 'workflowGraphsSeededAt'];
+const STORE_MAIN_KEYS = ['settings', 'businesses', 'assumedRole', 'agentConfig', 'eula', 'billing', 'userProfiles', 'workflowDefaults', 'workflowGraphsSeededAt', 'globalWorkflowsSeededAt'];
 const STORE_COLLECTION_KEYS = [
   'jobs', 'memories', 'conversations', 'approvals', 'stackLinks', 'settingsHistory',
   // Discovery question overrides: one doc per question, so an org that adds many
@@ -532,6 +548,10 @@ const STORE_COLLECTION_KEYS = [
   'globalQuestions',
   // Workflow designer v2: one doc per graph / agent profile / persona grant.
   'workflows', 'agents', 'personaGrants',
+  // Platform-authored graphs (legacy root only — see workflow/global-store.js)
+  // and one binding doc per project. Both are per-record for the same reason as
+  // above: a graph or an override set must never grow a shared document.
+  'globalWorkflows', 'workflowBindings',
   // Agent-skill pack mirror: one doc per catalog record (a record with its
   // versions, icon, skills, requirements and prompt append is a few KB, and the
   // catalog grows by packs rather than by events).
@@ -670,6 +690,21 @@ async function initStore() {
   await initializeBackendEntry(legacyBackendEntry);
   const entry = activeBackendEntry();
   if (entry !== legacyBackendEntry) await initializeBackendEntry(entry);
+}
+
+/**
+ * Release every hydrated backend: awaited flush of the background writes plus
+ * the Firestore listeners/clients. A long-running service never calls this —
+ * the listeners are how it stays fresh. A script that writes and exits must,
+ * or it hangs on those handles and its last writes may never commit. Re-calling
+ * `initStore()` afterwards hydrates again.
+ */
+async function closeStore() {
+  for (const entry of [...backendRegistry.values()]) {
+    entry.initialized = false;
+    entry.initPromise = null;
+    if (typeof entry.backend.close === 'function') await entry.backend.close();
+  }
 }
 
 /** Back-compat: convert legacy single `enrichLabel` into `enrichLabels[]`. */
@@ -1774,6 +1809,7 @@ module.exports = {
   readLegacyStore,
   writeLegacyStore,
   initStore,
+  closeStore,
   normalizeWorkspaceContext: workspaceContext.normalizeWorkspaceContext,
   runWithWorkspaceContext: workspaceContext.runWithWorkspaceContext,
   currentWorkspaceContext: workspaceContext.currentWorkspaceContext,

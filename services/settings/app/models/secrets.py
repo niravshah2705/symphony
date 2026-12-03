@@ -103,6 +103,11 @@ SECRET_KEYS: tuple[str, ...] = (
 # later. The Substrate ateapi token is the platform's own control-plane
 # credential, so it is resolved dynamically and never written through the
 # browser surface either.
+# qoderAccessToken and openrouterApiKey are excluded because the plain-field
+# browser path is retired: both are now collected through the
+# secrets.archagentix.com secure-token flow (routes_secrets.secure_token_router),
+# which writes the value to per-tenant Secret Manager — never the vault. They stay
+# in SECRET_KEYS so the runtime key name and the internal resolver are unchanged.
 BROWSER_WRITABLE_SECRET_KEYS: tuple[str, ...] = tuple(
     key
     for key in SECRET_KEYS
@@ -115,6 +120,8 @@ BROWSER_WRITABLE_SECRET_KEYS: tuple[str, ...] = tuple(
         "litellmApiKey",
         "fleetGatewayApiKey",
         "substrateApiToken",
+        "qoderAccessToken",
+        "openrouterApiKey",
     )
 )
 
@@ -137,9 +144,12 @@ CUSTOMER_ONLY_SECRET_KEYS: frozenset[str] = frozenset(
         "slackWebhookUrl",
         "digilockerClientId",
         "digilockerClientSecret",
-        # A Qoder token is the organization's own account credential; the platform
-        # holds no shared Qoder account to manage.
-        "qoderAccessToken",
+        # qoderAccessToken is intentionally NOT customer-only any more. It used to be
+        # the org's own credential with no platform fallback; the secure-token flow now
+        # stores a per-tenant BYOK value in Secret Manager, and when a tenant has none
+        # the resolver falls back to a platform "common tenant" Qoder secret (see
+        # secrets_service). It is still never browser-writable through the plain field
+        # (see BROWSER_WRITABLE_SECRET_KEYS) — only the secure-token route writes it.
         # The LiteLLM credential is per-organization by ADDRESS, not by economics:
         # there is no platform-shared LiteLLM account to manage, and resolving one
         # would bill every tenant's traffic against a single virtual key.

@@ -113,3 +113,17 @@ output "agentgateway_a2a_status" {
     "deny-all: no backends, no agent cards; a valid org key 403s and a missing key 401s"
   ) : null
 }
+
+# ---------------------------------------------------------------------------
+# Workflow publishing outputs (empty unless kagent_enabled)
+# ---------------------------------------------------------------------------
+
+output "kagent_publisher_user" {
+  description = "Kubernetes user the gateway federates as when it applies workflow CRs into a tenant namespace"
+  value       = var.kagent_enabled ? local.kagent_publisher_user : ""
+}
+
+output "kagent_tenant_roles" {
+  description = "Atespace -> name of the Role this root grants for workflow publishing, per tenant namespace"
+  value       = { for atespace in keys(kubectl_manifest.kagent_publisher_role) : atespace => var.kagent_publisher_role_name }
+}

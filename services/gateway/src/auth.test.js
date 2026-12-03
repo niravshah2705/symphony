@@ -82,6 +82,7 @@ test('publicAuthConfig exposes only the public Firebase web config (no authz sec
       googleEnabled: true, microsoftEnabled: false, microsoftTenant: undefined,
     },
     publicPermissions: { workspace: 'read' },
+    publicWorkflows: 'demo',
   });
   const serialized = JSON.stringify(pub);
   assert.doesNotMatch(serialized, /allowedEmails|allowedDomain|x@y\.com/);

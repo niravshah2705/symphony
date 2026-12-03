@@ -81,6 +81,14 @@ data:
           insecure: true
       prometheus:
         endpoint: 0.0.0.0:8889
+      # Langfuse ingests OTLP/HTTP under /api/public/otel, and the exporter appends
+      # /v1/traces. Auth is the project key pair as a Basic value, which arrives from
+      # the otel-system/langfuse-otlp-keys Secret via the collector's env: a ConfigMap
+      # is readable by anyone with get on it, so the pair never lives in this file.
+      otlphttp/langfuse:
+        endpoint: http://langfuse-web.langfuse.svc.cluster.local:3000/api/public/otel
+        headers:
+          Authorization: Basic ${env:LANGFUSE_OTLP_BASIC}
       debug:
         verbosity: detailed
     service:
@@ -88,7 +96,7 @@ data:
         traces:
           receivers: [otlp]
           processors: [batch]
-          exporters: [otlp/jaeger, debug]
+          exporters: [otlp/jaeger, otlphttp/langfuse, debug]
         metrics:
           receivers: [otlp]
           processors: [batch]

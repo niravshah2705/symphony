@@ -114,7 +114,7 @@ export async function renderAgent(view) {
   latestCoderStatus = null;
   conversation = [];
 
-  // The document contains this scaffold on the default route, so the hero can
+  // The document contains this scaffold on the default route, so the composer can
   // paint before JavaScript, auth, or API data. Deep links use the same shape.
   const scaffold = ensureAgentScaffold(view, generation);
   const { pauseHost, stream, railBody } = scaffold;
@@ -307,7 +307,10 @@ function hydratePublicAgent(scaffold) {
       el('span', {}, '›'),
       el('strong', {}, 'Public Agent'),
     ]),
-    el('span', { class: 'privacy-chip' }, 'Reviewed docs only'),
+    el('div', { class: 'reader-actions' }, [
+      el('span', { class: 'privacy-chip' }, 'Reviewed docs only'),
+      railToggle(scaffold.root),
+    ]),
   ]);
   scaffold.toolbar.replaceWith(publicToolbar);
 
@@ -349,7 +352,6 @@ function ensureAgentScaffold(view, generation) {
     '.agent-reader',
     '[data-agent-toolbar]',
     '.agent-pause-host',
-    '[data-agent-hero]',
     '.conversation-stream',
     '[data-agent-composer]',
     '.scenario-rail',
@@ -364,10 +366,6 @@ function ensureAgentScaffold(view, generation) {
         el('div', { class: 'reader-toolbar agent-toolbar agent-toolbar-loading', dataset: { agentToolbar: '' }, 'aria-hidden': 'true' }),
         el('div', { class: 'conversation-wrap agent-omnibox-wrap' }, [
           el('div', { class: 'agent-pause-host', hidden: true }),
-          el('header', { class: 'omnibox-hero', dataset: { agentHero: '' } }, [
-            el('h1', {}, 'What should we move forward?'),
-            el('p', {}, 'Ask a question, search workspace memory, pressure-test a business, troubleshoot a run, or turn an implementation change into a task.'),
-          ]),
           el('div', { class: 'conversation-stream', 'aria-live': 'polite' }, [
             el('p', { class: 'agent-loading-copy' }, 'Loading recent workspace activity…'),
           ]),
@@ -544,14 +542,47 @@ function syncRailTabs(host) {
   host.setAttribute('aria-labelledby', `agent-${railState.mode}-tab`);
 }
 
+/** The details rail is opt-in: closed is the CSS default, so the attribute appears
+ * only while the panel has something to show. */
+function setRailOpen(root, open) {
+  if (!root) return;
+  if (open) root.dataset.railOpen = 'true';
+  else delete root.dataset.railOpen;
+  const toggle = root.querySelector('[data-rail-toggle]');
+  if (toggle) syncRailToggle(toggle, open);
+}
+
+function syncRailToggle(button, open) {
+  const label = open ? t('hideWorkflow', 'Hide workflow') : t('showWorkflow', 'Show workflow');
+  button.dataset.i18n = open ? 'hideWorkflow' : 'showWorkflow';
+  button.textContent = label;
+  button.title = label;
+  button.setAttribute('aria-expanded', String(open));
+  button.setAttribute('aria-pressed', String(open));
+}
+
+function railToggle(root) {
+  const button = el('button', {
+    class: 'tiny-link rail-toggle',
+    type: 'button',
+    dataset: { railToggle: '' },
+    'aria-controls': 'agent-details-panel',
+  });
+  syncRailToggle(button, root?.dataset.railOpen === 'true');
+  button.addEventListener('click', () => setRailOpen(root, root?.dataset.railOpen !== 'true'));
+  return button;
+}
+
 function selectRailMode(host, mode) {
   railState.mode = mode;
+  setRailOpen(host.closest('.agent-workspace'), true);
   syncRailTabs(host);
   renderCurrentRail(host);
 }
 
 function showRailResult(host, result) {
   railState = { mode: 'result', result };
+  setRailOpen(host.closest('.agent-workspace'), true);
   syncRailTabs(host);
   renderCurrentRail(host);
 }
@@ -846,6 +877,7 @@ function agentToolbar(status, view, railBody, isCurrentMount = () => view.isConn
       el('strong', {}, 'Activity omnibox'),
     ]),
     el('div', { class: 'reader-actions' }, [
+      railToggle(railBody.closest('.agent-workspace')),
       toggle,
       runNow,
       el('a', { class: 'tiny-link agent-jobs-link', href: '#/agent-jobs' }, 'View all jobs'),

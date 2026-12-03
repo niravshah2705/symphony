@@ -1,7 +1,7 @@
 # Codex App Server native harness runtime image (ported from kagent go/harness/codex).
 # Build context is the module root:  docker build -f go/harness/codex/Dockerfile go
 # Override the pinned release via build args (driven by go/harness/runtime-images.csv):
-#   --build-arg RUNTIME_VERSION=0.161.0 \
+#   --build-arg RUNTIME_VERSION=0.173.0 \
 #   --build-arg AMD64_SHA256=<sha> --build-arg ARM64_SHA256=<sha>
 ARG BASE_IMAGE_REGISTRY=cgr.dev
 ARG ALPINE_VERSION=3.24
@@ -23,9 +23,9 @@ RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
     go build -trimpath -o /codex-runtime ./harness/codex/cmd
 
 FROM alpine:${ALPINE_VERSION}
-ARG RUNTIME_VERSION=0.161.0
-ARG AMD64_SHA256=04d8ab9dbcb9df0edf3c67dca5072a374babfdf762a9bc4ae649ae140b8e2cf0
-ARG ARM64_SHA256=3c02e2ae34be0d06e62557e98fc5c0a783bec5a2fed406fe00e565803bf84ee8
+ARG RUNTIME_VERSION=0.173.0
+ARG AMD64_SHA256=9ea3669c8878de6578d8ad86653362d9f06b2bc285247a15857a7f845ce13dec
+ARG ARM64_SHA256=607daed39194a57a0ce487e8dd201004c7648e2a07e7bda7d03a275f03e1a24c
 ARG TARGETARCH
 
 ENV CODEX_CLI_VERSION=${RUNTIME_VERSION}

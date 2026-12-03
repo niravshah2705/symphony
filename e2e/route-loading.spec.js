@@ -51,23 +51,25 @@ test('Agent scaffold survives auth restore and inactive route assets stay lazy',
   const response = await page.goto('/#/agent', { waitUntil: 'domcontentloaded' });
   expect(response && response.ok()).toBeTruthy();
 
-  const hero = page.locator('[data-agent-hero]');
+  // The pre-rendered section is the anchor: its inner slots are patched by the
+  // view, but the shell itself must never be rebuilt under a stalled auth restore.
+  const scaffold = page.locator('[data-agent-scaffold]');
   const aiLauncher = page.locator('.adlc-ai-links');
-  await expect(hero).toBeVisible();
+  await expect(scaffold).toBeVisible();
   await expect(aiLauncher).toBeVisible();
   await expect(aiLauncher.locator('a[data-ai-assistant]')).toHaveCount(5);
   await expect(aiLauncher.locator('.brand-icon')).toHaveCount(5);
-  const initialHero = await hero.elementHandle();
+  const initialScaffold = await scaffold.elementHandle();
   const initialAiLauncher = await aiLauncher.elementHandle();
-  expect(initialHero).toBeTruthy();
+  expect(initialScaffold).toBeTruthy();
   expect(initialAiLauncher).toBeTruthy();
 
   await expect.poll(() => stalledSeeds.size).toBeGreaterThan(0);
-  await expect(hero).toBeVisible();
+  await expect(scaffold).toBeVisible();
   await expect(page.locator('#view')).toHaveAttribute('aria-busy', 'true');
   releaseSeeds();
   await expect(page.locator('#view')).toHaveAttribute('aria-busy', 'false');
-  expect(await initialHero.evaluate((node) => node === document.querySelector('[data-agent-hero]'))).toBe(true);
+  expect(await initialScaffold.evaluate((node) => node === document.querySelector('[data-agent-scaffold]'))).toBe(true);
   expect(await initialAiLauncher.evaluate((node) => node === document.querySelector('.adlc-ai-links'))).toBe(true);
   const assistantTargets = await aiLauncher.locator('a[data-ai-assistant]').evaluateAll((links) => links.map((link) => {
     const rect = link.getBoundingClientRect();

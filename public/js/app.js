@@ -534,8 +534,12 @@ function freshView({ reuseInitialAgent = false } = {}) {
   return view;
 }
 
-function setAuthenticationLocked(locked) {
-  document.body.classList.toggle('auth-locked', locked);
+function setAuthenticationLocked(locked, { collapse = true } = {}) {
+  // `collapse` is the geometry half — hide the rail, reflow the topbar. A gate that
+  // only waits for the session to restore must not pay for it: the shell would move
+  // twice (in, then back out) around a restore that takes most of the first paint
+  // budget. Inert without the reflow keeps the visitor's place in the page.
+  document.body.classList.toggle('auth-locked', locked && collapse);
   const sidebar = document.getElementById('app-sidebar');
   const toggle = document.getElementById('sidebar-toggle');
   if (sidebar) sidebar.inert = locked;
@@ -806,11 +810,14 @@ function renderGuestBanner() {
   }
   host.hidden = false;
   host.replaceChildren(
-    el('p', { class: 'guest-banner-copy' }, [
+    el('p', {
+      class: 'guest-banner-copy',
+      dataset: { i18n: 'guestBannerBody', i18nAttr: 'title' },
+      title: t('guestBannerBody', 'This workspace is read-only and nothing is saved: the Agent answers without an organization behind it. Sign in to run work in your own organizations and projects.'),
+    }, [
+      el('span', { class: 'guest-banner-dot', 'aria-hidden': 'true' }),
       el('strong', { dataset: { i18n: 'guestBannerTitle' } }, t('guestBannerTitle', "You're browsing as a guest")),
-      el('span', {
-        dataset: { i18n: 'guestBannerBody' },
-      }, t('guestBannerBody', 'This workspace is read-only and nothing is saved: the Agent answers without an organization behind it. Sign in to run work in your own organizations and projects.')),
+      el('span', { class: 'guest-banner-short', dataset: { i18n: 'guestBannerShort' } }, t('guestBannerShort', 'read-only, nothing is saved')),
     ]),
     el('div', { class: 'guest-banner-actions' }, [
       ...authProviderButtons({ primary: true }),
@@ -827,10 +834,10 @@ function renderGuestBanner() {
   );
 }
 
-function renderAuthenticationGate({ loading = false, error = '' } = {}) {
+function renderAuthenticationGate({ loading = false, error = '', collapse = true } = {}) {
   const session = getAuthenticationState();
   const view = freshView();
-  setAuthenticationLocked(true);
+  setAuthenticationLocked(true, { collapse });
   document.body.dataset.route = 'authentication';
   document.title = `${t('authentication')} | ${ADLC_BRAND_TITLE}`;
   view.className = 'view view-standard auth-view';
@@ -1077,7 +1084,10 @@ window.addEventListener('DOMContentLoaded', async () => {
     && document.getElementById('view')?.hasAttribute('data-initial-agent-view');
   if (initialRoute === 'agent') routes.agent.load().catch(() => {});
   if (initialAuthenticationIndependent) render().catch(() => {});
-  else if (!hasInitialAgentView) renderAuthenticationGate({ loading: true });
+  // The restoring gate keeps the shell's geometry: a visitor who is about to be
+  // allowed in (the read-only public session) must not watch the rail and topbar
+  // collapse and then spring back open while the session is still being read.
+  else if (!hasInitialAgentView) renderAuthenticationGate({ loading: true, collapse: false });
 
   // Apply the saved/default locale immediately. Network-backed locale discovery
   // is optional and starts only after the first useful route has completed.

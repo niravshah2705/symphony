@@ -18,7 +18,7 @@ const (
 	// PinnedGooseVersion is the goose release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedGooseVersion = "1.60.1"
+	PinnedGooseVersion = "1.61.1"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "GOOSE_DISABLE_VERSION_CHECK"
 )

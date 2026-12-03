@@ -195,7 +195,9 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   justify-self: center; min-width: 0; display: flex; align-items: center; gap: 8px;
   color: var(--muted); font-size: 11px;
 }
-.topbar-context > span { color: var(--muted-2); font-size: 11px; font-weight: 600; }
+/* --muted, not --muted-2: the kicker sits on --topbar, where the dimmer label tone
+   measures 4.2:1 and fails AA at this size. --muted-2 stays for settings' dim labels. */
+.topbar-context > span { color: var(--muted); font-size: 11px; font-weight: 600; }
 .topbar-context > span::after { content: '/'; margin-left: 8px; color: var(--border-strong); }
 .topbar-context strong { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .topbar-actions { justify-self: end; display: flex; align-items: center; gap: 10px; }
@@ -216,20 +218,32 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
 .auth-sign-in.microsoft, .auth-continue.microsoft { color: var(--text); }
 /* The guest strip is its own row in .content-column, and a display:flex rule would
    beat the UA's hidden{display:none}, so the collapsed case is stated explicitly —
-   that row is zero height on every signed-in page. */
+   that row is zero height on every signed-in page. It stays a single bulletin line:
+   the full explanation is the hover title, not a second wrapped row. */
 .guest-banner {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px;
-  padding: 8px 16px; border-bottom: 1px solid var(--border-strong);
+  display: flex; align-items: center; gap: 10px; min-height: 28px;
+  padding: 3px 16px; border-bottom: 1px solid var(--border-strong);
   background: var(--accent-soft); color: var(--text);
 }
 .guest-banner[hidden] { display: none; }
-.guest-banner-copy { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 2px; margin: 0; }
-.guest-banner-copy strong { font-size: 12px; font-weight: 650; }
-.guest-banner-copy span { color: var(--muted); font-size: 12px; line-height: 1.45; }
-.guest-banner-actions { display: flex; align-items: center; gap: 8px; }
+.guest-banner-copy {
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px;
+  margin: 0; white-space: nowrap;
+}
+.guest-banner-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.guest-banner-copy strong { flex: 0 0 auto; font-size: 12px; font-weight: 650; }
+.guest-banner-short {
+  min-width: 0; overflow: hidden; color: var(--muted); font-size: 11px;
+  font-weight: 500; text-overflow: ellipsis;
+}
+.guest-banner-short::before { content: '·'; margin-inline-end: 6px; }
+.guest-banner-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+/* The full-page gate gives these buttons a 155px minimum; in the bulletin the row
+   is one line, so the CTA keeps its natural width. */
+.guest-banner-actions .auth-continue { min-width: 0; padding: 3px 8px; font-size: 11px; }
 .guest-banner-dismiss {
-  padding: 6px 10px; border: 1px solid transparent; border-radius: 6px;
-  background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer;
+  padding: 3px 8px; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer;
 }
 .guest-banner-dismiss:hover { color: var(--text); background: var(--panel); }
 .account-context { position: relative; }
@@ -339,8 +353,14 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
 }
 .content-column {
   min-width: 0; min-height: 0; height: 100%; display: grid;
-  grid-template-rows: minmax(0, 1fr) auto; overflow: hidden;
+  /* Three rows, and the three children are placed into them by id: the guest
+     bulletin is a grid item only while a guest is looking at it, so auto-placement
+     would move the view up into the bulletin's row on every signed-in page. */
+  grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden;
 }
+.content-column > #guest-banner { grid-row: 1; }
+.content-column > #view { grid-row: 2; }
+.content-column > #app-footer { grid-row: 3; }
 .app-sidebar {
   min-width: 0; display: flex; flex-direction: column; padding: 14px 12px 16px;
   overflow: hidden auto; background: var(--sidebar); border-inline-end: 1px solid var(--border-strong);
@@ -664,7 +684,8 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px
 @media (max-width: 1180px) {
   :root { --sidebar-width: 235px; }
   .immersive-layout, .agent-workspace, .scenario-workspace { grid-template-columns: minmax(0, 1fr) 310px; }
-  .agent-workspace { grid-template-columns: 200px minmax(0, 1fr) 300px; }
+  .agent-workspace { grid-template-columns: 200px minmax(0, 1fr); }
+  .agent-workspace[data-rail-open='true'] { grid-template-columns: 200px minmax(0, 1fr) 300px; }
   .conversation-wrap { padding-inline: 42px; }
   .immersive-content { padding-inline: 42px; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -744,14 +765,13 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px
   .agent-pause-action { grid-column: 2; justify-self: start; white-space: normal; }
   .conversation-wrap, .immersive-content { padding: 30px 20px 54px; }
   .agent-omnibox-wrap { padding-top: 42px; }
-  .omnibox-hero { margin-bottom: 20px; }
-  .omnibox-hero p { font-size: 13px; }
   .reader-toolbar { min-height: 52px; padding: 7px 10px; }
   .breadcrumbs > span { display: none; }
   .reader-actions { gap: 5px; overflow-x: auto; scrollbar-width: none; }
   .reader-actions::-webkit-scrollbar { display: none; }
   .reader-actions :is(a, button) { flex: 0 0 auto; }
   .toolbar-details { display: none; }
+  .rail-toggle { display: none; }
   .conversation-message { grid-template-columns: 27px minmax(0, 1fr); gap: 9px; }
   .message-avatar { width: 27px; height: 27px; }
   .conversation-message .message-copy { font-size: 13px; }

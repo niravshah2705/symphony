@@ -315,7 +315,7 @@ permission domains (`packages/shared/src/authz.js`):
 | **viewer** | read | read | read | read |
 | **public** (not signed in) | read | — | — | — |
 
-- **Public/root:** an unauthenticated visitor sees the **read-only Agent workspace** only; every other menu item is hidden and its API returns 401.
+- **Public/root:** an unauthenticated visitor sees the **read-only Agent workspace** and the **read-only workflow designer** only — the designer's `GET /api/workflows` answers a frozen demo projection (platform lane, claude-code on every step, `demo` namespace, nothing provisioned, nothing writable; see `packages/shared-core/src/workflow/demo.js`). Every other menu item is hidden and its API returns 401.
 - **Menu items hide** when the signed-in role lacks the permission; the Settings item is admin-only.
 - **Assigning roles** — set a Firebase custom claim (the user re-logs in to pick it up):
   ```bash
@@ -526,6 +526,24 @@ Three things to know before turning it on:
   must name the stored `resourceVersion`, so a Role without either lets the first
   publish succeed and fails every later one. A wider binding than that and one
   tenant's publish reaches another tenant's agents.
+- **Per-project materialization needs the grant in each tenant namespace.**
+  `POST /api/workflows/:id/materialize` writes a graph's Agents, Harnesses and
+  ModelConfigs into the *organization's* namespace (its atespace) with a
+  `p<sha8>-<graphId>-<nodeId>` name prefix — never a new `Namespace` object, because
+  provisioning one is a cluster-admin act.
+  [`deploy/gcp/terraform-substrate-gke/kagent_rbac.tf`](../deploy/gcp/terraform-substrate-gke/kagent_rbac.tf)
+  renders one Role + RoleBinding per entry in `var.tenant_bindings`, gated on
+  `var.kagent_enabled` (default `false`); the subject is the Workload Identity
+  Federation **User** (`substrate_token_creator_user` unless
+  `kagent_publisher_user` names another), because a GCP service account arriving
+  over WIF is presented with its email as its Kubernetes username and a
+  `kind: ServiceAccount` subject would bind nothing while planning clean. Set
+  `kagent_enabled = true` only when this root's cluster is the one
+  `KAGENT_API_URL` points at: the env half lives in the Cloud Run root, and a
+  publish against an ungranted namespace fails as a `403` from the API server, not
+  as a plan error.
+  [`deploy/gcp/kagent-tenant-rbac.test.js`](../deploy/gcp/kagent-tenant-rbac.test.js)
+  holds the grant against the adapter's resource list and verb set.
 
 `terraform output kagent` reports `configured`, `switch`, `api_url`, `namespace`,
 `env_keys` and `services`; `switch: true` with an empty `api_url` is the

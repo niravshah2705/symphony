@@ -24,6 +24,7 @@
     <link rel="canonical" href="https://platform.archagentix.com/" />
     <link rel="sitemap" type="application/xml" href="/sitemap-platform.xml" />
     <link rel="describedby" type="text/markdown" href="/llms.txt" />
+    <link rel="ai-catalog" type="application/json" href="/ai-catalog.json" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Archagentix" />
     <meta property="og:url" content="https://platform.archagentix.com/" />
@@ -123,9 +124,6 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="https://unpkg.com/xterm@5.3.0/css/xterm.css" />
-    <script src="https://unpkg.com/xterm@5.3.0/lib/xterm.js"></script>
-    <script src="https://unpkg.com/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
     <style id="critical-css">
       /* Hallmark · stamp: mode redesign · depth full · scope app · theme Cobalt (by request) · genre modern-minimal · signature the live agent workspace itself */
       /* critique: shell restyled in Cobalt paper (light) and graphite (dark); values mirror /styles.css token blocks verbatim */
@@ -167,16 +165,35 @@
                 mask: url('/brand/archagentix-mark.svg') center / contain no-repeat;
       }
       .topbar-context { justify-self: center; gap: 8px; color: var(--muted); font-size: 11px; }
-      .topbar-context > span { font-size: 10px; font-weight: 600; }
+      .topbar-context > span { color: var(--muted); font-size: 11px; font-weight: 600; }
       .topbar-context > span::after { content: '/'; margin-left: 8px; color: var(--border-strong); }
-      .topbar-context strong { color: var(--text); font-size: 12px; }
+      .topbar-context strong { color: var(--text); font-size: 13px; font-weight: 600; }
       .topbar-actions { justify-self: end; gap: 10px; }
       .conn { gap: 7px; color: var(--muted); font-size: 10px; }
       .conn .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
       .mobile-nav-button, .sidebar-backdrop { display: none; }
       .app-frame { height: calc(100vh - var(--topbar-height)); height: calc(100dvh - var(--topbar-height)); display: grid; grid-template-columns: var(--sidebar-width) minmax(0,1fr); overflow: hidden; }
+      /* The rail defaults to its icon column, and <body> carries the class before this
+         block's dependent rules can matter — so the collapsed geometry has to be here,
+         not only in the deferred /styles.css. Without it a slow stylesheet paints the
+         255px rail and then jumps the whole content column 179px sideways. */
+      body.sidebar-collapsed { --sidebar-width: 76px; }
+      @media (min-width: 901px) {
+        body.sidebar-collapsed .app-sidebar { padding-inline: 9px; }
+        body.sidebar-collapsed .workspace-picker > span:nth-child(2),
+        body.sidebar-collapsed .nav-link-copy,
+        body.sidebar-collapsed .nav-heading,
+        body.sidebar-collapsed .sidebar-footer { display: none; }
+        body.sidebar-collapsed .sidebar-nav { gap: 8px; padding-top: 12px; }
+        body.sidebar-collapsed .nav-section { gap: 5px; }
+        body.sidebar-collapsed .sidebar-nav a { min-height: 42px; grid-template-columns: 1fr; justify-items: center; padding: 5px; }
+        body.sidebar-collapsed .brand > span:last-child { display: none; }
+      }
       .app-sidebar { min-width: 0; display: flex; flex-direction: column; padding: 14px 12px 16px; overflow: hidden auto; border-inline-end: 1px solid var(--border-strong); background: var(--sidebar); }
       .content-column { min-width: 0; min-height: 0; height: 100%; display: grid; grid-template-rows: auto minmax(0,1fr) auto; overflow: hidden; }
+      /* Placed by row, not by auto-flow: the guest bulletin is a grid item only while a
+         guest is looking at it, and auto-flow would otherwise drop the view into its row. */
+      .content-column > #guest-banner { grid-row: 1; } .content-column > #view { grid-row: 2; } .content-column > #app-footer { grid-row: 3; }
       .workspace-picker { min-height: 51px; border-bottom: 1px solid var(--border); }
       .sidebar-nav { display: flex; flex: 1; flex-direction: column; gap: 14px; padding-top: 16px; }
       .nav-section { display: flex; flex-direction: column; gap: 2px; } .nav-section-system { margin-top: auto; }
@@ -185,15 +202,18 @@
       .nav-link-copy { min-width: 0; display: flex; flex-direction: column; } .nav-link-copy small { font-size: 10px; } .nav-link-copy strong { font-size: 12px; }
       .view { min-width: 0; min-height: 0; overflow: auto; background: var(--bg); }
       #view[data-initial-agent-view] { padding: 0; overflow: hidden; background: var(--panel); }
-      .agent-workspace { width: 100%; height: 100%; display: grid; grid-template-columns: 248px minmax(0,1fr) 340px; overflow: hidden; background: var(--panel); }
+      .agent-workspace { width: 100%; height: 100%; display: grid; grid-template-columns: 248px minmax(0,1fr); overflow: hidden; background: var(--panel); }
+      /* Closed is the default, and it is the CSS default: the pre-rendered scaffold below
+         carries no data-rail-open, so a first paint never shows a panel the visitor did not ask for. */
+      .agent-workspace[data-rail-open='true'] { grid-template-columns: 248px minmax(0,1fr) 340px; }
+      .agent-workspace:not([data-rail-open='true']) > .scenario-rail { display: none; }
       .conversation-rail { min-width: 0; border-right: 1px solid var(--border-strong); background: var(--panel-2); }
       .conversation-rail-head { display: flex; justify-content: space-between; padding: 16px 12px; color: var(--muted); font-size: 11px; font-weight: 600; }
       .scenario-reader { min-width: 0; min-height: 0; overflow: auto; background: var(--panel); }
       .reader-toolbar { min-height: 49px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 10px; }
       .conversation-wrap { width: min(100%,900px); min-height: calc(100% - 49px); margin: 0 auto; padding: clamp(52px,8vh,96px) 58px 0; }
-      .omnibox-hero { max-width: 760px; margin: 0 0 24px; text-align: start; }
-      .omnibox-hero h1 { margin: 0; font: 600 clamp(27px,3vw,38px)/1.1 var(--font-display); letter-spacing: -.02em; overflow-wrap: break-word; min-width: 0; text-wrap: balance; }
-      .omnibox-hero p { max-width: 620px; margin: 12px 0 0; color: var(--muted); font: 15px/1.6 var(--font-sans); }
+      .agent-omnibox-wrap { display: flex; flex-direction: column; }
+      .agent-omnibox-wrap > .conversation-stream { flex: 1 1 auto; }
       .app-footer { min-width: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px 18px; align-items: center; padding: 8px 14px; border-top: 1px solid var(--border-strong); background: var(--topbar); color: var(--muted); }
       .footer-legal { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; font-size: 10px; }
       .footer-legal p { margin: 0; white-space: nowrap; }
@@ -219,7 +239,7 @@
       .initial-skeleton.short { width: 52%; }
       @media (max-width: 900px) { .topbar { grid-template-columns: minmax(0,1fr) auto auto; padding: 0 12px; } .mobile-nav-button { display: inline-grid; } .sidebar-collapse { display: none; } .app-frame { display: block; } .content-column { height: 100%; } .app-sidebar { width: min(88vw,310px); position: fixed; z-index: 46; top: var(--topbar-height); bottom: 0; inset-inline-start: 0; transform: translateX(-105%); } .app-sidebar.open { transform: translateX(0); } .sidebar-backdrop { position: fixed; z-index: 45; inset: var(--topbar-height) 0 0; display: block; padding: 0; border: 0; border-radius: 0; background: var(--overlay); } .sidebar-backdrop[hidden] { display: none; } .view { width: 100%; } }
       @media (max-width: 780px) { .app-footer { grid-template-columns: minmax(0,1fr); } .adlc-ai-links { justify-self: start; } .agent-workspace { height: auto; min-height: 100%; display: block; overflow: visible; } .conversation-rail { display: none; } .evidence-rail { min-height: 320px; border-top: 1px solid var(--border-strong); border-left: 0; } #view[data-initial-agent-view] { overflow: auto; } .conversation-wrap { padding: 42px 30px 0; } }
-      @media (max-width: 620px) { .topbar { grid-template-columns: minmax(0,1fr) auto; } .topbar-context { display: none; } .conversation-wrap { padding: 42px 20px 0; } .omnibox-hero p { font-size: 13px; } .evidence-rail { display: none; } }
+      @media (max-width: 620px) { .topbar { grid-template-columns: minmax(0,1fr) auto; } .topbar-context { display: none; } .conversation-wrap { padding: 42px 20px 0; } .evidence-rail { display: none; } }
       @media (max-width: 420px) { .app-footer { padding-inline: 10px; } .adlc-ai-links { width: 100%; justify-content: flex-start; padding: 5px; } .adlc-ai-label { flex: 1 0 100%; padding-inline: 4px; } }
     </style>
     <link rel="preload" href="/styles.css" as="style" />
@@ -255,6 +275,13 @@
     </script>
   </head>
   <body>
+    <!-- The navigation defaults to its icon rail, so it must already be collapsed when
+         the sidebar below first parses. app.js re-applies the same class from state. -->
+    <script>
+      try {
+        if (localStorage.getItem('lm.sidebarCollapsed') !== 'false') document.body.classList.add('sidebar-collapsed');
+      } catch (e) {}
+    </script>
     <a class="skip-link" href="#view" data-i18n="skipWorkspace">Skip to workspace</a>
 
     <header class="topbar">
@@ -318,10 +345,10 @@
             id="sidebar-collapse"
             type="button"
             aria-controls="app-sidebar"
-            aria-expanded="true"
-            aria-pressed="false"
-            aria-label="Collapse navigation"
-            data-i18n="collapseNavigation"
+            aria-expanded="false"
+            aria-pressed="true"
+            aria-label="Expand navigation"
+            data-i18n="expandNavigation"
             data-i18n-attr="aria-label"
           >
             <span data-icon="left"></span>
@@ -441,10 +468,6 @@
             </div>
             <div class="conversation-wrap agent-omnibox-wrap">
               <div class="agent-pause-host" hidden></div>
-              <header class="omnibox-hero" data-agent-hero>
-                <h1>What should we move forward?</h1>
-                <p>Ask a question, search workspace memory, pressure-test a business, troubleshoot a run, or turn an implementation change into a task.</p>
-              </header>
               <div class="conversation-stream" aria-live="polite"></div>
               <div class="chat-composer omnibox-composer" data-agent-composer>
                 <div class="composer-surface">

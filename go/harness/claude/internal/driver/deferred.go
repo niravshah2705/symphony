@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/logging"
@@ -30,11 +31,7 @@ const (
 )
 
 // DeferredTool is Claude's native deferred_tool_use payload, before execution.
-type DeferredTool struct {
-	ID    string         `json:"id"`
-	Name  string         `json:"name"`
-	Input map[string]any `json:"input"`
-}
+type DeferredTool = agentstream.DeferredTool
 
 type deferredRecord struct {
 	Version   int                       `json:"version"`
@@ -381,7 +378,7 @@ func (p *deferredTurn) Resume(ctx context.Context, response runtime.InputRespons
 	telemetry, observed := sink.(runtime.ToolExecutionSink)
 	executing := r.Decision == nil || r.Decision.Approved
 	if observed && executing {
-		server, tool := splitMCPName(r.Tool.Name)
+		server, tool := agentstream.SplitMCPName(r.Tool.Name)
 		telemetry.ToolExecutionStarted(runtime.ToolCall{ID: r.Tool.ID, Name: r.Tool.Name, Arguments: r.Tool.Input, MCPServer: server, MCPTool: tool})
 	}
 	sink = deferredResultSink{EventSink: sink, callID: r.Tool.ID, declined: !executing}

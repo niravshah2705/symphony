@@ -14,6 +14,23 @@ metadata:
     {{- include "flexprice.labels" . | nindent 4 }}
 {{- end }}
 ---
+{{- $syslogs := include "flexprice.clickhouseSystemLogsConfig" . -}}
+{{- if $syslogs }}
+# Bounds the server's own system.*_log tables, which the image otherwise leaves on
+# at defaults that generate permanent merge load. See infra/_clickhouse-syslogs.tpl.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "flexprice.fullname" . }}-clickhouse-syslogs
+  namespace: {{ include "flexprice.clickhouseNamespace" . }}
+  labels:
+    {{- include "flexprice.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clickhouse
+data:
+  00-flexprice-system-logs.xml: |
+    {{- $syslogs | nindent 4 }}
+---
+{{- end }}
 # Single-replica ClickHouse StatefulSet. No operator required.
 # Service: {{ include "flexprice.fullname" . }}-clickhouse  (ports 8123 HTTP, 9000 native)
 apiVersion: apps/v1
@@ -40,6 +57,13 @@ spec:
       labels:
         {{- include "flexprice.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: clickhouse
+      {{- if $syslogs }}
+      annotations:
+        # ClickHouse merges config.d only at startup, so a values change has to
+        # roll the pod. Without this the ConfigMap updates and the running server
+        # keeps its old merged config with nothing to show for it.
+        checksum/clickhouse-syslogs: {{ $syslogs | sha256sum }}
+      {{- end }}
     spec:
       {{- with .Values.clickhouse.standalone.nodeSelector }}
       nodeSelector:
@@ -81,20 +105,36 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/clickhouse
+            {{- if $syslogs }}
+            # subPath, deliberately: the image ships config.d/docker_related_config.xml,
+            # and mounting the ConfigMap as a directory over config.d would hide it and
+            # undo the image's own defaults (listen host, remote_url). One file per key
+            # leaves the rest of the directory intact.
+            - name: syslogs-config
+              mountPath: /etc/clickhouse-server/config.d/00-flexprice-system-logs.xml
+              subPath: 00-flexprice-system-logs.xml
+              readOnly: true
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /ping
               port: http
             initialDelaySeconds: 30
             periodSeconds: 10
-            failureThreshold: 5
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "liveness") | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /ping
               port: http
             initialDelaySeconds: 10
             periodSeconds: 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "clickhouse" "probe" "readiness") | nindent 12 }}
+      {{- if $syslogs }}
+      volumes:
+        - name: syslogs-config
+          configMap:
+            name: {{ include "flexprice.fullname" . }}-clickhouse-syslogs
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -254,18 +294,67 @@ spec:
           <merge_tree>
             <allow_nullable_key>1</allow_nullable_key>
             <max_bytes_to_merge_at_max_space_in_pool>10737418240</max_bytes_to_merge_at_max_space_in_pool>
+            {{- $pool := int (.Values.clickhouse.altinity.backgroundPoolSize | default 8) }}
+            {{- $ratio := int (.Values.clickhouse.altinity.backgroundPoolRatio | default 2) }}
+            {{- $clamp := include "flexprice.clickhouseMergeTreePool" (dict "pool" $pool "ratio" $ratio) }}
+            {{- if $clamp }}
+            {{- $clamp | nindent 12 }}
+            {{- end }}
           </merge_tree>
         </clickhouse>
       config.d/server_settings.xml: |
         <clickhouse>
-          <background_pool_size>{{ .Values.clickhouse.altinity.backgroundPoolSize }}</background_pool_size>
+          <background_pool_size>{{ $pool }}</background_pool_size>
+          <background_merges_mutations_concurrency_ratio>{{ $ratio }}</background_merges_mutations_concurrency_ratio>
           <background_schedule_pool_size>4</background_schedule_pool_size>
           <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
-          <query_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></query_log>
-          <query_thread_log><enabled>0</enabled></query_thread_log>
+          {{- /* query_log is the one system table this branch left unbounded: the flush
+               was already slowed to 30000 ms, but with no partition_by and no ttl every
+               row still lands in one toYYYYMM partition forever. Same bound as the
+               standalone override in _clickhouse-syslogs.tpl. */}}
+          <query_log>
+            <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+          </query_log>
+          {{- /* remove="1", not <enabled>0</enabled>: SystemLog starts a table when
+              the config element exists (src/Interpreters/SystemLog.cpp returns early
+              on !config.has(prefix)) and never reads an "enabled" child, so the
+              earlier form was inert and trace_log ran anyway. */}}
+          <query_thread_log remove="1"/>
           <metric_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></metric_log>
           <asynchronous_metric_log><flush_interval_milliseconds>30000</flush_interval_milliseconds></asynchronous_metric_log>
-          <trace_log><enabled>0</enabled></trace_log>
+          {{- /* The four incident-forensics logs, same bound as the standalone override in
+               _clickhouse-syslogs.tpl. Kept in sync by clickhouse-syslogs.test.sh: this
+               branch hand-writes its XML instead of including that helper because its
+               settings arrive through ClickHouseInstallation.files rather than a ConfigMap
+               mounted on a bare pod, but an unbounded table is the same fault in either
+               shape and the operator-managed install is the one that runs for months. */}}
+          <error_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </error_log>
+          <processors_profile_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </processors_profile_log>
+          <asynchronous_insert_log>
+            <partition_by>toYYYYMMDD(event_date)</partition_by>
+            <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+          </asynchronous_insert_log>
+          <opentelemetry_span_log>
+            <!-- The one system log whose engine the clickhouse-server image declares for
+            itself. SystemLog refuses to start (Code: 36, BAD_ARGUMENTS) when a table with an
+            <engine> also gets a partition_by element, so PARTITION BY and TTL go inside the
+            engine clause here and the image's ORDER BY is copied unchanged. -->
+            <engine>
+              engine MergeTree
+              partition by toYYYYMMDD(finish_date)
+              order by (finish_date, finish_time_us, trace_id)
+              ttl finish_date + INTERVAL 30 DAY DELETE
+            </engine>
+          </opentelemetry_span_log>
+          <trace_log remove="1"/>
         </clickhouse>
 
     settings:

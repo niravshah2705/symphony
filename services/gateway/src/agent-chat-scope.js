@@ -24,6 +24,7 @@
  */
 
 const wfStore = require('@software-factory/shared-core/workflow/store');
+const { requestContext } = require('./request-context');
 
 function callerUid(req) {
   const user = req.auth && req.auth.user;
@@ -47,7 +48,12 @@ function authorizeChatTarget(req, res) {
     return null;
   }
 
-  const graph = wfStore.getWorkflow(workflowId);
+  // The caller's project view of the graph, not the bare tenant row: a project
+  // pinned to the shared lane carries binding overrides on its nodes, and a gate
+  // verdict or a backend computed from the un-merged copy would be a statement
+  // about a graph the caller is not running.
+  const { projectId, isDefaultProject } = requestContext(req);
+  const graph = wfStore.getEffectiveWorkflow(workflowId, { projectId, isDefaultProject });
   if (!graph) {
     res.status(404).json({ error: 'Workflow was not found.', code: 'unknown_workflow' });
     return null;

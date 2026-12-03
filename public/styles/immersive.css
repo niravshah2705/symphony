@@ -154,8 +154,12 @@
   width: 100%; height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 340px;
   overflow: hidden; background: var(--panel);
 }
-/* The agent workspace adds a left conversation-thread rail (3 columns). */
-.agent-workspace { grid-template-columns: 248px minmax(0, 1fr) 340px; }
+/* The agent workspace adds a left conversation-thread rail. Its right details rail
+   is opt-in: closed is the default grid, so no JS has to run to hide a panel the
+   visitor never asked for. */
+.agent-workspace { grid-template-columns: 248px minmax(0, 1fr); }
+.agent-workspace[data-rail-open='true'] { grid-template-columns: 248px minmax(0, 1fr) 340px; }
+.agent-workspace:not([data-rail-open='true']) > .scenario-rail { display: none; }
 .scenario-view:not(.immersive-layout) { width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .scenario-view:not(.immersive-layout) > .scenario-layout { height: auto; min-height: 0; flex: 1; }
 .scenario-reader { min-width: 0; min-height: 0; overflow: auto; background: var(--panel); }
@@ -175,13 +179,10 @@
 .rail-model-chip { align-self: center; margin: 0 4px 0 auto; }
 
 .conversation-wrap { width: min(100%, 780px); min-height: calc(100% - 49px); margin: 0 auto; padding: 38px 58px 75px; }
-.agent-omnibox-wrap { width: min(100%, 900px); padding-top: clamp(48px, 8vh, 92px); padding-bottom: 0; }
-.omnibox-hero { max-width: 760px; margin: 0 0 26px; }
-.omnibox-hero h1 {
-  margin: 0; font-family: var(--font-display); font-size: clamp(27px, 3vw, 38px); font-weight: 600;
-  line-height: 1.12; letter-spacing: -.022em; overflow-wrap: break-word; min-width: 0; text-wrap: balance;
-}
-.omnibox-hero p { max-width: 650px; margin: 13px 0 0; color: var(--muted); font-family: var(--font-sans); font-size: 15px; line-height: 1.6; }
+.agent-omnibox-wrap { width: min(100%, 900px); padding-top: clamp(48px, 8vh, 92px); padding-bottom: 0; display: flex; flex-direction: column; }
+/* The stream takes the column so the composer stays on the bottom edge; without it
+   the omnibox floats in the middle of an empty reader once the hero is gone. */
+.agent-omnibox-wrap > .conversation-stream { flex: 1 1 auto; }
 .omnibox-composer { position: relative; bottom: auto; margin: 0 0 44px; padding: 0; background: transparent; }
 .omnibox-composer .composer-surface { padding: 13px 14px 11px; border-color: color-mix(in srgb, var(--accent) 26%, var(--border-strong)); border-radius: 12px; box-shadow: var(--shadow-soft), 0 0 0 4px color-mix(in srgb, var(--accent-soft) 45%, transparent); }
 .omnibox-composer .composer-surface:focus-within { border-color: var(--accent); box-shadow: var(--shadow-soft), 0 0 0 4px var(--accent-soft); }
@@ -668,7 +669,8 @@
    matches the former single-stylesheet order. */
 @media (max-width: 1180px) {
   .immersive-layout, .agent-workspace, .scenario-workspace { grid-template-columns: minmax(0, 1fr) 310px; }
-  .agent-workspace { grid-template-columns: 200px minmax(0, 1fr) 300px; }
+  .agent-workspace { grid-template-columns: 200px minmax(0, 1fr); }
+  .agent-workspace[data-rail-open='true'] { grid-template-columns: 200px minmax(0, 1fr) 300px; }
   .conversation-wrap, .immersive-content { padding-inline: 42px; }
 }
 
@@ -691,14 +693,14 @@
 @media (max-width: 620px) {
   .conversation-wrap, .immersive-content { padding: 30px 20px 54px; }
   .agent-omnibox-wrap { padding-top: 42px; }
-  .omnibox-hero { margin-bottom: 20px; }
-  .omnibox-hero p { font-size: 13px; }
   .reader-toolbar { min-height: 52px; padding: 7px 10px; }
   .breadcrumbs > span { display: none; }
   .reader-actions { gap: 5px; overflow-x: auto; scrollbar-width: none; }
   .reader-actions::-webkit-scrollbar { display: none; }
   .reader-actions :is(a, button) { flex: 0 0 auto; }
   .toolbar-details { display: none; }
+  /* The details rail is gone below 620px, so its toggle would open nothing. */
+  .rail-toggle { display: none; }
   .conversation-message { grid-template-columns: 27px minmax(0, 1fr); gap: 9px; }
   .message-avatar { width: 27px; height: 27px; }
   .conversation-message .message-copy { font-size: 13px; }

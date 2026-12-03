@@ -17,8 +17,11 @@ test('normalizeStore seeds the workflow designer v2 collections', () => {
   assert.deepEqual(normalized.workflows, []);
   assert.deepEqual(normalized.agents, []);
   assert.deepEqual(normalized.personaGrants, []);
+  assert.deepEqual(normalized.globalWorkflows, []);
+  assert.deepEqual(normalized.workflowBindings, []);
   assert.deepEqual(normalized.userProfiles, {});
   assert.equal(normalized.workflowGraphsSeededAt, null);
+  assert.equal(normalized.globalWorkflowsSeededAt, null);
 });
 
 test('normalizeStore keeps stored workflow records and coerces junk to safe shapes', () => {
@@ -39,7 +42,7 @@ test('normalizeStore keeps stored workflow records and coerces junk to safe shap
 });
 
 test('workflow collections shard per-record like the other collection keys', () => {
-  for (const key of ['workflows', 'agents', 'personaGrants']) {
+  for (const key of ['workflows', 'agents', 'personaGrants', 'globalWorkflows', 'workflowBindings']) {
     assert.ok(store.STORE_COLLECTION_KEYS.includes(key), `${key} must be a collection key`);
   }
   assert.ok(store.STORE_MAIN_KEYS.includes('userProfiles'));
@@ -47,6 +50,18 @@ test('workflow collections shard per-record like the other collection keys', () 
   // list is a key that silently never persists, and every tenant would
   // re-seed on the next deploy.
   assert.ok(store.STORE_MAIN_KEYS.includes('workflowGraphsSeededAt'));
+  assert.ok(store.STORE_MAIN_KEYS.includes('globalWorkflowsSeededAt'));
+});
+
+test('the global graph and project binding collections round-trip', () => {
+  const normalized = store.normalizeStore({
+    globalWorkflows: [{ id: 'full-lifecycle', name: 'Full lifecycle - Ideation to Deploy', scope: 'global' }],
+    workflowBindings: [{ id: 'p1', projectId: 'p1', workflowId: 'full-lifecycle', locked: true }],
+  });
+  assert.equal(normalized.globalWorkflows.length, 1);
+  assert.equal(normalized.workflowBindings[0].workflowId, 'full-lifecycle');
+  assert.deepEqual(store.normalizeStore({ globalWorkflows: 'junk', workflowBindings: null }).globalWorkflows, []);
+  assert.deepEqual(store.normalizeStore({ globalWorkflows: 'junk', workflowBindings: null }).workflowBindings, []);
 });
 
 test('the seed marker survives a round trip and junk reads as never-seeded', () => {
@@ -54,4 +69,6 @@ test('the seed marker survives a round trip and junk reads as never-seeded', () 
   assert.equal(store.normalizeStore({ workflowGraphsSeededAt: stamp }).workflowGraphsSeededAt, stamp);
   assert.equal(store.normalizeStore({ workflowGraphsSeededAt: 1731859200000 }).workflowGraphsSeededAt, null);
   assert.equal(store.normalizeStore({ workflowGraphsSeededAt: {} }).workflowGraphsSeededAt, null);
+  assert.equal(store.normalizeStore({ globalWorkflowsSeededAt: stamp }).globalWorkflowsSeededAt, stamp);
+  assert.equal(store.normalizeStore({ globalWorkflowsSeededAt: 1731859200000 }).globalWorkflowsSeededAt, null);
 });

@@ -20,11 +20,12 @@ sequenceDiagram
 
     B->>G: GET /api/workflows          (org header, Firebase token)
     G->>S: seedTenantFromDefaults()    (once per tenant — see §2)
-    G-->>B: workflows, agents, persona, grants, gateTemplate
+    G->>S: listWorkflowsMerged()       platform lanes + this tenant's graphs, §2.1
+    G-->>B: workflows, agents, scope, locked, namespace, persona, grants, gateTemplate
     B->>B: edit (debounced)
     B->>B: writeDraft(state)           LOCAL FIRST, always
     B->>S: PUT /api/workflows/:id  If-Match: <revision>
-    S-->>B: 200 (new revision) | 409 + server copy
+    S-->>B: 200 (new revision) | 409 + server copy | 403 workflow_locked
     B->>G: POST /:id/nodes/:nodeId/publish
     alt backend = kagent
         G->>K: apply ConfigMap (if prompt too long) then Agent CR
@@ -33,7 +34,15 @@ sequenceDiagram
         G->>A: publishProfile(agent profile)
         A-->>B: 200 | 502
     end
+    B->>G: POST /:id/materialize        (whole graph, into the project's namespace)
+    G->>K: apply Harness + ModelConfig, then each Agent
+    G->>S: putWorkflowBinding({namespace, crs[], materializedAt})
 ```
+
+An **unauthenticated** `GET /api/workflows` never reaches the tenant store at all:
+it answers the frozen demo projection from `workflow/demo.js` (§2.2). That route is
+mounted before the authentication middleware precisely so there is one endpoint and
+one response shape — the designer branches on `locked`, not on a second URL.
 
 There is no session-long connection and no server-side autosave: every edit is
 a local write plus a debounced revision-checked `PUT`, and the only deliberate
@@ -60,10 +69,56 @@ pushed *and* may write. Without the deferral, lazy seeding would fill the
 collection, `POST /import` would refuse it ("Tenant already has workflows"), and
 a returning designer's local work could never reach the server.
 
+### 2.1 The merged read (`?scope=all|tenant|global`)
+
+`listWorkflowsMerged` returns the platform lanes **followed by** the tenant's own
+graphs, in one list, so a global reads as if it were stored in this project — that
+is the point of the global root, and nothing is copied to achieve it. Each row
+carries its own verdict rather than making the view infer one:
+
+| Row | `scope` | `locked` | `canEdit` | also carries |
+|---|---|---|---|---|
+| platform lane | `global` | always `true` | always `false` | `namespace`, `binding` when this project is bound to it |
+| tenant graph | `tenant` | the project's lock | its negation | the same two |
+
+Three things depend on that table, which is why the read is the only place the
+decision is made:
+
+- **A locked project locks every graph inside it**, not just the bound one.
+  `assertProjectUnlocked` refuses writes to all of them, so advertising any single
+  tenant graph as editable would be a lie the UI then has to walk back with a 403.
+- **A binding's `overrides` are projected at read time** (§5.1), so the lane an
+  operator sees is the lane the project would run — while the stored document stays
+  byte-identical for every other tenant.
+- A tenant document that predates the id reservation and shares a lane's id is
+  dropped from the list; the platform copy wins.
+
+`locked` at the top level is the project verdict (`isDefaultProject`, or the stored
+binding), and `namespace` is where the bound lane was materialized. The designer's
+`workflow-sync.mjs` reads both from the **raw payload** before normalization, because
+`canEdit`/`readOnly` do not survive the canvas model — see §3.
+
+### 2.2 The demo read (no session)
+
+An anonymous `GET /api/workflows` is served by `publicWorkflowsHandler`, mounted on
+the bare path *before* `requireAuthenticated()`, and returns
+`demoSurface()` from `packages/shared-core/src/workflow/demo.js`: the stored platform
+lane (fixtures if the store has none) rewritten so every agent step runs
+`backend: kagent` + `harness: claude-code`, marked `scope: 'global'`, `locked: true`,
+`readOnly: true`, `canEdit: false`, `namespace: 'demo'`.
+
+It is a **projection built in code, not a tenant**. There is deliberately no demo
+organization: a writable tenant reachable by unauthenticated traffic is one
+`PUT` away from one visitor's edit becoming another visitor's canvas, and a shared
+demo root would put the same content in both. Nothing is provisioned in the `demo`
+namespace either — a visitor sees where a lane would run and does not run it. Every
+other `/api/workflows` route stays behind the auth + `workspace` permission
+middleware, so the demo is readable and not writable.
+
 ## 3. The write path: local first, then debt
 
 `public/js/workflow-sync.mjs` owns this and is the only writer the designer
-calls. Three rules make it survive a flaky browser:
+calls. Four rules make it survive a flaky browser:
 
 1. **Every edit writes the draft before any request.** The draft is
    `<orgKey>` in localStorage, keyed per organization so switching tenants
@@ -76,6 +131,14 @@ calls. Three rules make it survive a flaky browser:
    active workflow, or reloading a tenant that already matches the draft, writes
    zero bytes. A read-only member writes nothing at all, even from a stale local
    draft.
+4. **A locked graph is never queued, never deleted, and never owed.** `recordLocks`
+   builds the set from the raw read payload — `canEdit`/`readOnly` do not survive the
+   canvas model's normalization, so deriving it afterwards is impossible — and
+   `flush`/`forget` skip it. Skipping rather than failing matters: a lane that
+   became read-only after an earlier edit must not abort the writes for the graphs
+   that *are* writable, and its id must not stay in `.pending` re-pushing a request
+   the gateway will refuse. `isProjectLocked()` is the same rule for every graph in a
+   locked project.
 
 A `409` is surfaced as a conflict with the server copy handed back; the local
 edit stays in the draft so nothing is lost while the operator decides. Last
@@ -135,7 +198,7 @@ workflows overwrite one another's CR.
 
 | Stored on the node | Becomes in the CR |
 |---|---|
-| `id` + graph id | `metadata.name` = `<graph>-<node>` (DNS-label), `metadata.namespace` = `KAGENT_NAMESPACE` |
+| `id` + graph id | `metadata.name` = `<graph>-<node>` (DNS-label), `metadata.namespace` = `KAGENT_NAMESPACE` for a single-node publish — a project's materialization qualifies and relocates both, see §5.1 |
 | `category` | label `fleet.agent/category` |
 | `harness` | `spec.harnessRef.name` (default `my-first-harness`) |
 | `systemPrompt` + each binding's `promptAppend` | `spec.template.inline.systemPrompt`, **composed** in declaration order: base, then skills, then plugins, then MCP |
@@ -175,6 +238,72 @@ actually holds. It answers even when kagent is off, and a refused read is
 *remembered* for the session rather than retried on every inspector repaint —
 retry-on-redraw measured ~3,700 requests in a single spec. "Read the cluster
 again" retries on demand.
+
+### 5.1 Per-project materialization: object naming
+
+`POST /api/workflows/:id/materialize` and `POST /api/workflows/runtime/ensure`
+(`packages/shared-core/src/workflow/materialize.js`) place a **whole graph**, not one
+node, into the project's own runtime space. Two rules shape every name it emits:
+
+- **Placement is the organization's namespace — the atespace — never a new
+  `Namespace` object.** Provisioning a namespace is a cluster-admin act, and the RBAC
+  this repo grants is written for the tenant namespace the root already created, so a
+  project is expressed as a *name prefix inside* the namespace its organization owns.
+  `projectNamespace()` resolves `SUBSTRATE_ATESPACE_BY_ORG/<orgId>` and falls back to
+  `KAGENT_NAMESPACE` where no atespace is bound (local dev, single-stack install).
+- **The prefix is `p<sha8>` of the project id** (`projectPrefix()`), so two projects in
+  one namespace can run the same lane without colliding, and a project id that is not
+  DNS-safe never reaches a `metadata.name`.
+
+| Object | Name | Notes |
+|---|---|---|
+| `Agent` | `p<sha8>-<graphId>-<nodeId>` | one per `backend: 'kagent'` node |
+| prompt `ConfigMap` | `p<sha8>-<graphId>-<nodeId>-prompts` | only when the composed prompt exceeds the CRD's inline limit — same rule as §5 |
+| `Harness` | `p<sha8>-harness-<harness>` | one per distinct harness in the graph |
+| `ModelConfig` | `p<sha8>-model-<modelFamily>` | one per distinct family; carries `apiKeySecret`/`apiKeySecretKey` **references** only |
+
+All four carry `app.kubernetes.io/managed-by: agentix-workflows`, and the Harness
+additionally carries `fleet.agent/harness` (the designer name, e.g. `claude-code`).
+
+The CRD asymmetry is the reason `/runtime/ensure` exists at all:
+`renderAgentCrd` emits an `Agent` (plus its ConfigMap) and **only references** a
+Harness and a ModelConfig by name. `spec.harnessRef` pointing at an object that is
+not in that namespace does not fail the apply — it produces an Agent stuck
+`Ready=False / ResolvedRefs`, which is the most common failure an operator sees and
+the least obvious to diagnose. So the materializer writes the referenced halves
+first (`ensureTenantRuntime`, idempotent by name: `apply` converges), and the
+Harness block deliberately omits any workload image tag — naming a tag would change
+the runtime under a running agent, and the catalog has no digest to pin instead.
+`spec.substrate.workerPoolRef` is the other name that must pre-exist (default
+`kagent-default` in the tenant's atespace).
+
+Designer harness names map onto the CRD's engine keys, and the map is short:
+`claude-code → spec.engines.claude`, `codex → spec.engines.codex`,
+`kagent → spec.engines.kagent`. `HARNESS_ENGINES` is the whole table, so a harness the
+kagent CRD has no engine for — `deepagent`, `opencode`, `openspec`, `github-actions`,
+`otel`, all of which are **substrate-side runtimes** — falls back to the `kagent`
+engine key while the object keeps its designer name in `metadata.labels`
+(`fleet.agent/harness`) and in its own name (`p<sha8>-harness-deepagent`). That
+fallback is deliberate — refusing the node would drop a step out of a lane the
+operator can still read — but it means **the engine key is not evidence of what runs**:
+read the label. `workflow/materialize.test.js` ("the claude engine is named for the
+CRD, not the designer") is the seam between this paragraph and
+`HARNESS_OPTIONS` in `workflow-designer-model.mjs`; adding a harness to the designer
+without adding it here moves that test.
+
+Materializing twice is cheap and safe: `nodeFingerprint` covers exactly the fields
+that reach the cluster (`refId`, `backend`, `harness`, `model`, `modelFamily`,
+composed prompt, category, skills, plugins, MCP tools, egress refs) — **not** names,
+positions or edges, which are designer state — and a node whose fingerprint matches
+the stored binding is reported in `skipped` instead of re-applied. The hashes are
+recorded on the binding's `crs[]`, which is also what makes the binding the only
+record of where a project's lane actually runs. A locked project is refused
+(`workflow_locked`) unless the graph it names is the one it is bound to.
+
+The verbs this path needs in the tenant namespace are granted by
+`deploy/gcp/terraform-substrate-gke/kagent_rbac.tf`; §7 of
+[`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md) covers why the subject
+is a `User` and why the grant is a namespaced `Role`.
 
 ## 6. Publish to substrate
 

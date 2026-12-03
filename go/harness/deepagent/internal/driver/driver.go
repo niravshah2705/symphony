@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -55,27 +54,28 @@ func (d *Driver) Validate(ctx context.Context) error {
 	return nil
 }
 
-// Args renders the CLI invocation for one turn. The prompt travels on stdin so
-// large compiled instructions stay out of argv.
+// Args renders the CLI invocation for one turn. --quiet is what makes stdout the answer rather than
+// a transcript of server status, and it requires -n, which Run supplies with the task.
+//
+// deepagents-code has no --system-prompt option; its instructions belong to a named agent in
+// ~/.deepagents, so passing one would end the run with an argparse error instead of guiding it.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+2)
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+3)
+	args = append(args, "--quiet")
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		args = append(args, "--model", model)
 	}
-	if sp := strings.TrimSpace(d.runtime.SystemPrompt); sp != "" {
-		args = append(args, "--system-prompt", sp)
-	}
 	return args
 }
 
-// Run launches the CLI, streams assistant text, and returns a terminal Outcome.
+// Run launches the CLI, streams its answer, and returns a terminal Outcome.
 //
-// NOTE: deepagents-code has no confirmed machine-readable event protocol, so
-// this is a documented bounded passthrough: each stdout line becomes a TextDelta
-// and the process exit status selects the Outcome. Grow this driver with real
-// ToolCall/ToolResult/ModelCall mapping once the CLI's streaming shape is
-// confirmed; do not fabricate an event contract.
+// NOTE: deepagents-code 0.2.9 writes no machine-readable agent event stream. --json exists but covers
+// the subcommands (agents/threads/doctor), -n --json still prints its status lines, and the two real
+// event seams are the hooks-v2 descriptor and --acp (an ACP server over stdio), neither of which is a
+// stdout transcript. So this stays a documented bounded passthrough: each stdout line becomes a
+// TextDelta and the exit status selects the Outcome. Do not fabricate an event contract for it.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
 	if strings.TrimSpace(turn.Prompt) == "" {
 		return runtime.Outcome{}, errors.New("deepagent prompt is required")
@@ -88,14 +88,12 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, err
 	}
 
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
+	// -n takes the task as its value, which is what runs one turn and exits; no stdin is read.
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), "-n", turn.Prompt)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
 	cmd.Env = d.environment
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return runtime.Outcome{}, fmt.Errorf("open deepagent stdin: %w", err)
-	}
+	cmd.Stdin = strings.NewReader("")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open deepagent stdout: %w", err)
@@ -106,11 +104,6 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	if err := cmd.Start(); err != nil {
 		return runtime.Outcome{}, fmt.Errorf("start deepagent: %w", err)
 	}
-	// Feed the prompt then close stdin so the CLI runs one turn and exits.
-	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
-		_ = stdin.Close()
-	}()
 
 	streamErr := error(nil)
 	scanner := bufio.NewScanner(stdout)

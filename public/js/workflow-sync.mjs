@@ -39,11 +39,17 @@ export function createWorkflowSync({ client, model, storage = null, organization
   const signatures = new Map();
   const onServer = new Set();
   const removed = new Set();
+  // Graphs the server said are not writable here: a platform lane (`locked`, `scope:
+  // 'global'`) and, in the locked default project, every graph in it. The canvas gates
+  // its controls on this and a flush must never queue one — a 403 mid-flush would stop
+  // the graphs that ARE writable behind it and leave the status line on "could not save".
+  const locked = new Set();
+  let projectLocked = false;
   let offline = false;
   let seededExamples = false;
   let context = {
     persona: null, grants: null, personas: [], gateTemplate: null,
-    canAdminDefaults: false, agents: [], loaded: false,
+    canAdminDefaults: false, namespace: null, agents: [], loaded: false,
   };
 
   /**
@@ -139,6 +145,22 @@ export function createWorkflowSync({ client, model, storage = null, organization
   }
 
   /**
+   * Remember which graphs the read said are read-only. `locked` and `scope` survive
+   * the canvas model's normalization; `canEdit` and `readOnly` do not, so the flags are
+   * taken from the raw response and collapsed into this set before the state is built.
+   */
+  function recordLocks(payload) {
+    locked.clear();
+    projectLocked = payload.locked === true;
+    for (const workflow of payload.workflows || []) {
+      if (!workflow || !workflow.id) continue;
+      if (projectLocked || workflow.locked === true || workflow.readOnly === true || workflow.canEdit === false) {
+        locked.add(workflow.id);
+      }
+    }
+  }
+
+  /**
    * A step whose agent profile the canvas model does not know is refused by
    * normalizeNode, so it never reaches the graph — and the operator is left
    * looking at a shorter lane than the one the tenant saved, with no error to
@@ -220,9 +242,11 @@ export function createWorkflowSync({ client, model, storage = null, organization
       personas: payload.personas || [],
       gateTemplate: payload.gateTemplate || null,
       canAdminDefaults: Boolean(payload.canAdminDefaults),
+      namespace: payload.namespace || null,
       agents: payload.agents || [],
       loaded: true,
     };
+    recordLocks(payload);
 
     let workflows = Array.isArray(payload.workflows) ? payload.workflows : [];
     let source = 'server';
@@ -308,9 +332,14 @@ export function createWorkflowSync({ client, model, storage = null, organization
       // a deletion, or re-creating the same id, must not delete the new content.
       const present = new Set((state.workflows || []).map((workflow) => workflow.id));
       const outstanding = readDebt();
-      const deletions = [...new Set([...removed, ...outstanding.deleted])].filter((id) => !present.has(id));
-      const dirty = new Set(outstanding.dirty);
+      // A locked graph is never owed, never deleted, never created. The debt keys are
+      // per-organization, so a lane that became read-only after an earlier edit stops
+      // pushing rather than failing the whole flush.
+      const isLocked = (id) => locked.has(id) || projectLocked;
+      const deletions = [...new Set([...removed, ...outstanding.deleted])].filter((id) => !present.has(id) && !isLocked(id));
+      const dirty = new Set(outstanding.dirty.filter((id) => !isLocked(id)));
       for (const workflow of state.workflows || []) {
+        if (isLocked(workflow.id)) continue;
         if (!onServer.has(workflow.id) || signatures.get(workflow.id) !== contentSignature(workflow)) dirty.add(workflow.id);
       }
       // Record the debt before sending anything: a reload mid-push resumes from it.
@@ -356,9 +385,14 @@ export function createWorkflowSync({ client, model, storage = null, organization
   }
 
   function forget(id) {
+    // Refusing the marker, not the local edit: the canvas cannot delete a locked graph
+    // (its control is disabled), and queueing a DELETE the gateway will refuse would
+    // abort the writes that WERE allowed.
+    if (locked.has(id) || projectLocked) return false;
     if (onServer.has(id)) removed.add(id);
     revisions.delete(id);
     signatures.delete(id);
+    return true;
   }
 
   return {
@@ -371,5 +405,7 @@ export function createWorkflowSync({ client, model, storage = null, organization
     context: () => ({ ...context }),
     writeDraft,
     readDraft,
+    isLocked: (id) => locked.has(id) || projectLocked,
+    isProjectLocked: () => projectLocked,
   };
 }
