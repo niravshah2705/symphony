@@ -1,0 +1,121 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|new",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/opt/claude-mem/scripts/bun-runner.js",
+              "/opt/claude-mem/scripts/hook-service.cjs",
+              "hook",
+              "codex",
+              "context"
+            ],
+            "env": {
+              "CLAUDE_PLUGIN_ROOT": "/opt/claude-mem",
+              "CLAUDE_MEM_CODEX_HOOK": "1",
+              "CLAUDE_MEM_QODER_HOOK": "1"
+            },
+            "timeout": 30,
+            "statusMessage": "Loading claude-mem context"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/opt/claude-mem/scripts/bun-runner.js",
+              "/opt/claude-mem/scripts/hook-service.cjs",
+              "hook",
+              "codex",
+              "session-init"
+            ],
+            "env": {
+              "CLAUDE_PLUGIN_ROOT": "/opt/claude-mem",
+              "CLAUDE_MEM_CODEX_HOOK": "1",
+              "CLAUDE_MEM_QODER_HOOK": "1"
+            },
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/opt/claude-mem/scripts/bun-runner.js",
+              "/opt/claude-mem/scripts/hook-service.cjs",
+              "hook",
+              "codex",
+              "observation"
+            ],
+            "env": {
+              "CLAUDE_PLUGIN_ROOT": "/opt/claude-mem",
+              "CLAUDE_MEM_CODEX_HOOK": "1",
+              "CLAUDE_MEM_QODER_HOOK": "1"
+            },
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/opt/claude-mem/scripts/bun-runner.js",
+              "/opt/claude-mem/scripts/hook-service.cjs",
+              "hook",
+              "codex",
+              "summarize"
+            ],
+            "env": {
+              "CLAUDE_PLUGIN_ROOT": "/opt/claude-mem",
+              "CLAUDE_MEM_CODEX_HOOK": "1",
+              "CLAUDE_MEM_QODER_HOOK": "1"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/opt/claude-mem/scripts/bun-runner.js",
+              "/opt/claude-mem/scripts/hook-service.cjs",
+              "hook",
+              "codex",
+              "session-end"
+            ],
+            "env": {
+              "CLAUDE_PLUGIN_ROOT": "/opt/claude-mem",
+              "CLAUDE_MEM_CODEX_HOOK": "1",
+              "CLAUDE_MEM_QODER_HOOK": "1"
+            },
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

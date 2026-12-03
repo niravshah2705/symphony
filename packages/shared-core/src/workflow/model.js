@@ -6,6 +6,7 @@
 // against each other (the deployed gateway image does not carry public/).
 
 const WORKFLOW_SCHEMA_VERSION_V2 = 2;
+const WORKFLOW_SCHEMA_VERSION_V3 = 3;
 const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate']);
 const WORKFLOW_NODE_BACKENDS = Object.freeze(['substrate', 'kagent']);
 const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
@@ -329,6 +330,38 @@ function validateGateConfig(input) {
   return { ok: true, config };
 }
 
+function clampPercent(value) {
+  return Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+}
+
+/**
+ * The decision-gate verdict: the server-side authority for what "this gate
+ * passed" means.
+ *
+ * A card is met when its pass rate reaches its own threshold, and a card with no
+ * pass rate has never been assessed — so "unknown" is not a pass and a strong
+ * average cannot carry a weak card. The browser mirror is the same function and
+ * the parity test runs a corpus through both, because a `>=` flipping to `>` is
+ * invisible to an identity comparison of constants: an agent the canvas colours
+ * as unlocked must be an agent the gateway will let the user talk to.
+ */
+function gateVerdict(cards) {
+  const list = Array.isArray(cards) ? cards : [];
+  const assessed = list.filter((card) => card && card.passRate != null);
+  const met = assessed.filter((card) => card.passRate >= clampPercent(card.threshold));
+  const round = (values) => (values.length
+    ? Math.round(values.reduce((sum, value) => sum + clampPercent(value), 0) / values.length)
+    : 0);
+  return {
+    total: list.length,
+    met: met.length,
+    unassessed: list.length - assessed.length,
+    overall: round(assessed.map((card) => card.passRate)),
+    required: round(list.map((card) => card?.threshold)),
+    passed: list.length > 0 && assessed.length === list.length && met.length === list.length,
+  };
+}
+
 // ------------------------------------------------------------ workflow v2 graph
 
 function normalizeNode(input) {
@@ -375,6 +408,10 @@ function normalizeNode(input) {
       if (result.errors.length) node.kagentErrors = result.errors;
       node.kagentSpec = result.spec || undefined;
     }
+    // v3 opt-in: an agent node the author offers in the chat picker. Absent
+    // means not offered, so a v2 graph reads as "nothing is pickable" rather
+    // than "everything is" — the picker is never populated by default.
+    if (input.chat === true) node.chat = true;
   }
   return node;
 }
@@ -458,6 +495,13 @@ function normalizeWorkflowV2(input) {
   const exampleId = stableId(input.exampleId);
   if (exampleId) workflow.exampleId = exampleId;
   if (input.isExample === true && exampleId) workflow.isExample = true;
+  // Both are optional-when-true so a plain tenant graph keeps the exact shape it
+  // stored before: `scope:'global'` marks the platform-authored copy in the
+  // legacy root, and `locked` is the at-rest refusal that makes a global graph
+  // uneditable from a project. A tenant's *effective* lock comes from its project
+  // binding at read time (workflow/store.js), not from this document.
+  if (input.scope === 'global') workflow.scope = 'global';
+  if (input.locked === true) workflow.locked = true;
   return workflow;
 }
 
@@ -468,6 +512,47 @@ function validateWorkflowGraphV2(input) {
   // kagentSpec shape errors are warnings at design time (the CRD publish step
   // re-validates); a graph that normalizes to a usable shape is savable.
   return { ok: true, errors: [], workflow };
+}
+
+/**
+ * v3 is v2 plus one thing: each agent node may carry `chat: true` to offer
+ * itself in the chat picker, and the document says which shape it is.
+ *
+ * The `schemaVersion` stamp is the other half of the change. The v2
+ * normalizer never emitted it, so every graph written through `putWorkflow`
+ * silently lost the `schemaVersion: 2` its seed fixture carried — which meant
+ * the field could not be trusted to branch a migration on. Stamping it here is
+ * what makes a future v4 possible at all.
+ */
+function normalizeWorkflowV3(input) {
+  const workflow = normalizeWorkflowV2(input);
+  if (!workflow) return null;
+  return { ...workflow, schemaVersion: WORKFLOW_SCHEMA_VERSION_V3 };
+}
+
+function validateWorkflowGraphV3(input) {
+  const workflow = normalizeWorkflowV3(input);
+  if (!workflow) return { ok: false, errors: ['Workflow must have a valid id and name.'], workflow: null };
+  return { ok: true, errors: [], workflow };
+}
+
+/**
+ * Read-time label upgrade for a stored graph that predates v3.
+ *
+ * Deliberately non-destructive: it adds the version and nothing else. A stored
+ * document already passed validation on write, and re-normalizing here would
+ * drop `revision` and `updatedBy` — which the server owns and the designer
+ * sends back as `If-Match`. A graph read would then look like a newer revision
+ * than the client holds, or a stale one, and every concurrent save would 409.
+ *
+ * It is never written back: reading the Agent view must not dirty a workflow.
+ * A v2 graph has no `chat` flags, so it reads as "nothing is pickable", which is
+ * the correct opt-in default rather than a gap to fill in.
+ */
+function migrateV2ToV3(input) {
+  if (!isRecord(input)) return null;
+  if (Number(input.schemaVersion) === WORKFLOW_SCHEMA_VERSION_V3) return input;
+  return { ...input, schemaVersion: WORKFLOW_SCHEMA_VERSION_V3 };
 }
 
 function migrateV1ToV2(v1) {
@@ -497,10 +582,35 @@ const PERSONA_LABELS = Object.freeze({
 // whoever signs in first, and a category missing here hides it from the palette.
 const DEFAULT_PERSONA_GRANTS = Object.freeze({
   'product-designer': Object.freeze(['Requirements', 'Research', 'Source verification', 'Planning', 'Commercial strategy', 'Pricing', 'Ideation', 'Knowledge publishing', 'Demo']),
-  builder: Object.freeze(['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality', 'Demo']),
+  // 'Custom' is the fallback category `upsertAgentProfile` stamps on every
+  // tenant-authored profile. Left out of every grant list, that default made
+  // organization-created agents unusable for everyone but an Org Admin — the
+  // gate and the picker both read a category nobody holds. Builder owns
+  // tenant-created work, so Builder may use it.
+  builder: Object.freeze(['Planning', 'Coding', 'Testing', 'Security', 'Data sanitation', 'Engineering', 'Quality', 'Custom', 'Demo']),
   sre: Object.freeze(['DevOps / deployment', 'Observability', 'Incident triage', 'Compliance', 'Launch', 'Deployment', 'Monitoring', 'Support', 'Demo']),
   'org-admin': null,
 });
+
+// The designer once carried its own category vocabulary that did not match the
+// grant list above, so a profile saved from it ("Operations") resolved to a
+// category no persona held and quietly disappeared from the picker. The grants
+// are the boundary, so they win; these fold the old labels onto the ones the
+// grants actually name. Applied on write, which is what converges profiles that
+// are already stored.
+const CATEGORY_SYNONYMS = Object.freeze({
+  Operations: 'DevOps / deployment',
+  Governance: 'Compliance',
+  Customer: 'Support',
+  Commercial: 'Commercial strategy',
+  Data: 'Data sanitation',
+});
+
+function normalizeCategory(value) {
+  const text = plainText(value, 120);
+  if (!text) return 'Custom';
+  return CATEGORY_SYNONYMS[text] || text;
+}
 
 function allowedCategoriesForPersona(persona, grants = DEFAULT_PERSONA_GRANTS) {
   if (persona === 'org-admin') return null;
@@ -516,6 +626,7 @@ function personaAllowsCategory(persona, category, grants = DEFAULT_PERSONA_GRANT
 
 module.exports = {
   WORKFLOW_SCHEMA_VERSION_V2,
+  WORKFLOW_SCHEMA_VERSION_V3,
   WORKFLOW_NODE_KINDS_V2,
   WORKFLOW_NODE_BACKENDS,
   TASK_TIERS,
@@ -537,11 +648,19 @@ module.exports = {
   composeKagentSystemPrompt,
   normalizeGateConfig,
   validateGateConfig,
+  clampPercent,
+  gateVerdict,
   normalizeWorkflowV2,
   validateWorkflowGraphV2,
+  normalizeWorkflowV3,
+  validateWorkflowGraphV3,
+  migrateV2ToV3,
   migrateV1ToV2,
   allowedCategoriesForPersona,
   personaAllowsCategory,
+  normalizeCategory,
+  CATEGORY_SYNONYMS,
+  pathExists,
   clone,
   plainText,
   stableId,

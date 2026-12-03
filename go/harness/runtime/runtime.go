@@ -26,8 +26,35 @@ type Turn struct {
 	ContextID      string
 	Origin         TraceOrigin
 	Prompt         string
+	Attachments    []Attachment
 	ContinuationID string
 	InputResponse  InputResponse
+}
+
+// Attachment is one non-text part of the user's message. Raw holds the file's
+// bytes; a part that arrived as a reference carries URL and no Raw, and a harness
+// with no route to that URL says so rather than inventing the file's contents.
+type Attachment struct {
+	Filename  string
+	MediaType string
+	Raw       []byte
+	URL       string
+}
+
+// FileOnDisk is one attachment a driver placed where its agent can read it.
+type FileOnDisk struct {
+	Attachment
+	// Path is relative to the workspace the process is launched in, so a trace
+	// or a log can name the file without naming a sandbox's absolute layout.
+	Path string
+}
+
+// AttachmentSupporter is a Runner that places a turn's attachments on the agent's
+// filesystem. The A2A executor names an unsupported attachment in the prompt text
+// instead, so a runtime that cannot open a file tells the user rather than
+// answering as though nothing had been sent.
+type AttachmentSupporter interface {
+	SupportsAttachments() bool
 }
 
 // InputResponse is one structured response to a parked native turn.

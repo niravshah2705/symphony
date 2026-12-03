@@ -21,9 +21,22 @@ from app.schemas.me import (
 )
 from app.schemas.tag import TagResponse
 from app.services.onboarding_service import (
+    DEFAULT_TAG_DEFAULT,
     ensure_default_organization_and_project,
     ensure_default_project_for_org,
 )
+
+
+def _is_default_project(org, tag_names: set[str]) -> bool:
+    """The project onboarding created inside the free-tier organization.
+
+    Both halves are required. `org.is_default` is unstoppable by an admin (it is
+    stamped in one code path and is not in any request schema), and the tag names
+    the project onboarding tagged. Alone, either would be wrong: the tag exists in
+    every organization and an admin can move it, while the flag covers every
+    project in the default org.
+    """
+    return bool(org.is_default) and DEFAULT_TAG_DEFAULT in tag_names
 
 
 async def get_context(session: Uow, principal: Principal, user: User) -> MeContextResponse:
@@ -60,6 +73,7 @@ async def get_context(session: Uow, principal: Principal, user: User) -> MeConte
                         name=doc.get("name", ""),
                         role=ProjectRole.PROJECT_ADMIN,
                         tags=[TagResponse.model_validate(t) for t in p_tags],
+                        is_default=_is_default_project(org, {t.name for t in p_tags}),
                     )
                 )
         else:
@@ -80,6 +94,7 @@ async def get_context(session: Uow, principal: Principal, user: User) -> MeConte
                             name=doc.get("name", ""),
                             role=ProjectRole(project_membership["role"]),
                             tags=[TagResponse.model_validate(t) for t in p_tags],
+                            is_default=_is_default_project(org, {t.name for t in p_tags}),
                         )
                     )
         organizations.append(

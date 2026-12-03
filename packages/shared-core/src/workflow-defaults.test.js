@@ -7,7 +7,7 @@ const defaults = require('./workflow-defaults.js');
 const model = require('./workflow/model.js');
 
 test('every default workflow is a valid v2 graph', () => {
-  for (const workflow of [defaults.DEFAULT_ADLC_WORKFLOW, defaults.DEFAULT_QUICKSTART_WORKFLOW, defaults.DEFAULT_DEMO_WORKFLOW]) {
+  for (const workflow of [defaults.DEFAULT_ADLC_WORKFLOW, defaults.DEFAULT_QUICKSTART_WORKFLOW, defaults.DEFAULT_FULL_LIFECYCLE_WORKFLOW, defaults.DEFAULT_DEMO_WORKFLOW]) {
     const result = model.validateWorkflowGraphV2(workflow);
     assert.equal(result.ok, true, `${workflow.id}: ${result.errors.join('; ')}`);
     assert.equal(result.errors.length, 0);
@@ -16,6 +16,33 @@ test('every default workflow is a valid v2 graph', () => {
     const droppedEdges = workflow.edges.length - result.workflow.edges.length;
     assert.equal(droppedEdges, 0, `${workflow.id} lost edges during normalization`);
   }
+});
+
+test('the global full-lifecycle lane is the five-stage locked canonical workflow', () => {
+  const wf = defaults.DEFAULT_FULL_LIFECYCLE_WORKFLOW;
+  assert.equal(wf.id, 'full-lifecycle');
+  assert.equal(wf.name, 'Full lifecycle - Ideation to Deploy');
+  assert.equal(wf.scope, 'global');
+  assert.equal(wf.locked, true);
+  assert.deepEqual(wf.nodes.map((node) => node.id), ['analyze', 'plan', 'code', 'deploy', 'observe']);
+  assert.deepEqual(wf.nodes.map((node) => node.name), ['Analyze', 'Plan', 'Code', 'Deploy', 'Observe']);
+  // Strictly linear: four edges, one per step, so the lane has no branch a tenant
+  // could mistake for an optional stage.
+  assert.deepEqual(wf.edges.map((edge) => `${edge.source}->${edge.target}`), [
+    'analyze->plan', 'plan->code', 'code->deploy', 'deploy->observe',
+  ]);
+  const profileIds = new Set(defaults.DEFAULT_AGENT_PROFILES.map((profile) => profile.id));
+  for (const node of wf.nodes) {
+    assert.equal(node.kind, 'agent', `${node.id} must be an agent step`);
+    assert.ok(profileIds.has(node.refId), `${node.id} references a profile the platform does not ship`);
+    // kagent on every node: the lane is the surface that materializes Agent +
+    // AgentTemplate + Harness CRs into the tenant namespace.
+    assert.equal(node.backend, 'kagent', `${node.id} is not kagent-backed`);
+    assert.ok(model.HARNESS_OPTIONS.includes(node.harness), `${node.id} harness ${node.harness} is not a known runtime`);
+    const normalized = model.normalizeKagentSpec(node.kagentSpec);
+    assert.equal(normalized.errors.length, 0, `${node.id}: ${normalized.errors.join('; ')}`);
+  }
+  assert.deepEqual(defaults.DEFAULT_GLOBAL_WORKFLOWS, [wf]);
 });
 
 test('default agent profiles cover the ADLC palette and agree with persona grants', () => {
@@ -61,6 +88,10 @@ test('defaults are frozen and cloneDefaults returns an isolated mutable copy', (
   assert.equal(defaults.DEFAULT_AGENT_PROFILES[0].name !== 'Mutated', true);
   assert.equal(JSON.stringify(defaults.DEFAULT_AGENT_PROFILES), snapshot);
   assert.equal(copy.workflows.length, 3);
+  assert.equal(copy.globalWorkflows.length, 1);
+  assert.equal(copy.globalWorkflows[0].id, 'full-lifecycle');
+  copy.globalWorkflows[0].name = 'Mutated';
+  assert.equal(defaults.DEFAULT_FULL_LIFECYCLE_WORKFLOW.name, 'Full lifecycle - Ideation to Deploy');
   assert.equal(copy.tenant.defaultPersona, 'builder');
   assert.equal(copy.kagentCrTemplates.group, 'api.kagent.dev');
 });

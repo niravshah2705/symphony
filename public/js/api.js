@@ -379,6 +379,14 @@ export const api = {
     `/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/publish`,
     { method: 'POST' },
   ),
+  // Which agents the stored graphs offer in chat for THIS caller: the gateway
+  // applies the persona grant and the upstream gate verdict, so the rail never
+  // decides access in the browser. The collection form is what the agent view
+  // uses, because there a person picks an agent rather than a workflow first.
+  getChatAgents: () => request('/workflows/chat-agents'),
+  getWorkflowChatAgents: (workflowId) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/chat-agents`,
+  ),
 
   // Projects
   getProjects: () => request('/projects'),
@@ -786,6 +794,19 @@ export const api = {
       }),
     setOrgSecretSelection: (selection) =>
       request('/settings-policy/settings/org/secrets/selection', { method: 'PUT', body: JSON.stringify({ selection }) }),
+
+    // Secure-token collection (secrets.archagentix.com) for the two credentials
+    // that are NOT stored in the KMS vault: qoderAccessToken + openrouterApiKey.
+    // The browser encrypts in the pop-up, the settings service decrypts the
+    // one-time share and writes it to per-tenant Secret Manager. Org-admin, org
+    // scope only. All three return the masked {provider, configured, source,
+    // updated_at} — never the value.
+    getSecureToken: (provider) =>
+      request(`/settings-policy/settings/org/secure-token?provider=${encodeURIComponent(provider)}`),
+    setSecureToken: (body) =>
+      request('/settings-policy/settings/org/secure-token', { method: 'POST', body: JSON.stringify(body) }),
+    deleteSecureToken: (provider) =>
+      request(`/settings-policy/settings/org/secure-token?provider=${encodeURIComponent(provider)}`, { method: 'DELETE' }),
     getProjectSecrets: (projectId) =>
       request(`/settings-policy/settings/project/${projectId}/secrets`),
     setProjectSecrets: (projectId, values, selection = undefined) =>

@@ -3,7 +3,6 @@
 package driver
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +14,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/niravshah2705/symphony/go/harness/gemini/config"
+	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -57,8 +58,17 @@ func (d *Driver) Validate(ctx context.Context) error {
 
 // Args renders the CLI invocation for one turn. The prompt travels on stdin so
 // large compiled instructions stay out of argv.
+//
+// stream-json is the CLI's event vocabulary: init, assistant messages, tool_use, tool_result, and
+// a terminal result, which is what turns a run into execute_tool spans and token counts instead of
+// an undifferentiated block of text. yolo approval mode is required because a headless run has no
+// one to answer a tool prompt: at the default mode every tool the agent reaches for is declined.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+2)
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+4)
+	args = append(args,
+		"--output-format", "stream-json",
+		"--approval-mode", "yolo",
+	)
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		args = append(args, "--model", model)
@@ -69,15 +79,20 @@ func (d *Driver) Args() []string {
 	return args
 }
 
-// Run launches the CLI, streams assistant text, and returns a terminal Outcome.
-//
-// NOTE: gemini has no confirmed machine-readable event protocol, so this is a
-// documented bounded passthrough: each stdout line becomes a TextDelta and the
-// process exit status selects the Outcome. Grow this driver with real
-// ToolCall/ToolResult/ModelCall mapping once the CLI's streaming shape is
-// confirmed; do not fabricate an event contract.
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
+func (d *Driver) SupportsAttachments() bool { return true }
+
+// Run launches the CLI, streams its answer, tool calls, and token totals, and returns a terminal
+// Outcome. The stream is the source of truth: an exit status only explains a run whose stream
+// never settled, so a turn that ended with a result event is not re-reported as a failure.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("gemini prompt is required")
 	}
 	continuationID := turn.ContinuationID
@@ -107,36 +122,33 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, fmt.Errorf("start gemini: %w", err)
 	}
 	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
+		_, _ = io.WriteString(stdin, prompt)
+		// Closing the input is what ends the prompt, as a positional argument would.
 		_ = stdin.Close()
 	}()
 
-	streamErr := error(nil)
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), d.runtime.MaxEventBytes)
-	for scanner.Scan() {
-		if err := sink.TextDelta(runtime.TextDelta{Text: scanner.Text() + "\n"}); err != nil {
-			streamErr = err
-			break
-		}
-	}
-	readErr := scanner.Err()
+	// The runtime keeps the continuation ID it bound above, so the CLI's own session name stays
+	// out of the transcript: this driver starts a fresh process per turn and never resumes one.
+	outcome, pumpErr := agentstream.Pump(ctx, stdout, agentstream.Input{
+		Dialect:       "gemini",
+		MaxEventBytes: d.runtime.MaxEventBytes,
+	}, agentstream.OwnSessionSink{EventSink: sink})
 
+	// Wait closes the pipes returned by StdoutPipe, so it runs only after the reader returned.
 	waitErr := cmd.Wait()
 
 	switch {
-	case streamErr != nil:
-		return runtime.Outcome{}, streamErr
 	case ctx.Err() != nil:
 		return runtime.Outcome{}, ctx.Err()
-	case readErr != nil:
-		return runtime.Outcome{}, fmt.Errorf("read gemini stdout: %w", readErr)
+	case pumpErr != nil:
+		return runtime.Outcome{}, fmt.Errorf("read gemini stream: %w: %s", pumpErr, stderr.String())
+	case outcome.Failure != nil:
+		// The CLI exits non-zero for a failed result, which the stream already reported.
+		return outcome, nil
 	case waitErr != nil:
-		return runtime.Outcome{Failure: &runtime.Failure{
-			Message: fmt.Sprintf("%s exited with an error: %v: %s", d.runtime.Executable, waitErr, stderr.String()),
-		}}, nil
+		return runtime.Outcome{}, fmt.Errorf("%s exited with an error: %w: %s", d.runtime.Executable, waitErr, stderr.String())
 	default:
-		return runtime.Outcome{}, nil
+		return outcome, nil
 	}
 }
 

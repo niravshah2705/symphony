@@ -16,6 +16,7 @@ const MAX_COPY = 2_000;
 const MAX_TITLE = 120;
 const MAX_LABEL = 80;
 const MAX_INTENT = 40;
+const MAX_AGENT_REF = 160;
 const MAX_WARNING = 400;
 const TITLE_FROM_TEXT = 60;
 const MAX_ATTACHMENTS_PER_MESSAGE = 5;
@@ -82,18 +83,43 @@ function normalizeCitations(list) {
   return list.map(normalizeCitation);
 }
 
+/**
+ * Bounded attribution to the workflow step a message was addressed to.
+ *
+ * Only the gateway can assert this: it resolves the browser's
+ * `{workflowId, agentId}` claim against the stored graph and stamps the result,
+ * so a transcript records which agent answered without storing anything the page
+ * invented. Absent means the general router answered, which is the common case.
+ */
+function normalizeAgentRef(raw) {
+  if (raw == null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ConversationError('agent must be an object.');
+  }
+  const workflowId = bound(raw.workflowId, MAX_AGENT_REF);
+  const nodeId = bound(raw.nodeId, MAX_AGENT_REF);
+  if (!workflowId || !nodeId) return undefined;
+  return { workflowId, nodeId, name: bound(raw.name, MAX_LABEL) };
+}
+
 function normalizeMessage(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ConversationError('each message must be an object.');
   }
   const role = raw.role === 'assistant' ? 'assistant' : raw.role === 'user' ? 'user' : null;
   if (!role) throw new ConversationError('message role must be "user" or "assistant".');
+  const agent = normalizeAgentRef(raw.agent);
 
   if (role === 'user') {
     const text = bound(raw.text, MAX_TEXT);
     if (!text) throw new ConversationError('a user message requires text.');
     const attachments = normalizeAttachmentRefs(raw.attachments);
-    return attachments ? { role, text, attachments } : { role, text };
+    return {
+      role,
+      text,
+      ...(attachments ? { attachments } : {}),
+      ...(agent ? { agent } : {}),
+    };
   }
 
   const title = bound(raw.title, MAX_TITLE);
@@ -109,6 +135,7 @@ function normalizeMessage(raw) {
     warning: bound(raw.warning, MAX_WARNING),
     input: bound(raw.input, MAX_TEXT),
     ...(citations ? { citations } : {}),
+    ...(agent ? { agent } : {}),
   };
 }
 
@@ -159,6 +186,7 @@ module.exports = {
   normalizeMessages,
   normalizeAttachmentRefs,
   normalizeCitations,
+  normalizeAgentRef,
   deriveTitle,
   normalizeTitle,
   summarizeConversation,

@@ -53,7 +53,8 @@ body[data-route='workflows'] #view {
   align-items: center;
   gap: 9px;
 }
-.workflow-prototype-badge {
+.workflow-prototype-badge,
+.workflow-scope-badge {
   flex: 0 0 auto;
   padding: 3px 7px;
   border: 1px solid color-mix(in srgb, var(--amber) 35%, var(--border));
@@ -67,6 +68,14 @@ body[data-route='workflows'] #view {
   text-transform: uppercase;
   white-space: nowrap;
 }
+/* The shared platform lane is read-only rather than unfinished, so it borrows the
+   accent chip instead of the amber "does not execute" warning. */
+.workflow-scope-badge {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.workflow-scope-badge[hidden] { display: none; }
 .workflow-header-copy > p {
   max-width: 760px;
   margin: 5px 0 0;
@@ -1323,6 +1332,8 @@ body.workflow-dragging * { cursor: grabbing !important; }
   line-height: 1.45;
 }
 .workflow-readonly-banner .icon { width: 13px; height: 13px; flex: 0 0 auto; color: var(--amber); }
+/* The author `display: flex` above beats the UA `[hidden] { display: none }`. */
+.workflow-readonly-banner[hidden] { display: none; }
 .workflow-recovery-banner {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
   background: var(--accent-soft);

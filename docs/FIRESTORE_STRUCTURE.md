@@ -273,6 +273,9 @@ eula: {
 }
 billing: { lastAggregatedAt: ISO string | null }
 workflowGraphsSeededAt: ISO string | null   // once-per-tenant graph seed marker
+globalWorkflowsSeededAt: ISO string | null  // once-per-deployment platform-lane seed
+                                            // marker; meaningful in the legacy
+                                            // `aifleet` root only
 ```
 
 `settings` is a large operational configuration map. In local and non-proxied
@@ -302,6 +305,25 @@ document ID.
 | `workflows` | Workflow-designer graph (schema v2): `id`, `name`, `description`, `viewport{x,y,zoom}`, bounded `nodes[]` / `edges[]`, server-owned `revision` (optimistic `If-Match`), `updatedAt`, `updatedBy`; a node's `kind` is `agent \| approval \| environment \| gate` and an agent node carries its runtime binding (`backend`, `harness`, `modelFamily`, `taskTier`) plus `kagentSpec` |
 | `agents` | Tenant **override** of a platform agent profile, merged over the shipped defaults by `id` at read time; only a genuine edit creates a document |
 | `personaGrants` | `id`, `persona`, `allowedCategories[] \| null` — per-organization role→category overrides, merged over `DEFAULT_PERSONA_GRANTS` |
+| `globalWorkflows` | **Legacy root only.** The platform-authored lane each project points at instead of copying: the same schema-v2 graph shape as `workflows`, plus `scope: 'global'` and `locked: true` — asserted on every read by `workflow/global-store.js`, so a hand-edit in the console cannot unlock a shared lane. Written solely by the boot seed and `PUT /api/workflows/global/:id` |
+| `workflowBindings` | Tenant root. `id = projectId`, `workflowId`, `source` (`global \| tenant`), `locked`, `overrides`, `namespace`, `crs[]`, `materializedAt`, `updatedAt`, `updatedBy` — the record of *which* graph a project runs and what it rebound locally, so a new project customizes components without forking the lane. `overrides` is `{<nodeId>: {harness?, model?, modelFamily?, taskTier?, systemPrompt?, connectors?}}`, whitelisted by `normalizeBindingOverrides` (unknown node ids and unknown fields are dropped) and applied at read time only, so the stored graph never changes |
+
+#### Why the platform lanes are not in the tenant root
+
+`globalWorkflows` lives in the singleton `aifleet` root because that is the only
+place "shared by every organization" resolves to: `readStore()` routes by the
+caller's organization, so a tenant copy of a platform graph would be N copies with
+N drift points — exactly the duplication the requirement asks the design to avoid.
+Two consequences a reader of this table should not have to discover in production:
+
+- The workflow collections exist in **every** workspace backend (one shared schema),
+  but nothing writes `globalWorkflows` outside the legacy root. `workflowBindings`
+  *is* per-tenant, because a project id only means something inside its organization.
+- A deployment whose legacy root is not the one the gateway reads (a dedicated
+  `aifleet__{store_namespace}` stack with no shared root) simply has no stored lanes;
+  the seed falls back to the shipped fixtures in
+  `packages/shared-core/src/workflow-defaults.js` and the designer renders those.
+
 
 The workflow designer's collections are documented in full in
 [WORKFLOWS_DATABASE_DESIGN.md](WORKFLOWS_DATABASE_DESIGN.md), including why

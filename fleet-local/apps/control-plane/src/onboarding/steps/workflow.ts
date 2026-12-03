@@ -1,6 +1,7 @@
 import { config } from '../../config.ts';
 import { helmUpgradeInstall } from '../../clients/k8s.ts';
 import { mintQoderToken } from '../../credentials/qoderTokens.ts';
+import { ensureTenantGuardToken } from '../../memory/tenantToken.ts';
 import { helmRelease, orgNamespace, tenantId } from '../names.ts';
 import { buildTenantValues } from '../tenant-values.ts';
 import type { StepExecutor } from '../machine.ts';
@@ -32,6 +33,15 @@ export const workflowStep: StepExecutor = async (ctx) => {
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,
       customClaudeImage: config.customClaudeImage,
+      deepagentRuntimeImage: config.deepagentRuntimeImage,
+      deepagentAdapterCommand: config.deepagentAdapterCommand,
+      deepagentModelKeyEnv: config.deepagentModelKeyEnv,
+      deepagentModelBaseUrlEnv: config.deepagentModelBaseUrlEnv,
+      deepseekRuntimeImage: config.deepseekRuntimeImage,
+      deepseekAdapterCommand: config.deepseekAdapterCommand,
+      deepseekModelKeyEnv: config.deepseekModelKeyEnv,
+      deepseekModelBaseUrlEnv: config.deepseekModelBaseUrlEnv,
+      claudeMemUrl: config.claudeMemUrl,
     },
   });
 
@@ -41,6 +51,9 @@ export const workflowStep: StepExecutor = async (ctx) => {
   // 'skipped' rather than throwing, so onboarding never blocks on a credential the
   // platform does not hold.
   await mintQoderToken({ namespace: ns, secretName, orgId: ctx.orgId });
+  // Same ordering rule for the memory guard: the RemoteMCPServer below references this
+  // Secret key as its `authorization` header, so the key must exist before the CR does.
+  await ensureTenantGuardToken({ namespace: ns, secretName, orgId: ctx.orgId, projectId });
 
   const release = helmRelease(ctx.orgSlug);
   await helmUpgradeInstall({ release, chart: config.tenantChartPath, namespace: ns, values });

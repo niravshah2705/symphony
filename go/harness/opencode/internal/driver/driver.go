@@ -3,17 +3,17 @@
 package driver
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/opencode/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
@@ -55,29 +55,41 @@ func (d *Driver) Validate(ctx context.Context) error {
 	return nil
 }
 
-// Args renders the CLI invocation for one turn. The prompt travels on stdin so
-// large compiled instructions stay out of argv.
+// Args renders the CLI invocation for one turn. The task is the trailing positional argument of
+// "run", which Run appends.
+//
+// --format json is the CLI's event stream: step_start, text/reasoning, tool_use, step_finish, patch,
+// error. opencode writes no terminal event, so the end of the stream settles the turn.
+//
+// --auto approves the permissions a run would otherwise ask about. Headless has no reviewer, and
+// without it a tool the agent reaches for is declined rather than executed.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+2)
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+4)
+	args = append(args, "run", "--format", "json", "--auto")
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
+		// opencode expects the provider-qualified id, and rejects one its catalog does not list.
 		args = append(args, "--model", model)
 	}
-	if sp := strings.TrimSpace(d.runtime.SystemPrompt); sp != "" {
-		args = append(args, "--system-prompt", sp)
-	}
+	// opencode has no system-prompt option: instructions belong to a named agent in its config,
+	// so --system-prompt would end the run with an unknown-option error instead of guiding it.
 	return args
 }
 
-// Run launches the CLI, streams assistant text, and returns a terminal Outcome.
-//
-// NOTE: opencode has no confirmed machine-readable event protocol, so this is a
-// documented bounded passthrough: each stdout line becomes a TextDelta and the
-// process exit status selects the Outcome. Grow this driver with real
-// ToolCall/ToolResult/ModelCall mapping once the CLI's streaming shape is
-// confirmed; do not fabricate an event contract.
+// SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
+// so the agent can open it. Without this the executor describes the file in the prompt
+// instead, and the answer says what it could not see.
+func (d *Driver) SupportsAttachments() bool { return true }
+
+// Run launches the CLI, streams its answer, tool calls, and per-step token usage, and returns a
+// terminal Outcome. The stream is the source of truth: an exit status only explains a run whose
+// stream produced no events, so a turn that reached step_finish is not re-reported as a failure.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
-	if strings.TrimSpace(turn.Prompt) == "" {
+	prompt, err := attachments.Prepare(d.workspace, turn)
+	if err != nil {
+		return runtime.Outcome{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
 		return runtime.Outcome{}, errors.New("opencode prompt is required")
 	}
 	continuationID := turn.ContinuationID
@@ -88,55 +100,45 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, err
 	}
 
-	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
+	cmd := exec.CommandContext(ctx, d.runtime.Executable, append(d.Args(), prompt)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
 	cmd.Env = d.environment
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return runtime.Outcome{}, fmt.Errorf("open opencode stdin: %w", err)
-	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open opencode stdout: %w", err)
 	}
 	stderr := utils.NewBoundedBuffer(d.runtime.MaxStderrBytes)
 	cmd.Stderr = stderr
+	// The task travels as an argument, so stdin stays closed rather than becoming an input source.
+	cmd.Stdin = strings.NewReader("")
 
 	if err := cmd.Start(); err != nil {
 		return runtime.Outcome{}, fmt.Errorf("start opencode: %w", err)
 	}
-	go func() {
-		_, _ = io.WriteString(stdin, turn.Prompt)
-		_ = stdin.Close()
-	}()
 
-	streamErr := error(nil)
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), d.runtime.MaxEventBytes)
-	for scanner.Scan() {
-		if err := sink.TextDelta(runtime.TextDelta{Text: scanner.Text() + "\n"}); err != nil {
-			streamErr = err
-			break
-		}
-	}
-	readErr := scanner.Err()
+	// The runtime keeps the continuation ID it bound above, so the CLI's own sessionID stays out of
+	// the transcript: this driver starts a fresh process per turn and never resumes one.
+	outcome, pumpErr := agentstream.Pump(ctx, stdout, agentstream.Input{
+		Dialect:       "opencode",
+		MaxEventBytes: d.runtime.MaxEventBytes,
+	}, agentstream.OwnSessionSink{EventSink: sink})
 
+	// Wait closes the pipes returned by StdoutPipe, so it runs only after the reader returned.
 	waitErr := cmd.Wait()
 
 	switch {
-	case streamErr != nil:
-		return runtime.Outcome{}, streamErr
 	case ctx.Err() != nil:
 		return runtime.Outcome{}, ctx.Err()
-	case readErr != nil:
-		return runtime.Outcome{}, fmt.Errorf("read opencode stdout: %w", readErr)
+	case pumpErr != nil:
+		return runtime.Outcome{}, fmt.Errorf("read opencode stream: %w: %s", pumpErr, stderr.String())
+	case outcome.Failure != nil:
+		// opencode exits non-zero for an error event, which the stream already reported.
+		return outcome, nil
 	case waitErr != nil:
-		return runtime.Outcome{Failure: &runtime.Failure{
-			Message: fmt.Sprintf("%s exited with an error: %v: %s", d.runtime.Executable, waitErr, stderr.String()),
-		}}, nil
+		return runtime.Outcome{}, fmt.Errorf("%s exited with an error: %w: %s", d.runtime.Executable, waitErr, stderr.String())
 	default:
-		return runtime.Outcome{}, nil
+		return outcome, nil
 	}
 }
 

@@ -33,7 +33,7 @@ function normalizeValidatedContext(data, requested = {}) {
   if (wantedOrg && !organization) {
     throw Object.assign(new Error('Selected organization is not accessible.'), { status: 403 });
   }
-  if (!organization) return Object.freeze({ organizationId: '', projectId: '' });
+  if (!organization) return Object.freeze({ organizationId: '', projectId: '', isDefaultProject: false });
 
   const organizationId = itemId(organization, 'id', 'org_id');
   const projects = items(organization.projects);
@@ -53,6 +53,12 @@ function normalizeValidatedContext(data, requested = {}) {
   return Object.freeze({
     organizationId,
     projectId: project ? itemId(project, 'id', 'project_id') : '',
+    // Server-derived free-tier verdict, and the only authority for the workflow
+    // lock. Reading it from the org response rather than a client header is what
+    // stops a caller from unlocking the default lane by dropping its own header;
+    // the org service derives it from `organization.is_default` AND the tag, so
+    // neither half alone can be claimed by renaming.
+    isDefaultProject: Boolean(project && project.is_default),
   });
 }
 
@@ -87,7 +93,7 @@ function createContextValidationMiddleware({
     if (shouldSkip(req)) return next();
     if (!req.auth || !req.auth.authenticated) {
       // Never forward a public caller's unvalidated tenant-shaped headers.
-      req.fleetContext = Object.freeze({ organizationId: '', projectId: '' });
+      req.fleetContext = Object.freeze({ organizationId: '', projectId: '', isDefaultProject: false });
       return next();
     }
     if (req.auth.mode === 'disabled') return next();

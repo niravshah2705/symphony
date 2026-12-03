@@ -13,4 +13,11 @@ spec:
   url: {{ $mcp.url | quote }}
   protocol: {{ $mcp.protocol | default "STREAMABLE_HTTP" }}
   timeout: {{ $mcp.timeout | default "30s" }}
+  {{- with $mcp.headersFrom }}
+  # Secret-backed entries are substituted by the substrate egress gateway on the wire,
+  # so the rendered CR holds only a name/key reference (claude-mem's guard token).
+  # Literal `value:` entries are the caller's own, written into the manifest.
+  headersFrom:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}

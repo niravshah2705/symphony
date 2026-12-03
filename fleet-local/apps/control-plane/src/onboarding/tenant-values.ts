@@ -4,10 +4,25 @@
 // Agent per catalog entry, plus one Harness per runtime the catalog uses. It is a
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
-import { FLEET_HEADERS, type ModelCatalogEntry } from '@fleet-local/shared';
-import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
+import { FLEET_HEADERS, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
+import { litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
 
-export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
+// OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
+// collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
+// the collector's HTTP listener.
+//
+// The name is the FQDN. CoreDNS serves the cluster.local zone only, so
+// opentelemetry-collector.otel-system.svc resolves purely because a pod's
+// /etc/resolv.conf appends cluster.local as a search domain — and an Actor asks its
+// own resolver, which appends nothing, so the short form is NXDOMAIN even when the
+// EgressPolicy grants it.
+export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc.cluster.local:4318';
+
+// The value a BYO runtime is handed in place of a real credential. Harness
+// spec.env has no valueFrom, so the only way a key reaches the Actor without
+// becoming plaintext in the release is for the CLI to send this inert value and
+// for kagent's EgressPolicy to rewrite the header at the gateway.
+export const EGRESS_KEY_PLACEHOLDER = 'kagent-egress-placeholder';
 
 // What the qodercli inside the Actor is given: a job-token envelope whose token is
 // inert. Verified against the published 1.1.92 bundle —
@@ -18,7 +33,7 @@ export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc:4317';
 // refuses to run if it is absent ("Not logged in"). expireTime is a far-future
 // constant: the CLI's own expiry check must never trigger a refresh it cannot do.
 export const QODER_TOKEN_PLACEHOLDER_ENV = 'QODER_JOB_TOKEN';
-export const QODER_TOKEN_PLACEHOLDER = 'kagent-egress-placeholder';
+export const QODER_TOKEN_PLACEHOLDER = EGRESS_KEY_PLACEHOLDER;
 export const qoderJobTokenPlaceholder = (token = QODER_TOKEN_PLACEHOLDER) =>
   JSON.stringify({ token, expireTime: 4102444800 });
 
@@ -35,6 +50,15 @@ export const WEBFETCH_MCP = {
 // CRD rejects tag references, so this is pinned to the manifest-list digest.
 export const CLAUDE_HARNESS_IMAGE =
   'ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4';
+
+// claude-mem (fleet-local): the shared memory MCP server (deploy/claude-mem), bound
+// on EVERY template exactly like webfetch — streamable-HTTP is the only MCP
+// transport all harnesses speak. An agent can then recall/save memory mid-session
+// (search / timeline / get_observations / save_memory) on any runtime. The URL is
+// operator-supplied (CLAUDE_MEM_URL) so it tracks the service, not a hardcoded host;
+// an empty URL renders no server. The name is fixed because it is the RemoteMCPServer
+// CR identity and the template binding key.
+export const CLAUDE_MEM_MCP_NAME = 'claude-mem';
 
 const OTEL_ENV = [
   { name: 'OTEL_PROPAGATORS', value: 'tracecontext,baggage' },
@@ -55,6 +79,18 @@ export interface TenantValuesConfig {
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
   customClaudeImage: string;
+  deepagentRuntimeImage: string;
+  deepagentAdapterCommand: string;
+  deepagentModelKeyEnv: string;
+  deepagentModelBaseUrlEnv: string;
+  deepseekRuntimeImage: string;
+  deepseekAdapterCommand: string;
+  deepseekModelKeyEnv: string;
+  deepseekModelBaseUrlEnv: string;
+  // Full streamable-HTTP MCP endpoint of the claude-mem service (…/mcp). Empty =
+  // the feature is off and no claude-mem RemoteMCPServer or template binding is
+  // rendered, so an unset CLAUDE_MEM_URL leaves every tenant release unchanged.
+  claudeMemUrl: string;
 }
 
 export interface TenantValuesInput {
@@ -66,22 +102,132 @@ export interface TenantValuesInput {
   cfg: TenantValuesConfig;
 }
 
+// What a runtime image's claude-mem hooks need in order to post capture at the guard as
+// if it were their worker. Names are upstream's (src/shared/worker-utils.ts,
+// hook-spool-remote.ts at the pinned tag): HOST+PORT build the request URL,
+// AUTOSTART=false stops a spawned worker, HOOK_SPOOL_TRANSPORT=http is what selects the
+// remote ingest path for a plain-http in-cluster host, and INGEST_TOKEN is the
+// `Authorization: Bearer` the client sends on it — the inert one here, rewritten to the
+// tenant's guard token by the EgressPolicy below.
+export const memoryHookEnv = (target: { host: string; port: string }) => [
+  { name: 'CLAUDE_MEM_WORKER_HOST', value: target.host },
+  { name: 'CLAUDE_MEM_WORKER_PORT', value: target.port },
+  { name: 'CLAUDE_MEM_WORKER_AUTOSTART', value: 'false' },
+  { name: 'CLAUDE_MEM_HOOK_SPOOL_TRANSPORT', value: 'http' },
+  { name: 'CLAUDE_MEM_WORKER_INGEST_TOKEN', value: EGRESS_KEY_PLACEHOLDER },
+  // The client's outbox lives OUTSIDE DurableDir. `go/harness/README.md` is explicit that
+  // DurableDir (/data) contents survive Actor replacement and enter snapshots, and a pending
+  // hook-spool file is generated delivery state carrying prompt and tool content — exactly what
+  // must not be baked into a snapshot. /tmp is the same ephemeral root the adapters already use
+  // for scratch (`EphemeralDir: "/tmp/qoder-runtime"`), and a lost outbox costs one unrecalled
+  // turn, which is the trade the hooks are designed around.
+  { name: 'CLAUDE_MEM_DATA_DIR', value: '/tmp/claude-mem' },
+];
+
+// The guard address, from the same URL the MCP binding carries: an EgressPolicy
+// destination is an origin (no path), and the hook client dials host + port, so all
+// three are read off one operator input rather than configured twice. A URL that will
+// not parse yields no target, so a typo disables capture instead of poisoning the render.
+export function memoryWorkerTarget(url: string): { host: string; port: string; origin: string } | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (!parsed.hostname) return undefined;
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    return { host: parsed.hostname, port, origin: `${parsed.protocol}//${parsed.hostname}:${port}` };
+  } catch {
+    return undefined;
+  }
+}
+
+// Each BYO runtime owns a Harness named after it; every other runtime (and the
+// default) binds the platform-managed `app` Harness.
 export const harnessName = (runtime?: string) =>
-  runtime === 'claude' ? 'claude' : runtime === 'codex' ? 'codex' : runtime === 'qoder' ? 'qoder' : 'app';
+  runtime === 'claude'
+    ? 'claude'
+    : runtime === 'codex'
+      ? 'codex'
+      : runtime === 'qoder'
+        ? 'qoder'
+        : runtime === 'deepagent'
+          ? 'deepagent'
+          : runtime === 'deepseek'
+            ? 'deepseek'
+            : 'app';
 
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, orgSlug, projectId, secretName, cfg } = input;
   const ns = orgNamespace(orgSlug);
   const id = tenantId(orgSlug);
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
-  // A qoder entry with no image to render is dropped wholesale: an Agent bound to
-  // a Harness that does not exist would fail the chart's referential check with a
+  // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
+  // Harness that does not exist would fail the chart's referential check with a
   // message that does not name the missing image.
-  const catalog = input.catalog.filter((m) => m.runtime !== 'qoder' || cfg.qoderRuntimeImage !== '');
+  const byoImages: Record<ByoRuntime, string> = {
+    qoder: cfg.qoderRuntimeImage,
+    deepagent: cfg.deepagentRuntimeImage,
+    deepseek: cfg.deepseekRuntimeImage,
+  };
+  const catalog = input.catalog.filter(
+    (m) => !m.runtime || !(m.runtime in byoImages) || byoImages[m.runtime as ByoRuntime] !== '',
+  );
   const hasClaude = catalog.some((m) => m.runtime === 'claude');
   const hasCodex = catalog.some((m) => m.runtime === 'codex');
   const hasQoder = catalog.some((m) => m.runtime === 'qoder');
+  const hasDeepagent = catalog.some((m) => m.runtime === 'deepagent');
+  const hasDeepseek = catalog.some((m) => m.runtime === 'deepseek');
   const orgEnv = [...OTEL_ENV, fleetOrgAttr(orgId)];
+  // The OpenAI-compatible BYO runtimes (deepagent, deepseek) reach the model through
+  // the tenant's LiteLLM like the kagent runtime does. Harness spec.env has no
+  // valueFrom, so the Actor is handed the inert key and the EgressPolicy below
+  // substitutes the tenant's virtual key on the LiteLLM origin at the gateway.
+  const byoLitellmEnv = (keyEnv: string, baseUrlEnv: string) => [
+    ...orgEnv,
+    { name: keyEnv, value: EGRESS_KEY_PLACEHOLDER },
+    { name: baseUrlEnv, value: `${cfg.litellmUrl}/v1` },
+  ];
+  // An EgressPolicy destination is an origin with no path, while the ModelConfig
+  // baseUrl carries /v1; URL.origin is what the CRD pattern accepts.
+  const litellmOrigin = new URL(cfg.litellmUrl).origin;
+  const hasByoLitellm = hasDeepagent || hasDeepseek;
+  // claude-mem is opt-in via the URL, so a disabled deployment renders nothing. The
+  // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
+  // reference, so the CR carries a name/key and never the value, and the guard derives
+  // the caller's pinned project from it instead of trusting args.project.
+  const memoryMcp = cfg.claudeMemUrl
+    ? {
+        name: CLAUDE_MEM_MCP_NAME,
+        description: 'claude-mem session memory (recall + save)',
+        url: cfg.claudeMemUrl,
+        headersFrom: [{ name: memoryGuardHeader, valueFrom: { type: 'Secret', name: secretName, key: memoryGuardSecretKey } }],
+      }
+    : undefined;
+  // Capture is the runtime image's own conversation with the guard: its lifecycle hooks
+  // post /api/sessions/init and /api/spool/ingest, so the actor is given the guard's
+  // address (the same service the MCP binding dials) plus one credential the gateway can
+  // rewrite. Only the runtimes whose image carries the hook bundles get either; the rest
+  // bind the MCP for recall and never write. An unparseable URL yields no target, so
+  // capture is off rather than pointed somewhere unknown.
+  const memoryTarget = memoryWorkerTarget(cfg.claudeMemUrl);
+  const memHookEnv = memoryTarget ? memoryHookEnv(memoryTarget) : [];
+  // qoder is the only image that carries the hook client today (go/harness/qoder/Dockerfile).
+  // deepseek is deliberately excluded even though it is BYO-on-node like qoder: `dsh` has no
+  // registered hooks file, so the env would name a guard nobody dials and the grant would
+  // substitute a bearer on an origin no request reaches — a credential path with no caller is
+  // surface, not capability. Add it back when a dsh turn is bridged to the lifecycle events.
+  const memoryHooks = Boolean(memoryTarget) && hasQoder;
+  // Every BYO agent carries `otel`, the policy its harness env's
+  // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
+  const agentEgress = (runtime?: string) => [
+    ...(runtime === 'qoder'
+      ? ['qoder']
+      : runtime === 'deepagent' || runtime === 'deepseek'
+        ? ['litellm']
+        : []),
+    ...(runtime === 'qoder' || runtime === 'deepagent' || runtime === 'deepseek' ? ['otel'] : []),
+    ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
+  ];
 
   return {
     namespace: ns,
@@ -155,15 +301,40 @@ export function buildTenantValues(input: TenantValuesInput) {
               // at the gateway with the tenant's live job token, so this value stays
               // inert. Harness spec.env has no valueFrom, which is exactly why no
               // credential can live here.
-              env: [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }],
+              env: [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }, ...memHookEnv],
+            },
+          ]
+        : []),
+      // deepagent-runtime on a byo Harness: there is no spec.deepagent CRD key and no
+      // controller translator, so the ADK bootstrap document is what the image reads
+      // (go/harness/deepagent/config.Load). Same shape for deepseek below.
+      ...(hasDeepagent
+        ? [
+            {
+              name: 'deepagent',
+              type: 'byo',
+              image: cfg.deepagentRuntimeImage,
+              command: [cfg.deepagentAdapterCommand],
+              env: byoLitellmEnv(cfg.deepagentModelKeyEnv, cfg.deepagentModelBaseUrlEnv),
+            },
+          ]
+        : []),
+      ...(hasDeepseek
+        ? [
+            {
+              name: 'deepseek',
+              type: 'byo',
+              image: cfg.deepseekRuntimeImage,
+              command: [cfg.deepseekAdapterCommand],
+              env: byoLitellmEnv(cfg.deepseekModelKeyEnv, cfg.deepseekModelBaseUrlEnv),
             },
           ]
         : []),
     ],
     // EgressPolicy objects: the outward origins an Agent may reach, and — on the
     // origins that carry a bearer credential — the Secret key the gateway substitutes
-    // on every call. This is the only place the tenant's Qoder credential is named,
-    // and it is named as a reference, so the value never reaches the Actor.
+    // on every call. This is the only place a tenant credential is named for a BYO
+    // runtime, and it is named as a reference, so the value never reaches the Actor.
     //
     // Which origins those are was measured, not guessed: capture of one successful
     // 1.1.92 turn shows `Bearer jt-...` on openapi.qoder.sh (userinfo) and
@@ -174,40 +345,98 @@ export function buildTenantValues(input: TenantValuesInput) {
     //
     // kagent refuses `authentication` on a wildcard origin ("authentication requires an
     // exact HTTP(S) origin"), which is why the grant list stays wildcard-only.
-    egress: hasQoder
-      ? [
-          {
-            name: 'qoder',
-            destinations: [
-              ...[...new Set(cfg.qoderBearerOrigins)].map((origin) => ({
-                origin,
-                authentication: {
-                  header: 'authorization',
-                  prefix: 'Bearer ',
-                  secretRef: { name: secretName, key: cfg.qoderApiKeyEnv },
+    egress: [
+      ...(hasQoder
+        ? [
+            {
+              name: 'qoder',
+              destinations: [
+                ...[...new Set(cfg.qoderBearerOrigins)].map((origin) => ({
+                  origin,
+                  authentication: {
+                    header: 'authorization',
+                    prefix: 'Bearer ',
+                    secretRef: { name: secretName, key: cfg.qoderApiKeyEnv },
+                  },
+                })),
+                ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
+              ],
+            },
+          ]
+        : []),
+      // The in-cluster LiteLLM origin, for the BYO runtimes that have no controller
+      // translator to compile the key for them. This is the tenant's own virtual key
+      // (Secret key "key"), and it is substituted on exactly the origin it belongs to:
+      // the chart refuses Secret key "key" on any other destination.
+      ...(hasByoLitellm
+        ? [
+            {
+              name: 'litellm',
+              destinations: [
+                {
+                  origin: litellmOrigin,
+                  authentication: {
+                    header: 'authorization',
+                    prefix: 'Bearer ',
+                    secretRef: { name: secretName, key: litellmSecretKey },
+                  },
                 },
-              })),
-              ...cfg.qoderGrantOrigins.filter((origin) => !cfg.qoderBearerOrigins.includes(origin)).map((origin) => ({ origin })),
-            ],
-          },
-        ]
-      : [],
-    mcp: [WEBFETCH_MCP],
+              ],
+            },
+          ]
+        : []),
+      // The memory guard, on the exact origin the hooks dial. This is what makes capture
+      // attributable: the actor sends the inert placeholder, the gateway substitutes the
+      // tenant's guard token (the same JWT the RemoteMCPServer header carries, which is
+      // why one origin hosts both — if both rewrites fire they write one identical value),
+      // and the guard derives the pinned project from that token instead of from the
+      // payload. Without this entry the hooks reach the guard with a placeholder and every
+      // capture path answers 401, so capture stays off rather than unattributed.
+      ...(memoryHooks && memoryTarget
+        ? [
+            {
+              name: CLAUDE_MEM_MCP_NAME,
+              destinations: [
+                {
+                  origin: memoryTarget.origin,
+                  authentication: {
+                    header: memoryGuardHeader,
+                    prefix: 'Bearer ',
+                    secretRef: { name: secretName, key: memoryGuardSecretKey },
+                  },
+                },
+              ],
+            },
+          ]
+        : []),
+      // The telemetry hop is granted explicitly instead of resting on the substrate's
+      // pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO harness
+      // advertises OTEL_EXPORTER_OTLP_ENDPOINT unconditionally through orgEnv, so the
+      // dependency is named where it is created. One policy for all three BYO agents,
+      // because the chart refuses an egress entry no agent references. No
+      // `authentication`: the collector takes no credential, and a header rewrite on a
+      // path that sends none is a 400.
+      ...(hasQoder || hasByoLitellm ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
+    ],
+    mcp: [WEBFETCH_MCP, ...(memoryMcp ? [memoryMcp] : [])],
     templates: catalog.map((m) => ({
       name: `${m.id}-coding`,
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
       systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
-      mcp: [WEBFETCH_MCP.name],
+      mcp: [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,
       template: `${m.id}-coding`,
       harness: harnessName(m.runtime),
-      // The Qoder endpoint is a third-party origin, so it is granted explicitly
-      // rather than inferred; every other runtime stays on the in-cluster LiteLLM
-      // grant kagent derives from its ModelConfig.
-      ...(m.runtime === 'qoder' ? { egress: ['qoder'] } : {}),
+      // The egress policies an agent needs, in one place (see agentEgress above): the
+      // Qoder endpoint is a third-party origin so it is granted explicitly rather than
+      // inferred; a BYO deepagent/deepseek run needs the LiteLLM grant too, because no
+      // controller translator compiles the key for a BYO image; and a runtime image that
+      // carries claude-mem hooks needs the guard grant, or its capture posts a placeholder
+      // the guard cannot attribute. A kagent/app harness needs none of them.
+      ...(agentEgress(m.runtime).length ? { egress: agentEgress(m.runtime) } : {}),
     })),
     commonLabels: { 'fleet.local/org-id': orgId, 'fleet.local/project-id': projectId },
   };

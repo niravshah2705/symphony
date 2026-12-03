@@ -77,8 +77,7 @@ spec:
                 - {{ .Values.postgres.dbname | quote }}
             initialDelaySeconds: 30
             periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "postgres" "probe" "liveness") | nindent 12 }}
           readinessProbe:
             exec:
               command:
@@ -89,8 +88,7 @@ spec:
                 - {{ .Values.postgres.dbname | quote }}
             initialDelaySeconds: 5
             periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "postgres" "probe" "readiness") | nindent 12 }}
   {{- if .Values.postgres.internal.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:

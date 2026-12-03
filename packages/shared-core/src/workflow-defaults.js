@@ -188,7 +188,7 @@ const TS = '2026-11-15T00:00:00.000Z';
 
 function defaultWorkflow(id, name, description, nodes, edges) {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     id, name, description,
     createdAt: TS, updatedAt: TS,
     viewport: { x: 40, y: 40, zoom: 0.82 },
@@ -204,7 +204,15 @@ const DEFAULT_ADLC_WORKFLOW = deepFreeze(defaultWorkflow(
   'Platform Improvement (ADLC)',
   'The default tenant workflow: Ideation to Deploy behind the Specs decision gate, with QA sign-off before release and monitoring after.',
   [
-    node('ideation', 'agent', 'ideation', 'Ideation Agent', 40, 260, { backend: 'substrate', taskTier: 'complex', connectors: ['figma', 'notion'] }),
+    // Two chat offers in the shipped pair, chosen by where they sit rather than
+    // by taste. Ideation is upstream of the Specs Gate, so a Product Designer can
+    // talk to it on a brand-new tenant; Monitoring is the last step downstream of
+    // it, so an SRE's picker is not empty but *explained* — the step is listed as
+    // unavailable until the organization scores the gate cards. Everything else
+    // stays un-offered: `unknown is not a pass` is the intended semantics, and a
+    // graph whose whole lane is pickable before anyone has assessed a gate would
+    // be the bug.
+    node('ideation', 'agent', 'ideation', 'Ideation Agent', 40, 260, { backend: 'substrate', taskTier: 'complex', connectors: ['figma', 'notion'], chat: true }),
     node('specs-gate', 'gate', null, 'Specs Gate', 320, 260, { gateConfig: gateConfigFromTemplate(), gateRef: 'gate-template-v1' }),
     node('planning', 'agent', 'planning', 'Planner Agent', 600, 120, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
     node('engineering', 'agent', 'coding', 'Coding Agent', 880, 120, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
@@ -216,7 +224,7 @@ const DEFAULT_ADLC_WORKFLOW = deepFreeze(defaultWorkflow(
       rejectionHandling: 'Return the defect report to the Coding Agent lane.',
     }),
     node('deploy', 'agent', 'deployment', 'Deploy Agent', 1720, 120, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', connectors: ['slack'], kagentSpec: kagentBinding('gpt-5') }),
-    node('monitoring', 'agent', 'monitoring', 'Monitoring Agent', 2000, 120, { connectors: ['slack'] }),
+    node('monitoring', 'agent', 'monitoring', 'Monitoring Agent', 2000, 120, { connectors: ['slack'], chat: true }),
   ],
   [
     edge('e1', 'ideation', 'specs-gate'),
@@ -236,7 +244,10 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
   'Quickstart: plan → code → review',
   'A minimal three-step workflow created during onboarding; duplicate and extend it, or reset from the platform defaults at any time.',
   [
-    node('qs-plan', 'agent', 'planning', 'Planning Agent', 40, 120),
+    // The onboarding minimum has no decision gate, so its first step is offered
+    // here: a Builder on a fresh tenant gets one agent they can actually talk to,
+    // and the graph reads as the same thing the canvas draws.
+    node('qs-plan', 'agent', 'planning', 'Planning Agent', 40, 120, { chat: true }),
     node('qs-code', 'agent', 'coding', 'Coding Agent', 320, 120),
     node('qs-review', 'approval', null, 'Peer review', 600, 120, { requiredRole: 'Builder' }),
   ],
@@ -245,6 +256,44 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
     edge('qs-e2', 'qs-code', 'qs-review'),
   ],
 ));
+
+// The platform's canonical delivery lane, authored ONCE and shared by every
+// tenant rather than copied per org: Analyze -> Plan -> Code -> Deploy -> Observe.
+// It is the graph the design called "Full lifecycle - Ideation to Deploy", and it
+// is what the default org's default project is bound to with no ability to edit it.
+// Storage lives in the legacy singleton root (workflow/global-store.js), NOT in a
+// tenant root, because a per-tenant copy is exactly the duplication this avoids: a
+// fix to the lane would have to be re-applied to every organization by hand.
+//
+// Node `refId`s reuse DEFAULT_AGENT_PROFILES so the lane adds no new agent data.
+// `backend`/`harness`/`modelFamily` are node-level because that is where the runtime
+// binding lives (see renderAgentCrd), and every node here is kagent-backed so the
+// lane maps onto AgentTemplate + Harness + Agent CRs that a tenant can materialize
+// into its own namespace.
+const DEFAULT_FULL_LIFECYCLE_WORKFLOW = deepFreeze({
+  ...defaultWorkflow(
+    'full-lifecycle',
+    'Full lifecycle - Ideation to Deploy',
+    'The platform workflow: analyze the ask, plan the change, code it, deploy it, observe the result. Locked in the default project; duplicate it in a new project to customize the components.',
+    [
+      node('analyze', 'agent', 'requirements', 'Analyze', 40, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('plan', 'agent', 'planning', 'Plan', 320, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('code', 'agent', 'coding', 'Code', 600, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('deploy', 'agent', 'deployment', 'Deploy', 880, 160, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', kagentSpec: kagentBinding('gpt-5') }),
+      node('observe', 'agent', 'monitoring', 'Observe', 1160, 160, { backend: 'kagent', harness: 'deepagent', modelFamily: 'byok', taskTier: 'easy', kagentSpec: kagentBinding('') }),
+    ],
+    [
+      edge('e1', 'analyze', 'plan'),
+      edge('e2', 'plan', 'code'),
+      edge('e3', 'code', 'deploy'),
+      edge('e4', 'deploy', 'observe'),
+    ],
+  ),
+  scope: 'global',
+  locked: true,
+});
+
+const DEFAULT_GLOBAL_WORKFLOWS = deepFreeze([DEFAULT_FULL_LIFECYCLE_WORKFLOW]);
 
 // The demo lane. Marked as an example (model.js keeps `isExample` only when an
 // `exampleId` is present) so the designer can label it without pretending it is
@@ -320,6 +369,7 @@ function cloneDefaults() {
   return JSON.parse(JSON.stringify({
     agentProfiles: DEFAULT_AGENT_PROFILES,
     workflows: [DEFAULT_ADLC_WORKFLOW, DEFAULT_QUICKSTART_WORKFLOW, DEFAULT_DEMO_WORKFLOW],
+    globalWorkflows: DEFAULT_GLOBAL_WORKFLOWS,
     gateTemplate: DEFAULT_GATE_TEMPLATE,
     roleGrants: DEFAULT_ROLE_GRANTS,
     kagentCrTemplates: DEFAULT_KAGENT_CR_TEMPLATES,
@@ -334,6 +384,8 @@ module.exports = {
   DEFAULT_GATE_TEMPLATE,
   DEFAULT_ADLC_WORKFLOW,
   DEFAULT_QUICKSTART_WORKFLOW,
+  DEFAULT_FULL_LIFECYCLE_WORKFLOW,
+  DEFAULT_GLOBAL_WORKFLOWS,
   DEFAULT_DEMO_WORKFLOW,
   BEEP_SYSTEM_PROMPT,
   DEFAULT_KAGENT_CR_TEMPLATES,

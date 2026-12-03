@@ -1,7 +1,7 @@
 # Claude Code native harness runtime image (ported from kagent go/harness/claude).
 # Build context is the module root:  docker build -f go/harness/claude/Dockerfile go
 # Override the pinned release via build args (driven by go/harness/runtime-images.csv):
-#   --build-arg RUNTIME_VERSION=2.1.285 \
+#   --build-arg RUNTIME_VERSION=2.1.334 \
 #   --build-arg AMD64_SHA256=<sha> --build-arg ARM64_SHA256=<sha>
 ARG BASE_IMAGE_REGISTRY=cgr.dev
 ARG ALPINE_VERSION=3.24
@@ -23,9 +23,9 @@ RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
     go build -trimpath -o /claude-runtime ./harness/claude/cmd
 
 FROM alpine:${ALPINE_VERSION}
-ARG RUNTIME_VERSION=2.1.285
-ARG AMD64_SHA256=7b4414af1bc06eb6d91730759bd01c4c02a4976d0b8526237e9a6d8c33eaf102
-ARG ARM64_SHA256=31efc4136bc678575f4c6730e248d34f89dbfea0468be1c5d012af199cd62ee8
+ARG RUNTIME_VERSION=2.1.334
+ARG AMD64_SHA256=384473a7defbcb0ce1f6319d41f116aed64bbafbdc0325cd0d0819262fb80261
+ARG ARM64_SHA256=2d3320f20fbfa7ef690862cab0fa4d64ba87ccef7aab12920bb0028eccdb53ab
 ARG TARGETARCH
 
 ENV USE_BUILTIN_RIPGREP=0

@@ -13,8 +13,9 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | Status | Meaning | Verified how |
 |---|---|---|
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
-| `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent`, `go/harness/deepseek` (`driver.go` NOTE) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline, driver is a bounded stdout→TextDelta passthrough — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key → **cannot run in-cluster yet**. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator, no durable HITL, no resume. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
+| `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key → **cannot run in-cluster yet**. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -22,14 +23,14 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 |---|---|---|---|
 | Claude Code | `claude` | `native-full` | `go/harness/claude` — **already present, no code change** |
 | Codex CLI | `codex` | `native-full` | `go/harness/codex` — **already present, no code change** |
-| DeepAgent | `deepagent` | `passthrough-bounded` | `go/harness/deepagent` |
-| DeepSeek | `deepseek` | `passthrough-bounded` | `go/harness/deepseek` |
-| OpenCode | `opencode` | `scaffold-experimental` | `go/harness/opencode` (new) |
-| Gemini CLI | `gemini` | `scaffold-experimental` | `go/harness/gemini` (new) |
-| Pi | `pi` | `scaffold-experimental` | `go/harness/pi` (new) |
-| Qoder | `qoder` | `scaffold-experimental` | `go/harness/qoder` (new) |
-| Kilo | `kilo` | `scaffold-experimental` | `go/harness/kilo` (new) |
-| Goose | `goose` | `scaffold-experimental` | `go/harness/goose` (new) |
+| DeepAgent | `deepagent` | `passthrough-bounded` + `scaffold-experimental` | `go/harness/deepagent` |
+| DeepSeek | `deepseek` | `stream-mapped` + `scaffold-experimental` | `go/harness/deepseek` |
+| OpenCode | `opencode` | `stream-mapped` + `scaffold-experimental` | `go/harness/opencode` (new) |
+| Gemini CLI | `gemini` | `stream-mapped` + `scaffold-experimental` | `go/harness/gemini` (new) |
+| Pi | `pi` | `stream-mapped` + `scaffold-experimental` | `go/harness/pi` (new) |
+| Qoder | `qoder` | `stream-mapped` + `scaffold-experimental` | `go/harness/qoder` (new) |
+| Kilo | `kilo` | `stream-mapped` + `scaffold-experimental` | `go/harness/kilo` (new) |
+| Goose | `goose` | `stream-mapped` + `scaffold-experimental` | `go/harness/goose` (new) |
 
 Design-time selectable harness names live in `HARNESS_OPTIONS`
 (`packages/shared-core/src/workflow/model.js:13`, mirrored in
@@ -40,43 +41,81 @@ bottom).
 
 ## 1. Capability matrix
 
-`✅` supported · `◑` partial / limited · `⛔` not supported · `❓` unconfirmed by an event protocol
-(scaffold only maps stdout text).
+`✅` supported · `◑` partial / limited · `⛔` not supported · `❓` the driver maps no event for it,
+and the CLI's contract for it is unconfirmed.
 
-| Capability | Claude Code | Codex | DeepAgent | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
-|---|---|---|---|---|---|---|---|---|---|
-| Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Tool-call events | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Tool-result events | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Session / continuation resume | ✅ | ✅ | ◑ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Task cancellation | ✅ | ✅ | ◑ (proc group) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Skills | ✅ (+ plugin skills) | ✅ (plugin-selected) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Built-in tools | ✅ | ✅ | ◑ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Capability | Claude Code | Codex | DeepAgent | DeepSeek | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ◑ (per message) | ◑ (per part) | ◑ (per message) | ✅ | ✅ | ◑ (per part) | ◑ (per message) |
+| Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Session / continuation resume | ✅ | ✅ | ◑ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
+| Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Skills | ✅ (+ plugin skills) | ✅ (plugin-selected) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
+| Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
+| In-cluster kagent execution | ✅ | ✅ | ◑ (`byo` Harness, uncanaried) | ◑ (`byo` Harness, uncanaried) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
+| Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
 Notes:
+- The `stream-mapped` cells come from the pinned-CLI fixtures in
+  `go/harness/internal/agentstream`, not from each vendor's docs: every dialect was captured
+  from a live run of the image this repo pins, and each parser's test uses those bytes.
+  Text is incremental (`◑`) wherever the CLI commits a whole message or part per event rather
+  than a token delta — pi and the Claude Code dialects are the only ones that stream deltas.
+- `Per-call token usage` is `◑ (once per run)` where the CLI reports totals only in its terminal
+  event: those become a usage-only `ModelCall` (counters, no `chat` span and no timing), which is
+  what gemini and goose do. opencode/kilo report per `step_finish`, and no opencode/kilo/dsh event
+  ever names the model, so the executor labels those calls with the configured model.
+- `⛔` on resume and HITL is structural, not missing polish: these drivers start a fresh process per
+  turn, bind their own continuation id (`agentstream.OwnSessionSink`), and never hand a tool call
+  back for approval — the CLI runs it unattended inside the sandbox instead.
+- `Attached files reach the agent` is ONE mechanism, not ten: `attachments.Prepare` writes the upload
+  to `<workspace>/.fleet/attachments/<name>` (mode `0600`, browser-supplied name sanitised) and
+  appends the workspace-relative path to the prompt, and every driver now runs its turn through it.
+  No driver passes a native attachment flag — `codex exec -i`, `opencode run -f` and pi's `@files`
+  exist on the versions installed on a dev laptop, but those drift from the image this repo pins
+  (`opencode` 2.1.4 local against 1.19.6 pinned) and an option the pinned CLI rejects ends the turn.
+  The row claims only what is proven here: the bytes reach the sandbox. Whether an *image* reaches
+  the model is a second question, answered by each CLI's own file tool and unverified per CLI.
+  A part that arrived as a URL only is never fetched (an actor's egress is a capability),
+  and one turn is capped at 20 MB per file and in total by the executor.
+  `go/harness/internal/attachmentstest` is what proves the wiring per driver — a driver that declared
+  support without calling `Prepare` would silently drop the upload, because the executor stops
+  describing the file the moment support is declared. Claude and Codex are wired through the same
+  helper but are untested at driver level: those two `internal/driver` packages have no test harness.
 - Claude `✅`/`◑` cells come from the checked lists in `go/harness/claude/README.md:21-31,99-104`
   (streaming over A2A, built-in tools, shared local subagents, standalone+plugin skills, HTTP/SSE
   MCP whole-server, HITL MCP approval; **not yet**: per-tool MCP selection, dedicated/nested subagents).
 - Codex cells from `go/harness/codex/README.md:28-45` (Streamable-HTTP MCP with allowed-tools, native
   shared agents, per-server MCP approval, plugin-selected skills; **explicitly not advertised**:
   `tokenPassthrough`, custom TLS, legacy SSE MCP, dedicated agents, checkpoint/fork).
-- Every `❓` for the 6 new runtimes means: the scaffold's driver maps **stdout text only** and does
-  **not** claim a tool/subagent/MCP event contract. That is a deliberate honesty stance — the real
-  event protocol must be confirmed per CLI before any of these cells become `✅`/`⛔`.
-- `qoder` is the one scaffold with a generic in-cluster door: its image accepts the
-  ADK bootstrap document a kagent **`byo`** Harness hands it, so it needs no
-  `spec.qoder` CRD key — see `docs/RUNTIME_IMAGES.md` and
-  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The cell above stays
-  `⛔` until a rebuilt image is canaried in a tenant, because the published build still
-  exits on an ADK bundle.
+- The `❓` cells for the `stream-mapped` runtimes now mean something narrower than before: the
+  driver has a confirmed event protocol, but it maps no subagent/skill/plugin/MCP *configuration*
+  from the compiled spec. Those become `✅`/`⛔` per runtime once the harness passes the equivalent
+  of what `go/harness/claude/internal/adapter` writes for Claude.
+- Three scaffolds share the generic in-cluster door: `qoder`, `deepagent` and
+  `deepseek`. The Harness CRD has exactly one key per adapter it knows
+  (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>` key or a
+  controller translator — each image accepts the ADK bootstrap document a kagent
+  **`byo`** Harness hands it (`config.Load` in each package), and the tenant renders
+  it as `workload.image` + `workload.command`. See `docs/RUNTIME_IMAGES.md` and
+  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The door is not
+  the same as parity: a `byo` run has no translator, so its model credential arrives
+  by EgressPolicy header substitution (for qoder, on Qoder's own bearer origins; for
+  deepagent/deepseek, the tenant virtual key on the in-cluster LiteLLM origin) and the
+  Actor is handed an inert placeholder. `qoder` is `✅` because a tenant turn has run
+  through it; `deepagent` and `deepseek` are `◑` because that turn has not been
+  canaried for either, which is also why their catalog entries stay `experimental`.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
@@ -144,6 +183,7 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 | Claude | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, `GOOGLE_APPLICATION_CREDENTIALS`, `KAGENT_CLAUDE_GOOGLE_CREDENTIALS_JSON`, `KAGENT_CLAUDE_MCP_CREDENTIAL_*`, `CLAUDE_CONFIG_DIR`, `DISABLE_UPDATES`, `CLAUDE_CODE_MAX_RETRIES`, `IS_SANDBOX`, `CLAUDE_CODE_ENABLE_TELEMETRY` | `go/harness/claude/config/config.go:25-56` (`OwnsEnvironment`) |
 | Codex | `CODEX_HOME`, `KAGENT_BOOTSTRAP_JSON`, `AWS_BEARER_TOKEN_BEDROCK`; `CODEX_OPENAI_BASE_URL`→`/openai`, `CODEX_CHATGPT_BASE_URL`→`/codex`, `CODEX_BACKEND`, `CODEX_OPENAI_MODEL`, `CODEX_CLIENT_VERSION` | `go/harness/codex/` + `packages/shared-core/src/config.js:281-324` |
 | DeepAgent | `DEEPAGENTS_DISABLE_UPDATES`, executable `deepagents-code`; `HOME`/`XDG_*` sandboxed | `go/harness/deepagent/config/config.go:15-31` |
+| DeepSeek | `DSH_DISABLE_UPDATES`, executable `dsh` | `go/harness/deepseek/config/config.go:19-37` |
 | Qoder (JS) | `QODER_PERSONAL_ACCESS_TOKEN`, `QODERCLI_PATH`, `QODER_MODEL` | `packages/shared-core/src/config.js:483-493`, `store.js:717` |
 | Common agent env | `EGRESS_PROXY_URL`, `STREAM_TOKEN_SERVICE_URL`, `LANGFUSE_*` (basic-pair), `LLM_GATEWAY_FLAG` | `packages/shared/src/config.js`, `egress.js` |
 
@@ -204,6 +244,57 @@ A runnable, real example (using an already-working runtime) is
 — a tenant-namespaced `Harness`+`Agent` with LiteLLM egress. `renderAgentCrd` renders only the
 `Agent` + a `harnessRef` reference (`packages/shared-core/src/agent/kagent.js:107-172`); it does not
 emit a `Harness` CR.
+
+## 6. Cross-session memory (claude-mem) per harness
+
+Memory is one shared worker behind a project-pinning guard (`fleet-local/deploy/claude-mem/`), and each
+harness reaches it over two independent paths. A harness can have either, both, or neither:
+
+- **Recall** = the bound `RemoteMCPServer` (the guard's MCP path). It needs only whatever MCP support the
+  driver already has, so it follows the `MCP — remote servers` cell above and nothing else. Nothing in
+  the control plane injects memory text into a turn: the model calls `search`/`session_start_context`
+  itself.
+- **Capture** = claude-mem's own lifecycle hooks, which must live **inside the runtime image** because
+  they run at the harness's session boundaries. That requires a Node or bun runtime in the image and a
+  file the CLI reads hooks from, so it is the scarcer of the two.
+
+| Harness | Capture | Why |
+|---|---|---|
+| Qoder | ◑ | The only image that ships the hook client today: `go/harness/qoder/Dockerfile` clones claude-mem at the tag the memory image clones (`v17.1.1`), copies `hook-service.cjs` + `bun-runner.js` to `/opt/claude-mem/scripts/`, puts bun at `/usr/local/bin/bun`, and registers `/data/.qoder/hooks/hooks.json` (qodercli's home-scope `<configDir>/hooks/hooks.json`; `$HOME=/data`). Marked `◑` because the image behaviour is measured and the in-cluster two-turn recall is not yet. |
+| Claude Code, Codex | ⛔ | alpine + musl CLI, no node/bun to run the hook client. Codex additionally needs an interactive hook-trust decision a headless actor cannot make. |
+| DeepAgent | ⛔ | python-slim: no JS runtime for the hook client. |
+| DeepSeek | ⛔ | `dsh` has hook *events* in its types and a "hooks bridges" plugin in `docs/subsystems/shell.md`, but no documented hooks file and no hook keys in `dsh --profile headless --dump-config-schema`. Ship it once the bridge from a dsh turn to `SessionStart`/`UserPromptSubmit`/… is identified. |
+| OpenCode, Gemini CLI, Pi, Kilo, Goose | ⛔ | no hook layer added to these images. |
+
+Two properties the platform depends on, both from the pinned client rather than from inference:
+
+- **Capture can never fail or break a turn.** Every registered event exits `0` printing
+  `{"continue":true}` with the worker's port closed (measured in `qoder-runtime:memhooks` as uid 65532),
+  and delivery runs on a 250 ms budget. A memory outage costs memory, never the turn — which is the
+  point: the earlier BFF-side adapter wrote into the user's message and got `TASK_STATE_FAILED`, billing
+  runs that executed nothing.
+- **Only some events are durable.** `observation`, `file_edit` and `summarize` are *live handoffs* —
+  `src/shared/observer-work-policy.ts:6` + `src/cli/live-observer-event.ts:10` ("no disk outbox,
+  background child, or delivery retry"), so an unreachable worker drops them. `session_end`,
+  `subagent_stop`, `advisor_calls` and `deliverables` go through the spool outbox
+  (`src/cli/spool-hook-event.ts:224-234`) and are retried. Hence `SessionEnd` is the load-bearing capture
+  event, and the outbox is kept out of the Actor snapshot by `CLAUDE_MEM_DATA_DIR=/tmp/claude-mem`.
+- **The observer needs a provider.** With `CLAUDE_MEM_OBSERVER_ENABLED=false` the worker records sessions
+  and prompts — a captured prompt is recallable — but an ingested tool event is consumed without writing
+  an `observations` row (`docs/remote-worker-capture.md:84-87`: "An acknowledgement proves durable
+  capture handoff, not observer success"). Full capture value needs
+  `CLAUDE_MEM_PROVIDER=openai-compatible` pointed at in-cluster LiteLLM, which is an operator opt-in.
+
+No credential is in any of these images. The hook reads the inert egress placeholder from the Harness
+`spec.env` and sends it as the ingest bearer; kagent's `EgressPolicy` substitutes the tenant's guard
+token on that one origin. `PreToolUse` is deliberately unregistered: it would put a network hop inside
+the metered stream window on every tool call.
+
+The pack is also a row on the plugin track —
+[`PLUGIN_SUPPORT_MATRIX.md`](./PLUGIN_SUPPORT_MATRIX.md) carries `claude-mem` at 17.1.1 with the memory
+skills that *do* mount as a bundle, and
+`requirements.appliedTo` naming this image layer as the capture path. Read that row for what an agent
+gets from an OCI mount; read this section for what a harness can actually capture.
 
 ## PR-2 boundary
 

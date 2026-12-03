@@ -65,7 +65,11 @@ test('parts content keeps each text part distinct', () => {
   assert.deepEqual(turn.message.parts, [{ text: 'a' }, { text: 'b' }]);
 });
 
-test('an image part becomes an A2A file part, base64 and mime intact', () => {
+// The controller unmarshals parts with a2a-go, which flattens the oneof onto the
+// part: bytes ride `raw`, a link rides `url`, and `mediaType`/`filename` sit
+// beside them. A nested `{file:{…}}` is invisible to it and fails the whole turn
+// with "unknown part content type: [file]".
+test('an image part becomes a file part the Go controller can read', () => {
   const { turn } = turnFromRunAgentInput(
     input({
       messages: [
@@ -82,17 +86,17 @@ test('an image part becomes an A2A file part, base64 and mime intact', () => {
   );
   assert.deepEqual(turn.message.parts, [
     { text: 'look at this' },
-    { file: { bytes: 'aGVsbG8=', mimeType: 'image/png', name: 'shot.png' } },
+    { raw: 'aGVsbG8=', mediaType: 'image/png', filename: 'shot.png' },
   ]);
 });
 
-test('a url-sourced part rides as a file uri, no fetch here', () => {
+test('a url-sourced part rides as a file link, no fetch here', () => {
   const { turn } = turnFromRunAgentInput(
     input({
       messages: [{ id: 'm1', role: 'user', content: [{ type: 'image', source: { type: 'url', value: 'https://x/y.png', mimeType: 'image/png' } }] }],
     }),
   );
-  assert.deepEqual(turn.message.parts, [{ file: { uri: 'https://x/y.png', mimeType: 'image/png' } }]);
+  assert.deepEqual(turn.message.parts, [{ url: 'https://x/y.png', mediaType: 'image/png' }]);
 });
 
 test('attachment limits: type allowlist, 5 MB decoded, no provider file ids', () => {

@@ -46,7 +46,21 @@ export const MODELS = {
 
 // P6: the chat model is configuration. FLEET_MODELS (BFF configmap) holds a JSON
 // array of these entries; MODELS remains the fallback for the two originals.
-export type HarnessRuntime = 'kagent' | 'claude' | 'codex' | 'qoder';
+export type HarnessRuntime = 'kagent' | 'claude' | 'codex' | 'qoder' | 'deepagent' | 'deepseek';
+
+// The runtimes that have no kagent CRD key, so they reach the cluster as a `byo`
+// Harness running a fleet-published image. Each one needs its own image to be
+// configured before its catalog entry is offered.
+export type ByoRuntime = Extract<HarnessRuntime, 'qoder' | 'deepagent' | 'deepseek'>;
+
+export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
+  'kagent',
+  'claude',
+  'codex',
+  'qoder',
+  'deepagent',
+  'deepseek',
+];
 
 export interface ModelCatalogEntry {
   id: string;
@@ -60,6 +74,10 @@ export interface ModelCatalogEntry {
   // the OpenAI wire + headers. 'qoder' compiles a kagent `byo` Harness running
   // the published qoder-runtime image, dialing Qoder directly with the org's own
   // token (Secret key QODER_API_KEY) substituted per call by an EgressPolicy.
+  // 'deepagent' and 'deepseek' are also `byo` Harnesses on their published
+  // images, but they are OpenAI-compatible CLIs: like 'kagent' they dial the
+  // tenant's LiteLLM, with the virtual key substituted per call by an
+  // EgressPolicy instead of compiled by a controller translator.
   runtime?: HarnessRuntime;
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
@@ -68,7 +86,7 @@ export interface ModelCatalogEntry {
 
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
   { id: 'mock', label: 'Mock GPT (offline)', model: 'mock-gpt', default: true },
-  { id: 'claude', label: 'Claude Sonnet 4', model: 'claude-sonnet-4' },
+  { id: 'claude', label: 'Claude Sonnet 4.6', model: 'claude-sonnet-4' },
   {
     id: 'nemotron',
     label: 'Nemotron 3 Ultra 550B (free)',
@@ -97,8 +115,8 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(m.id ?? '') || !m.model || !m.label) {
       throw new Error(`FLEET_MODELS entry invalid: ${JSON.stringify(m)}`);
     }
-    if (m.runtime !== undefined && m.runtime !== 'kagent' && m.runtime !== 'claude' && m.runtime !== 'codex' && m.runtime !== 'qoder') {
-      throw new Error(`FLEET_MODELS entry runtime must be kagent|claude|codex|qoder: ${JSON.stringify(m)}`);
+    if (m.runtime !== undefined && !HARNESS_RUNTIMES.includes(m.runtime)) {
+      throw new Error(`FLEET_MODELS entry runtime must be ${HARNESS_RUNTIMES.join('|')}: ${JSON.stringify(m)}`);
     }
     if (m.experimental !== undefined && typeof m.experimental !== 'boolean') {
       throw new Error(`FLEET_MODELS entry experimental must be a boolean: ${JSON.stringify(m)}`);
@@ -108,8 +126,8 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
   return out;
 }
 
-// The Qoder entry is opt-in: it is only appended to the catalog when the BFF is
-// configured with a digest-pinned qoder-runtime image (config.qoderRuntimeImage),
+// The BYO entries are opt-in: each is only appended to the catalog when the BFF
+// is configured with that runtime's digest-pinned image (config.<runtime>RuntimeImage),
 // so a deployment without the image never renders a dead agent.
 export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'qoder',
@@ -120,16 +138,53 @@ export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
   runtime: 'qoder',
 };
 
+// DeepAgent and DeepSeek are marked experimental: their images publish, their
+// adapters now read a BYO bundle, but no tenant has canaried a turn through a
+// `byo` Harness for either one yet. `experimental` is what stops onboarding from
+// waiting on an agent that may never go Ready and keeps it out of the chat picker.
+export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'deepagent',
+  label: 'Nemotron 550B (DeepAgent runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'deepagent',
+  experimental: true,
+};
+
+export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'deepseek',
+  label: 'DeepSeek Chat (DeepSeek runtime)',
+  model: 'openrouter/deepseek/deepseek-chat',
+  runtime: 'deepseek',
+  experimental: true,
+};
+
+export const BYO_CATALOG_ENTRIES: Readonly<Record<ByoRuntime, ModelCatalogEntry>> = {
+  qoder: QODER_CATALOG_ENTRY,
+  deepagent: DEEPAGENT_CATALOG_ENTRY,
+  deepseek: DEEPSEEK_CATALOG_ENTRY,
+};
+
+// Append order is stable so two deployments rendering the same images produce
+// byte-identical values documents.
+export const BYO_RUNTIMES: readonly ByoRuntime[] = ['qoder', 'deepagent', 'deepseek'];
+
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is
 // rejected at apply time, after onboarding has already mutated the tenant.
 export const DIGEST_PIN = /@sha256:[a-f0-9]{64}$/;
 
-// withQoderCatalog appends the Qoder entry only when the deployment has a
-// qoder-runtime image to render. An explicit runtime:'qoder' row in
-// FLEET_MODELS wins, so an operator can override the label/model/policy.
-export function withQoderCatalog(catalog: ModelCatalogEntry[], image: string): ModelCatalogEntry[] {
-  if (!image || catalog.some((m) => m.runtime === 'qoder')) return catalog;
-  return [...catalog, { ...QODER_CATALOG_ENTRY }];
+// withByoCatalog appends each BYO entry only when the deployment has that
+// runtime's image to render. An explicit row for that runtime in FLEET_MODELS
+// wins, so an operator can override the label/model/policy.
+export function withByoCatalog(
+  catalog: ModelCatalogEntry[],
+  images: Partial<Record<ByoRuntime, string>>,
+): ModelCatalogEntry[] {
+  let out = catalog;
+  for (const runtime of BYO_RUNTIMES) {
+    if (!images[runtime] || out.some((m) => m.runtime === runtime)) continue;
+    out = [...out, { ...BYO_CATALOG_ENTRIES[runtime] }];
+  }
+  return out;
 }
 
 export function encodeBaggage(entries: Record<string, string | undefined>): string {

@@ -3,17 +3,16 @@
 Thanks for your interest in Software Factory. This guide covers how to set the project up,
 the conventions we follow, and how to propose changes.
 
-> **Software Factory is proprietary software.** It is licensed under the
-> [End User License Agreement](./EULA.md), not an open-source license. Contributions
-> are welcome from authorized collaborators, but by submitting one you agree it may be
-> incorporated into the Software under the terms of the EULA. Outside contributors may
-> be asked to sign a Contributor License Agreement (CLA) before a change can be merged
-> — ask a maintainer if you're unsure.
+> **Software Factory is MIT-licensed software.** See the [LICENSE](./LICENSE).
+> Contributions are welcome, and by submitting one you agree it may be
+> incorporated into the Software under the terms of the MIT License. Outside
+> contributors may be asked to sign a Contributor License Agreement (CLA)
+> before a change can be merged — ask a maintainer if you're unsure.
 
 ## Code of Conduct
 
 This project follows a [Code of Conduct](./CODE_OF_CONDUCT.md). By participating you
-agree to uphold it. Report unacceptable behavior to `nirav.s@uipath.com`.
+agree to uphold it. Report unacceptable behavior to the project maintainers.
 
 ## Prerequisites
 

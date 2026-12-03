@@ -187,6 +187,138 @@ workerpools explicit `spec.template.resources`; stop failed-build retries by
 fixing T-08; add resource requests to langfuse/flexprice frontend (736 MB RSS for
 a static frontend is heavy).
 
+**Recurrence 3 (2026-12-02, 11 GiB VM):** load 187 inside the node and a
+`global_oom` that drained `kubelet-kubepods-besteffort.slice` with
+`memory.oom.group` set — one BestEffort container dragged its whole pod group
+down with it (victim: `ateworker-gviso`). Raising the node was **not** available:
+the kind node container is already unbounded (`NanoCpus: 0`, `Memory: 0`), so the
+ceiling is the 12 GiB Docker Desktop VM on a 16 GiB host that is itself in deep
+swap. `kubectl describe node`: allocatable **12,233,044 KiB / 8 CPU / 110 pods**,
+memory **requests ~7.1 GiB but limits ~18.8 GiB** — the kernel enforces the
+limits, so the node is oversubscribed on the number that matters. Node RSS was
+only ~3.5 GiB against ~10.5 GiB used: the pressure is page cache and kernel from
+several databases cold-starting in the same second, not resident application
+memory. **So the lever is per-workload memory sizing and eviction ranking, not CPU
+and not node size.**
+
+Measured `memory.peak` from each pod's cgroup
+(`/sys/fs/cgroup/memory.sl.../<pod-uid>/memory.peak`, read via
+`docker exec flexprice-local-control-plane`) is authoritative where `kubectl top`
+is only an instant — and **peaks are floors on faulted memory, not ceilings on
+configured memory**: Postgres `mmap`s `shared_buffers` (128 MiB on both servers)
+and only touched pages are charged, so a 98 MiB peak sits *under* a 128 MiB
+buffer pool. Sizing from peaks alone would under-size a warm database:
+
+| Workload | request | limit | peak | Outcome |
+|---|---|---|---|---|
+| `flexprice/flexprice-postgres` | 256Mi | 1Gi | 267Mi, then **329Mi** once warm | **request was below its own peak** → raised to 384Mi, and the *limit* then cut 1Gi → **768Mi**. A DB whose request is under its working set is the kubelet's first eviction candidate, and evicting the billing DB is what cascades into app CrashLoops. The limit has an honest ceiling: 42 backends (31 of them Temporal, 2 LiteLLM) against `shared_buffers` 128MiB + `work_mem` 4MiB + `maintenance_work_mem` 64MiB ≈ 530MiB worst case, and only 71MiB of the 329MiB peak is anon — 45% margin over the worst case, so 768Mi returns 256MiB without sizing on the page cache. |
+| `flexprice/flexprice-kafka` | 768Mi | 1536Mi | 652Mi, then **866Mi** (763Mi current) | `confluentinc/cp-kafka:7.7.1` runs `-Xmx1G -Xms1G` from the image default — the chart renders no `KAFKA_HEAP_OPTS` at all, so the committed heap exceeded the memory *request*. Now `-Xmx512m -Xms512m`, limit 1Gi. Kafka's throughput lives in the page cache, not the heap. **The limit is not coming down further**: 680MiB of that 866MiB is *anon* — the part the kernel cannot reclaim when a container hits its limit — against a 512MiB committed heap whose live set reaches 324MiB in the GC log. A 768MiB limit here is not headroom management, it is an OOMKill of the metering bus. 1Gi is 344MiB above the current anon: the smallest honest number. |
+| `flexprice/flexprice-clickhouse` | 1Gi | 2Gi | ~286Mi | request was ~4x the steady footprint → 512Mi / 1536Mi. `maxMemoryUsageGB: 1` stays: a per-query bound above the container limit would be meaningless. |
+| `flexprice/{api,consumer,worker}` | 512/384/256Mi | 1Gi/768/512Mi | **34 / 46 / 37Mi** (23/43/29Mi anon) | The real relief was never in the databases: three Node services were reserving 1.1Gi of request and 2.25Gi of limit for 117MiB of combined peak. Now 256/128/128Mi requests and 512/256/256Mi limits — each new limit is still ~10x its observed peak. **Raise a number here only from a peak, never to silence a warning.** |
+| `ate-system/postgres` | **1Gi** (1056Mi pod, incl. sidecar) | 2Gi | **98Mi** | **largest single reservation on the node for a database peaking at 98 MiB.** Deliberately *not* patched: no manifest in this repo — `ate-setup` creates it (it is also the `ate-setup/Apply` entry in `managedFields`), so any `kubectl patch` is reverted on that tool's next run, exactly like the otel scale-down below. Change it upstream in the substrate bootstrap or not at all. |
+| `flexprice/flexprice-postgresql` | 16Mi | 64Mi | 4.9Mi | **Not a second database, and not stray**: `fleet.local/role: psql-alias`, container `psql` running `sleep infinity`, `PGHOST` pointed at the real service. It exists so `kubectl exec -it flexprice-postgresql-0 -n flexprice -- psql -U flexprice -d flexprice` works (see `flexprice/infrastructure/helm/docs/local-setup-troubleshooting.md:522`), and the DNS name it aliases is what `Service/flexprice-postgresql` (ExternalName → `flexprice-postgres`) resolves for `litellm-local.yaml:10` and the chart's default Temporal `host`. Deleting the pod saves 16Mi and breaks a documented command; **keep it, don't confuse it with `flexprice-postgres`.** |
+
+**BestEffort eviction ranking, measured (2026-12-02).** Twelve containers declared no
+requests and no limits, so they were QoS BestEffort — the class the `global_oom` above
+drained, with `memory.oom.group` set so one of them sank its whole pod group. The plan was
+"a minimal 32-64Mi request each". Measured, that number was right for most of them and
+**dangerously wrong for two**:
+
+| Workload | current | cgroup peak | Action |
+|---|---|---|---|
+| `flexprice/flexprice-ui` | 7Mi | 17Mi | **done** — `requests.memory: 64Mi` in `deploy/uis/uis.yaml` |
+| `flexprice/temporal-ui` | 36Mi | 44Mi | **done** — 128Mi, same file |
+| `litellm/llm-mock` | 35Mi | 40Mi | **done** — 128Mi in `deploy/litellm/llm-mock.yaml` |
+| `litellm/litellm` | **967Mi** | **1.27Gi** | **not 64Mi.** Every model call in the fleet routes through it, and it had *no* reservation at all — the most load-bearing pod on the node was the kernel's first choice. `resources.requests.memory: 1Gi` in `deploy/litellm/values-base.yaml`, **applied**: `bash fleet-local/scripts/setup/s03-litellm.sh` (release rev 14) rolled the proxy to `Burstable`, and the script re-applies `values-patch.yaml` afterwards, so the Langfuse half of the callback chain survived the full-values upgrade. Do not hand-run `helm upgrade -f values-base.yaml` to get the request: that file is the whole fresh-install set, and without the patch re-run the LiteLLM UI quietly reports "Hosted Langfuse tracing is disabled" while Flexprice billing keeps working. |
+| `org-*/worker` | 32-147Mi | **964Mi** (`org-test`) | WorkerPool CRs with no `spec.template.resources`. **Not repo-owned**: the app only *names* pools (`packages/shared-core/src/agent/registry/agent-crset.js` `workerPoolRef`); `kagent-default` is helm-owned and the `org-*` pools come from the substrate install. The 964MiB was `org-test`, which is **gone** — offboarded through `POST /api/orgs/<id>/offboard`, not deleted by hand, so the release, the LiteLLM virtual key, the WorkerPool, the substrate namespace policy, the Flexprice subscription and the membership rows all went with it (`org-apple`/`org-final` untouched, still `active`). Remaining pools inherit whatever `deploy/gcp/substrate-recreate.sh:304-310` asks for on GKE (500m/1Gi); on kind they are still unshaped, and `kubectl -n <ns> patch workerpool <name> --type=merge -p '{"spec":{"template":{"resources":{"requests":{"memory":"256Mi"}}}}}'` is the per-pool fix — deliberately left alone here. |
+| `ate-system/ate-idp-server` (x2) | 14-24Mi | 30Mi | substrate bootstrap creates it (like `ate-system/postgres` above): a patch is reverted on that tool's next run. 30Mi peak, so 128Mi is the number to ask upstream for. |
+| `local-path-storage/local-path-provisioner` | 60Mi | 62Mi | installed by `kind` itself, not by this repo. |
+| `kube-system/kube-proxy` | — | — | left alone deliberately: a kind/kubeadm DaemonSet, and patching it is a way to break the node's own networking for no eviction benefit. |
+| `ate-system/rustfs-langfuse-bucket` | — | — | not in the set any more: a **completed** Job (`Succeeded`), so it holds no memory to be evicted for. It was on the earlier list because that list came from a name search, not from a QoS query. |
+
+Two rules came out of this. **Requests only, no limits** — a limit turns pressure into an
+OOMKill of a specific pod, while eviction ranking already follows usage minus request, and the
+failure mode being fixed here is being *chosen first*, not being uncapped. And **a request below
+a container's own usage is worse than none**: it is precisely the inversion that made the billing
+database evictable above, so every number here is >= 2x the measured peak except LiteLLM, where
+the honest choice was the resident set (967Mi) rather than reserving 1.5GiB for a spike.
+
+That last rule found two more inversions after the databases were done, because re-measuring is
+not the same as trusting the first pass:
+
+| Workload | request | limit | peak | Outcome |
+|---|---|---|---|---|
+| `flexprice/flexprice-temporal` | 256Mi | 512Mi | **309Mi** | **request below its own peak** → 384Mi in `deploy/flexprice/helm/extras/02-temporal.yaml`, applied with `kubectl apply -f` + `rollout status` (one Deployment — the same discipline as the four StatefulSets). Steady use is ~120-180Mi, so the limit stays 512Mi. |
+| `ate-system/rustfs` | 256Mi | 1Gi | **711Mi** | Also inverted (400Mi resident), and **left alone for the same reason as `ate-system/postgres`**: `managedFields` shows `ate-setup/Apply` plus `helm/Apply`, so it is the substrate bootstrap's object and a patch is reverted on its next run. Ask upstream for 1Gi/1536Mi. |
+
+`ate-system/rustfs` is the object store behind Langfuse blobs, so it is worth a measurement before
+either number moves: 711Mi peak against a 1Gi limit is inside its limit, and the fix is the
+*request*, not the cap.
+
+After the three applied rows: node memory requests 7268Mi -> 7588Mi (63% of allocatable), all
+three pods `Burstable` and `ready=true`, and the remaining BestEffort set is exactly the
+workloads this repo does not own. Final totals, with the database and application cuts above,
+LiteLLM and `flexprice-temporal` reserved, and `org-test` offboarded: **requests 8100Mi (67%),
+limits 17684Mi (148%)** — against 7588Mi (63%) / 19220Mi (160%) before. Requests went *up* by
+design: the earlier reservation was the fiction, since it excluded the two pods using the most
+memory. Load average 1.0 with 5.9GiB `MemAvailable`. The limits figure is still over 100% because
+this node has always been overcommitted; what changed is that the oversubscription is now measured
+against peaks instead of guesses.
+
+**Cause of the simultaneous cold start** (fixed in the chart, see
+`deploy/flexprice/helm/values-kind.yaml:174-182`): the infra probes were
+hardcoded literals in the chart while `scripts/flexprice-helm.js`
+(`relaxInfraProbes()`) widened them on the *live* objects out-of-band. Every
+`helm upgrade --force-conflicts` therefore rewrote four StatefulSet pod templates
+in the same second and restarted postgres, kafka, clickhouse and redis together.
+Probe windows are now values keys, so an upgrade renders what is already deployed.
+
+**Keeping the trio off is a flag now, not a `kubectl scale`.** `OTEL_REPLICAS=0
+bash fleet-local/scripts/setup-env.sh --from 5` (or the same on
+`scripts/setup/s05-observability.sh`) installs the three Deployments at zero
+replicas instead of removing them. The flag exists because the stack was turned
+off by hand twice and came back on by itself: `deploy/observability/otel-system.json`
+is the only source of those three objects and step 5 re-applies it on every run, so an
+imperative scale is undone by design. Verified by server-side dry run against the live
+cluster — plain apply of the file returns `jaeger=1 opentelemetry-collector=1
+prometheus=1`, the override returns `0 0 0`, and the override refuses to apply unless it
+finds exactly three Deployments (a renamed or relocated workload must fail loudly rather
+than apply a document that leaves the stack up). **Consequence while off:**
+`docs/SUBSTRATE_METRICS.md` has actor-session billing reading this Prometheus, so local
+cost graphs and the reconciliation oracle have no source. `scripts/kind-metrics-install.sh`
+now says so as a `note` instead of `FAIL`-ing the two contracts, which are read from the
+ConfigMaps and stay verifiable at zero replicas.
+
+Two real findings came out of that guard run:
+
+- **Its default context was wrong for this cluster.** It defaulted to `kind-kind`
+  (the name the `deploy/kagent` scripts use) while fleet-local builds
+  `flexprice-local` (`scripts/setup/_common.sh:8` → `kind-flexprice-local`), so the
+  guard reported `namespace otel-system not reachable` — a context mismatch dressed up as
+  a broken telemetry contract, on the very path step 5 uses to check it. It now honours
+  `KUBE_CONTEXT`, then whichever of the two names exists here, and prints the chosen
+  context in its header either way.
+- **The live `otel-system/opentelemetry-collector-config` was *ahead* of the repo**, and the
+  drift `FAIL` was correct: three objects carried a Langfuse OTLP trace exporter that no
+  manifest in this repo created — the `otlphttp/langfuse` exporter plus its entry in
+  `service.pipelines.traces.exporters` in the ConfigMap, `envFrom: secretRef
+  langfuse-otlp-keys (optional: true)` on the collector Deployment, and the Secret itself
+  (`LANGFUSE_OTLP_BASIC`, double-base64: a Langfuse key pair — **never commit it, never
+  print it**). Same class of defect as T-20: a hand-patch that the next scripted apply
+  silently removes. So `--apply`, and a plain step-5 re-run, would delete the exporter and
+  tracing to Langfuse would stop with no error anywhere. **All three are now repo-backed**:
+  `--snapshot` brought `deploy/flexprice/kind/otel-collector-configmap.yaml` to the live
+  config, the `envFrom` is in `fleet-local/deploy/observability/otel-system.json`, and
+  `fleet-local/scripts/setup/s05-observability.sh` mints the Secret from
+  `langfuse/langfuse-stores` (the way `scripts/30-litellm.sh` does) and rolls the collector
+  when it changes. Snapshotting the ConfigMap alone would have persisted a config referencing
+  an env var nothing supplies, which is why `scripts/kind-metrics-install.sh` now refuses
+  exactly that: it resolves every `${env:NAME}` in the captured config against the live
+  Deployment's `env`/`envFrom` and requires the repo's Deployment JSON to carry the same
+  wiring, and its drift message names the *direction* — `--snapshot` when the cluster is
+  ahead, `--apply` when the file is, and "read the delta and merge by hand" when both moved.
+  Contract 3 of `deploy/flexprice/kind/README.md` documents the trio.
+
 ## T-09 (rejected approach) Google GCS as the snapshot store
 
 User asked about "google gsc for storage" → clarified **no AWS/GCP account exists**.
@@ -883,6 +1015,24 @@ type": a turn the PLATFORM broke (`upstream_error`, `no_events`) is written off
 with 0 seconds and never re-swept; a turn the agent answered wrongly, the user
 cancelled, or the browser abandoned does bill, because that compute happened.
 
+**A turn whose reader died is reaped, not left open.** `turn_started_at` is when the
+CURRENT turn began — `started_at` is the conversation's, so a row that has been open
+for days with a turn that started ten seconds ago is indistinguishable from a leak.
+The sweeper closes a turn still `running` past `TURN_CEILING_SECONDS` (the transport's
+own `upstream-timeout=1800s` plus a 900s settle margin) as `upstream_error` with the
+reason "the turn outlived the stream reading it". Without it a row orphaned by a
+rollout, an eviction, or an OOM is never metered — the sweeper only reads settled rows —
+and it holds that org's offboarding gate open forever, because `waitForIdleSessions`
+waits for zero `running` sessions. The reap writes no measurement: the elapsed window is
+time the platform lost, not compute an agent ran. The symptom to recognise is
+`select id, started_at, turn_started_at from sessions where status = 'running'`
+returning a row older than 45 minutes. Two shapes produce that row, and only one of
+them is the reaper's: a browser that disconnects **during agent silence** (a thinking
+agent sends no frames for a minute at a time) must be caught by `watch.signal`, which
+aborts the upstream read and settles `client_abort` — polling `request.raw.aborted`
+between frames misses it entirely; a turn whose reader died with the process is what
+the reaper exists for.
+
 **Task ids are not tenant-scoped upstream**, so `tasks/*` never trusts the
 client's project id: the facade resolves the id through its own `sessions` row
 (`findSessionByTask`) and confirms the task's `contextId` against
@@ -980,14 +1130,16 @@ script now waits for `/healthz` (bounded by `READY_WAIT`) instead of a fixed
 > deploy/litellm` — the `openrouter/*` wildcard group reads
 > `os.environ/OPENROUTER_API_KEY`, so one rotation covers every model).
 > `/api/v1/models` answers 200 with a dead key, so only a generation call proves
-> it. What that rotation exposed is a **retired model id**: the `claude` catalog
-> entry points at `openrouter/anthropic/claude-sonnet-4`, which OpenRouter no
-> longer serves. Fixing it means moving `deploy/litellm/values-base.yaml`
-> (`model_list`) and `deploy/bff/configmap.yaml` (`FLEET_MODELS`) together —
-> LiteLLM matches `model_name` verbatim, so a slug fixed in only one of them
-> still fails, just with a different error. Until then the `claude` option in the
-> chat model selector is a known-broken path: it now shows its 404 inline and
-> bills nothing, which is the correct behaviour, not a fix.
+> it. What that rotation exposed was a **retired model id**: `claude-sonnet-4`
+> pointed at `openrouter/anthropic/claude-sonnet-4`, which OpenRouter no longer
+> serves. **Fixed** in `deploy/litellm/values-base.yaml` — the upstream `model:`
+> is now `openrouter/anthropic/claude-sonnet-4.6` and `model_name` deliberately
+> stays `claude-sonnet-4`, because LiteLLM matches `model_name` verbatim and every
+> provisioned tenant's ModelConfig already carries that name. Renaming it instead
+> would have meant moving `FLEET_MODELS` and every stored ModelConfig together.
+> A `helm upgrade` of the gateway is what applies it (a BFF roll does not touch
+> the proxy config). Until that upgrade lands the `claude` option still shows its
+> 404 inline and bills nothing, which is the correct behaviour, not a fix.
 
 ---
 

@@ -109,6 +109,36 @@ test('summarizeConversation omits messages and counts them', () => {
   assert.equal(summary.messages, undefined);
 });
 
+/**
+ * The workflow-step attribution is stamped by the gateway, so the transcript must
+ * carry it and nothing else: an unknown key on `agent` cannot smuggle a prompt,
+ * a path, or a credential into a stored message.
+ */
+test('normalizeMessages keeps a bounded agent reference and drops the rest', () => {
+  const agent = { workflowId: 'adlc-flow', nodeId: 'n7', name: 'Coding Agent', injected: 'ignore this' };
+  const [user] = normalizeMessages([{ role: 'user', text: 'Fix the flake', agent }]);
+  assert.deepEqual(user.agent, { workflowId: 'adlc-flow', nodeId: 'n7', name: 'Coding Agent' });
+
+  const [assistant] = normalizeMessages([{ role: 'assistant', title: 'Done', copy: 'Patched it.', agent }]);
+  assert.deepEqual(assistant.agent, { workflowId: 'adlc-flow', nodeId: 'n7', name: 'Coding Agent' });
+
+  const [bare] = normalizeMessages([{ role: 'user', text: 'Ordinary question' }]);
+  assert.equal(bare.agent, undefined, 'an unscoped message stores no reference at all');
+
+  const [partial] = normalizeMessages([{ role: 'user', text: 'Half a reference', agent: { workflowId: 'adlc-flow' } }]);
+  assert.equal(partial.agent, undefined, 'a reference without both ids identifies nothing');
+
+  const [longName] = normalizeMessages([{
+    role: 'user',
+    text: 'Bounded',
+    agent: { workflowId: 'w'.repeat(400), nodeId: 'n'.repeat(400), name: 'A'.repeat(400) },
+  }]);
+  assert.equal(longName.agent.workflowId.length, 160);
+  assert.equal(longName.agent.name.length, 80);
+
+  assert.throws(() => normalizeMessages([{ role: 'user', text: 'x', agent: 'adlc-flow/n7' }]), /agent must be an object/);
+});
+
 test('summarizeConversation carries the pipeline run id, and only when there is one', () => {
   assert.equal(
     summarizeConversation({ id: 'conv_1', messages: [], pipelineRunId: 'run-1' }).pipelineRunId,

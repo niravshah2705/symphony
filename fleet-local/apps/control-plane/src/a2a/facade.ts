@@ -21,7 +21,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { ModelCatalogEntry } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { findOrgById } from '../db/orgs.ts';
-import { findProjectById } from '../db/projects.ts';
+import { findProjectById, type ProjectRow } from '../db/projects.ts';
 import {
   beginTurn,
   createSession,
@@ -34,7 +34,8 @@ import {
   settleTurn,
   type SessionRow,
 } from '../db/sessions.ts';
-import { modelAgentName, orgNamespace } from '../onboarding/names.ts';
+import { agentModel, modelAgent } from '../onboarding/names.ts';
+import { tenantAvailability, unavailableModel } from '../onboarding/availability.ts';
 import {
   a2aHeaders,
   agentCard,
@@ -84,21 +85,49 @@ function upstreamError(message: string): A2ARequestError {
   return new A2ARequestError(502, truncate(message), { reason: 'upstream_unavailable' });
 }
 
-// The agent a project's NEW conversation dials is <org>-agent-<model>-worker for
-// the catalog's default model (P6 renders one agent per model), so the card must
-// describe THAT agent — advertising the legacy single `worker` would tell the
-// client about skills the chat it starts cannot exercise. taskOwner() overrides
-// this per task with the agent its session row actually ran, which is what keeps
-// a conversation on the ModelConfig whose checkpoint it owns.
+// Where a conversation is dialed: the namespace this project was provisioned into
+// and the worker in it. Both halves come from the project row, because the naming
+// rule is not one rule — the wizard installs `org-<slug>` with
+// `<slug>-agent-<model>-worker`, the platform provisioner installs
+// `agent-<model>-worker[-<project>]` in a `tenant-<uuid>`. Deriving them from the org
+// slug dialed a namespace only the wizard ever created, so every other project's card
+// 404'd and its turns died with "task not found".
+//
+// With no model choice the project's own agent is dialed verbatim: it is the one
+// onboarding proved exists, and the catalog default need not (a tenant provisioned for
+// codex has no mock worker). A choice swaps the model segment and nothing else.
+function dialTarget(project: ProjectRow, modelId?: string): ProjectAgent {
+  const { agent_name: agent, agent_namespace: namespace } = project;
+  if (!agent || !namespace) {
+    throw new A2ARequestError(409, 'project onboarding incomplete', { reason: 'onboarding_incomplete' });
+  }
+  return { namespace, agent: modelId ? modelAgent(agent, modelId) : agent };
+}
+
+// The agent a project's NEW conversation dials is the worker onboarding provisioned for
+// it, so the card must describe THAT agent — advertising the legacy single `worker`
+// would tell the client about skills the chat it starts cannot exercise. taskOwner()
+// overrides this per task with the agent its session row actually ran, which is what
+// keeps a conversation on the ModelConfig whose checkpoint it owns.
 async function projectAgent(ctx: FacadeContext): Promise<ProjectAgent> {
   const project = await findProjectById(ctx.projectId);
   if (!project || project.org_id !== ctx.orgId) throw new A2ARequestError(404, 'project not found');
-  const org = await findOrgById(ctx.orgId);
-  if (!org) throw new A2ARequestError(404, 'org not found');
-  if (!project.agent_name || !project.agent_namespace) {
-    throw new A2ARequestError(409, 'project onboarding incomplete', { reason: 'onboarding_incomplete' });
-  }
-  return { namespace: orgNamespace(org.slug), agent: modelAgentName(org.slug, defaultEntry().id) };
+  if (!(await findOrgById(ctx.orgId))) throw new A2ARequestError(404, 'org not found');
+  return dialTarget(project);
+}
+
+// A model the tenant was never given. The picker hides these, but a client may
+// still send one — and dialing it means a kagent Agent that does not exist, whose
+// only symptom is the controller's `task not found` several frames later. Refusing
+// here names the real problem and lists what IS installed.
+async function assertTenantModel(orgId: string, project: ProjectRow, modelId: string): Promise<void> {
+  const tenant = await tenantAvailability(orgId, project).catch(() => undefined);
+  const blocked = unavailableModel(modelId, tenant);
+  if (!blocked) return;
+  throw new A2ARequestError(400, `model "${modelId}" is not available for this project — pick one from /models`, {
+    reason: 'model_unavailable',
+    metadata: { available: blocked.join(',') },
+  });
 }
 
 function defaultEntry(catalog: readonly ModelCatalogEntry[] = config.modelCatalog): ModelCatalogEntry {
@@ -129,7 +158,10 @@ export async function facadeAgentCard(ctx: FacadeContext): Promise<Record<string
 }
 
 // Resolve (or start) the conversation a client turn belongs to.
-export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent }> {
+export async function openTurn(
+  ctx: FacadeContext,
+  turn: RestTurn,
+): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent }> {
   if (turn.pushConfigRequested) {
     throw new A2ARequestError(501, 'this agent does not deliver updates by webhook — stream the response instead', {
       reason: 'push_notifications_unsupported',
@@ -137,8 +169,7 @@ export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ se
   }
   const project = await findProjectById(ctx.projectId);
   if (!project || project.org_id !== ctx.orgId) throw new A2ARequestError(404, 'project not found');
-  const org = await findOrgById(ctx.orgId);
-  if (!org) throw new A2ARequestError(404, 'org not found');
+  if (!(await findOrgById(ctx.orgId))) throw new A2ARequestError(404, 'org not found');
   const catalog = config.modelCatalog;
 
   // The model rides on message.metadata (the A2A Message has no other field for
@@ -176,12 +207,17 @@ export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ se
     throw new A2ARequestError(404, 'unknown conversation — start a new one without a context id', { reason: 'unknown_conversation' });
   }
 
-  // P6: a NEW conversation picks its agent from the model; an EXISTING one stays
-  // on the agent it started with, because that checkpointed actor belongs to that
-  // ModelConfig.
+  // P6: a NEW conversation with a model choice dials that model's worker; an
+  // EXISTING one stays on the agent it started with, because that checkpointed actor
+  // belongs to that ModelConfig.
+  if (!found && requested) await assertTenantModel(ctx.orgId, project, requested);
   const agent: ProjectAgent = found
     ? { namespace: found.agent_namespace, agent: found.agent_name }
-    : { namespace: orgNamespace(org.slug), agent: modelAgentName(org.slug, entry.id) };
+    : dialTarget(project, requested);
+  // A run with no choice is labelled with the model its own agent carries, not the
+  // platform default: a tenant provisioned for codex has no mock worker, and writing
+  // `mock` on every turn of it misrecords what ran.
+  if (!found && !requested) entry = catalog.find((m) => m.id === agentModel(agent.agent)) ?? entry;
 
   const session =
     found ??
@@ -210,6 +246,7 @@ export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ se
   const message = userMessage(turn.message.parts, session.kagent_session_id ?? turn.message.contextId, taskId);
   if (turn.message.metadata) message.metadata = turn.message.metadata;
   if (turn.message.extensions) message.extensions = turn.message.extensions;
+
   return { session, message, agent };
 }
 
@@ -226,6 +263,15 @@ export interface Pump {
   /** Called for every frame the pump could parse, before anything is relayed. */
   onFrame?: (frame: WireFrame) => void;
   aborted?: () => boolean;
+  /**
+   * Aborts the READER, not just the flag. `aborted` is only consulted between
+   * frames, and a thinking agent sends none for a minute at a time, so a client
+   * that leaves during that silence would otherwise park this loop forever: the
+   * row stays 'running', the seconds it burned are never metered, and the browser
+   * shows a conversation that never ended. Handing the same signal to the fetch
+   * (see kagent/a2a.streamMessage) also frees the upstream socket at once.
+   */
+  signal?: AbortSignal;
   /**
    * Cleanup when the browser went away while the task was still live: the pump
    * owns the task handle, so this is where a disconnect becomes a CancelTask.
@@ -251,6 +297,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   let rpcError: string | undefined;
   let framesSeen = 0;
   let answered = false;
+  let agentOutput = false;
   let thoughtOpen = false;
   let readError: string | undefined;
 
@@ -268,6 +315,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     }
     if (frame.state) state = frame.state;
     if (frame.producesOutput) answered = true;
+    if (frame.agentOutput) agentOutput = true;
     if (frame.statusMessage) failureMessage = frame.statusMessage;
     if (frame.rpcError) rpcError = truncate(String(frame.rpcError.message ?? 'the agent returned an error'));
     pump.onFrame?.(frame);
@@ -281,8 +329,14 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   };
 
   let buffer = '';
+  // The signal destroys the reader, which makes the pending read throw rather
+  // than wait; the catch below then settles with aborted=true, so an abort takes
+  // exactly the same path as any other end of stream.
+  const reader = pump.signal
+    ? Readable.fromWeb(pump.upstream.body as never, { signal: pump.signal })
+    : Readable.fromWeb(pump.upstream.body as never);
   try {
-    for await (const chunk of Readable.fromWeb(pump.upstream.body as never)) {
+    for await (const chunk of reader) {
       const text = (chunk as Buffer).toString('utf8');
       pump.write?.(text);
       // Only the unparsed tail is carried, so re-normalising it each round is
@@ -306,6 +360,7 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   }
 
   const aborted = Boolean(pump.aborted?.());
+  const seconds = (Date.now() - startedAt) / 1000;
   const settlement = classifyStreamEnd({
     state,
     failureMessage,
@@ -314,6 +369,8 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     rpcError,
     framesSeen,
     answered,
+    agentOutput,
+    elapsedSeconds: seconds,
   });
   // The browser left and the task never reached a terminal state: kagent would
   // otherwise keep streaming into nothing. A cancel the controller refuses (the
@@ -321,7 +378,6 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   if (settlement.outcome === 'client_abort' && taskId && pump.onCancel) {
     await pump.onCancel(taskId).catch((err: Error) => pump.log?.(`failed to cancel aborted task: ${err.message}`));
   }
-  const seconds = (Date.now() - startedAt) / 1000;
   // A failed settle leaves the row 'running', which is not a lost billing:
   // meter_seconds is cumulative, so the next turn's settle bills this compute
   // too. Swallowing the write error therefore keeps the stream intact.
@@ -345,15 +401,32 @@ export function sseHead(reply: FastifyReply): void {
   });
 }
 
-export function watchAbort(request: FastifyRequest, reply: FastifyReply): () => boolean {
+export interface AbortWatch {
+  /** True from the moment the browser stopped reading. */
+  aborted: () => boolean;
+  /**
+   * Fired at the same instant, for the calls that must actually STOP: the upstream
+   * fetch and the pump's reader. A flag alone cannot interrupt a read that is
+   * waiting on an agent which has gone quiet.
+   */
+  signal: AbortSignal;
+}
+
+// Registered before the upstream is dialed, because a client that vanishes during
+// the connection would otherwise leave nothing watching: 'close' has already
+// fired by the time a listener is attached.
+export function watchAbort(request: FastifyRequest, reply: FastifyReply): AbortWatch {
+  const controller = new AbortController();
   let aborted = false;
-  request.raw.once('aborted', () => {
+  const fire = (): void => {
     aborted = true;
-  });
+    controller.abort();
+  };
+  request.raw.once('aborted', fire);
   reply.raw.once('close', () => {
-    if (!reply.raw.writableEnded) aborted = true;
+    if (!reply.raw.writableEnded) fire();
   });
-  return () => aborted;
+  return { aborted: () => aborted, signal: controller.signal };
 }
 
 // POST …/message:stream — the chat path.
@@ -363,8 +436,22 @@ export async function facadeStream(
   reply: FastifyReply,
   body: unknown,
 ): Promise<void> {
+  const startedAt = Date.now();
   const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
-  const upstream = await streamMessage(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), message);
+  const watch = watchAbort(request, reply);
+  // An abort that lands before the response headers throws instead of returning:
+  // the row was created by openTurn, so it must settle here or it is exactly the
+  // wedged 'running' row the signal exists to prevent.
+  const upstream = await streamMessage(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), message, watch.signal).catch(
+    async (err: Error) => {
+      if (!watch.aborted()) throw err;
+      await settleTurn(session.id, (Date.now() - startedAt) / 1000, 'client_abort', 'the browser disconnected before the turn finished').catch(
+        (settleErr: Error) => ctx.log?.(`failed to settle aborted turn: ${settleErr.message}`),
+      );
+      return undefined;
+    },
+  );
+  if (!upstream) return;
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text().catch(() => '');
     const settlement = classifyStreamEnd({ httpStatus: upstream.status, upstreamBody: text });
@@ -377,7 +464,7 @@ export async function facadeStream(
   }
 
   sseHead(reply);
-  const aborted = watchAbort(request, reply);
+  const aborted = watch.aborted;
   const headers = identityHeaders(ctx, session.kagent_session_id ?? session.id);
   try {
     await pumpTurn({
@@ -386,6 +473,7 @@ export async function facadeStream(
       session,
       thoughts: true,
       aborted: () => aborted(),
+      signal: watch.signal,
       onCancel: (taskId) => cancelTask(session.agent_namespace, session.agent_name, headers, taskId).then(() => undefined),
       log: ctx.log,
     });
@@ -402,6 +490,7 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
   const startedAt = Date.now();
   const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message }, 120_000);
   const frame = inspectFrame(JSON.stringify(rpc.body));
+  const seconds = (Date.now() - startedAt) / 1000;
   const settlement = classifyStreamEnd({
     state: frame?.state,
     failureMessage: frame?.statusMessage,
@@ -410,8 +499,9 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
     upstreamBody: rpc.status >= 400 ? JSON.stringify(rpc.body) : undefined,
     framesSeen: 1,
     answered: frame?.producesOutput === true,
+    agentOutput: frame?.agentOutput === true,
+    elapsedSeconds: seconds,
   });
-  const seconds = (Date.now() - startedAt) / 1000;
   if (settlement.outcome === 'awaiting_input') await pauseTurn(session.id, seconds, settlement.reason);
   else await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
   ctx.log?.('a2a send settled', { outcome: settlement.outcome, seconds, status: rpc.status });

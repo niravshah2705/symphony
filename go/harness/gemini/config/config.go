@@ -18,7 +18,7 @@ const (
 	// PinnedGeminiVersion is the gemini release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedGeminiVersion = "0.68.0"
+	PinnedGeminiVersion = "0.71.1"
 	// DisableUpdatesEnvName keeps the native CLI from self-updating past the installed version.
 	DisableUpdatesEnvName = "GEMINI_CLI_DISABLE_AUTO_UPGRADE"
 )

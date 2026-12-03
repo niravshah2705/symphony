@@ -605,9 +605,13 @@ function applyStaticTranslations(root = document) {
       node.textContent = value;
     }
   }
-  document.querySelectorAll('#tabs a[data-route]').forEach((link) => {
+  // Every rail link, not only the routed ones: an external link has no data-route, and
+  // when the rail collapses to icons its text is display:none — so without a name here
+  // the anchor is an unnamed link, and it loses the aria-label the collapsed tooltip reads.
+  document.querySelectorAll('#tabs a').forEach((link) => {
     const strong = link.querySelector('.nav-link-copy strong');
     const label = strong?.textContent || '';
+    if (!label) return;
     // These attributes are observed below. Rewriting an unchanged value still
     // queues a MutationRecord in browsers, which would recursively schedule
     // localization passes and starve route rendering.

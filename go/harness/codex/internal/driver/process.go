@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -76,6 +77,10 @@ func (d *ProcessDriver) Validate(ctx context.Context) error {
 	return nil
 }
 
+// SupportsAttachments says an attached file is placed in the thread's cwd, where Codex's own tools
+// open it. The prompt names the path, so no App Server input item beyond text is required.
+func (d *ProcessDriver) SupportsAttachments() bool { return true }
+
 // Run initializes App Server, starts or resumes the Actor's native thread, and
 // emits the turn's ordered runtime events.
 func (d *ProcessDriver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
@@ -108,11 +113,19 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, tool *toolCo
 			returnErr = &turnNotStartedError{err: returnErr}
 		}
 	}()
-	if strings.TrimSpace(turn.Prompt) == "" && tool == nil {
-		return runtime.Outcome{}, fmt.Errorf("codex prompt is required")
-	}
 	if err := rejectWorkspaceConfig(d.config.Workspace); err != nil {
 		return runtime.Outcome{}, err
+	}
+	prompt := turn.Prompt
+	if tool == nil {
+		// A tool continuation carries no new user input, so it has no files to place.
+		var prepErr error
+		if prompt, prepErr = attachments.Prepare(d.config.Workspace, turn); prepErr != nil {
+			return runtime.Outcome{}, prepErr
+		}
+	}
+	if strings.TrimSpace(prompt) == "" && tool == nil {
+		return runtime.Outcome{}, fmt.Errorf("codex prompt is required")
 	}
 	executable, err := exec.LookPath(d.config.Executable)
 	if err != nil {
@@ -196,7 +209,7 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, tool *toolCo
 		ToolOutput *turnToolOutput `json:"toolOutput,omitempty"`
 	}{ThreadID: threadID, Input: []textInput{}}
 	if tool == nil {
-		params.Input = append(params.Input, textInput{Type: "text", Text: turn.Prompt})
+		params.Input = append(params.Input, textInput{Type: "text", Text: prompt})
 	} else {
 		params.ToolOutput = &tool.output
 	}

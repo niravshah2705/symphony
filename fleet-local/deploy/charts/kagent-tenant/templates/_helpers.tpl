@@ -100,6 +100,13 @@ applies cleanly and then never resolves.
 {{- range $t := .Values.templates }}{{ $_ := set $templates $t.name "" }}{{ end }}
 {{- $mcps := dict }}
 {{- $egress := dict }}
+{{/*
+The tenant's LiteLLM origin, as an EgressPolicy destination must be written
+(scheme://host[:port], no path). Secret key "key" is the tenant's LiteLLM virtual
+key, so it may be substituted onto this origin and nowhere else.
+*/}}
+{{- $litellmOrigin := "" }}
+{{- with .Values.litellm.baseUrl }}{{ $litellmOrigin = regexFind "^https?://[^/]+" . }}{{ end }}
 {{- range $e := .Values.egress | default list }}
 {{- if not $e.destinations }}
   {{- fail (printf "egress entry %q has no destinations — an EgressPolicy with no destination grants nothing and the Agent's EgressPoliciesApplied never turns True" $e.name) }}
@@ -126,7 +133,9 @@ applies cleanly and then never resolves.
   {{- fail (printf "egress entry %q destination %q needs authentication.secretRef{name,key}: the gateway substitutes the credential from that Secret key on every matching call" $e.name $origin) }}
 {{- end }}
 {{- if eq .secretRef.key "key" }}
-  {{- fail (printf "egress entry %q destination %q authenticates with Secret key \"key\", which is the LiteLLM virtual key: a third-party origin would be handed the platform's billing credential. Point secretRef at the origin's own key (e.g. QODER_API_KEY, the control-plane-minted job token)" $e.name $origin) }}
+{{- if ne $origin $litellmOrigin }}
+  {{- fail (printf "egress entry %q destination %q authenticates with Secret key \"key\", which is the LiteLLM virtual key: a third-party origin would be handed the platform's billing credential. The only destination that may carry it is the tenant's own LiteLLM origin %q. Point secretRef at the origin's own key (e.g. QODER_API_KEY, the control-plane-minted job token)" $e.name $origin $litellmOrigin) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -160,11 +169,17 @@ applies cleanly and then never resolves.
   {{- fail (printf "harnesses[%q].image %q must be pinned by @sha256 digest — the Harness CRD rejects tags" $h.name $h.image) }}
 {{- end }}
 {{- range $e := $h.env | default list }}
-{{- if and (has $e.name (list "QODER_API_KEY" "QODER_PAT" "QODER_REFRESH_TOKEN" "ANTHROPIC_API_KEY" "OPENAI_API_KEY" "CODEX_API_KEY" "LITELLM_API_KEY")) (not $h.allowLiteralKey) }}
+{{- if and (has $e.name (list "QODER_API_KEY" "QODER_PAT" "QODER_REFRESH_TOKEN" "ANTHROPIC_API_KEY" "OPENAI_API_KEY" "CODEX_API_KEY" "LITELLM_API_KEY" "DEEPSEEK_API_KEY")) (ne $e.value "kagent-egress-placeholder") (not $h.allowLiteralKey) }}
   {{- fail (printf "harnesses[%q].env sets %q with a literal value — Harness spec.env has no valueFrom, so this writes the credential into the release (visible to helm get values, kubectl get -o yaml, and every Actor snapshot). Supply it via ModelConfig.apiKeySecret/apiKeySecretKey instead; set allowLiteralKey: true to acknowledge the plaintext deliberately." $h.name $e.name) }}
 {{- end }}
 {{- if and (eq $e.name "QODER_JOB_TOKEN") (regexMatch "(jt-|jrt-|pt-)[A-Za-z0-9]" $e.value) }}
   {{- fail (printf "harnesses[%q].env QODER_JOB_TOKEN carries a real Qoder token. The CLI must be handed the inert placeholder envelope ({\"token\":\"kagent-egress-placeholder\",...}) and the EgressPolicy substitutes the live job token at the gateway; a literal here is frozen into the ActorTemplate snapshot and cannot be rotated." $h.name) }}
+{{- end }}
+{{- if and (eq $e.name "CLAUDE_MEM_WORKER_INGEST_TOKEN") (ne $e.value "kagent-egress-placeholder") }}
+  {{- fail (printf "harnesses[%q].env sets CLAUDE_MEM_WORKER_INGEST_TOKEN to something other than the inert placeholder. It is the bearer the claude-mem hooks present on the memory origin, and the EgressPolicy substitutes the tenant's guard token there; a literal would freeze one tenant's memory credential into every Actor snapshot of this Harness." $h.name) }}
+{{- end }}
+{{- if and (eq $e.name "CLAUDE_MEM_DATA_DIR") (or (eq $e.value "/data") (hasPrefix "/data/" $e.value)) }}
+  {{- fail (printf "harnesses[%q].env puts the claude-mem client state under /data: DurableDir contents enter the Actor snapshot, and the hook outbox holds captured prompt and tool content. Point it at an ephemeral path (the control plane renders /tmp/claude-mem)." $h.name) }}
 {{- end }}
 {{- end }}
 {{- end }}

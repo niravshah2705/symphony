@@ -64,6 +64,18 @@ for what the pattern is and what this module deliberately does *not* install.
    file's header for why it sits *behind* the existing `litellm` mode instead
    of beside it, and `docs/LLM_GATEWAY.md` for the two halves that must both
    be asked for.
+7. **Workflow publishing RBAC (`kagent_rbac.tf`)** — when `kagent_enabled`, one
+   namespaced Role + RoleBinding per tenant namespace, granting the control plane
+   `get/list/watch/create/update/patch/delete` on the `api.kagent.dev` collections
+   `POST /api/workflows/:id/materialize` applies (Agents, Harnesses, ModelConfigs,
+   …) plus the prompt ConfigMaps, bound to the Workload Identity Federation **User**
+   the cluster already federates as. Off by default: the grant is useless without the
+   `KAGENT_*` env half, which the Cloud Run root renders
+   (`deploy/gcp/terraform/kagent.tf`), and a publish against an ungranted namespace
+   fails at run time as a `403` rather than at plan time. A project is a **name
+   prefix inside** the tenant's namespace — this root creates no `Namespace` per
+   project. `docs/GCP_DEPLOY.md` and `deploy/gcp/kagent-tenant-rbac.test.js` hold the
+   reasoning and the contract.
 
 ## Usage
 
@@ -134,7 +146,6 @@ the `GCP_DEPLOYER_SA` secret byte for byte, because the auth webhook presents
 that email as the Kubernetes user name.
 
 ## Reconcile / resize in CI
-
 The `gke_reconcile` job in `.github/workflows/deploy.yml` is continuous
 deployment for this module: every push to main that touches
 `deploy/gcp/terraform-substrate-gke/**` plans and then applies, same posture as
