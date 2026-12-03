@@ -49,6 +49,8 @@ BFF=( -n fleet-system )
 BFF_TARGET=deploy/fleet-bff
 # shellcheck source=./_naming.sh
 . "$(dirname "$0")/_naming.sh"
+# shellcheck source=./_catalog.sh
+. "$(dirname "$0")/_catalog.sh"
 
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
@@ -100,7 +102,7 @@ require_env CMD
 ENTRY=$(jq -c '[ .[] | select(.runtime=="qoder") ][0]' <<<"$CATALOG")
 [ "$ENTRY" != "null" ] || { echo "no runtime:\"qoder\" entry in FLEET_MODELS — add the qoder catalog row first" >&2; exit 1; }
 
-rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool from orgs o join projects p on p.org_id=o.id;")
+rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
 
 # ORG_FILTER is mandatory here. Without it every org in the cluster gets the same
@@ -108,13 +110,22 @@ rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.age
 # Qoder credential, and in shared mode those Secrets sit in one namespace.
 #   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
 require_env ORG_FILTER
-while IFS='|' read -r slug orgId projId projSlug projNs dedicated; do
+while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -n "$slug" ] || continue
   if [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
   resolve_tenant_names "$orgId" "$slug" "$dedicated" "$projSlug" "$projNs"
   ns=$TENANT_NS
   secret=$TENANT_SECRET
   echo "== org $slug ($ns, $TENANT_MODE) =="
+
+  # An org that declined qoder at create has no qoder Agent, ModelConfig or template, and
+  # seeding one here would leave objects its own values document does not declare: the next
+  # sync (or offboarding) prunes them and the tenant has an agent that flickers.
+  hasQoder=$(org_catalog "$CATALOG" "$agentIds" | jq -c '[ .[] | select(.runtime=="qoder") ] | length > 0')
+  if [ "$hasQoder" != "true" ]; then
+    echo "  SKIP: org $slug did not select the qoder agent (orgs.agent_ids=${agentIds:-<empty: whole catalog>}) — nothing to seed"
+    continue
+  fi
 
   # 1) the Qoder PAT, under $PATKEY in the tenant Secret. The LiteLLM virtual key in
   #    .data.key authenticates against LiteLLM, which this agent no longer dials, so it

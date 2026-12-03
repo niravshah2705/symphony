@@ -1397,6 +1397,52 @@ never `failed`, so a real failure still reads as a failure.
 
 ---
 
+## T-23 The wizard's Agent step says "skipped" for models I expected
+
+**Symptom:** an org finishes onboarding with two agents in its namespace instead of six, the chat
+dropdown offers only those two, and the **Create Agent** step reports them under *skipped*. Nothing
+failed — there is no error row.
+
+**Cause:** the create dialog's agent checkboxes. `orgs.agent_ids` is a **restriction** on
+`FLEET_MODELS`, and everything downstream reads the org through
+`selectCatalog(config.modelCatalog, org.agent_ids)`: the workflow step renders a row's ModelConfig,
+AgentTemplate, Agent, BYO Harness **and** its EgressPolicy only when that row is in the org's
+catalog; the agent step waits only on those; `GET /models` and the A2A facade resolve only those, so
+a turn asked for a declined model is refused with `400 unknown_model` rather than 404ing against a
+name the namespace never had. An experimental row also lands in *skipped* (rendered, not waited on),
+which is the other half of the same column — check which one applies before assuming a defect.
+
+**Fix / read it back:** the selection is **create-time only** (operator decision), so there is no UI
+to change it; a live org is changed by `scripts/fixes/t26-tenant-model-catalog.sh` for the
+non-BYO rows and `t32-qoder-harness.sh` for qoder:
+
+```bash
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl -n flexprice \
+  get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
+  psql -U flexprice -d fleet_control -c \
+  "select name, agent_ids, array_length(agent_ids,1) as n from orgs order by created_at"
+```
+
+`{}` (zero rows) is **not** "nothing selected" — it is the whole catalog, which is what an
+all-ticked create stores and what every org predating this feature already holds. That is why
+"tick everything" is the safe default: a model added to `FLEET_MODELS` afterwards still reaches
+those orgs. The empty selection cannot be submitted — the SPA blocks it, because an empty list means
+unrestricted server-side, the opposite of the intent.
+
+**Why the LiteLLM allow-list still looks too wide:** `key.ts` and `project.ts` mint the team and key
+against the **full** catalog by design. A declined model is unreachable because no Agent exists for
+it, and granting one back later then costs no LiteLLM round-trip.
+
+**Two drift guards, both loud:** a create that names an id the cluster does not have is a `400`
+listing both the unknown ids and the valid ones (this is how a stale UI list is caught —
+`apps/spa/src/agentChoices.ts` is fixed values and must track `deploy/bff/configmap.yaml`
+`FLEET_MODELS` plus `BYO_CATALOG_ENTRIES`). And `apps/control-plane/test/catalog-scripts.test.ts`
+asserts `scripts/fixes/_catalog.sh` — the bash mirror of the same rules — produces the values
+document `tenant-values.ts` renders, because a sync script that read `FLEET_MODELS` alone would
+re-provision exactly the agents this selection removed.
+
+---
+
 ```bash
 # Flexprice admin calls (keys fetched inline, never printed; fresh-cluster
 # shape = litellm-fleet-secrets; the deploy-env literal only exists on old clusters)

@@ -11,13 +11,31 @@
 # org (tenant-common, agent-<id>-worker-<uuid8>) and a dedicated org (tenant-<uuid>,
 # agent-<id>-worker) without a single hardcoded name.
 #
+# The catalog comes from scripts/fixes/_catalog.sh, the bash mirror of selectCatalog():
+# orgs.agent_ids is a per-org restriction, so everything derived from the catalog is
+# computed INSIDE the org loop. A global FLEET_MODELS derivation would re-add every agent
+# the operator declined at create, in a namespace where it is then waited on and billed.
+#
+# MERGE, not mirror — the lesson t32 records in its own header. The release's current
+# values are read back with `helm get values -o json` and only the names this run owns are
+# replaced or pruned, so anything the control plane renders that this script does not
+# build survives verbatim instead of being silently deleted by the upgrade. Ownership:
+#   declined row           -> its model/template/agent (and byo harness/egress) are pruned;
+#   selected kagent/claude/codex row -> replaced with what the catalog says today;
+#   selected byo row       -> left exactly as the release has it: t26 cannot build a byo
+#                             workload image, an egress substitution, or a Secret key
+#                             reference, so qoder/deepagent/deepseek belong to
+#                             t32-qoder-harness.sh and to steps/workflow.ts.
+#
 # What it does per org/project row in fleet_control:
-#   1) LiteLLM /team/update + /key/update  -> models = catalog + openrouter/*
-#      (the existing secret key was minted pre-P6 with just mock-gpt+claude)
-#   2) helm upgrade <release> with the catalog values (helm prunes
-#      the legacy single agent <slug>-agent-worker and renders worker-<id>)
-#   3) wait for every Agent Ready (substrate golden build per new agent)
-#   4) projects.agent_name -> the default model's agent (chat default)
+#   1) LiteLLM /team/update + /key/update  -> models = the DEPLOYMENT catalog + openrouter/*
+#      (the existing secret key was minted pre-P6 with just mock-gpt+claude). Deliberately
+#      wider than the org's agents, matching steps/key.ts: a declined model is unreachable
+#      because no Agent exists for it, and granting one later costs no LiteLLM round-trip.
+#   2) helm template pre-flight, then helm upgrade <release> with the merged values
+#   3) wait for every selected, non-experimental Agent Ready (substrate golden build per
+#      new agent)
+#   4) projects.agent_name -> the org's default model's agent (chat default)
 # No credential is printed; the master key is read from the BFF pod env in-pod.
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
@@ -26,6 +44,8 @@ BFF=( -n fleet-system )
 BFF_TARGET=deploy/fleet-bff
 # shellcheck source=./_naming.sh
 . "$(dirname "$0")/_naming.sh"
+# shellcheck source=./_catalog.sh
+. "$(dirname "$0")/_catalog.sh"
 
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
@@ -43,36 +63,47 @@ export FLEET_SHARED_NAMESPACE
 LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 
 CLAUDE_IMAGE='ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4'
-HAS_CLAUDE=$(jq -c '[ .[] | select(.runtime=="claude") ] | length > 0' <<<"$CATALOG")
-HAS_CODEX=$(jq -c '[ .[] | select(.runtime=="codex") ] | length > 0' <<<"$CATALOG")
 # P7: runtime:"claude" entries compile an Anthropic-provider ModelConfig (no
 # defaultHeaders — rejected on claude; key injected as x-api-key by the egress
 # gateway) and bind to the claude harness.
 # P8: runtime:"codex" entries keep the OpenAI provider but MUST use
 # apiFormat:responses and drop defaultHeaders (codex rejects them); the codex
 # harness omits workload.image -> the release-bundled codex-harness image.
-MODELS=$(jq -c '[ .[] | if .runtime=="claude" then {name:.id, provider:"Anthropic", model:.model}
-                  elif .runtime=="codex" then {name:.id, provider:"OpenAI", model:.model, apiFormat:"responses", noDefaultHeaders:true}
-                  else {name:.id, provider:"OpenAI", model:.model, apiFormat:"chatCompletions", stream:true} end ]' <<<"$CATALOG")
-TMPLS=$(jq -c '[ .[] | {name:(.id+"-coding"), modelConfig:.id, description:("Fleet coding workflow ("+.label+")"), systemPrompt:"You are a concise coding agent. Plan, then act.\n", mcp:["webfetch"]} ]' <<<"$CATALOG")
-AGENTS=$(jq -c '[ .[] | {name:(.id+"-worker"), template:(.id+"-coding"), harness:(if .runtime=="claude" then "claude" elif .runtime=="codex" then "codex" else "app" end)} ]' <<<"$CATALOG")
-DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$CATALOG")
 LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
 
-rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool from orgs o join projects p on p.org_id=o.id;")
+rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
 
 # ORG_FILTER=<slug> restricts the run to one tenant. With uuid slugs the slug is the org
 # id, so a new-mode org is filtered by its uuid; the name is easier to read:
 #   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
 ORG_FILTER=${ORG_FILTER:-}
-while IFS='|' read -r slug orgId projId projSlug projNs dedicated; do
+while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -n "$slug" ] || continue
   if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
   resolve_tenant_names "$orgId" "$slug" "$dedicated" "$projSlug" "$projNs"
   ns=$TENANT_NS
   secret=$TENANT_SECRET
   echo "== org $slug ($ns, $TENANT_MODE) =="
+
+  OCATALOG=$(org_catalog "$CATALOG" "$agentIds")
+  # BYO_RUNTIMES lives in _catalog.sh: the byo rows are preserved, never re-derived here.
+  RCATALOG=$(org_rendered "$OCATALOG")
+  SEL_BYO=$(org_byo "$OCATALOG")
+  echo "  catalog: $(jq -r 'map(.id) | join(",")' <<<"$OCATALOG")$( [ -z "$agentIds" ] && echo " (unrestricted: the whole catalog)" )"
+  HAS_CLAUDE=$(jq -c '[ .[] | select(.runtime=="claude") ] | length > 0' <<<"$RCATALOG")
+  HAS_CODEX=$(jq -c '[ .[] | select(.runtime=="codex") ] | length > 0' <<<"$RCATALOG")
+  MODELS=$(jq -c '[ .[] | if .runtime=="claude" then {name:.id, provider:"Anthropic", model:.model}
+                    elif .runtime=="codex" then {name:.id, provider:"OpenAI", model:.model, apiFormat:"responses", noDefaultHeaders:true}
+                    else {name:.id, provider:"OpenAI", model:.model, apiFormat:"chatCompletions", stream:true} end ]' <<<"$RCATALOG")
+  TMPLS=$(jq -c '[ .[] | {name:(.id+"-coding"), modelConfig:.id, description:("Fleet coding workflow ("+.label+")"), systemPrompt:"You are a concise coding agent. Plan, then act.\n", mcp:["webfetch"]} ]' <<<"$RCATALOG")
+  AGENTS=$(jq -c '[ .[] | {name:(.id+"-worker"), template:(.id+"-coding"), harness:(if .runtime=="claude" then "claude" elif .runtime=="codex" then "codex" else "app" end)} ]' <<<"$RCATALOG")
+  # The chat default follows the ORG's catalog, a byo row included: that Agent is in the
+  # release whether or not this script is able to render it.
+  DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$OCATALOG")
+
+  # The names this run owns, per values list — see catalog_owned in _catalog.sh.
+  OWNED=$(catalog_owned "$CATALOG" "$OCATALOG")
 
   # 1) LiteLLM team + key model lists (in-pod: keys travel only via stdin/env,
   #    never argv/logs). /key/list on this build exposes only token hashes, so
@@ -97,11 +128,11 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated; do
     })().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
   ' "$LITELLM_URL" "$LMODELS" "$projId"
 
-  # 2) helm upgrade with the catalog values (mirror of workflowStep). The name
+  # 2) helm upgrade with the per-org catalog values (mirror of workflowStep). The name
   #    decorations go in as values: the chart composes every object name from
   #    tenant.namePrefix/<kind>-<name>/tenant.nameSuffix, and only shared mode
   #    carries a suffix — without it two orgs in tenant-common adopt each other.
-  vals=$(jq -n --argjson models "$MODELS" --argjson tmpls "$TMPLS" --argjson agents "$AGENTS" \
+  derived=$(jq -n --argjson models "$MODELS" --argjson tmpls "$TMPLS" --argjson agents "$AGENTS" \
     --arg ns "$ns" --arg id "$TENANT_ID" --arg snapRoot "$(tenant_snapshot_root "$SNAPSHOT_ROOT")" \
     --arg prefix "$NAME_PREFIX" --arg suffix "$NAME_SUFFIX" --arg pool "$TENANT_POOL" \
     --arg secret "$secret" --arg url "$LITELLM_URL" --arg orgId "$orgId" --arg projId "$projId" \
@@ -128,16 +159,26 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated; do
     agents: $agents,
     commonLabels: { "fleet.local/org-id": $orgId, "fleet.local/project-id": $projId }
   }')
+  cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
+  vals=$(catalog_merge "$cur" "$derived" "$OWNED")
+  if [ "$(jq -r 'length' <<<"$SEL_BYO")" != "0" ]; then
+    echo "  byo rows left exactly as the release has them: $(jq -r 'map(.id) | join(",")' <<<"$SEL_BYO") — sync them with scripts/fixes/t32-qoder-harness.sh (qoder) or a control-plane workflow run"
+  fi
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t26-values.json" <<<"$vals"
+  # A _helpers.tpl rejection must be loud and happen BEFORE anything mutates.
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
+  echo "  pre-flight render OK"
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
   echo "helm release $TENANT_RELEASE upgraded"
 
-  # 3) every per-model Agent Ready (first nemotron/claude golden build pulls a snapshot).
-  for m in $(jq -r '.[].id' <<<"$CATALOG"); do
+  # 3) every selected, non-experimental Agent Ready (first nemotron/claude golden build
+  #    pulls a snapshot). Experimental rows are rendered but never waited on — exactly what
+  #    steps/agent.ts does — and a declined row has no Agent to wait for.
+  for m in $(jq -r '[ .[] | select(.experimental != true) ] | .[].id' <<<"$OCATALOG"); do
     k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$(tenant_agent "$m")" --timeout=600s
   done
 
-  # 4) chat default follows the catalog default model.
+  # 4) chat default follows the org's default model, or its first selected row.
   default_agent=$(tenant_agent "$DEF")
   fp "update projects set agent_name='$default_agent' where id='$projId';" >/dev/null </dev/null
   echo "projects.agent_name -> $default_agent"
