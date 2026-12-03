@@ -78,8 +78,18 @@ data:
   # the golden build dies on the wakeup probe — Ready=False ActorTemplateRetrying, not a
   # credential problem. Verified by grepping each binary for the ADK branch. Re-run
   # `rebuild: all` on that workflow after an adapter change, then re-check the digest.
-  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c"
-  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:108473c4ee18b1e0dc8155d3ee35c6508f1f06abae02fda9ad6e651de3e4decd"
+  # deepagent is the 0.2.9 build from this branch, so it carries the rewritten driver
+  # (`--model-params`/`--stdin` in the binary, and no `--system-prompt`, which
+  # deepagents-code has never had) — grep-verified inside the image. #389 rebuilt tag
+  # 0.2.9 from main afterwards, which has the ADK loader but the old argv, so the tag
+  # and this digest are different builds: pin the digest, never the tag.
+  # deepseek is still the pre-fix build: every deepseek job in this branch's dispatch was
+  # cancelled before it pushed, and dsh only reached 0.2.3-alpha.3 on main, whose driver
+  # passes `--model` and `--system-prompt` — flags dsh rejects. So a deepseek turn fails
+  # until the merge rebuild publishes 0.2.3-alpha.3 from the fixed source; that row stays
+  # `"experimental": true` until a turn returns through it, which is the rule above.
+  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880"
+  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d"
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
   DEEPSEEK_ADAPTER_COMMAND: /usr/local/bin/deepseek-runtime
   # The env names each CLI reads for the model endpoint. They are ours to choose

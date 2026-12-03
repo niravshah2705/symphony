@@ -30,7 +30,7 @@ harnesses:
     type: kagent
   - name: deepagent
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880
     command:
       - /usr/local/bin/deepagent-runtime
     env:

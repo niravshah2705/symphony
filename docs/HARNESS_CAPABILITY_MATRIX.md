@@ -188,6 +188,12 @@ The four names this column previously listed for Gemini, Qoder, Kilo and Goose (
 nothing; they were removed from the adapters on 2026-12-03 after grepping each pinned bundle for the
 name (a 0-hit count is the proof). `gemini` additionally takes no `--system-prompt` flag and refuses an
 untrusted cwd, so its instruction travels as `GEMINI_SYSTEM_MD` and the driver passes `--skip-trust`.
+Each `gemini` claim was then re-checked *behaviourally* against `gemini-runtime:0.71.1`, the version
+#389 rotated to: `--system-prompt` fails argument parsing (`Unknown arguments: system-prompt, systemPrompt`),
+an untrusted directory both prints `Approval mode overridden to "default"` and ends the run, a malformed
+`$GEMINI_CLI_HOME/.gemini/settings.json` is reported by that exact path, `GEMINI_SYSTEM_MD` pointing at a
+missing file fails the turn with `missing system prompt file`, and a run with all four in place reaches the
+`init` event and stops only at the fake API key.
 
 Each runtime now has a `go/harness/runtime-images.csv` row (`current: true`, one pinned version), a
 `resolve_url` entry in `scripts/verify-runtime-images.sh`, and a `Production()` config that sets
@@ -197,11 +203,11 @@ CLI the image installs. Pinned versions / packages:
 | Runtime | Package (feed) | Pinned version |
 |---|---|---|
 | OpenCode | npm `opencode-ai` | 1.19.6 |
-| Gemini CLI | npm `@google/gemini-cli` | 0.68.0 |
-| Pi | npm `@earendil-works/pi-coding-agent` | 1.5.2 |
-| Qoder | npm `@qoder-ai/qodercli` (provides the `qodercli` bin) | 1.1.92 |
-| Kilo | npm `@kilocode/cli` | 7.8.27 |
-| Goose | `aaif-goose/goose` release tarball (per-arch `goose-<arch>-unknown-linux-gnu.tar.gz`) | 1.60.1 |
+| Gemini CLI | npm `@google/gemini-cli` | 0.71.1 |
+| Pi | npm `@earendil-works/pi-coding-agent` | 1.7.0 |
+| Qoder | npm `@qoder-ai/qodercli` (provides the `qodercli` bin) | 1.1.97 |
+| Kilo | npm `@kilocode/cli` | 7.8.40 |
+| Goose | `aaif-goose/goose` release tarball (per-arch `goose-<arch>-unknown-linux-gnu.tar.gz`) | 1.61.1 |
 
 What is still **not** asserted: `runtime_telemetry.runtime` stays empty on each scaffold (the weaver
 registry has no entry for these runtimes, so a span would emit an unknown runtime string), and the

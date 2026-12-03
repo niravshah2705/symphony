@@ -61,7 +61,7 @@ harnesses:
   # that the `litellm` EgressPolicy rewrites at the gateway.
   - name: deepagent
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:c42313d80bc1e2140f1b35d6f765a0899e0124dc59096924c49a04edfea0eb8c
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880
     command:
       - /usr/local/bin/deepagent-runtime
     env:
@@ -71,7 +71,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: deepseek
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:108473c4ee18b1e0dc8155d3ee35c6508f1f06abae02fda9ad6e651de3e4decd
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d
     command:
       - /usr/local/bin/deepseek-runtime
     env:
