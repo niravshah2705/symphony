@@ -81,13 +81,21 @@ data:
   # deepagent is the 0.2.9 build from this branch, so it carries the rewritten driver
   # (`--model-params`/`--stdin` in the binary, and no `--system-prompt`, which
   # deepagents-code has never had) — grep-verified inside the image. #389 rebuilt tag
-  # 0.2.9 from main afterwards, which has the ADK loader but the old argv, so the tag
-  # and this digest are different builds: pin the digest, never the tag.
-  # deepseek is still the pre-fix build: every deepseek job in this branch's dispatch was
-  # cancelled before it pushed, and dsh only reached 0.2.3-alpha.3 on main, whose driver
-  # passes `--model` and `--system-prompt` — flags dsh rejects. So a deepseek turn fails
-  # until the merge rebuild publishes 0.2.3-alpha.3 from the fixed source; that row stays
-  # `"experimental": true` until a turn returns through it, which is the rule above.
+  # 0.2.9 from main afterwards, which has the ADK loader but #377's argv (`--quiet --model …`
+  # with the prompt positional), so the tag and this digest are different builds: pin the
+  # digest, never the tag.
+  # deepseek is #389's main build: every deepseek job in this branch's dispatch was cancelled
+  # before it pushed. Its driver is #377's, which names a profile instead of flags — `--profile
+  # headless --json --permission-mode danger-full-access -`, no `--model`/`--system-prompt` — and
+  # that argv is accepted: run in the image, the turn reaches `turn_end`. But headless ships with
+  # the provider route `deepseek-official`, so it ends in
+  # `MISSING_CREDENTIAL: llm-deepseek: no API key for provider route "deepseek-official"` — the
+  # run dials DeepSeek, never the tenant's LiteLLM, and no EgressPolicy substitution can help an
+  # origin the harness was never pointed at. This branch's driver supplies the missing half with
+  # `--patch <file>` (the model route + persona overlay) and `--session-id <id>` (resume, where
+  # #377 fabricates a uuid every turn). So a deepseek turn fails until the merge rebuild publishes
+  # 0.2.3-alpha.3 from the fixed source; that row stays `"experimental": true` until a turn returns
+  # through it, which is the rule above.
   DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:ccd1de5e1b6ee7069699ebcc18e672a6bf8f3fb3de714ddadcf2a61d2d67e880"
   DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:740d0e17a1bc417be96b834f4bb0c49dd18c6e44f13c50a756f93c34ce3b499d"
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
