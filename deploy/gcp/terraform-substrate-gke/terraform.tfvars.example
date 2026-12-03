@@ -181,6 +181,13 @@ agentgateway_ingress_hostname = ""
 # Set this true only once that root points at THIS cluster. Leaving it false
 # costs nothing at deploy time and nothing at run time: publish answers
 # kagent_not_configured instead of a 403 from the API.
+#
+# CI can set it for you: the gke reconcile job forwards the repo variable
+# KAGENT_ENABLED (and KAGENT_PUBLISHER_USER) when they exist, so
+# `gh variable set KAGENT_ENABLED --body true` + a Deploy-to-GCP run with
+# gke_reconcile is the activation path. Setting it ONLY here, by hand, is the
+# trap: the next reconcile plans a delete of these Roles and its destroy gate
+# fails that run.
 kagent_enabled = false
 
 # The Kubernetes user the grant binds. Empty derives
@@ -188,7 +195,23 @@ kagent_enabled = false
 # substrate workflow already mints tokens as, so a single-deployer cluster needs
 # no second name. Set it to a dedicated service account email to separate
 # "can publish agents" from "can rotate cluster credentials".
+#
+# This must be the identity the GATEWAY presents on a publish, not the identity
+# terraform applied with: check it with
+#   kubectl auth can-i create agents.api.kagent.dev -n <atespace> \
+#     --as=system:serviceaccount:<ns>:<sa>
+# against the token mounted at KAGENT_TOKEN_FILE. A correct plan plus a 403 on
+# the first publish is this pair disagreeing.
 kagent_publisher_user = ""
+
+# Atespaces this root must grant in but does not create. A tenant onboarded at
+# login gets its namespace from the provisioner over ateapi, so it is absent from
+# tenant_bindings above — and a Role that skips that namespace is invisible in the
+# plan. CI fills this from the VALUES of SUBSTRATE_ATESPACE_BY_ORG (the table the
+# gateway resolves an org's space from) and appends whatever is set here, so the
+# usual answer is "". Add the app root's kagent_namespace here (default "kagent")
+# only if you publish into an org with no atespace binding.
+kagent_publisher_namespaces = ""
 
 # Role / RoleBinding name inside every tenant namespace.
 # kagent_publisher_role_name = "kagent-workflow-publisher"

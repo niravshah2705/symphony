@@ -493,6 +493,32 @@ EOT
   default     = ""
 }
 
+variable "kagent_publisher_namespaces" {
+  description = <<EOT
+    Extra atespace names to grant publishing in, comma-separated, IN ADDITION to the
+    namespaces this root creates. It exists because var.tenant_bindings is not the
+    live tenant list: an organization's atespace is settled at first login by the
+    provisioner (services/provisioner/src/handler.js -> ensureAtespace, over ateapi),
+    and the deploy path deliberately does not import those namespaces — terraform
+    owning an object it did not create is how a repo-variable typo turns into a
+    destroy of a namespace serving traffic. So the grant follows the space *names*
+    (CI feeds the values of SUBSTRATE_ATESPACE_BY_ORG, the same table the gateway
+    reads) while ownership of the namespace stays where it already is. A name that
+    does not exist yet fails the apply loudly ("namespaces X not found") rather than
+    granting into nothing.
+EOT
+  type        = string
+  default     = ""
+
+  validation {
+    condition = alltrue([
+      for ns in [for raw in split(",", replace(var.kagent_publisher_namespaces, " ", "")) : trimspace(raw)] :
+      ns == "" || can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", ns))
+    ])
+    error_message = "kagent_publisher_namespaces is a comma-separated list of namespace names (lowercase DNS labels)."
+  }
+}
+
 variable "kagent_publisher_role_name" {
   description = "Role / RoleBinding name inside each tenant namespace. Namespaced objects, so one name per tenant is not a collision."
   type        = string

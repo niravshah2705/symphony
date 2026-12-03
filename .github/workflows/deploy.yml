@@ -642,6 +642,16 @@ jobs:
 
       - name: Terraform apply
         working-directory: ${{ env.TF_DIR }}
+        env:
+          # Read from env rather than interpolated into the script: these are
+          # operator-set config values, and the file's own rule for shell data is to
+          # pass it through the environment.
+          KAGENT_ENABLED: ${{ vars.KAGENT_ENABLED }}
+          KAGENT_API_URL: ${{ vars.KAGENT_API_URL }}
+          KAGENT_NAMESPACE: ${{ vars.KAGENT_NAMESPACE }}
+          KAGENT_TOKEN_FILE: ${{ vars.KAGENT_TOKEN_FILE }}
+          KAGENT_CA_FILE: ${{ vars.KAGENT_CA_FILE }}
+          KAGENT_TIMEOUT_MS: ${{ vars.KAGENT_TIMEOUT_MS }}
         run: |
           set -euo pipefail
           PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
@@ -754,6 +764,19 @@ jobs:
             # env is an unauthenticated prompt endpoint.
             -var="substrate_actor_mode=${{ vars.SUBSTRATE_ACTOR_MODE || 'false' }}"
             -var="substrate_actor_member=${{ vars.SUBSTRATE_ACTOR_MEMBER }}"
+            # kagent is the workflow publish target, and it had no CI path at all: the
+            # gateway then answers 503 kagent_not_configured forever, and an operator who
+            # enabled it by hand watched the next merge rewrite the gateway env back to
+            # dark. That revert is an UPDATE, not a delete, so nothing in this pipeline
+            # objects to it — the only signal is a dead button in the designer. Three
+            # names go unconditionally because their Terraform default is the empty
+            # string; the bool and the two with real defaults are appended below only
+            # when set, because `-var="kagent_timeout_ms="` is not a valid HCL number and
+            # an empty KAGENT_NAMESPACE would beat the "kagent" default with a namespace
+            # that does not exist.
+            -var="kagent_api_url=${KAGENT_API_URL}"
+            -var="kagent_token_file=${KAGENT_TOKEN_FILE}"
+            -var="kagent_ca_file=${KAGENT_CA_FILE}"
           )
           # The five names whose Terraform default is a real value are appended only
           # when the repo variable is set: substrate.tf's own rule is that a key is
@@ -764,6 +787,9 @@ jobs:
           [ -n "${{ vars.SUBSTRATE_TRUST_DOMAIN }}" ] && apply_args+=(-var="substrate_trust_domain=${{ vars.SUBSTRATE_TRUST_DOMAIN }}") || true
           [ -n "${{ vars.SUBSTRATE_TIMEOUT_MS }}" ] && apply_args+=(-var="substrate_timeout_ms=${{ vars.SUBSTRATE_TIMEOUT_MS }}") || true
           [ -n "${{ vars.SUBSTRATE_ACTOR_TTL_MS }}" ] && apply_args+=(-var="substrate_actor_ttl_ms=${{ vars.SUBSTRATE_ACTOR_TTL_MS }}") || true
+          [ -n "${KAGENT_ENABLED}" ] && apply_args+=(-var="kagent_enabled=${KAGENT_ENABLED}") || true
+          [ -n "${KAGENT_NAMESPACE}" ] && apply_args+=(-var="kagent_namespace=${KAGENT_NAMESPACE}") || true
+          [ -n "${KAGENT_TIMEOUT_MS}" ] && apply_args+=(-var="kagent_timeout_ms=${KAGENT_TIMEOUT_MS}") || true
           [ -n "${{ steps.tags.outputs.gateway }}" ] && apply_args+=(-var="gateway_image_tag=${{ steps.tags.outputs.gateway }}")
           [ -n "${{ steps.tags.outputs.orchestrator }}" ] && apply_args+=(-var="orchestrator_image_tag=${{ steps.tags.outputs.orchestrator }}") || true
           [ -n "${{ steps.tags.outputs.provisioner }}" ] && apply_args+=(-var="provisioner_image_tag=${{ steps.tags.outputs.provisioner }}") || true
@@ -1009,6 +1035,21 @@ jobs:
           SUBSTRATE_CONTROL_PLANE_PUBLIC: ${{ vars.SUBSTRATE_CONTROL_PLANE_PUBLIC }}
           SUBSTRATE_LIVE_MIN: ${{ steps.bounds.outputs.smin }}
           SUBSTRATE_LIVE_MAX: ${{ steps.bounds.outputs.smax }}
+          # Workflow publishing is opt-in the same way, and it needs a CI path for
+          # the SAME reason SUBSTRATE_* does: kagent_rbac.tf was previously reachable
+          # only by a hand apply in this directory, and the next merge's reconcile
+          # then planned a delete of those Roles — which the destroy gate below turns
+          # into a failed deploy run. Forwarding the switch makes enabling a repo
+          # variable, so the grant stays terraform-owned in both directions.
+          KAGENT_ENABLED: ${{ vars.KAGENT_ENABLED }}
+          KAGENT_PUBLISHER_USER: ${{ vars.KAGENT_PUBLISHER_USER }}
+          KAGENT_PUBLISHER_NAMESPACES: ${{ vars.KAGENT_PUBLISHER_NAMESPACES }}
+          # The atespaces a publish can land in are the ones the gateway resolves, and
+          # that table lives in the app root's repo variable, not in this root's
+          # tenant_bindings (which terraform uses to CREATE namespaces and must not
+          # claim the provisioner-created ones). Values, not pairs: an org id is
+          # meaningless to a RoleBinding.
+          SUBSTRATE_ATESPACE_BY_ORG: ${{ vars.SUBSTRATE_ATESPACE_BY_ORG }}
         run: |
           set -euo pipefail
           if [ "$WILL_APPLY" = "true" ]; then MODE_LABEL="plan + apply"; else MODE_LABEL="plan only"; fi
@@ -1031,6 +1072,17 @@ jobs:
           system_args=()
           [ -n "$SYS_MIN_NODES" ] && system_args+=(-var="system_min_nodes=$SYS_MIN_NODES")
           [ -n "$SYS_MAX_NODES" ] && system_args+=(-var="system_max_nodes=$SYS_MAX_NODES")
+          kagent_args=()
+          if [ -n "$KAGENT_ENABLED" ]; then kagent_args+=(-var="kagent_enabled=$KAGENT_ENABLED"); fi
+          [ -n "$KAGENT_PUBLISHER_USER" ] && kagent_args+=(-var="kagent_publisher_user=$KAGENT_PUBLISHER_USER")
+          # Namespaces to grant in = the atespace the app root resolves per org (the
+          # VALUES of SUBSTRATE_ATESPACE_BY_ORG) plus any the operator names, deduped.
+          # Empty when neither is set, which leaves the module default: grants only for
+          # namespaces terraform itself created.
+          KAGENT_SPACES="$(printf '%s,%s' "${SUBSTRATE_ATESPACE_BY_ORG:-}" "${KAGENT_PUBLISHER_NAMESPACES:-}" \
+            | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^[^=]*=//' \
+            | awk 'NF' | sort -u | paste -sd, -)"
+          [ -n "$KAGENT_SPACES" ] && kagent_args+=(-var="kagent_publisher_namespaces=$KAGENT_SPACES")
           terraform plan -refresh=true -input=false \
             -var="project_id=$PROJECT_ID" \
             -var="zone=$ZONE" \
@@ -1040,6 +1092,7 @@ jobs:
             "${tenant_args[@]}" \
             "${system_args[@]}" \
             "${substrate_args[@]}" \
+            "${kagent_args[@]}" \
             -out=gke.tfplan
           terraform show -json gke.tfplan > gke.json
           {
