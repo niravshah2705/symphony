@@ -1,38 +1,46 @@
 #!/usr/bin/env bash
 # T-26 (P6+P7+P8): upgrade EXISTING tenant releases to the per-model catalog
-# (one ModelConfig/AgentTemplate/Agent per FLEET_MODELS entry, plus the P7
-# claude-harness / P8 codex-harness for runtime:"claude"/"codex" entries)
-# without walking the browser
-# wizard again. Mirrors apps/control-plane/src/onboarding/steps/workflow.ts
-# values exactly (that file stays canonical for NEW orgs).
+# (one ModelConfig/AgentTemplate/Agent per deployment-catalog entry, plus the harness per
+# runtime that catalog uses) without walking the browser
+# wizard again. The values document is NOT re-derived here: it is rendered inside the BFF
+# container by apps/control-plane/src/tools/render-tenant-values.ts, which calls the same
+# buildTenantValues() that steps/workflow.ts calls for a new org. The jq mirror this script
+# used to carry had drifted (no MCP description, its own claude digest, no byo harness), and
+# a mirror is exactly how a sync run comes to disagree with onboarding.
 #
 # Names come from scripts/fixes/_naming.sh, the bash mirror of onboarding/names.ts,
 # so one run reaches a legacy org (org-<slug>, <slug>-agent-<id>-worker), a shared
 # org (tenant-common, agent-<id>-worker-<uuid8>) and a dedicated org (tenant-<uuid>,
 # agent-<id>-worker) without a single hardcoded name.
 #
-# The catalog comes from scripts/fixes/_catalog.sh, the bash mirror of selectCatalog():
-# orgs.agent_ids is a per-org restriction, so everything derived from the catalog is
-# computed INSIDE the org loop. A global FLEET_MODELS derivation would re-add every agent
-# the operator declined at create, in a namespace where it is then waited on and billed.
+# The DEPLOYMENT catalog is read back from the pod, not from cm/fleet-bff-config:
+# withByoCatalog appends the BYO rows that a pinned DEEP*_RUNTIME_IMAGE brings, and FLEET_MODELS
+# is only that function's input. scripts/fixes/_catalog.sh (the bash mirror of selectCatalog)
+# then narrows it per org, because orgs.agent_ids is a restriction and the merge must know which
+# NAMES this run owns before it can carry everything else over. A global derivation would re-add
+# every agent the operator declined at create, in a namespace where it is then waited on and
+# billed.
 #
-# MERGE, not mirror — the lesson t32 records in its own header. The release's current
+# MERGE, not replace — the lesson t32 records in its own header. The release's current
 # values are read back with `helm get values -o json` and only the names this run owns are
-# replaced or pruned, so anything the control plane renders that this script does not
-# build survives verbatim instead of being silently deleted by the upgrade. Ownership:
+# replaced or pruned, so anything the control plane renders that this run does not ask for
+# survives verbatim instead of being silently deleted by the upgrade. Ownership:
 #   declined row           -> its model/template/agent (and byo harness/egress) are pruned;
 #   selected kagent/claude/codex row -> replaced with what the catalog says today;
-#   selected byo row       -> left exactly as the release has it: t26 cannot build a byo
-#                             workload image, an egress substitution, or a Secret key
-#                             reference, so qoder/deepagent/deepseek belong to
-#                             t32-qoder-harness.sh and to steps/workflow.ts.
+#   selected byo row       -> left exactly as the release has it. The render request carries
+#                             excludeByo, so no byo harness, egress substitution or Secret key
+#                             reference is emitted here even though buildTenantValues could
+#                             build them: qoder/deepagent/deepseek belong to
+#                             t32-qoder-harness.sh and to steps/workflow.ts, and re-stamping a
+#                             running byo Harness from a sync run is how it loses a PAT seed.
 #
 # What it does per org/project row in fleet_control:
 #   1) LiteLLM /team/update + /key/update  -> models = the DEPLOYMENT catalog + openrouter/*
 #      (the existing secret key was minted pre-P6 with just mock-gpt+claude). Deliberately
 #      wider than the org's agents, matching steps/key.ts: a declined model is unreachable
 #      because no Agent exists for it, and granting one later costs no LiteLLM round-trip.
-#   2) helm template pre-flight, then helm upgrade <release> with the merged values
+#   2) render this org's values in-pod, merge them over the release's, helm template
+#      pre-flight, then helm upgrade <release>
 #   3) wait for every selected, non-experimental Agent Ready (substrate golden build per
 #      new agent)
 #   4) projects.agent_name -> the org's default model's agent (chat default)
@@ -51,24 +59,28 @@ PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.passwo
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d fleet_control -tAc "$1"; }
 
-CATALOG=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_MODELS}' | tr -d '\n\r')
-[ -n "$CATALOG" ] || { echo "FLEET_MODELS missing from fleet-bff-config — apply deploy/bff/configmap.yaml first" >&2; exit 1; }
+RENDER_TOOL=/app/apps/control-plane/dist/tools/render-tenant-values.js
+render() { k "${BFF[@]}" exec -i "$BFF_TARGET" -- node "$RENDER_TOOL"; }
+# The deployment catalog comes from the control plane that will do the rendering, not from the
+# configmap key: withByoCatalog appends the BYO rows a pinned image brings, so FLEET_MODELS
+# alone is a list of rows this cluster does not have.
+CATALOG=$(render <<< '{"deployCatalog":true}')
+[ -n "$CATALOG" ] || {
+  echo "the running BFF reported no catalog — is $RENDER_TOOL in the image (scripts/fixes/rebuild-bff.sh) and FLEET_MODELS set in cm/fleet-bff-config?" >&2
+  exit 1
+}
 CHART=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.TENANT_CHART_PATH}')
-SNAPSHOT_ROOT=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.SNAPSHOT_ROOT}')
-SNAPSHOT_ROOT=${SNAPSHOT_ROOT:-s3://ate-snapshots}
 # The shared namespace is cluster infrastructure; read which one the control plane is
 # configured against rather than assuming the default it was written with.
 FLEET_SHARED_NAMESPACE=${FLEET_SHARED_NAMESPACE:-$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_SHARED_NAMESPACE}')}
 export FLEET_SHARED_NAMESPACE
+# Only for the LiteLLM admin calls below: the values document's own litellm.baseUrl comes from
+# the pod's config, and the two are the same key (LITELLM_URL) in cm/fleet-bff-config.
 LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 
-CLAUDE_IMAGE='ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4'
-# P7: runtime:"claude" entries compile an Anthropic-provider ModelConfig (no
-# defaultHeaders — rejected on claude; key injected as x-api-key by the egress
-# gateway) and bind to the claude harness.
-# P8: runtime:"codex" entries keep the OpenAI provider but MUST use
-# apiFormat:responses and drop defaultHeaders (codex rejects them); the codex
-# harness omits workload.image -> the release-bundled codex-harness image.
+# P7/P8 shapes — Anthropic provider for runtime:"claude", apiFormat:responses with no
+# defaultHeaders for runtime:"codex" — are buildTenantValues' business now. This list is the
+# LiteLLM allow-list only, which is deliberately wider than any one org's agents.
 LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
 
 rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
@@ -88,18 +100,10 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
 
   OCATALOG=$(org_catalog "$CATALOG" "$agentIds")
   # BYO_RUNTIMES lives in _catalog.sh: the byo rows are preserved, never re-derived here.
-  RCATALOG=$(org_rendered "$OCATALOG")
   SEL_BYO=$(org_byo "$OCATALOG")
   echo "  catalog: $(jq -r 'map(.id) | join(",")' <<<"$OCATALOG")$( [ -z "$agentIds" ] && echo " (unrestricted: the whole catalog)" )"
-  HAS_CLAUDE=$(jq -c '[ .[] | select(.runtime=="claude") ] | length > 0' <<<"$RCATALOG")
-  HAS_CODEX=$(jq -c '[ .[] | select(.runtime=="codex") ] | length > 0' <<<"$RCATALOG")
-  MODELS=$(jq -c '[ .[] | if .runtime=="claude" then {name:.id, provider:"Anthropic", model:.model}
-                    elif .runtime=="codex" then {name:.id, provider:"OpenAI", model:.model, apiFormat:"responses", noDefaultHeaders:true}
-                    else {name:.id, provider:"OpenAI", model:.model, apiFormat:"chatCompletions", stream:true} end ]' <<<"$RCATALOG")
-  TMPLS=$(jq -c '[ .[] | {name:(.id+"-coding"), modelConfig:.id, description:("Fleet coding workflow ("+.label+")"), systemPrompt:"You are a concise coding agent. Plan, then act.\n", mcp:["webfetch"]} ]' <<<"$RCATALOG")
-  AGENTS=$(jq -c '[ .[] | {name:(.id+"-worker"), template:(.id+"-coding"), harness:(if .runtime=="claude" then "claude" elif .runtime=="codex" then "codex" else "app" end)} ]' <<<"$RCATALOG")
   # The chat default follows the ORG's catalog, a byo row included: that Agent is in the
-  # release whether or not this script is able to render it.
+  # release whether or not this run is allowed to render it.
   DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$OCATALOG")
 
   # The names this run owns, per values list — see catalog_owned in _catalog.sh.
@@ -128,37 +132,27 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
     })().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
   ' "$LITELLM_URL" "$LMODELS" "$projId"
 
-  # 2) helm upgrade with the per-org catalog values (mirror of workflowStep). The name
-  #    decorations go in as values: the chart composes every object name from
-  #    tenant.namePrefix/<kind>-<name>/tenant.nameSuffix, and only shared mode
-  #    carries a suffix — without it two orgs in tenant-common adopt each other.
-  derived=$(jq -n --argjson models "$MODELS" --argjson tmpls "$TMPLS" --argjson agents "$AGENTS" \
-    --arg ns "$ns" --arg id "$TENANT_ID" --arg snapRoot "$(tenant_snapshot_root "$SNAPSHOT_ROOT")" \
-    --arg prefix "$NAME_PREFIX" --arg suffix "$NAME_SUFFIX" --arg pool "$TENANT_POOL" \
-    --arg secret "$secret" --arg url "$LITELLM_URL" --arg orgId "$orgId" --arg projId "$projId" \
-    --arg cimage "$CLAUDE_IMAGE" --argjson hasClaude "$HAS_CLAUDE" --argjson hasCodex "$HAS_CODEX" '{
-    namespace: $ns,
-    tenant: { id: $id, namePrefix: $prefix, nameSuffix: $suffix, snapshotRoot: $snapRoot },
-    workerPool: { name: $pool },
-    litellm: { baseUrl: ($url + "/v1"), anthropicBaseUrl: $url, apiKeySecret: $secret, apiKeySecretKey: "key" },
-    models: ($models | map(if (.provider == "Anthropic") or .noDefaultHeaders then . else . + { defaultHeaders: { "x-fleet-org-id": $orgId, "x-fleet-project-id": $projId } } end)),
-    harnesses: ([{ name: "app", type: "kagent", env: [
-      { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-      { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
-      { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }]
-      + (if $hasClaude then [{ name: "claude", type: "claude", image: $cimage, env: [
-          { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
-          { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }] else [] end)
-      + (if $hasCodex then [{ name: "codex", type: "codex", env: [
-          { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-          { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318" },
-          { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) } ] }] else [] end)),
-    mcp: [{ name: "webfetch", url: "http://webfetch.kagent.svc.cluster.local:8087/mcp" }],
-    templates: $tmpls,
-    agents: $agents,
-    commonLabels: { "fleet.local/org-id": $orgId, "fleet.local/project-id": $projId }
-  }')
+  # 2) the values document, rendered IN THE POD by the same buildTenantValues() that
+  #    steps/workflow.ts runs for a new org: the model shapes, the harness set, the egress
+  #    substitutions, the MCP description, the snapshot root. What stays here are the facts a
+  #    database row holds (org/project ids, the slug, dedicated_pool, agent_ids).
+  request=$(jq -cn --arg orgId "$orgId" --arg orgSlug "$slug" --arg projectId "$projId" \
+    --arg projectSlug "$projSlug" --arg dedicated "$dedicated" --arg agentIds "$agentIds" '{
+      orgId: $orgId, orgSlug: $orgSlug, projectId: $projectId, projectSlug: $projectSlug,
+      dedicatedPool: ($dedicated == "t"),
+      agentIds: ($agentIds | split(",") | map(select(. != ""))),
+      excludeByo: true }')
+  derived=$(render <<<"$request")
+  # The pod derives the names inside the document and _naming.sh derives the namespace, release
+  # and Secret this script points at. If the two ever disagree, the upgrade would write one
+  # org's objects under another's decorations, so refuse before anything mutates.
+  want_names="$ns|$NAME_PREFIX|$NAME_SUFFIX|$TENANT_POOL|$secret"
+  got_names=$(jq -r '[.namespace, .tenant.namePrefix, .tenant.nameSuffix, .workerPool.name,
+                      .litellm.apiKeySecret] | join("|")' <<<"$derived")
+  [ "$got_names" = "$want_names" ] || {
+    echo "  naming mismatch for org $slug: pod says $got_names, _naming.sh says $want_names — not upgrading" >&2
+    exit 1
+  }
   cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
   vals=$(catalog_merge "$cur" "$derived" "$OWNED")
   if [ "$(jq -r 'length' <<<"$SEL_BYO")" != "0" ]; then

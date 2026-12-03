@@ -4,9 +4,11 @@
 # wizard. Mirrors apps/control-plane/src/onboarding/tenant-values.ts; that file
 # stays canonical for NEW orgs.
 #
-# MERGE, not mirror. t26 rebuilt the whole values document from FLEET_MODELS,
+# MERGE, not mirror. t26 used to rebuild the whole values document from FLEET_MODELS,
 # which prunes anything a release carries that the code does not render (all three
-# releases carry a harness "custom-claude"). Here the current user-supplied
+# releases carry a harness "custom-claude"); it now renders the document in-pod via
+# tools/render-tenant-values.ts, but the rule below still holds for what it does not own.
+# Here the current user-supplied
 # values are read back with `helm get values -o json` and only the qoder objects
 # are appended/replaced, so every other release value survives verbatim.
 #

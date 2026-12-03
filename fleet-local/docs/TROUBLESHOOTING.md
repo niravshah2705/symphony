@@ -728,7 +728,8 @@ trail of why each line exists.
     ride on claude turns; cost rows attribute via the tenant key (org/team) + traceparent, and
     `raw_user` may be empty because the claude runtime doesn't add identity baggage. Chart guards
     (a)+(b) in `_helpers.tpl`; `modelconfig.yaml` renders the `anthropic:` block and drops
-    `defaultHeaders` for Anthropic providers; `t26-tenant-model-catalog.sh` is runtime-aware
+    `defaultHeaders` for Anthropic providers; `buildTenantValues()` is runtime-aware and
+    `t26-tenant-model-catalog.sh` renders through it in the BFF pod
     (`ORG_FILTER=<slug-or-uuid>` to do one tenant first; `t32` requires it — see T-21).
 
 29. **P7 headless verification (`scripts/fixes/t28-claude-harness-probe.sh`) — the A2A wire shape.**

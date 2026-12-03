@@ -38,7 +38,9 @@ org_catalog() {
 
 # org_rendered <org-catalog-json> [byo-runtimes-json]
 #
-# The rows a sync script can build itself: every selected row whose runtime is not byo.
+# The rows a sync run may rebuild itself: every selected row whose runtime is not byo. t26 no
+# longer needs this — it asks the control plane to render the document (tools/render-tenant-values.ts
+# with excludeByo) — but the split is the rule the rest of this file keys off, so it stays tested.
 org_rendered() {
   local org=$1 byo=${2:-$BYO_RUNTIMES}
   jq -c --argjson byo "$byo" '[ .[] | select((.runtime // "kagent") as $r | ($byo | index($r)) == null) ]' <<<"$org"
@@ -75,8 +77,12 @@ catalog_owned() {
         # even when no row of that runtime survives: that is the pruning path.
         harnesses: (["app","claude","codex"] + $declByo),
         # "litellm" is the BYO LiteLLM substitution; it is only dropped once no selected
-        # row still dials LiteLLM through a byo image.
-        egress:    ($declByo + (if (($sel | index("deepagent")) or ($sel | index("deepseek"))) then [] else ["litellm"] end)),
+        # row still dials LiteLLM through a byo image. "otel" is the telemetry grant, and
+        # tenant-values.ts emits it for ANY byo row, qoder included, so its condition is
+        # wider than the litellm one.
+        egress:    ($declByo
+                    + (if (($sel | index("deepagent")) or ($sel | index("deepseek"))) then [] else ["litellm"] end)
+                    + (if (($sel | index("qoder")) or ($sel | index("deepagent")) or ($sel | index("deepseek"))) then [] else ["otel"] end)),
         mcp:       ["webfetch"] }'
 }
 

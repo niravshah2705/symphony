@@ -110,26 +110,21 @@ test('org_rendered and org_byo split the catalog on the byo runtimes', () => {
 
 // The decisive one: a sync run over a release installed from the whole catalog must land on
 // exactly what onboarding would render for this org today — the declined rows gone, the byo
-// objects this script cannot build still present, and no duplicate entries.
+// objects this script may not restamp still present, and no duplicate entries.
 //
-// What t26 can build is the non-byo part of the document (scripts/fixes/t26 derives its
-// models/templates/agents/harnesses from `org_rendered`, and emits no egress list at all), so
-// the renderer's document is filtered the same way before it is handed to the merge.
-const scriptDerived = (values: ReturnType<typeof doc>, ids: readonly string[]) => {
-  const byo = new Set(
-    selectCatalog(fullCatalog, ids)
-      .filter((m) => m.runtime && BYO_RUNTIMES.includes(m.runtime as (typeof BYO_RUNTIMES)[number]))
-      .map((m) => m.id),
-  );
-  return {
-    ...values,
-    models: values.models.filter((m) => !byo.has(m.name)),
-    templates: values.templates.filter((t) => !byo.has(t.name.replace(/-coding$/, ''))),
-    agents: values.agents.filter((a) => !byo.has(a.name.replace(/-worker$/, ''))),
-    harnesses: values.harnesses.filter((h) => !byo.has(h.name)),
-    egress: [],
-  };
-};
+// t26 asks the control plane for the document (scripts/fixes/t26-tenant-model-catalog.sh calls
+// tools/render-tenant-values.ts in-pod) with excludeByo, so the derived half is the same
+// renderer over the byo rows removed — no hand-written filter, no second implementation.
+const rendered = (ids: readonly string[]) =>
+  buildTenantValues({
+    orgId: UUID,
+    naming,
+    projectId: 'proj-uuid',
+    catalog: selectCatalog(fullCatalog, ids).filter(
+      (m) => !m.runtime || !BYO_RUNTIMES.includes(m.runtime as (typeof BYO_RUNTIMES)[number]),
+    ),
+    cfg,
+  });
 
 for (const ids of [[], ['mock', 'claude', 'qoder'], ['mock', 'claude'], ['qoder', 'deepseek']]) {
   test(`catalog_owned + catalog_merge reproduce the renderer for ${ids.join(',') || 'the whole catalog'}`, () => {
@@ -141,7 +136,7 @@ for (const ids of [[], ['mock', 'claude', 'qoder'], ['mock', 'claude'], ['qoder'
     });
     const merged = JSON.parse(
       bash('catalog_merge "$CUR" "$DERIVED" "$OWNED"', {
-        DERIVED: JSON.stringify(scriptDerived(want, ids)),
+        DERIVED: JSON.stringify(rendered(ids)),
         CUR: JSON.stringify(installed),
         OWNED: owned,
       }),

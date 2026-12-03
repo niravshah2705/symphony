@@ -196,10 +196,16 @@ table. A disabled org stops rotating and keeps its Secret; a Secret with no PAT 
 **Existing tenants do not pick a catalog change up by themselves** — run
 `scripts/fixes/t26-tenant-model-catalog.sh` (idempotent; team/key model list +
 helm upgrade + wait Ready + `projects.agent_name` → default worker). T-15 item 27
-records the API/shell traps it navigates. It is **merge, not mirror**, and **per org**: the catalog it
-derives is `orgs.agent_ids`-restricted and its own names are the only ones it replaces, so a declined
-agent stays gone and a BYO row it cannot build — image, egress substitution, Secret key reference — is
-left exactly as the release has it. For a **single** new runtime, use
+records the API/shell traps it navigates. It is **merge, not mirror**, and **per org**: the values
+document is rendered **inside the BFF container** by
+`apps/control-plane/src/tools/render-tenant-values.ts` — the same `buildTenantValues()` that
+`onboarding/steps/workflow.ts` runs for a new org, over the `orgs.agent_ids`-restricted catalog —
+so a sync run and an onboarding run cannot disagree. Only the names that document owns are
+replaced, so a declined agent stays gone, and the request carries `excludeByo`: a BYO row's image,
+egress substitution and Secret key reference are left exactly as the release has them, because
+restamping one from a sync run is how it loses a PAT seed. The document's own names are
+cross-checked against `scripts/fixes/_naming.sh` before anything mutates. For a **single** new
+runtime, use
 `scripts/fixes/t32-qoder-harness.sh` instead: it merges the qoder harness/model/template/agent/egress
 into `helm get values` rather than mirroring `FLEET_MODELS`, so values a release carries that no code
 renders (org-test's probe harness `custom-claude`) survive — and it **skips** an org whose
