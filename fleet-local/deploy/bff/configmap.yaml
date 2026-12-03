@@ -43,22 +43,30 @@ data:
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
   # config.ts refuses to boot on one. This is the index digest that
   # .github/workflows/build-runtime-images.yml published for
-  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.92 AFTER the ADK-boot fix
-  # (#362, go/harness/qoder/config.Load); the pre-fix build cannot start under a
-  # BYO bundle. Verified locally: booting the arm64 manifest of this digest with
-  # an ADK bundle logs `loaded harness configuration source=adk`. Existing
-  # tenants were synced with scripts/fixes/t32-qoder-harness.sh.
-  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8"
+  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.92 after #377, which rewrote
+  # the driver's event stream so a2a/tracing.go sees ToolCall/ToolResult events
+  # instead of a TextDelta passthrough (and carries the #362 ADK-boot fix, without
+  # which no BYO bundle can be read at all). Same version tag, new digest: a
+  # Go-adapter change moves nothing in the manifest, so this build came from a
+  # manual `rebuild: all` dispatch, not from the merge trigger.
+  # Confirmed against the registry: an OCI image index with linux/amd64 and
+  # linux/arm64 sub-manifests. NOT re-booted locally — the ADK bundle arrives over
+  # a controller descriptor, so the boot path is covered by go/harness/qoder/config
+  # tests until the in-cluster canary turn closes it.
+  # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
+  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b"
   # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
   # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
   # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
   # one in-cluster origin. They stay EMPTY until a tenant canaries a turn through
   # them; setting a digest appends the (experimental) catalog entry and renders the
   # harness, so no agent is ever offered without an image behind it. These are the
-  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4, the
-  # builds whose config.Load accepts an ADK bundle:
-  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1
-  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e
+  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4 in
+  # the same #377 rebuild — the deepseek (dsh) driver is now stream-mapped and both
+  # configs reject a strict `system_prompt` at Parse, which is what keeps an ADK
+  # bundle from failing Load at startup:
+  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
+  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
   DEEPAGENT_RUNTIME_IMAGE: ""
   DEEPSEEK_RUNTIME_IMAGE: ""
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
