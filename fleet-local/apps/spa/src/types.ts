@@ -21,6 +21,9 @@ export interface OrgRow {
   name: string;
   status: OrgStatus;
   dedicated_pool: boolean;
+  /** The create-time agent selection: a restriction on the catalog, so an empty list
+   *  means every row the cluster offers — including rows added after this org was made. */
+  agent_ids: string[];
 }
 
 export interface Org extends OrgRow {

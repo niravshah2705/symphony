@@ -80,11 +80,13 @@ export const api = {
   logout: () => json<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   listOrgs: () => json<{ orgs: Org[] }>('/api/orgs'),
   // No slug: the server mints the uuid that names every cluster object for this org.
-  createOrg: (name: string, dedicatedPool = false) =>
+  // `agentIds` is omitted — not sent empty — when everything is ticked, so the row stores
+  // the whole-catalog restriction and a model added to the catalog later still reaches it.
+  createOrg: (name: string, dedicatedPool = false, agentIds?: string[]) =>
     json<{ org: OrgRow }>('/api/orgs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, dedicatedPool }),
+      body: JSON.stringify({ name, dedicatedPool, ...(agentIds && agentIds.length > 0 ? { agents: agentIds } : {}) }),
     }),
   // Owner-only. Disable is a pure status write, so nothing in the cluster moves and
   // re-enabling needs no re-onboarding.

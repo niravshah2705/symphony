@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../api';
+import { AGENT_CHOICES } from '../agentChoices';
 import type { Org, OrgStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
@@ -33,6 +34,10 @@ const STATUS_SUFFIX: Record<OrgStatus, string> = {
   deleted: ' — removed',
 };
 
+// Ticking everything sends no list at all, and the server stores that as "the whole
+// catalog" — which is also what makes a model added to FLEET_MODELS later reach this org.
+const ALL_AGENT_IDS = AGENT_CHOICES.map((c) => c.id);
+
 export function Shell({
   user,
   orgs,
@@ -49,6 +54,7 @@ export function Shell({
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [dedicatedPool, setDedicatedPool] = useState(false);
+  const [agents, setAgents] = useState<Set<string>>(new Set(ALL_AGENT_IDS));
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmName, setConfirmName] = useState('');
@@ -60,17 +66,34 @@ export function Shell({
   async function createOrg(e: FormEvent) {
     e.preventDefault();
     setError('');
+    // An empty selection must never reach the server: an empty list there means
+    // "no restriction", so an org that wanted nothing would be provisioned everything.
+    if (agents.size === 0) {
+      setError('Select at least one agent. Onboarding needs one to attach to the project.');
+      return;
+    }
+    const selected = agents.size === ALL_AGENT_IDS.length ? undefined : [...agents];
     try {
-      const { org } = await api.createOrg(name.trim(), dedicatedPool);
+      const { org } = await api.createOrg(name.trim(), dedicatedPool, selected);
       setCreating(false);
       setName('');
       setDedicatedPool(false);
+      setAgents(new Set(ALL_AGENT_IDS));
       await onRefresh();
       setActiveOrgId(org.id);
       setTab('onboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  function toggleAgent(id: string, on: boolean) {
+    setAgents((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   }
 
   function openTab(next: Tab) {
@@ -126,7 +149,9 @@ export function Shell({
           >
             {orgs.map((o) => (
               <option key={o.id} value={o.id}>
-                {o.name} · {MODE_LABEL[o.mode]}{STATUS_SUFFIX[o.status]}
+                {o.name} · {MODE_LABEL[o.mode]}
+                {o.agent_ids.length > 0 ? ` · ${o.agent_ids.length} agents` : ''}
+                {STATUS_SUFFIX[o.status]}
               </option>
             ))}
           </select>
@@ -152,6 +177,20 @@ export function Shell({
             />{' '}
             Dedicated worker pool
           </label>
+          <div className="agent-choices">
+            <span className="muted small">Agents to create:</span>
+            {AGENT_CHOICES.map((c) => (
+              <label className="muted small" key={c.id} title={c.note}>
+                <input
+                  type="checkbox"
+                  checked={agents.has(c.id)}
+                  onChange={(e) => toggleAgent(c.id, e.target.checked)}
+                />{' '}
+                {c.label}
+                {c.experimental ? ' (rendered, not in the picker yet)' : ''}
+              </label>
+            ))}
+          </div>
           <button className="primary" type="submit">
             Create
           </button>
@@ -160,6 +199,11 @@ export function Shell({
               ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
               : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
           </span>
+          {agents.size < ALL_AGENT_IDS.length ? (
+            <span className="muted small">
+              Onboarding creates only the selected agents. This cannot be changed after the org is created.
+            </span>
+          ) : null}
           {error ? <span className="error">{error}</span> : null}
         </form>
       ) : null}
