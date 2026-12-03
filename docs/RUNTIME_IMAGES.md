@@ -20,16 +20,22 @@ intentional. Integrating them behind `substratePlannerImage` /
 > @qoder-ai/qodercli, @kilocode/cli, goose) and asserts it at runtime (`StrictVersion: true`). What they
 > still do **not** have is the in-cluster path: no upstream kagent CRD `spec.<runtime>` key and no controller
 > translator, and their drivers are bounded stdout→TextDelta passthroughs. So the images build and run
-> standalone, but the fleet cannot dispatch a turn to them through kagent yet. `qoder` additionally fails
-> closed under the egress proxy (see `docs/HARNESS_CAPABILITY_MATRIX.md`).
+> standalone, and — except through the `byo` door below — the fleet cannot dispatch a turn to them
+> through kagent yet. `qoder` additionally fails closed under the egress proxy (see
+> `docs/HARNESS_CAPABILITY_MATRIX.md`).
 >
-> **One of them has a generic door.** `qoder-runtime` reads either configuration author: the compiler's
-> strict document, or the ADK document a kagent `byo` Harness hands an unmanaged runtime
-> (`harness/qoder/config.Load`). So it can be mounted in-cluster as a `byo` Harness with
-> `workload.image` + `workload.command`, without waiting for a `spec.qoder` CRD key or a controller
-> translator. On that path `strict_version` is off — a BYO bundle cannot assert the image's CLI pin — and
-> no translator exists, so nothing validates the Agent↔Harness wiring for it. `fleet-local` renders it
-> that way (catalog runtime `qoder`).
+> **Three of them share a generic door.** `qoder-runtime`, `deepagent-runtime` and
+> `deepseek-runtime` read either configuration author: the compiler's strict document, or
+> the ADK document a kagent `byo` Harness hands an unmanaged runtime
+> (`harness/<runtime>/config.Load`). So each can be mounted in-cluster as a `byo` Harness
+> with `workload.image` + `workload.command`, without waiting for a `spec.<runtime>` CRD
+> key or a controller translator. On that path `strict_version` is off — a BYO bundle
+> cannot assert the image's CLI pin — and no translator exists, so nothing validates the
+> Agent↔Harness wiring for it. `fleet-local` renders all three that way (catalog runtimes
+> `qoder`, `deepagent`, `deepseek`); the latter two are `experimental` because no tenant
+> has canaried a turn through them yet, and because they are OpenAI-compatible CLIs they
+> dial the tenant's LiteLLM with the virtual key substituted by an `EgressPolicy` rather
+> than a credential anyone compiles.
 
 ## Layout
 
@@ -143,11 +149,31 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
 
 ## Notes / caveats
 
-- **deepagent/deepseek drivers are a bounded passthrough.** `deepagents-code` and
-  `dsh` have no confirmed machine-readable event protocol (unlike the
-  stream-JSON Claude/Codex drivers), so the driver emits each stdout line as a
-  text delta and maps the exit status to success/failure. Grow the drivers with
-  real tool/usage events once the CLIs' streaming shape is confirmed.
+- **Only the deepagent driver is a bounded passthrough.** `deepagents-code` 0.2.9
+  writes no machine-readable agent event stream: `--json` covers the subcommands
+  (`agents`/`threads`/`doctor`), `-n --json` still prints its status lines to
+  stdout, and the two real event seams are the hooks-v2 descriptor and `--acp`.
+  So that driver emits each stdout line as a text delta and maps the exit status
+  to success/failure.
+- **Every other runtime maps its CLI's own event protocol.** `claude`/`qoder` use
+  Claude Code stream-JSON, and `codex` uses App Server JSON-RPC; the rest use
+  their CLI's documented JSONL: `gemini --output-format stream-json`,
+  `pi --mode json`, `opencode`/`kilo run --format json`,
+  `goose run --output-format stream-json`, `dsh --profile headless --json`.
+  The parsers live in one place, `go/harness/internal/agentstream`, so a runtime
+  produces `execute_tool` spans and token usage instead of an undifferentiated
+  block of text. Each dialect's limits are stated there: gemini and goose report
+  tokens once per run (usage, not a chat span), opencode/kilo and dsh never name
+  the model on the stream, and opencode/kilo write no terminal event, so the end
+  of the stream settles the turn.
+- **Unattended tool approval is deliberate and widened on purpose.** These runs are
+  headless inside the gVisor sandbox, with no one to answer a tool prompt, so the
+  driver passes `--permission-mode bypass_permissions` (qoder),
+  `--approval-mode yolo` (gemini), `--auto` (opencode/kilo),
+  `GOOSE_MODE=auto` (goose), and `--permission-mode danger-full-access` (dsh).
+  Without one of these, every tool the agent reaches for is declined rather than
+  executed. The claude harness makes the same choice with
+  `--dangerously-skip-permissions`.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

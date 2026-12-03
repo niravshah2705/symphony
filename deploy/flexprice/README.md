@@ -207,12 +207,19 @@ their own docs say to treat the payload as advisory — so nothing in this proje
 accepts a FlexPrice webhook as an amount, ever. Read the record back over the
 authenticated API instead.
 
-## On kind, from the upstream Helm chart
+## On kind, from the Helm chart
 
 `npm run billing:flexprice:helm` (`scripts/flexprice-helm.js`) installs the same
-FlexPrice into the existing `kind-<cluster>` cluster from the chart that ships inside
-the pinned checkout (`internal/ee/infrastructure/helm/flexprice`, staged into
-`helm/build/` because it is not published as an OCI artifact). Nine phases —
+FlexPrice into the existing `kind-<cluster>` cluster from **this repo's tracked chart**
+(`flexprice/infrastructure/helm/flexprice`, staged into `helm/build/` because it is not
+published as an OCI artifact), and falls back to the copy inside the pinned checkout
+(`internal/ee/infrastructure/helm/flexprice`) only when the tracked one is absent. The
+order matters: chart work is reviewed and version-bumped in the tracked copy, so reading
+only the checkout would reinstall whatever the pin contains and silently revert it —
+which is exactly what nearly happened to the ClickHouse system-log override, present in
+the tracked copy at 1.11.0 while the checkout on this machine was still at 1.10.0.
+Preflight logs which source it resolved and prints a NOTE when the two versions differ.
+Nine phases —
 `preflight secrets chart infra dbinit temporal migration app verify` — each idempotent,
 so `--from migration` resumes cleanly and `--dry-run` rehearses the whole thing without
 changing anything. It refuses a non-kind kubectl context: the values are kind values.
@@ -251,18 +258,23 @@ Four things the chart cannot do on this pin, each covered deliberately:
   serving traffic with no namespace, and the worker crash-loops on
   `Namespace default is not found` looking like a Temporal client bug. The script
   registers it in the foreground instead.
-- **surviving a busy node** — the infra probes are hardcoded (`pg_isready` at
-  `timeoutSeconds: 3`, ClickHouse at 1s) with no values key, so CPU starvation reads as
-  a dead database: Postgres gets SIGTERM'd mid-`dbmate`, `backoffLimit: 0` fails the
-  whole pre-upgrade hook, and Temporal answers
-  `no usable database connection found`. `relaxInfraProbes()` widens the timings after
-  every phase — which is why every `helm upgrade` here runs `--force-conflicts`: the
-  patch is an out-of-band write, and server-side apply otherwise refuses the next
-  upgrade with a conflict on exactly those fields. Patching with
-  `--field-manager=helm` does *not* avoid this; it creates a second entry under helm's
-  name that helm's own apply then conflicts with. Widening the template also does not
-  reach a running pod, so the function compares the live pod to the template and
-  recreates it once.
+- **surviving a busy node** — an infra probe is an exec (`pg_isready`,
+  `kafka-metadata-quorum`), and CPU starvation makes a slow answer look like a dead
+  database: Postgres gets SIGTERM'd mid-`dbmate`, `backoffLimit: 0` fails the whole
+  pre-upgrade hook, and Temporal answers
+  `no usable database connection found`. The chart's defaults (3-5s timeouts, ClickHouse
+  with no `timeoutSeconds` at all) are too narrow for that, so
+  `deploy/flexprice/helm/values-kind.yaml` widens them through the chart's
+  `infra.probes` keys. That is a values key as of chart 1.12.1 and used to be an
+  out-of-band `kubectl patch` (`relaxInfraProbes()`), which is what made every
+  `helm upgrade` here a four-database cold start: the patch made the deployed pod
+  template differ from the render, so the upgrade rewrote all four at once and the
+  script patched them back. It is now `assertInfraProbes()` — it reads the live pod and
+  fails the run if the chart stopped rendering the widened windows, and it does not
+  write. `--force-conflicts` remains on the upgrade for any *other* manual patch still
+  owned by `kubectl-patch`; drop it once the live state matches the chart. Patching with
+  `--field-manager=helm` never avoided the conflict anyway: it created a second entry
+  under helm's name that helm's own apply then conflicted with.
 
 Verified 2026-11-14: all eleven checks in `verify` pass — `/health`, authenticated
 `/v1/meters`, 401 without a key, 403 without `X-Environment-ID`, both seeded

@@ -23,6 +23,21 @@ image:
 
 replicaCount: 1
 
+# Every model call in the fleet routes through this pod, and until now it declared no
+# requests at all — which put it in QoS BestEffort, the exact class the node's global_oom
+# drained first (fleet-local/docs/TROUBLESHOOTING.md T-12). The most load-bearing proxy on
+# the cluster was the kernel's first choice. 1Gi is the measured working set, not the chart's
+# guidance: upstream comments ~1 CPU + 4Gi *per worker*, and this pod runs a single
+# `litellm --config` process with no --num_workers, so 4Gi here would be reservation nobody
+# uses on a 12 GiB node. Measured: 967Mi resident, 1.27Gi cgroup peak.
+#
+# Request only, no limit. A limit at or near the peak converts memory pressure into an
+# OOMKill of the one thing whose failure is invisible (chat answers, Flexprice still bills),
+# and eviction ranking already follows usage minus request.
+resources:
+  requests:
+    memory: 1Gi
+
 db:
   useExisting: true
   deployStandalone: false

@@ -285,6 +285,24 @@ variable "secret_vault_kms_enabled" {
   default     = false
 }
 
+variable "secure_token_collection_enabled" {
+  type        = bool
+  description = <<-EOT
+  Grant settings-sa the narrow project role that lets it CREATE a per-tenant Secret
+  Manager secret and append versions (secrets.archagentix.com secure-token flow:
+  qoderAccessToken / openrouterApiKey are stored per org in SM, not the KMS vault).
+  The create grant is project-level because org secrets are named at run time
+  (`archagentix--{provider}--{org}`), so they cannot be pre-created and scoped
+  per-secret — flag the breadth. OFF keeps the routes returning SM write failures,
+  so an environment that has not seeded the two common-tenant secrets never hands out
+  the create/add grant. The common-tenant fallback secrets
+  (`archagentix--common--qoder-token`, `archagentix--common--openrouter-key`) are
+  always created and always accessor-granted to settings-sa (read works whether or
+  not collection is on); their VALUES are seeded out-of-band, never through Terraform.
+  EOT
+  default     = false
+}
+
 variable "proxy_service_name" {
   type    = string
   default = "proxy"

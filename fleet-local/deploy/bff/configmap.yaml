@@ -66,6 +66,27 @@ data:
   # an ADK bundle logs `loaded harness configuration source=adk`. Existing
   # tenants were synced with scripts/fixes/t32-qoder-harness.sh.
   QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8"
+  # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
+  # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
+  # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
+  # one in-cluster origin. They stay EMPTY until a tenant canaries a turn through
+  # them; setting a digest appends the (experimental) catalog entry and renders the
+  # harness, so no agent is ever offered without an image behind it. These are the
+  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4, the
+  # builds whose config.Load accepts an ADK bundle:
+  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1
+  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e
+  DEEPAGENT_RUNTIME_IMAGE: ""
+  DEEPSEEK_RUNTIME_IMAGE: ""
+  DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
+  DEEPSEEK_ADAPTER_COMMAND: /usr/local/bin/deepseek-runtime
+  # The env names each CLI reads for the model endpoint. They are ours to choose
+  # because the adapter compiles nothing: whatever name the pinned CLI honours is
+  # what the harness must set, and the EgressPolicy matches on the origin instead.
+  DEEPAGENT_MODEL_KEY_ENV: OPENAI_API_KEY
+  DEEPAGENT_MODEL_BASE_URL_ENV: OPENAI_BASE_URL
+  DEEPSEEK_MODEL_KEY_ENV: OPENAI_API_KEY
+  DEEPSEEK_MODEL_BASE_URL_ENV: OPENAI_BASE_URL
   # The image ENTRYPOINT, and the Secret key the tenant's Qoder token lives under.
   # The latter is an env name WE author (it is the EgressPolicy's secretRef key and
   # the BYOK envKey we configure the CLI with) — qodercli has no built-in
@@ -96,3 +117,10 @@ data:
   # under the lifetime (each tick is one Secret list, not one per tenant).
   QODER_TOKEN_SKEW_SECONDS: "21600"
   QODER_TOKEN_INTERVAL_SECONDS: "300"
+  # GCP project hosting the secrets.archagentix.com `secret_shares` collection the
+  # Credentials tab consumes (BYOK intake). Empty on kind = the tab stays inert
+  # (source=none). On hosted GKE, scripts/setup/s10-gcp-identity.sh patches the real
+  # project here AND binds the fleet-bff k8s SA to a GCP SA via Workload Identity so
+  # the Node Admin SDK's ADC resolves. Never put a credential/ADC key file in this
+  # ConfigMap — identity comes from Workload Identity alone.
+  SECRETS_FIRESTORE_PROJECT: ""

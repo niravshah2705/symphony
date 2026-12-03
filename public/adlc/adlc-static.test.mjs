@@ -35,7 +35,13 @@ test('www marketing site serves the promoted tree on its own hosting site', () =
   // The platform keeps this /adlc/ copy; www publishes the generated root tree.
   assert.equal(app.public, 'public');
   assert.equal(www.public, 'marketing');
-  assert.deepEqual(app.rewrites, [{ source: '**', destination: '/index.html' }], 'the SPA needs its catch-all');
+  // The catch-all is last: Firebase matches rewrites in order, so any file alias has
+  // to be listed before it or it would be answered with the SPA shell.
+  assert.deepEqual(app.rewrites.map((rule) => [rule.source, rule.destination]), [
+    ['/sitemap.xml', '/sitemap-platform.xml'],
+    ['/.well-known/ai-catalog.json', '/ai-catalog.json'],
+    ['**', '/index.html'],
+  ], 'the SPA needs its catch-all, after the aliases it publishes');
   // www answers the legacy /adlc/ urls with a rewrite per promoted page, never a
   // catch-all (that would serve the landing page for unknown urls) and never a 301.
   assert.ok(!www.redirects, 'legacy /adlc/ urls must resolve without a redirect hop');

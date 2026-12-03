@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/niravshah2705/symphony/go/harness/claude/config"
+	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/logging"
@@ -55,7 +56,7 @@ type ProcessDriver struct {
 }
 
 type parseItem struct {
-	event *Event
+	event *agentstream.Event
 	err   error
 }
 
@@ -167,7 +168,7 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 	if strings.TrimSpace(turn.Prompt) == "" && seed == nil {
 		return runtime.Outcome{}, fmt.Errorf("Claude prompt is required")
 	}
-	message, err := userMessage(turn.Prompt)
+	message, err := agentstream.UserMessage(turn.Prompt)
 	if err != nil {
 		return runtime.Outcome{}, err
 	}
@@ -211,7 +212,9 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 	parseDone := make(chan struct{})
 	go func() {
 		defer close(items)
-		parseErr := parseJSONL(ctx, stdout, d.config.MaxEventBytes, startUsage, seed, func(event Event) error {
+		parseErr := agentstream.ParseClaude(ctx, stdout, agentstream.Input{
+			MaxEventBytes: d.config.MaxEventBytes, StartUsage: startUsage, Seed: seed,
+		}, func(event agentstream.Event) error {
 			select {
 			case items <- parseItem{event: &event}:
 				return nil
@@ -247,8 +250,8 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 
 // sessionUsage reads the session totals Claude Code saved when its last process ended. A resumed
 // process starts its result.modelUsage from these, so they are this process's baseline.
-func sessionUsage(environment []string, sessionID string) (map[string]modelUsage, error) {
-	usage := map[string]modelUsage{}
+func sessionUsage(environment []string, sessionID string) (map[string]agentstream.ModelUsage, error) {
+	usage := map[string]agentstream.ModelUsage{}
 	if sessionID == "" {
 		return usage, nil
 	}
@@ -277,8 +280,8 @@ func sessionUsage(environment []string, sessionID string) (map[string]modelUsage
 			continue
 		}
 		var state struct {
-			Type       string                `json:"type"`
-			ModelUsage map[string]modelUsage `json:"modelUsage"`
+			Type       string                            `json:"type"`
+			ModelUsage map[string]agentstream.ModelUsage `json:"modelUsage"`
 		}
 		if json.Unmarshal(line, &state) == nil && state.Type == "cost-state" && state.ModelUsage != nil {
 			usage = state.ModelUsage
@@ -308,22 +311,6 @@ func traceEnvironment(ctx context.Context, environment []string) []string {
 		result = append(result, "TRACESTATE="+tracestate)
 	}
 	return result
-}
-
-// userMessage encodes a prompt as one Claude Code stream-JSON input line.
-func userMessage(prompt string) ([]byte, error) {
-	type content struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-	message, err := json.Marshal(struct {
-		Type    string  `json:"type"`
-		Message content `json:"message"`
-	}{Type: "user", Message: content{Role: "user", Content: prompt}})
-	if err != nil {
-		return nil, fmt.Errorf("encode Claude prompt: %w", err)
-	}
-	return append(message, '\n'), nil
 }
 
 // sendPrompt writes the prompt once the gate opens, then ends the input as a
@@ -359,7 +346,7 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 				return runtime.Outcome{}, fmt.Errorf("claude parser stopped without a result")
 			}
 			if item.event != nil {
-				if item.event.Kind == EventDeferred {
+				if item.event.Kind == agentstream.EventDeferred {
 					if session.terminal != nil || session.deferred != nil {
 						return runtime.Outcome{}, fmt.Errorf("duplicate Claude deferred result")
 					}
@@ -371,9 +358,9 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 					session.terminal = &runtime.Outcome{}
 					continue
 				}
-				outcome, err := emitEvent(*item.event, sink, session.terminal != nil)
+				outcome, err := agentstream.Emit(*item.event, sink, session.terminal != nil)
 				if err == nil {
-					if item.event.Kind == EventSessionStarted {
+					if item.event.Kind == agentstream.EventSessionStarted {
 						if session.sessionID != "" && session.sessionID != item.event.SessionID {
 							return runtime.Outcome{}, fmt.Errorf("Claude changed session ID during an active process")
 						}
@@ -433,42 +420,6 @@ func (d *ProcessDriver) Close() error {
 	return nil
 }
 
-// emitEvent translates a Claude event to a runtime event and emits it to the
-// provided event sink, which is then consumed by the shared A2A executor.
-func emitEvent(event Event, sink runtime.EventSink, terminal bool) (*runtime.Outcome, error) {
-	if terminal {
-		return nil, fmt.Errorf("claude emitted %s after its terminal result", event.Kind)
-	}
-	switch event.Kind {
-	case EventSessionStarted:
-		return nil, sink.SessionStarted(runtime.SessionStarted{ContinuationID: event.SessionID})
-	case EventTextDelta:
-		return nil, sink.TextDelta(runtime.TextDelta{Text: event.Text})
-	case EventToolActivity:
-		switch event.ToolPhase {
-		case "started":
-			call := runtime.ToolCall{ID: event.ToolID, Name: event.ToolName, Arguments: event.Metadata, ParentToolID: event.ParentToolID}
-			call.MCPServer, call.MCPTool = splitMCPName(event.ToolName)
-			return nil, sink.ToolCall(call)
-		case "completed":
-			return nil, sink.ToolResult(runtime.ToolResult{
-				ID: event.ToolID, Name: event.ToolName, Result: event.ToolResult, IsError: event.ToolError,
-			})
-		default:
-			return nil, fmt.Errorf("claude tool activity has unsupported phase %q", event.ToolPhase)
-		}
-	case EventModelCall:
-		sink.ModelCall(*event.ModelCall)
-		return nil, nil
-	case EventCompleted:
-		return &runtime.Outcome{}, nil
-	case EventFailed:
-		return &runtime.Outcome{Failure: &runtime.Failure{Message: event.SafeMessage}}, nil
-	default:
-		return nil, fmt.Errorf("unsupported Claude event kind %q", event.Kind)
-	}
-}
-
 func (d *ProcessDriver) stopSession(session *processSession, sink runtime.ModelCallSink) {
 	session.stopOnce.Do(func() {
 		drained := make(chan struct{})
@@ -497,18 +448,4 @@ func (d *ProcessDriver) stopSession(session *processSession, sink runtime.ModelC
 		<-drained
 		close(session.stopEmit)
 	})
-}
-
-// splitMCPName splits Claude's mcp__<server>__<tool> name at the first "__". Agent server
-// names come from Kubernetes names, which never contain "__"; plugin servers are best effort.
-func splitMCPName(name string) (server, tool string) {
-	rest, ok := strings.CutPrefix(name, "mcp__")
-	if !ok {
-		return "", ""
-	}
-	server, tool, ok = strings.Cut(rest, "__")
-	if !ok || server == "" || tool == "" {
-		return "", ""
-	}
-	return server, tool
 }

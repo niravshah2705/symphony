@@ -10,10 +10,11 @@
 # values are read back with `helm get values -o json` and only the qoder objects
 # are appended/replaced, so every other release value survives verbatim.
 #
-# Qoder dials Qoder, not LiteLLM, so this run writes five objects per tenant:
+# Qoder dials Qoder, not LiteLLM, so this run writes six objects per tenant:
 # ModelConfig (with baseUrl), Harness (byo), AgentTemplate, Agent (with
-# egressPolicyRefs), and the EgressPolicy that substitutes the tenant's Qoder job
-# token into the Authorization header at the gateway on each call.
+# egressPolicyRefs), the EgressPolicy that substitutes the tenant's Qoder job
+# token into the Authorization header at the gateway on each call, and the `otel`
+# policy that lets the Actor reach the collector it is configured to export to.
 #
 # Per org/project row in fleet_control:
 #   1) the tenant Secret must carry $PATKEY (default QODER_PAT) = that org's long-lived
@@ -70,6 +71,10 @@ GRANTS=${GRANTS:-https://*.qoder.sh,https://*.qoder.com}
 split() { jq -cn --arg s "$1" '$s | split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(. != ""))'; }
 BEARER_JSON=$(split "$BEARERS")
 GRANT_JSON=$(split "$GRANTS")
+# Must equal ACTOR_OTLP in apps/control-plane/src/onboarding/tenant-values.ts: the FQDN
+# because an Actor's resolver appends no search domain, and 4318 because the exporter
+# speaks OTLP/HTTP while 4317 is the collector's gRPC leg.
+ACTOR_OTLP=${ACTOR_OTLP:-http://opentelemetry-collector.otel-system.svc.cluster.local:4318}
 [ -n "$CATALOG" ] || { echo "FLEET_MODELS missing from fleet-bff-config — apply deploy/bff/configmap.yaml first" >&2; exit 1; }
 [ "$(jq -r 'length' <<<"$BEARER_JSON")" -gt 0 ] || { echo "QODER_BEARER_ORIGINS parsed to nothing" >&2; exit 1; }
 [ "$(jq -r 'length' <<<"$GRANT_JSON")" -gt 0 ] || { echo "QODER_GRANT_ORIGINS parsed to nothing" >&2; exit 1; }
@@ -148,7 +153,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
   patch=$(jq -n --argjson entry "$ENTRY" --argjson bearers "$BEARER_JSON" --argjson grants "$GRANT_JSON" \
     --arg orgId "$orgId" --arg projId "$projId" \
     --arg secret "$secret" --arg keyenv "$TOKENKEY" --arg image "$IMG" --arg cmd "$CMD" \
-    --arg base "$MODELBASE" '{
+    --arg base "$MODELBASE" --arg otlp "$ACTOR_OTLP" '{
     name: $entry.id,
     model: { name: $entry.id, provider: "OpenAI", model: $entry.model, apiFormat: "chatCompletions",
              stream: true,
@@ -158,10 +163,10 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
                 description: ("Fleet coding workflow (" + $entry.label + ")"),
                 systemPrompt: "You are a concise coding agent. Plan, then act.\n", mcp: ["webfetch"] },
     agent: { name: ($entry.id + "-worker"), template: ($entry.id + "-coding"), harness: $entry.id,
-             egress: [$entry.id] },
+             egress: [$entry.id, "otel"] },
     harness: { name: $entry.id, type: "byo", image: $image, command: [$cmd], env: [
       { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
-      { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://opentelemetry-collector.otel-system.svc:4317" },
+      { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: $otlp },
       { name: "OTEL_RESOURCE_ATTRIBUTES", value: ("fleet.org_id=" + $orgId) },
       # The CLI logs in from this envelope and sends its token as the Bearer value; the
       # EgressPolicy replaces the header at the gateway, so the live credential never
@@ -175,7 +180,11 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     egress: { name: $entry.id, destinations: (
       ( $bearers | unique | map({ origin: ., authentication: { header: "authorization", prefix: "Bearer ",
                                      secretRef: { name: $secret, key: $keyenv } } }) )
-      + ( $grants | map(select(. as $o | ($bearers | index($o)) == null)) | map({ origin: . }) ) ) }
+      + ( $grants | map(select(. as $o | ($bearers | index($o)) == null)) | map({ origin: . }) ) ) },
+    # The telemetry hop, named rather than left to the pod-network allowance of the
+    # substrate route: the harness env above advertises the endpoint, so the grant travels
+    # with it. No authentication — the collector takes no credential.
+    otel: { name: "otel", destinations: [ { origin: $otlp } ] }
   }')
   cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$slug-kagent-tenant" -n "$ns" -o json </dev/null)
   merged=$(jq -c --argjson p "$patch" '
@@ -184,7 +193,8 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     | .templates = put("templates"; $p.template)
     | .agents    = put("agents";    $p.agent)
     | .harnesses = put("harnesses"; $p.harness)
-    | .egress    = put("egress";    $p.egress)' <<<"$cur")
+    | .egress    = put("egress";    $p.egress)
+    | .egress    = put("egress";    $p.otel)' <<<"$cur")
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t32-values.json" <<<"$merged"
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$slug-kagent-tenant" "$CHART" -n "$ns" \
     -f /tmp/t32-values.json >/dev/null </dev/null

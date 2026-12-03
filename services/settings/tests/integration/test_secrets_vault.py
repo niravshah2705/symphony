@@ -303,7 +303,11 @@ async def test_selection_persists_in_masked_view(client):
         "jiraApiToken",
         "asanaAccessToken",
         "omlxApiKey",
-        "qoderAccessToken",
+        # qoderAccessToken is intentionally NOT here any more: it moved out of
+        # customer-only so the secure-token flow can store a per-tenant BYOK value
+        # in Secret Manager with a platform common-tenant fallback (see
+        # test_secure_tokens.py). It is also no longer browser-writable via the
+        # plain vault field.
         "slackWebhookUrl",
     ],
 )

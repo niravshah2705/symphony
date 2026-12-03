@@ -41,6 +41,16 @@ spec:
               path: /
               port: 80
             periodSeconds: 5
+          # A memory request is what moves a pod out of QoS BestEffort — the class the node's
+          # global_oom drained first, with memory.oom.group so one of them took its whole pod
+          # group down (fleet-local/docs/TROUBLESHOOTING.md T-12). Requests only, deliberately:
+          # a limit converts pressure into an OOMKill of the pod, and eviction already ranks by
+          # usage over request. 2x the measured cgroup peak (17Mi here, 7Mi steady), so neither
+          # UI is asked for less than it uses — the inversion that made the billing database the
+          # kubelet's first eviction candidate.
+          resources:
+            requests:
+              memory: 64Mi
 ---
 apiVersion: v1
 kind: Service
@@ -106,6 +116,14 @@ spec:
               value: flexprice-temporal-frontend.flexprice.svc.cluster.local:7233
           ports:
             - containerPort: 8080
+          # A memory request moves a pod out of QoS BestEffort — the class the node's
+          # global_oom drained first, with memory.oom.group set, so one of them took its whole
+          # pod group down (fleet-local/docs/TROUBLESHOOTING.md T-12). Requests only: a limit
+          # converts pressure into an OOMKill, and eviction already ranks by usage over request.
+          # 2x the measured cgroup peak (44Mi here, 36Mi steady).
+          resources:
+            requests:
+              memory: 128Mi
           readinessProbe:
             httpGet:
               path: /

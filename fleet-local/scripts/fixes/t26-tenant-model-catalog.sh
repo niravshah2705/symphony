@@ -76,7 +76,8 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
   #    pure function the onboarding workflow calls, run in the BFF pod (it has the app
   #    sources, the real config, and kubectl for the credential writes). An earlier jq
   #    mirror of it here silently dropped every binding the wizard rendered but the
-  #    mirror did not — the claude-mem RemoteMCPServer included.
+  #    mirror did not — the claude-mem RemoteMCPServer included. The mirror is gone, so
+  #    main's OTLP 4317→4318 fix here is inherited from ACTOR_OTLP instead.
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
     const [orgId, orgSlug, projectId, secretName, ns] = process.argv.slice(1);
     const src = "/app/apps/control-plane/src/";

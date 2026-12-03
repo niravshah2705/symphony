@@ -12,6 +12,9 @@ import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
 import { reconcile } from '../costs/reconcile.ts';
 import { defaultWindow } from '../costs/flexprice.ts';
 import { langfuse } from '../clients/langfuse.ts';
+import { config } from '../config.ts';
+import { getJson, listJson, patchSecret } from '../clients/k8s.ts';
+import { consume as consumeShare } from '../clients/secretShare.ts';
 
 function sseHeaders(): Record<string, string> {
   return { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' };
@@ -31,6 +34,51 @@ async function orgContext(request: FastifyRequest, orgId: string) {
 
 function refused(reply: FastifyReply, status: number, error: string) {
   return reply.code(status).send({ error });
+}
+
+// --- secure-token collection (app.fleet.dev → secrets.archagentix.com) ---
+
+const CREDENTIAL_PROVIDERS = {
+  qoder: () => config.qoderCredentialSecretKey,
+  openrouter: () => config.openrouterCredentialSecretKey,
+} as const;
+type CredentialProvider = keyof typeof CREDENTIAL_PROVIDERS;
+
+interface OrgSecretRef {
+  name: string;
+  namespace: string;
+}
+
+// Every per-org LiteLLM Secret (the onboarding `key.ts` objects, one per project)
+// carries the org label, so it doubles as the inventory of where a BYOK credential
+// must be written — the same read the qoder rotation loop uses, scoped to one org.
+async function orgTenantSecrets(orgId: string): Promise<OrgSecretRef[]> {
+  const found = await listJson<{ metadata?: { name?: string; namespace?: string } }>(
+    'secrets',
+    `fleet.local/org-id=${orgId}`,
+  );
+  return found
+    .map((s) => ({ name: s.metadata?.name ?? '', namespace: s.metadata?.namespace ?? '' }))
+    .filter((s) => s.name !== '' && s.namespace !== '');
+}
+
+// The credential is in effect from the org's own Secret (BYOK) if ANY project
+// Secret carries the key; otherwise from the shared platform Secret; otherwise not
+// configured. Only presence is reported — a value is never read back to a browser.
+async function credentialSource(provider: CredentialProvider, orgId: string): Promise<'tenant' | 'platform' | 'none'> {
+  const key = CREDENTIAL_PROVIDERS[provider]();
+  const secrets = await orgTenantSecrets(orgId);
+  for (const ref of secrets) {
+    const secret = await getJson<{ data?: Record<string, string> }>('secret', ref.name, ref.namespace);
+    if (secret?.data?.[key]) return 'tenant';
+  }
+  const shared = await getJson<{ data?: Record<string, string> }>(
+    'secret',
+    config.platformSecretName,
+    config.platformSecretNamespace,
+  );
+  if (shared?.data?.[key]) return 'platform';
+  return 'none';
 }
 
 export async function orgRoutes(app: FastifyInstance): Promise<void> {
@@ -184,5 +232,58 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     const { sessionId } = request.query as { sessionId?: string };
     const res = await langfuse.traces({ sessionId, userId: user.email });
     return { traces: res.data ?? [] };
+  });
+
+  // Owner-only credential status. Masked: {provider → 'tenant'|'platform'|'none'},
+  // never the value or a derived hint.
+  app.get('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request) => {
+    const { orgId } = request.params as { orgId: string };
+    const { user } = await orgContext(request, orgId);
+    await assertOwner(orgId, user.id);
+    const providers = Object.keys(CREDENTIAL_PROVIDERS) as CredentialProvider[];
+    const credentials = await Promise.all(
+      providers.map(async (provider) => ({ provider, source: await credentialSource(provider, orgId) })),
+    );
+    return { credentials };
+  });
+
+  // Owner-only secure collection. The browser encrypts a one-time share at
+  // secrets.archagentix.com and hands back {shareId, keyMaterial} over postMessage;
+  // here we read + decrypt + burn that single share and write the recovered value
+  // into the org's own tenant Secret(s), which override the shared platform key.
+  app.post('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request, reply) => {
+    const { orgId } = request.params as { orgId: string };
+    const { user } = await orgContext(request, orgId);
+    await assertOwner(orgId, user.id);
+
+    const body = (request.body ?? {}) as { provider?: string; shareId?: string; keyMaterial?: string };
+    const provider = body.provider as CredentialProvider;
+    if (!CREDENTIAL_PROVIDERS[provider]) return refused(reply, 400, 'provider must be "qoder" or "openrouter"');
+    if (!body.shareId || !body.keyMaterial) return refused(reply, 400, 'shareId and keyMaterial are required');
+
+    const secrets = await orgTenantSecrets(orgId);
+    if (secrets.length === 0) {
+      return refused(reply, 409, 'onboard the organisation first — there is no tenant Secret to store the credential in');
+    }
+
+    let plaintext: string;
+    try {
+      plaintext = await consumeShare(body.shareId, body.keyMaterial);
+    } catch (err) {
+      // consumeShare messages are value-free by construction (dead link, wrong key,
+      // passphrase-protected, oversize); surfacing them cannot leak the secret.
+      return refused(reply, 422, err instanceof Error ? err.message : String(err));
+    }
+
+    const key = CREDENTIAL_PROVIDERS[provider]();
+    const value = Buffer.from(plaintext, 'utf8').toString('base64');
+    try {
+      // patchSecret writes data via a 0600 temp file, so the value never enters
+      // argv or a log line; it also merge-patches, leaving the LiteLLM `key` intact.
+      for (const ref of secrets) await patchSecret(ref.name, ref.namespace, { data: { [key]: value } });
+    } catch (err) {
+      return refused(reply, 502, `the app accepted the key but could not store it in the cluster: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return { provider, configured: true, source: 'tenant' };
   });
 }

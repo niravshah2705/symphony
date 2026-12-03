@@ -81,8 +81,7 @@ spec:
               port: redis
             initialDelaySeconds: 15
             periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "redis" "probe" "liveness") | nindent 12 }}
           readinessProbe:
             exec:
               command:
@@ -90,8 +89,7 @@ spec:
                 - ping
             initialDelaySeconds: 5
             periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 3
+            {{- include "flexprice.infraProbeTimings" (dict "root" $ "service" "redis" "probe" "readiness") | nindent 12 }}
   {{- if .Values.redisConfig.internal.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
