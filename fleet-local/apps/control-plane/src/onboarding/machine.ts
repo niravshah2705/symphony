@@ -12,6 +12,10 @@ export interface StepContext<S extends string = OnboardingStepId> {
   orgId: string;
   orgSlug: string;
   orgName: string;
+  // Persisted on the org row and read back on every resume: it selects between the
+  // shared namespace and a private tenant-<uuid> one, and the choice is made before any
+  // cluster object exists to infer it from.
+  dedicatedPool: boolean;
   userId: string;
   userEmail: string;
   // Results of already-completed steps, keyed by step id (e.g. project uuid,

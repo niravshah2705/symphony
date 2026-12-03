@@ -1,13 +1,21 @@
-# The BFF runs the onboarding machine: it creates org namespaces, applies kagent
-# (api.kagent.dev) and Substrate (ate.dev) CRs, manages team-key Secrets, and
-# re-applies the substrate parent release with --reuse-values (which renders
-# cluster-scoped SandboxConfigs + RBAC). That last step needs cluster-wide write
-# access, so for this LOCAL single-cluster prototype the BFF SA is bound to
-# cluster-admin.
+# The BFF runs the onboarding machine: it applies kagent (api.kagent.dev) and
+# Substrate (ate.dev) CRs, manages the per-tenant key Secret, and — only for a
+# dedicated-pool org — creates its namespace, WorkerPool and ServiceAccount. A
+# shared-mode org provisions nothing cluster-wide: its objects are named into the
+# pre-existing tenant-common (see scripts/setup/s07b-shared-tenant.sh), and the BFF
+# only reads it. Re-applying the substrate parent release with --reuse-values renders
+# cluster-scoped SandboxConfigs + RBAC, which needs cluster-wide write access, so for
+# this LOCAL single-cluster prototype the BFF SA is bound to cluster-admin.
+#
+# Because that binding is cluster-wide, it is NOT what separates two tenants sharing
+# tenant-common: an actor's own permissions come from sa-common, so the shared namespace
+# is a capacity boundary, not a security one (charts/kagent-tenant/README.md).
 #
 # PRODUCTION: replace this with a scoped ClusterRole (namespaces; api.kagent.dev
-# + ate.dev CRs; secrets/configmaps/serviceaccounts in org-* and ate-system;
-# rbac escalation only for the substrate release) — do not ship cluster-admin.
+# + ate.dev CRs; secrets/configmaps/serviceaccounts in org-*, tenant-* and
+# ate-system; rbac escalation only for the substrate release) — do not ship
+# cluster-admin. A shared-mode BFF needs get on namespace/workerpool/serviceaccount
+# in tenant-common but no create or delete there.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

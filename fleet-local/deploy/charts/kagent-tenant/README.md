@@ -1,8 +1,9 @@
 # kagent-tenant
 
 One Helm release per tenant: a ModelConfig, a Harness, an AgentTemplate and an
-Agent — plus an EgressPolicy for any agent that dials outside the cluster — all
-prefixed `<tenant>-<kind>-<name>` and labelled `kagent.dev/tenant=<tenant>`.
+Agent — plus an EgressPolicy for any agent that dials outside the cluster. Objects
+are named `<namePrefix><kind>-<name><nameSuffix>` (see [Naming
+modes](#naming-modes)) and labelled `kagent.dev/tenant=<tenant.id>`.
 
 Application code installs it directly — nothing here depends on Terraform:
 
@@ -13,16 +14,38 @@ helm upgrade --install northwind ./charts/kagent-tenant \
   --set tenant.snapshotRoot=gs://symphony-snapshots-prod/northwind
 ```
 
+## Naming modes
+
+The chart composes object names from two optional values, so one chart serves every
+placement the fleet uses. `tenant.id` stays the label value and the snapshot segment
+in all three; it is only the default prefix.
+
+| mode | `namePrefix` | `nameSuffix` | agent name | Secret |
+|---|---|---|---|---|
+| omitted (legacy/platform) | `<tenant.id>-` | `` | `acme-agent-worker` | `litellm-acme-default` |
+| shared namespace | `""` | `-<token>` | `agent-worker-60c90971` | `secrets-litellm-60c90971` |
+| private namespace | `""` | `""` | `agent-worker` | `secrets-litellm` |
+
+Both must be settable to the empty string, which is why the chart tests `hasKey`
+rather than `default`: `default` cannot tell "unset" from "deliberately empty", and
+"deliberately empty" is the whole point of the private-namespace mode.
+
+`apps/control-plane/src/onboarding/names.ts` is what decides which mode a tenant is
+in; `ci/values-{fleet,shared,dedicated}.yaml` are the three fixtures that pin the
+contract.
+
 ## What a tenant is here
 
-A tenant is a **name prefix, a credential reference and a snapshot root** — not
-a Kubernetes namespace. Everything lands in `namespace:` (default `kagent`).
+A tenant is a **name decoration, a credential reference and a snapshot root** — not
+necessarily a Kubernetes namespace. Everything lands in `namespace:` (default `kagent`).
 
 That is forced by kagent, not chosen for convenience:
 `Harness.spec.substrate.workerPoolRef` is a `LocalObjectReference` resolved in
 the Harness's own namespace (`compiler.go:169` in kagent's translator), so every
-Harness must sit in the namespace that holds its WorkerPool. This deployment
-runs one shared pool.
+Harness must sit in the namespace that holds its WorkerPool. **A namespace shares one
+pool, and therefore shares actor compute, with everyone else in it.** That is why a
+shared namespace needs the per-org `nameSuffix`: two releases with identical names in
+one namespace do not fail, they adopt each other.
 
 ### Isolation you get
 
@@ -32,19 +55,30 @@ not the backend's own scheme. Tenant A's actor cannot read tenant B's snapshots
 even from the same namespace, because the credential it is handed does not
 extend to B's prefix.
 
+**Credentials stay out of the render.** `models[].apiKeySecret` and
+`egress[].destinations[].authentication.secretRef` reference a Secret by *name*, and
+the fleet keeps one Secret per tenant even in a shared namespace, so no tenant's
+release names another's credential values.
+
 ### Isolation you do not get
 
 **There is no API isolation.** Kubernetes RBAC has no way to scope a verb to a
-resource *name*, so anyone with `get` on `agents.api.kagent.dev` in the tenant
-namespace can list every tenant's Agent, Harness, ModelConfig and Secret
-*names* (never their values — those live in Secrets this chart only references).
+resource *name*, so anyone with `get` on `agents.api.kagent.dev` in the namespace can
+list every tenant's Agent, Harness, ModelConfig and Secret *names*. Names carry a
+tenant token in shared mode, so this reveals which tenants exist — never their values.
 
-For most agent fleets that is acceptable: the objects describe behaviour, and
-credentials stay out of them. If a deployment needs tenants that cannot see each
-other at all, set `namespace:` per tenant **and** create a WorkerPool in each of
-those namespaces (the platform module renders `substrateWorkerPool`, so it is a
-values change on both sides). `NOTES.txt` prints the pool check for exactly that
-case.
+**A shared namespace shares its Secrets.** Names are how tenants are told apart here,
+not boundaries: the namespace holds one `secrets-litellm-<token>` per tenant and RBAC
+cannot see the difference between them. Anyone with `get secret` in `tenant-common`
+reads every shared tenant's LiteLLM virtual key and Qoder job token. So a shared-mode
+tenant is a **capacity** decision, not a security boundary. The dedicated mode puts one
+tenant in `tenant-<uuid>` with its own pool and its own `secrets-litellm`, and that is
+the configuration to reach for when tenants must not read each other's credentials.
+Before relying on either, measure it in your cluster: exec into a worker pod and try to
+read a sibling Secret.
+
+The `kagent` namespace default in `values.yaml` is the widest case of the same thing —
+platform-installed tenants share the pool *and* the namespace there by design.
 
 ## Model defaults
 
@@ -74,9 +108,13 @@ policy that authenticates `https://api.example.com` and also needs
 whose `Authorization` the runtime derives from a signature must be granted
 *without* `authentication`, or the rewrite invalidates the request it signs.
 
-`ci/values-{kind,fleet}.yaml` are the render fixtures and `ci/values-invalid.yaml`
-is the negative fixture: `helm template` must exit non-zero on it (see the header
-for the four defects it carries).
+`ci/values-fleet.yaml` (legacy), `ci/values-shared.yaml` and `ci/values-dedicated.yaml`
+are the three render fixtures — `ci/values-fleet.yaml` doubles as the backward
+compatibility gate: with no `namePrefix`/`nameSuffix` it must render byte-identically to
+the pre-refactor chart, because releases installed under those names are live.
+`ci/values-{kind,gke}.yaml` cover the platform namespace and GCS, and
+`ci/values-invalid.yaml` is the negative fixture: `helm template` must exit non-zero on
+it (see the header for the four defects it carries).
 
 `Harness.spec.env` remains the one place a secret must *not* appear, and an
 `EgressPolicy` spec does not carry a value either: both reference the Secret by
@@ -109,7 +147,10 @@ cleanly and then never reconcile:
   with that acknowledgement — the CLI must be handed the inert envelope, because a
   real token is frozen into the ActorTemplate snapshot and cannot be rotated.
 - Every entry needs a `name`, and names must be unique within a list — two
-  entries sharing one would render one object and silently drop the other.
+  entries sharing one would render one object and silently drop the other. The
+  assembled `<namePrefix><kind>-<name><nameSuffix>` must also fit Kubernetes'
+  63-character name limit, which the prefix and suffix spend too: a long catalog id
+  fails the render instead of applying an object no reference can name.
 - `egress[]` entries need at least one `destinations[].origin`, and any
   destination with `authentication` needs a `secretRef` with both `name` and
   `key` on an exact origin: a policy that grants nothing applies cleanly and then
@@ -129,5 +170,5 @@ cleanly and then never reconcile:
 
 `memory` and `compaction` pass through verbatim, so their CEL rules stay the
 CRD's job rather than a second copy that can drift. Because the passthrough is
-unprefixed, a `modelConfigRef` inside it must carry the full
-`<tenant>-model-<name>`.
+undecorated, a `modelConfigRef` inside it must carry the full assembled name for the
+mode: `<tenant>-model-<name>`, `model-<name>-<token>`, or `model-<name>`.

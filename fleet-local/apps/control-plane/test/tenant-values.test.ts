@@ -17,6 +17,7 @@ import {
   QODER_TOKEN_PLACEHOLDER_ENV,
   type TenantValuesConfig,
 } from '../src/onboarding/tenant-values.ts';
+import { resolveNaming } from '../src/onboarding/names.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'a'.repeat(64)}`;
 const claudeDigest = `ghcr.io/niravshah2705/symphony/claude-runtime@sha256:${'b'.repeat(64)}`;
@@ -48,16 +49,88 @@ const byoCatalog: ModelCatalogEntry[] = [
   { ...DEEPAGENT_CATALOG_ENTRY },
   { ...DEEPSEEK_CATALOG_ENTRY },
 ];
+
+// Every name in the document comes from naming, so each mode is one input away. These
+// three are the fixtures: the rest of the suite renders legacy (byte-compatibility with
+// the live orgs) and the mode test below renders the other two.
+const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
+const namings = {
+  legacy: resolveNaming({ orgId: 'org-uuid', orgSlug: 'demo' }),
+  shared: resolveNaming({ orgId: UUID, orgSlug: UUID }),
+  dedicated: resolveNaming({ orgId: UUID, orgSlug: UUID, dedicatedPool: true }),
+};
 const input = (over: Partial<Parameters<typeof buildTenantValues>[0]> = {}) =>
   buildTenantValues({
     orgId: 'org-uuid',
-    orgSlug: 'demo',
+    naming: namings.legacy,
     projectId: 'proj-uuid',
-    secretName: 'litellm-demo-default',
     catalog,
     cfg: cfg(),
     ...over,
   });
+
+// The chart composes object names from tenant.namePrefix/<kind>-<name>/nameSuffix, so the
+// values document must carry the decorations and nothing else may re-derive them.
+test('each mode contributes its own namespace, pool, secret and name decorations', () => {
+  assert.deepEqual(
+    Object.entries(namings).map(([mode, naming]) => {
+      const v = input({ orgId: naming.orgId, naming });
+      return {
+        mode,
+        namespace: v.namespace,
+        pool: v.workerPool.name,
+        secret: v.litellm.apiKeySecret,
+        tenant: v.tenant,
+        // The qoder ModelConfig is the only per-model Secret reference; it must name
+        // this tenant's own Secret in every mode, since substitution reads it by name.
+        model: v.models.find((m) => m.name === 'qoder')?.apiKeySecret,
+      };
+    }),
+    [
+      {
+        mode: 'legacy',
+        namespace: 'org-demo',
+        pool: 'org-demo',
+        secret: 'litellm-demo-default',
+        // tenant.id stays the slug: it is the snapshot segment and the label value the
+        // live releases already carry.
+        tenant: {
+          id: 'demo',
+          namePrefix: 'demo-',
+          nameSuffix: '',
+          snapshotRoot: 's3://ate-snapshots/demo',
+        },
+        model: 'litellm-demo-default',
+      },
+      {
+        mode: 'shared',
+        namespace: 'tenant-common',
+        pool: 'pool-common',
+        secret: 'secrets-litellm-60c90971',
+        tenant: {
+          id: UUID,
+          namePrefix: '',
+          nameSuffix: '-60c90971',
+          snapshotRoot: `s3://ate-snapshots/${UUID}`,
+        },
+        model: 'secrets-litellm-60c90971',
+      },
+      {
+        mode: 'dedicated',
+        namespace: `tenant-${UUID}`,
+        pool: `pool-${UUID}`,
+        secret: 'secrets-litellm',
+        tenant: {
+          id: UUID,
+          namePrefix: '',
+          nameSuffix: '',
+          snapshotRoot: `s3://ate-snapshots/${UUID}`,
+        },
+        model: 'secrets-litellm',
+      },
+    ],
+  );
+});
 
 test('the qoder agent binds a byo harness carrying the pinned image and command', () => {
   const v = input();

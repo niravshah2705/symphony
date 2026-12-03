@@ -1,7 +1,11 @@
-# Canonical fleet tenant wiring (reference for the BFF onboarding step 4/5).
-# ORG_UUID / PROJECT_UUID are replaced at install time with the canonical UUIDs
-# minted in onboarding steps 1 and 2b — the SAME ids used in LiteLLM, Flexprice,
-# baggage and the namespace label fleet.local/org-id.
+# Canonical fleet tenant wiring — the LEGACY naming mode, kept as the chart's
+# backward-compatibility fixture. ORG_UUID / PROJECT_UUID are replaced at install
+# time with the canonical UUIDs minted in onboarding steps 1 and 2b — the SAME ids
+# used in LiteLLM, Flexprice, baggage and the namespace label fleet.local/org-id.
+#
+# namePrefix/nameSuffix are deliberately ABSENT here: their absence is what proves a
+# release installed before the naming refactor still renders byte-identically (see
+# ci/values-shared.yaml and ci/values-dedicated.yaml for the two new modes).
 namespace: org-demo
 tenant:
   id: demo

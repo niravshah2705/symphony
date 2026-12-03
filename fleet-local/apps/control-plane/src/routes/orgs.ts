@@ -1,13 +1,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireAuth } from '../auth/plugin.ts';
 import { assertMember, orgsForUser } from '../db/users.ts';
-import { ensureOrg, findOrgById, findOrgBySlug, setOrgStatus, addMember } from '../db/orgs.ts';
+import { addMember, createOrg, findOrgById, orgNameTaken, setOrgStatus } from '../db/orgs.ts';
 import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
-import { runOrgOnboarding } from '../onboarding/run.ts';
+import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
 import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
-import { assertRfc1123Slug } from '../onboarding/names.ts';
 import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
 import { reconcile } from '../costs/reconcile.ts';
 import { defaultWindow } from '../costs/flexprice.ts';
@@ -87,17 +86,29 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/orgs', { preHandler: requireAuth }, async (request, reply) => {
-    const body = (request.body ?? {}) as { slug?: string; name?: string };
-    if (!body.slug || !body.name) return refused(reply, 400, 'slug and name are required');
-    assertRfc1123Slug(body.slug);
-    // ensureOrg upserts by unique slug, so an off org would otherwise hand a brand
-    // new owner the dead org's row id — its projects, sessions, snapshot root and
-    // possibly its stale atespace policy.
-    const existing = await findOrgBySlug(body.slug);
-    if (existing && (existing.status === 'offboarding' || existing.status === 'deleted')) {
-      return refused(reply, 409, `slug "${body.slug}" is reserved by a removed organisation`);
+    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean };
+    if (!body.name?.trim()) return refused(reply, 400, 'name is required');
+    const dedicatedPool = body.dedicatedPool === true;
+    // Nothing user-typed names a cluster object any more — the id is a uuid the DB mints
+    // — so a double submit cannot be caught by a slug conflict. The name is what a
+    // second click collides on, and it is the only thing the operator recognises.
+    if (await orgNameTaken(body.name)) {
+      return refused(reply, 409, `an organisation named "${body.name}" already exists`);
     }
-    const org = await ensureOrg(body.slug, body.name);
+    // Fail before writing the row: a shared-mode org with no tenant-common would create
+    // an org that fails three steps into onboarding, leaving a row, a member and a
+    // Flexprice customer behind for a cluster that was never set up. getJson swallows a
+    // transient API error as "absent", so the wording covers both — either way the
+    // operator's next action is the same.
+    if (!dedicatedPool && !(await getJson('namespace', config.sharedNamespace))) {
+      return refused(
+        reply,
+        409,
+        `the shared tenant namespace "${config.sharedNamespace}" is not readable from the control plane — ` +
+          'run scripts/setup/s07b-shared-tenant.sh (or create the organisation with a dedicated worker pool)',
+      );
+    }
+    const org = await createOrg(body.name.trim(), dedicatedPool);
     await addMember(org.id, request.fleetUser!.id, 'owner');
     return reply.code(201).send({ org });
   });
@@ -133,12 +144,15 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     if (org.status === 'offboarding') {
       return refused(reply, 409, 'this organisation is being removed; onboarding is closed');
     }
+    if (isOnboarding(orgId)) {
+      return refused(reply, 409, 'an onboarding run is already in progress for this organisation');
+    }
     reply.hijack();
     reply.raw.writeHead(200, sseHeaders());
     const send = (event: string, data: unknown) => reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     try {
       const { states, complete } = await runOrgOnboarding(
-        { orgId, orgSlug: org.slug, orgName: org.name, userId: user.id, userEmail: user.email },
+        { orgId, orgSlug: org.slug, orgName: org.name, dedicatedPool: org.dedicated_pool, userId: user.id, userEmail: user.email },
         ({ state }) => send('step', state),
       );
       send('done', { complete, states });
@@ -189,7 +203,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     };
     try {
       const { states, complete } = await runOrgOffboarding(
-        { orgId, orgSlug: org.slug, orgName: org.name, userId: user.id, userEmail: user.email },
+        { orgId, orgSlug: org.slug, orgName: org.name, dedicatedPool: org.dedicated_pool, userId: user.id, userEmail: user.email },
         ({ state }) => send('step', state),
       );
       // An incomplete run leaves the org in offboarding: still gated, still visible

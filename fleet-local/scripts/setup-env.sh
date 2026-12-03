@@ -40,6 +40,7 @@ STEPS=(
   "5:setup/s05-observability.sh:otel collector + Jaeger + Prometheus (+ Langfuse & litellm bridge once substrate is up)"
   "6:setup/s06-substrate.sh:Substrate control plane (crds + ate-setup bootstrap + chart + fleet overlay)"
   "7:setup/s07-kagent.sh:kagent (helm, trusted-proxy) + load-bearing :8083 NetworkPolicy"
+  "7b:setup/s07b-shared-tenant.sh:shared tenant namespace (tenant-common + pool-common) — required before any org is created"
   "8:setup/s08-certificates.sh:mkcert TLS + Google OAuth secret + dbs/bucket (00-prereqs.sh)"
   "9:setup/s09-services.sh:oauth2-proxy + Ingresses + BFF/SPA + Flexprice seed (existing scripts)"
   "10:setup/s10-gcp-identity.sh:BFF→Firestore Workload Identity for BYOK intake (hosted GKE only; no-op on kind) — auth docs: docs/AUTH-CONFIGURATION.md"
@@ -71,7 +72,9 @@ run_step() {
 for s in "${STEPS[@]}"; do
   IFS=: read -r n script desc <<<"$s"
   [ -n "$ONLY" ] && { [ "$n" = "$ONLY" ] && run_step "$n" "$script" "$desc"; continue; }
-  [ "$n" -ge "$FROM" ] && run_step "$n" "$script" "$desc"
+  # "7b" is a sub-step of 7, so --from/--until compare on the integer part: an
+  # ordinal with a letter suffix would otherwise abort this loop under set -e.
+  [ "${n%%[!0-9]*}" -ge "$FROM" ] && run_step "$n" "$script" "$desc"
   # 5b: on a fresh cluster step 5 skips Langfuse — its stores need substrate's
   # RustFS (step 6) AND the langfuse DB/bucket that step 8 (00-prereqs)
   # creates, so the re-run rides after step 8. Cheap where it already ran;

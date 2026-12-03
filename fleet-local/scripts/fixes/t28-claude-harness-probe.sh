@@ -6,17 +6,23 @@
 #   /v1/messages (Anthropic ModelConfig) or Codex calls /v1/responses (OpenAI
 #   ModelConfig, apiFormat responses; model + base URL from the CR, key injected
 #   by the egress gateway — never in the CR) -> nemotron reply -> Checkpoint.
-# Usage: bash scripts/fixes/t28-claude-harness-probe.sh [agent-name]
+# Usage: NS=<namespace> bash scripts/fixes/t28-claude-harness-probe.sh <agent-name>
+#        Both are required: object names now depend on the tenant's naming mode, so a
+#        default that points at one org's namespace would probe an agent that is not there.
+#        Resolve them for an org with scripts/fixes/_naming.sh:
+#          . scripts/fixes/_naming.sh
+#          resolve_tenant_names <orgId> <slug> <dedicated_pool>
+#          NS=$TENANT_NS bash scripts/fixes/t28-claude-harness-probe.sh "$(tenant_agent <modelId>)"
 #        EXPECT=<token> WIRE=<messages|responses> to change the evidence line.
 #        PROMPT=<text> to send something other than the echo probe (t29 uses
 #        a fetch-and-quote prompt).
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
 k() { kubectl --context "$CTX" "$@"; }
-AGENT=${1:-test-agent-nemotron-claude-worker}
+AGENT=${1:?"usage: NS=<namespace> $0 <agent-name>"}
 EXPECT=${EXPECT:-P7-CLAUDE-HARNESS-OK}
 WIRE=${WIRE:-messages}
-NS=${NS:-org-test}
+NS=${NS:?"usage: NS=<namespace> $0 <agent-name> — the tenant namespace, not a default"}
 PROMPT=${PROMPT:-}
 EMAIL=${EMAIL:-$(k -n flexprice exec -i flexprice-postgresql-0 \
   -- env PGPASSWORD="$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \

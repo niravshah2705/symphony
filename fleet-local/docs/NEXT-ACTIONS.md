@@ -17,6 +17,16 @@ NOTE: `helm -n ate-system list` showed substrate `pending-upgrade` at
 recon time (user ran an upgrade in another thread) — confirm it reached
 `deployed` before the next timing-sensitive test.
 
+**2026-12-03: tenant naming landed** — `orgs.slug = orgs.id` (uuid, never typed), three
+detected modes (legacy / shared / dedicated, `onboarding/names.ts`), the chart composes
+`<namePrefix><kind>-<name><nameSuffix>`, and `tenant-common` + `pool-common` + `sa-common`
++ their substrate gate are **cluster infrastructure** from the new
+`scripts/setup/s07b-shared-tenant.sh` (step 7b) that shared-mode onboarding only verifies
+and offboarding never deletes. The UI asks for a name plus an optional "Dedicated worker
+pool" checkbox. Details: SETUP-ENVIRONMENT.md "Tenant naming: three modes"; the defects
+found on the way: TROUBLESHOOTING.md T-21. Existing orgs (`org-aaa`, `org-apple`,
+`org-final`) were deliberately left on legacy names — no backfill, detection covers them.
+
 ## State snapshot (current)
 
 - NetworkPolicy `kagent -n kagent get networkpolicy kagent-controller-ingress`

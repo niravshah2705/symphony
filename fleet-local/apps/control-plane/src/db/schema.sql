@@ -16,6 +16,17 @@ CREATE TABLE IF NOT EXISTS orgs (
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS status_updated_at timestamptz NOT NULL DEFAULT now();
 
+-- Where the org's kagent objects go. false (the default) = the cluster-provisioned
+-- shared namespace tenant-common on pool-common; true = a private tenant-<uuid>
+-- namespace with its own pool. This is the ONE naming input that cannot be derived,
+-- because the choice is made before any cluster object exists to read it back from:
+-- mode, token and every object name come from onboarding/names.ts.
+--
+-- slug stays UNIQUE and is now the id for orgs created after this change; it differs
+-- only for the pre-existing org-<slug> tenants, which is precisely how names.ts
+-- identifies them as legacy and leaves their names alone.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS dedicated_pool boolean NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS users (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email       text NOT NULL UNIQUE,

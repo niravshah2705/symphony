@@ -6,19 +6,26 @@
 # wizard again. Mirrors apps/control-plane/src/onboarding/steps/workflow.ts
 # values exactly (that file stays canonical for NEW orgs).
 #
+# Names come from scripts/fixes/_naming.sh, the bash mirror of onboarding/names.ts,
+# so one run reaches a legacy org (org-<slug>, <slug>-agent-<id>-worker), a shared
+# org (tenant-common, agent-<id>-worker-<uuid8>) and a dedicated org (tenant-<uuid>,
+# agent-<id>-worker) without a single hardcoded name.
+#
 # What it does per org/project row in fleet_control:
 #   1) LiteLLM /team/update + /key/update  -> models = catalog + openrouter/*
 #      (the existing secret key was minted pre-P6 with just mock-gpt+claude)
-#   2) helm upgrade <slug>-kagent-tenant with the catalog values (helm prunes
+#   2) helm upgrade <release> with the catalog values (helm prunes
 #      the legacy single agent <slug>-agent-worker and renders worker-<id>)
 #   3) wait for every Agent Ready (substrate golden build per new agent)
-#   4) projects.agent_name -> <slug>-agent-<defaultId>-worker (chat default)
+#   4) projects.agent_name -> the default model's agent (chat default)
 # No credential is printed; the master key is read from the BFF pod env in-pod.
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
 k() { kubectl --context "$CTX" "$@"; }
 BFF=( -n fleet-system )
 BFF_TARGET=deploy/fleet-bff
+# shellcheck source=./_naming.sh
+. "$(dirname "$0")/_naming.sh"
 
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
 fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
@@ -27,6 +34,12 @@ fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
 CATALOG=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_MODELS}' | tr -d '\n\r')
 [ -n "$CATALOG" ] || { echo "FLEET_MODELS missing from fleet-bff-config — apply deploy/bff/configmap.yaml first" >&2; exit 1; }
 CHART=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.TENANT_CHART_PATH}')
+SNAPSHOT_ROOT=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.SNAPSHOT_ROOT}')
+SNAPSHOT_ROOT=${SNAPSHOT_ROOT:-s3://ate-snapshots}
+# The shared namespace is cluster infrastructure; read which one the control plane is
+# configured against rather than assuming the default it was written with.
+FLEET_SHARED_NAMESPACE=${FLEET_SHARED_NAMESPACE:-$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.FLEET_SHARED_NAMESPACE}')}
+export FLEET_SHARED_NAMESPACE
 LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 
 CLAUDE_IMAGE='ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4'
@@ -46,17 +59,20 @@ AGENTS=$(jq -c '[ .[] | {name:(.id+"-worker"), template:(.id+"-coding"), harness
 DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$CATALOG")
 LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
 
-rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'') from orgs o join projects p on p.org_id=o.id;")
+rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
 
-# ORG_FILTER=<slug> restricts the run to one tenant (verify org-test first).
+# ORG_FILTER=<slug> restricts the run to one tenant. With uuid slugs the slug is the org
+# id, so a new-mode org is filtered by its uuid; the name is easier to read:
+#   ORG_FILTER=$(fp "select slug from orgs where name='Demo';")
 ORG_FILTER=${ORG_FILTER:-}
-while IFS='|' read -r slug orgId projId projSlug projNs; do
+while IFS='|' read -r slug orgId projId projSlug projNs dedicated; do
   [ -n "$slug" ] || continue
   if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
-  ns=${projNs:-org-$slug}
-  secret="litellm-$slug-$projSlug"
-  echo "== org $slug ($ns) =="
+  resolve_tenant_names "$orgId" "$slug" "$dedicated" "$projSlug" "$projNs"
+  ns=$TENANT_NS
+  secret=$TENANT_SECRET
+  echo "== org $slug ($ns, $TENANT_MODE) =="
 
   # 1) LiteLLM team + key model lists (in-pod: keys travel only via stdin/env,
   #    never argv/logs). /key/list on this build exposes only token hashes, so
@@ -81,14 +97,18 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     })().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
   ' "$LITELLM_URL" "$LMODELS" "$projId"
 
-  # 2) helm upgrade with the catalog values (mirror of workflowStep).
+  # 2) helm upgrade with the catalog values (mirror of workflowStep). The name
+  #    decorations go in as values: the chart composes every object name from
+  #    tenant.namePrefix/<kind>-<name>/tenant.nameSuffix, and only shared mode
+  #    carries a suffix — without it two orgs in tenant-common adopt each other.
   vals=$(jq -n --argjson models "$MODELS" --argjson tmpls "$TMPLS" --argjson agents "$AGENTS" \
-    --arg ns "$ns" --arg id "$slug" --arg snapRoot "s3://ate-snapshots/$slug" \
+    --arg ns "$ns" --arg id "$TENANT_ID" --arg snapRoot "$(tenant_snapshot_root "$SNAPSHOT_ROOT")" \
+    --arg prefix "$NAME_PREFIX" --arg suffix "$NAME_SUFFIX" --arg pool "$TENANT_POOL" \
     --arg secret "$secret" --arg url "$LITELLM_URL" --arg orgId "$orgId" --arg projId "$projId" \
     --arg cimage "$CLAUDE_IMAGE" --argjson hasClaude "$HAS_CLAUDE" --argjson hasCodex "$HAS_CODEX" '{
     namespace: $ns,
-    tenant: { id: $id, snapshotRoot: $snapRoot },
-    workerPool: { name: $ns },
+    tenant: { id: $id, namePrefix: $prefix, nameSuffix: $suffix, snapshotRoot: $snapRoot },
+    workerPool: { name: $pool },
     litellm: { baseUrl: ($url + "/v1"), anthropicBaseUrl: $url, apiKeySecret: $secret, apiKeySecretKey: "key" },
     models: ($models | map(if (.provider == "Anthropic") or .noDefaultHeaders then . else . + { defaultHeaders: { "x-fleet-org-id": $orgId, "x-fleet-project-id": $projId } } end)),
     harnesses: ([{ name: "app", type: "kagent", env: [
@@ -109,16 +129,17 @@ while IFS='|' read -r slug orgId projId projSlug projNs; do
     commonLabels: { "fleet.local/org-id": $orgId, "fleet.local/project-id": $projId }
   }')
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t26-values.json" <<<"$vals"
-  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$slug-kagent-tenant" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
-  echo "helm release $slug-kagent-tenant upgraded"
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm upgrade --install "$TENANT_RELEASE" "$CHART" -n "$ns" -f /tmp/t26-values.json >/dev/null </dev/null
+  echo "helm release $TENANT_RELEASE upgraded"
 
   # 3) every per-model Agent Ready (first nemotron/claude golden build pulls a snapshot).
   for m in $(jq -r '.[].id' <<<"$CATALOG"); do
-    k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$slug-agent-$m-worker" --timeout=600s
+    k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$(tenant_agent "$m")" --timeout=600s
   done
 
   # 4) chat default follows the catalog default model.
-  fp "update projects set agent_name='$slug-agent-$DEF-worker' where id='$projId';" >/dev/null </dev/null
-  echo "projects.agent_name -> $slug-agent-$DEF-worker"
+  default_agent=$(tenant_agent "$DEF")
+  fp "update projects set agent_name='$default_agent' where id='$projId';" >/dev/null </dev/null
+  echo "projects.agent_name -> $default_agent"
 done <<<"$rows"
 echo "T26 OK — per-model agents live; pick the model in the chat dropdown"

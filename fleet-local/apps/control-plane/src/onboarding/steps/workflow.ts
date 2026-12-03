@@ -1,7 +1,8 @@
 import { config } from '../../config.ts';
 import { helmUpgradeInstall } from '../../clients/k8s.ts';
 import { mintQoderToken } from '../../credentials/qoderTokens.ts';
-import { helmRelease, orgNamespace, tenantId } from '../names.ts';
+import { assertNamesFit } from '../names.ts';
+import { tenantNaming } from '../../tenant-naming.ts';
 import { buildTenantValues } from '../tenant-values.ts';
 import type { StepExecutor } from '../machine.ts';
 
@@ -12,15 +13,31 @@ import type { StepExecutor } from '../machine.ts';
 export const workflowStep: StepExecutor = async (ctx) => {
   const projectId = ctx.results.project?.projectId as string | undefined;
   const secretName = ctx.results.key?.secretName as string | undefined;
+  const projectSlug = (ctx.results.project?.slug as string | undefined) ?? 'default';
   if (!projectId || !secretName) throw new Error('workflow step: project/key results missing');
 
-  const ns = orgNamespace(ctx.orgSlug);
-  const id = tenantId(ctx.orgSlug);
-  const values = buildTenantValues({
+  const naming = tenantNaming({
     orgId: ctx.orgId,
     orgSlug: ctx.orgSlug,
+    dedicatedPool: ctx.dedicatedPool,
+    projectSlug,
+  });
+  // The key step wrote the Secret this release is going to reference by name, so the two
+  // derivations must agree before anything is installed. A silent disagreement would
+  // render a ModelConfig pointing at a Secret that does not exist: the Agent reports
+  // not-Ready with no condition that names it.
+  if (secretName !== naming.secret) {
+    throw new Error(`workflow step: key step produced Secret "${secretName}", naming says "${naming.secret}"`);
+  }
+  // Names before mutation: an over-long catalog id must not be discovered after the
+  // Secret is minted and the substrate release is patched, when unwinding it is a job
+  // in its own right.
+  assertNamesFit(naming, config.modelCatalog);
+
+  const values = buildTenantValues({
+    orgId: ctx.orgId,
+    naming,
     projectId,
-    secretName,
     catalog: config.modelCatalog,
     cfg: {
       snapshotRoot: config.snapshotRoot,
@@ -48,10 +65,14 @@ export const workflowStep: StepExecutor = async (ctx) => {
   // is the failure this whole path exists to avoid. A tenant with no PAT returns
   // 'skipped' rather than throwing, so onboarding never blocks on a credential the
   // platform does not hold.
-  await mintQoderToken({ namespace: ns, secretName, orgId: ctx.orgId });
+  await mintQoderToken({ namespace: naming.namespace, secretName, orgId: ctx.orgId });
 
-  const release = helmRelease(ctx.orgSlug);
-  await helmUpgradeInstall({ release, chart: config.tenantChartPath, namespace: ns, values });
+  await helmUpgradeInstall({
+    release: naming.release,
+    chart: config.tenantChartPath,
+    namespace: naming.namespace,
+    values,
+  });
 
-  return { release, namespace: ns, tenantId: id, projectId };
+  return { release: naming.release, namespace: naming.namespace, tenantId: naming.tenantId, projectId };
 };

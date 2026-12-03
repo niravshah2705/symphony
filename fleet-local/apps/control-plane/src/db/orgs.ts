@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { one, query } from './client.ts';
+import { orgToken } from '../onboarding/names.ts';
 
 export type OrgStatus = 'active' | 'disabled' | 'offboarding' | 'deleted';
 
@@ -7,13 +9,10 @@ export interface OrgRow {
   slug: string;
   name: string;
   status: OrgStatus;
+  dedicated_pool: boolean;
 }
 
-const COLS = 'id, slug, name, status';
-
-export async function findOrgBySlug(slug: string): Promise<OrgRow | undefined> {
-  return one<OrgRow>(`SELECT ${COLS} FROM orgs WHERE slug = $1`, [slug]);
-}
+const COLS = 'id, slug, name, status, dedicated_pool';
 
 export async function findOrgById(id: string): Promise<OrgRow | undefined> {
   return one<OrgRow>(`SELECT ${COLS} FROM orgs WHERE id = $1`, [id]);
@@ -26,18 +25,67 @@ export async function orgStatus(id: string): Promise<OrgStatus | undefined> {
     .then((row) => row?.status);
 }
 
-// The DB mints the canonical org UUID (gen_random_uuid); every downstream system
-// adopts it verbatim. Find-or-create by slug keeps re-onboarding idempotent.
-// name only is updated on conflict: a re-run must never reset a lifecycle status.
-export async function ensureOrg(slug: string, name: string): Promise<OrgRow> {
+// A shared-mode org's objects are told apart from its neighbours in tenant-common by an
+// 8-character token of this id, and names — not labels — are what kagent resolves. Two
+// live orgs wearing the same token would therefore have one release adopt the other's
+// agents, templates and Secret. The uuid itself cannot collide; the truncated prefix can,
+// so the token is what is checked. A deleted org's objects are gone, so its token is free.
+async function tokenTaken(token: string): Promise<boolean> {
+  const row = await one<{ taken: number }>(
+    `SELECT 1 AS taken FROM orgs
+      WHERE status <> 'deleted' AND left(replace(id::text, '-', ''), 8) = $1
+      LIMIT 1`,
+    [token],
+  );
+  return row !== undefined;
+}
+
+// The DB mints the canonical org UUID and the slug IS that uuid: nothing derived from
+// user input names a cluster object any more. onboarding/names.ts turns the id into the
+// namespace/release/Secret/object names, so a row alone reproduces every name — which is
+// what lets offboarding rebuild them without reading the projects table.
+export async function createOrg(name: string, dedicatedPool = false): Promise<OrgRow> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const id = randomUUID();
+    if (await tokenTaken(orgToken(id))) continue;
+    // The two casts are load-bearing, not decoration: `id` is uuid and `slug` is text, and
+    // Postgres deduces ONE type per numbered parameter — `$1, $1` fails with
+    // "inconsistent types deduced for parameter $1" before a row is ever written.
+    const row = await one<OrgRow>(
+      `INSERT INTO orgs (id, slug, name, dedicated_pool) VALUES ($1::uuid, $1::text, $2, $3)
+       RETURNING ${COLS}`,
+      [id, name, dedicatedPool],
+    );
+    if (row) return row;
+  }
+  throw new Error('could not mint an organisation id whose name token is unique — retry the request');
+}
+
+// The org step runs inside a resumable machine, so it must adopt the row the route
+// created rather than assume it is missing. name only is written on conflict: a re-run
+// must never reset a lifecycle status or flip the pool mode.
+export async function ensureOrgById(orgId: string, name: string): Promise<OrgRow> {
   const row = await one<OrgRow>(
-    `INSERT INTO orgs (slug, name) VALUES ($1, $2)
-     ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name
+    `INSERT INTO orgs (id, slug, name) VALUES ($1::uuid, $1::text, $2)
+     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
      RETURNING ${COLS}`,
-    [slug, name],
+    [orgId, name],
   );
   if (!row) throw new Error('org upsert returned no row');
   return row;
+}
+
+// Slug uniqueness used to be the guard that made a repeated create mean the same org.
+// With an immutable uuid slug that is structurally impossible — every attempt mints a new
+// id — so the human name is what a double submit is caught on.
+export async function orgNameTaken(name: string, excludeId?: string): Promise<boolean> {
+  const row = await one<{ taken: number }>(
+    `SELECT 1 AS taken FROM orgs
+      WHERE status <> 'deleted' AND lower(name) = lower($1) AND ($2::uuid IS NULL OR id <> $2::uuid)
+      LIMIT 1`,
+    [name, excludeId ?? null],
+  );
+  return row !== undefined;
 }
 
 // A guarded transition: the WHERE clause is the concurrency check, so 0 rows means

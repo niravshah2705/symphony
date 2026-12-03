@@ -5,7 +5,7 @@
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
 import { FLEET_HEADERS, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
-import { litellmSecretKey, orgNamespace, tenantId, workerPoolName } from './names.ts';
+import { litellmSecretKey, type TenantNaming } from './names.ts';
 
 // OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
 // collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
@@ -82,9 +82,9 @@ export interface TenantValuesConfig {
 
 export interface TenantValuesInput {
   orgId: string;
-  orgSlug: string;
+  /** Every name this document needs, from onboarding/names.ts — never re-derived here. */
+  naming: TenantNaming;
   projectId: string;
-  secretName: string;
   catalog: readonly ModelCatalogEntry[];
   cfg: TenantValuesConfig;
 }
@@ -105,9 +105,8 @@ export const harnessName = (runtime?: string) =>
             : 'app';
 
 export function buildTenantValues(input: TenantValuesInput) {
-  const { orgId, orgSlug, projectId, secretName, cfg } = input;
-  const ns = orgNamespace(orgSlug);
-  const id = tenantId(orgSlug);
+  const { orgId, projectId, naming, cfg } = input;
+  const secretName = naming.secret;
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
   // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
   // Harness that does not exist would fail the chart's referential check with a
@@ -141,9 +140,18 @@ export function buildTenantValues(input: TenantValuesInput) {
   const hasByoLitellm = hasDeepagent || hasDeepseek;
 
   return {
-    namespace: ns,
-    tenant: { id, snapshotRoot: `${cfg.snapshotRoot}/${id}` },
-    workerPool: { name: workerPoolName(orgSlug) },
+    namespace: naming.namespace,
+    // The chart composes every object name as <namePrefix><kind>-<name><nameSuffix>, so
+    // both decorations are sent explicitly in every mode: a shared-mode install must not
+    // fall back to the legacy `<tenant.id>-` prefix, and a dedicated-mode one must not
+    // inherit a token. tenant.id stays the label value and the snapshot segment.
+    tenant: {
+      id: naming.tenantId,
+      namePrefix: naming.namePrefix,
+      nameSuffix: naming.nameSuffix,
+      snapshotRoot: naming.snapshotRoot(cfg.snapshotRoot),
+    },
+    workerPool: { name: naming.workerPool },
     litellm: {
       baseUrl: `${cfg.litellmUrl}/v1`,
       anthropicBaseUrl: cfg.litellmUrl,
@@ -196,9 +204,9 @@ export function buildTenantValues(input: TenantValuesInput) {
       // Empty image = the codex-harness shipped with the installed kagent release.
       ...(hasCodex ? [{ name: 'codex', type: 'codex', env: orgEnv }] : []),
       // custom-claude: the claude adapter on the fleet-published claude-runtime
-      // image, rendered in every tenant namespace as <tenant>-harness-custom-claude
-      // so an Agent can harnessRef it locally. Empty image disables it; the chart
-      // rejects an unpinned one.
+      // image, rendered in this tenant's namespace as the composed
+      // <namePrefix>harness-custom-claude<nameSuffix> so an Agent can harnessRef it
+      // locally. Empty image disables it; the chart rejects an unpinned one.
       ...(cfg.customClaudeImage ? [{ name: 'custom-claude', type: 'claude', image: cfg.customClaudeImage, env: orgEnv }] : []),
       ...(hasQoder
         ? [

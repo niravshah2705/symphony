@@ -3,6 +3,7 @@
 // point at the in-cluster service DNS of the kind cluster `flexprice-local`.
 
 import { DIGEST_PIN, parseModelCatalog, withByoCatalog } from '@fleet-local/shared';
+import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -77,6 +78,10 @@ export const config = {
 
   // Onboarding / tenant defaults.
   substrateNamespace: opt('SUBSTRATE_NAMESPACE', 'ate-system'),
+  // The namespace + WorkerPool that cluster setup provisions for every org created
+  // without a dedicated pool (scripts/setup/s07b-shared-tenant.sh). The control plane
+  // reads it to verify and to name objects; it never creates or deletes it.
+  sharedNamespace: opt('FLEET_SHARED_NAMESPACE', SHARED_NAMESPACE),
   substrateChart: opt('SUBSTRATE_CHART', 'oci://ghcr.io/kagent-dev/substrate/helm/substrate'),
   substrateVersion: opt('SUBSTRATE_VERSION', '1.0.1'),
   workerImage: opt('WORKER_IMAGE', 'ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0'),
@@ -170,5 +175,18 @@ export const config = {
     deepseek: deepseekRuntimeImage,
   }),
 } as const;
+
+// A model id longer than this cannot be rendered as a shared-mode template name
+// (`template-<id>-coding-<token>` exceeds Kubernetes' 63-character names), so every org
+// on the cluster would fail at the agent step. Refusing at boot keeps the failure out of
+// onboarding, where a rollback would have to delete a Secret and a release.
+for (const model of config.modelCatalog) {
+  if (model.id.length > MAX_MODEL_ID_LENGTH) {
+    throw new Error(
+      `model catalog id "${model.id}" is ${model.id.length} characters; the maximum is ${MAX_MODEL_ID_LENGTH} ` +
+        `so that "${model.id}" fits a shared-mode tenant name`,
+    );
+  }
+}
 
 export type Config = typeof config;

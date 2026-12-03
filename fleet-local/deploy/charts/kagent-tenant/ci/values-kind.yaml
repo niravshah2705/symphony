@@ -5,6 +5,13 @@ tenant:
   id: teama
   snapshotRoot: s3://ate-snapshots/teama
 
+# Pinned rather than inherited from values.yaml: the kind cluster's platform LiteLLM
+# Secret is named litellm-secrets (scripts/setup/s03-litellm.sh), and a fixture that
+# relies on a moving default cannot assert what it renders.
+litellm:
+  apiKeySecret: litellm-secrets
+  apiKeySecretKey: LITELLM_MASTER_KEY
+
 models:
   - name: openai-gpt-4o-mini
     model: openai/gpt-4o-mini

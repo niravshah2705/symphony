@@ -79,11 +79,12 @@ export const api = {
   me: () => json<{ user: User; orgs: Org[] }>('/api/me'),
   logout: () => json<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   listOrgs: () => json<{ orgs: Org[] }>('/api/orgs'),
-  createOrg: (slug: string, name: string) =>
+  // No slug: the server mints the uuid that names every cluster object for this org.
+  createOrg: (name: string, dedicatedPool = false) =>
     json<{ org: OrgRow }>('/api/orgs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slug, name }),
+      body: JSON.stringify({ name, dedicatedPool }),
     }),
   // Owner-only. Disable is a pure status write, so nothing in the cluster moves and
   // re-enabling needs no re-onboarding.

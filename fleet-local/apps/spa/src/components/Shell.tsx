@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../api';
-import type { Org, OrgStatus, User } from '../types';
+import type { Org, OrgStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Thread } from '../assistant-ui/Thread';
@@ -15,6 +15,14 @@ const TAB_LABEL: Record<Tab, string> = {
   costs: 'Costs',
   credentials: 'Credentials',
   offboard: 'Offboarding',
+};
+
+// Where the org's objects live — the useful half of what the slug used to say, since the
+// slug is now the uuid and no human can read it.
+const MODE_LABEL: Record<TenantMode, string> = {
+  legacy: 'legacy names',
+  shared: 'shared pool',
+  dedicated: 'own pool',
 };
 
 // A suspended org has to stay selectable: its owner is the only one who can undo it.
@@ -39,11 +47,11 @@ export function Shell({
   const [activeOrgId, setActiveOrgId] = useState(orgs[0]?.id ?? '');
   const [tab, setTab] = useState<Tab>('onboard');
   const [creating, setCreating] = useState(false);
-  const [slug, setSlug] = useState('');
   const [name, setName] = useState('');
+  const [dedicatedPool, setDedicatedPool] = useState(false);
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [confirmSlug, setConfirmSlug] = useState('');
+  const [confirmName, setConfirmName] = useState('');
   const [offboardStart, setOffboardStart] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -53,10 +61,10 @@ export function Shell({
     e.preventDefault();
     setError('');
     try {
-      const { org } = await api.createOrg(slug.trim(), name.trim());
+      const { org } = await api.createOrg(name.trim(), dedicatedPool);
       setCreating(false);
-      setSlug('');
       setName('');
+      setDedicatedPool(false);
       await onRefresh();
       setActiveOrgId(org.id);
       setTab('onboard');
@@ -91,7 +99,7 @@ export function Shell({
   function startDelete() {
     if (!activeOrg) return;
     setConfirmDelete(false);
-    setConfirmSlug('');
+    setConfirmName('');
     setOffboardStart(true);
     setTab('offboard');
   }
@@ -112,12 +120,13 @@ export function Shell({
             onChange={(e) => {
               setActiveOrgId(e.target.value);
               setConfirmDelete(false);
+              setConfirmName('');
               setError('');
             }}
           >
             {orgs.map((o) => (
               <option key={o.id} value={o.id}>
-                {o.name} ({o.slug}){STATUS_SUFFIX[o.status]}
+                {o.name} · {MODE_LABEL[o.mode]}{STATUS_SUFFIX[o.status]}
               </option>
             ))}
           </select>
@@ -134,16 +143,23 @@ export function Shell({
 
       {creating ? (
         <form className="card inline-form" onSubmit={createOrg}>
-          <input
-            placeholder="slug (rfc1123, e.g. demo)"
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-            required
-          />
           <input placeholder="Organisation name" value={name} onChange={(e) => setName(e.target.value)} required />
+          <label className="muted small">
+            <input
+              type="checkbox"
+              checked={dedicatedPool}
+              onChange={(e) => setDedicatedPool(e.target.checked)}
+            />{' '}
+            Dedicated worker pool
+          </label>
           <button className="primary" type="submit">
             Create
           </button>
+          <span className="muted small">
+            {dedicatedPool
+              ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
+              : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
+          </span>
           {error ? <span className="error">{error}</span> : null}
         </form>
       ) : null}
@@ -181,17 +197,20 @@ export function Shell({
               }}
             >
               <span className="error small">
-                Delete {activeOrg.name}: the namespace, worker pool, agents, LiteLLM team and key are
-                torn down and the subscription is cancelled. You and every other member lose access.
+                Delete {activeOrg.name}: its agents, LiteLLM team and key
+                {activeOrg.mode === 'shared'
+                  ? ' are torn down in the shared namespace, which stays for the other orgs'
+                  : ', with the namespace and worker pool, are torn down'}{' '}
+                and the subscription is cancelled. You and every other member lose access.
                 Projects, sessions and cost history are kept. This cannot be undone.
               </span>
               <input
-                placeholder={`type "${activeOrg.slug}" to confirm`}
-                value={confirmSlug}
-                onChange={(e) => setConfirmSlug(e.target.value)}
-                aria-label="organisation slug"
+                placeholder={`type "${activeOrg.name}" to confirm`}
+                value={confirmName}
+                onChange={(e) => setConfirmName(e.target.value)}
+                aria-label="organisation name"
               />
-              <button className="danger" type="submit" disabled={confirmSlug.trim() !== activeOrg.slug}>
+              <button className="danger" type="submit" disabled={confirmName.trim() !== activeOrg.name}>
                 Delete permanently
               </button>
               <button className="ghost" type="button" onClick={() => setConfirmDelete(false)}>

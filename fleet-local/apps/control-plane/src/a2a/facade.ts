@@ -34,7 +34,9 @@ import {
   settleTurn,
   type SessionRow,
 } from '../db/sessions.ts';
-import { modelAgentName, orgNamespace } from '../onboarding/names.ts';
+import { tenantNaming } from '../tenant-naming.ts';
+import type { OrgRow } from '../db/orgs.ts';
+import type { ProjectRow } from '../db/projects.ts';
 import {
   a2aHeaders,
   agentCard,
@@ -84,9 +86,9 @@ function upstreamError(message: string): A2ARequestError {
   return new A2ARequestError(502, truncate(message), { reason: 'upstream_unavailable' });
 }
 
-// The agent a project's NEW conversation dials is <org>-agent-<model>-worker for
-// the catalog's default model (P6 renders one agent per model), so the card must
-// describe THAT agent — advertising the legacy single `worker` would tell the
+// The agent a project's NEW conversation dials is the catalog's default model, named by
+// the same resolution onboarding installed with (P6 renders one agent per model), so the
+// card must describe THAT agent — advertising the legacy single `worker` would tell the
 // client about skills the chat it starts cannot exercise. taskOwner() overrides
 // this per task with the agent its session row actually ran, which is what keeps
 // a conversation on the ModelConfig whose checkpoint it owns.
@@ -98,7 +100,22 @@ async function projectAgent(ctx: FacadeContext): Promise<ProjectAgent> {
   if (!project.agent_name || !project.agent_namespace) {
     throw new A2ARequestError(409, 'project onboarding incomplete', { reason: 'onboarding_incomplete' });
   }
-  return { namespace: orgNamespace(org.slug), agent: modelAgentName(org.slug, defaultEntry().id) };
+  return resolveAgent(org, project, defaultEntry().id);
+}
+
+// The project row is the record of what onboarding actually installed, so its namespace
+// wins; the agent for a model the session has not used yet is derived from the org row.
+// Deriving the namespace instead — as `org-<slug>` used to — points the card and every new
+// conversation at objects that do not exist once the slug is a uuid.
+export function resolveAgent(org: OrgRow, project: ProjectRow, modelId: string): ProjectAgent {
+  const naming = tenantNaming({
+    orgId: org.id,
+    orgSlug: org.slug,
+    dedicatedPool: org.dedicated_pool,
+    agentNamespace: project.agent_namespace,
+    projectSlug: project.slug,
+  });
+  return { namespace: project.agent_namespace ?? naming.namespace, agent: naming.agent(modelId) };
 }
 
 function defaultEntry(catalog: readonly ModelCatalogEntry[] = config.modelCatalog): ModelCatalogEntry {
@@ -181,7 +198,7 @@ export async function openTurn(ctx: FacadeContext, turn: RestTurn): Promise<{ se
   // ModelConfig.
   const agent: ProjectAgent = found
     ? { namespace: found.agent_namespace, agent: found.agent_name }
-    : { namespace: orgNamespace(org.slug), agent: modelAgentName(org.slug, entry.id) };
+    : resolveAgent(org, project, entry.id);
 
   const session =
     found ??

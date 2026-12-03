@@ -9,6 +9,11 @@ metadata:
 data:
   SPA_ROOT: /app/apps/spa/dist
   TENANT_CHART_PATH: /app/deploy/charts/kagent-tenant
+  # Where every org without a dedicated worker pool lands, along with pool-common and
+  # sa-common. Set up by scripts/setup/s07b-shared-tenant.sh; the BFF only verifies it
+  # exists (POST /api/orgs) and reads it, never creates or deletes it. Change it here and
+  # re-run that step — onboarding names objects against whatever this says.
+  FLEET_SHARED_NAMESPACE: tenant-common
   LANGFUSE_PUBLIC_KEY: pk-lf-fleet-local
   FLEXPRICE_ENVIRONMENT_ID: "00000000-0000-0000-0000-000000000000"
   # PLACEHOLDER — scripts/seed-flexprice.sh patches the real plan ID after the

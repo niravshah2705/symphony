@@ -1,27 +1,48 @@
 # Values for one tenant's kagent execution surface.
 #
-# A tenant is a Helm release, a name prefix, its own credentials Secret and its
-# own snapshot root — not a Kubernetes namespace. See README.md for what that
-# does and does not isolate.
+# A tenant is a Helm release, its object-name decorations, its own credentials Secret
+# and its own snapshot root — not necessarily a Kubernetes namespace. See README.md for
+# what that does and does not isolate.
 
 # Namespace for every object this chart renders.
 #
 # Harness.spec.substrate.workerPoolRef is a LocalObjectReference resolved in the
 # Harness's own namespace (kagent go/core/internal/translator/compiler.go:169),
 # so the referenced WorkerPool must live here too. Empty means the release
-# namespace.
+# namespace. THAT is why the naming mode matters: sharing a namespace means sharing
+# the pool that every Harness in it resolves to, and per-tenant objects inside a
+# shared namespace must be uniquely named or one release adopts another's.
 #
-# Leaving "kagent" is the supported configuration: the platform install creates
-# the one shared pool there. If you set this to a tenant namespace, you must
-# also create a WorkerPool in it — no chart can verify that from here, so
-# NOTES.txt prints the check to run.
+# Three modes, decided by apps/control-plane/src/onboarding/names.ts:
+#   platform  "kagent" — the supported default; one shared pool lives there.
+#   legacy    "org-<slug>" plus a per-org WorkerPool, created by onboarding.
+#   shared    "tenant-common" plus the cluster-provisioned "pool-common"
+#             (scripts/setup/s07b-shared-tenant.sh); every object name carries a
+#             per-org token, because nothing here is private to one org.
+#   dedicated "tenant-<uuid>" plus "pool-<uuid>", created by onboarding; the tenant is
+#             alone, so its names carry no token.
+#
+# No chart can verify the pool exists in whatever namespace you set, so NOTES.txt
+# prints the check to run.
 namespace: kagent
 
 tenant:
   # RFC1123 label, and also a Substrate snapshot path segment: only
   # [a-z0-9_-] are legal there and "atespaces" is reserved, both checked in
-  # _helpers.tpl.
+  # _helpers.tpl. For a fleet tenant this is the canonical org UUID.
   id: acme
+
+  # Object names are <namePrefix><kind>-<name><nameSuffix>. Both are OPTIONAL, and
+  # they are deliberately NOT settable to a `default`-style fallback here because the
+  # chart cannot distinguish "unset" from "explicitly empty" with `default` — so
+  # OMITTING namePrefix restores the legacy "<tenant.id>-" rather than clearing it:
+  #   both omitted                          legacy: acme-agent-worker
+  #   namePrefix: "" + nameSuffix: "-60c90971"   shared:    agent-worker-60c90971
+  #   namePrefix: "" + nameSuffix: ""            dedicated: agent-worker
+  # The fleet's onboarding always sets both. The 63-character Kubernetes name cap is
+  # enforced across the whole assembled name.
+  # namePrefix: ""
+  # nameSuffix: ""
 
   # Root for this tenant's actor snapshots. The scheme MUST match the object
   # store backend Substrate runs with — "s3://" for the S3-compatible RustFS
@@ -31,7 +52,7 @@ tenant:
   # /atespaces/<atespace>/actors/<uid>/snapshots/<name>.
   snapshotRoot: "s3://ate-snapshots/acme"
 
-# The shared WorkerPool, in `namespace`.
+# The WorkerPool every Harness in `namespace` resolves to.
 workerPool:
   name: kagent-default
 
@@ -44,10 +65,14 @@ litellm:
   # Anthropic-wire root (NO /v1 — the SDK appends /v1/messages itself). Used by
   # models[].provider: Anthropic, i.e. the claude harness path.
   anthropicBaseUrl: "http://litellm.litellm.svc.cluster.local:4000"
-  apiKeySecret: litellm-secrets
+  # The bare name is the dedicated-mode shape: a tenant alone in its namespace. A
+  # shared-mode install overrides this with `secrets-litellm-<token>`, because that
+  # namespace holds several tenants and one Secret name would collide.
+  apiKeySecret: secrets-litellm
   apiKeySecretKey: LITELLM_MASTER_KEY
 
-# ModelConfig objects. `name` is suffixed onto <tenant.id>-model-.
+# ModelConfig objects. `name` is the bare entry name; the object is named
+# <tenant.namePrefix>model-<name><tenant.nameSuffix>.
 models:
   - name: openai-gpt-4o-mini
     provider: OpenAI
@@ -85,8 +110,9 @@ harnesses:
     # kagent adapter only. Passed through verbatim to
     # Harness.spec.kagent.memory / .compaction, so the CRD's own CEL rules
     # validate them rather than a second copy here. Because this is free-form,
-    # any modelConfigRef inside must already carry the tenant prefix, e.g.
-    # `acme-model-embeddings`.
+    # any modelConfigRef inside must already carry the assembled name, e.g.
+    # `acme-model-embeddings` (legacy), `model-embeddings-60c90971` (shared) or
+    # `model-embeddings` (dedicated) — the chart cannot rewrite a free-form block.
     memory: {}
     compaction: {}
     # Literal runtime env vars passed to Harness.spec.env ({name, value} pairs).
@@ -105,8 +131,8 @@ harnesses:
     # byo only, and only to opt in to the credential-env exception above.
     allowLiteralKey: false
 
-# RemoteMCPServer objects: MCP servers the templates may bind. `name` is
-# suffixed onto <tenant.id>-mcp- and referenced from templates[].mcp below.
+# RemoteMCPServer objects: MCP servers the templates may bind. `name` becomes
+# <namePrefix>mcp-<name><nameSuffix> and is referenced from templates[].mcp below.
 # The fleet binds the shared webfetch server (ns kagent) so agents on any
 # harness can fetch URLs; streamable-HTTP is the only protocol all three
 # runtimes speak (codex/claude do not do SSE).
@@ -117,8 +143,8 @@ mcp: []
   #   timeout: 30s
 
 # EgressPolicy objects: the outward origins an Agent may reach, and the credential
-# the gateway substitutes on each matching call. `name` is suffixed onto
-# <tenant.id>-egress- and referenced from agents[].egress below.
+# the gateway substitutes on each matching call. `name` becomes
+# <namePrefix>egress-<name><nameSuffix> and is referenced from agents[].egress below.
 #
 # This is how a third-party credential reaches a run without ever entering the
 # Actor: the runtime sends a placeholder header and the gateway rewrites it from
@@ -135,11 +161,11 @@ egress: []
   #       authentication:
   #         header: authorization            # default
   #         prefix: "Bearer "
-  #         secretRef: { name: litellm-acme-default, key: QODER_API_KEY }
+  #         secretRef: { name: secrets-litellm, key: QODER_API_KEY }
   #     - origin: https://center.qoder.sh    # same credential, second bearer host
   #       authentication:
   #         prefix: "Bearer "
-  #         secretRef: { name: litellm-acme-default, key: QODER_API_KEY }
+  #         secretRef: { name: secrets-litellm, key: QODER_API_KEY }
   #     - origin: https://*.qoder.sh         # model hosts: granted, no credential
   # - name: litellm                          # an OpenAI-compatible byo runtime
   #   destinations:                          # (deepagent, deepseek) dials the tenant's

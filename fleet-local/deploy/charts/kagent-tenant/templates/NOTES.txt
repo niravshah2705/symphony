@@ -1,5 +1,7 @@
 Tenant {{ .Values.tenant.id | quote }} installed as release {{ .Release.Name | quote }} in namespace {{ include "kagent-tenant.namespace" . | quote }}.
 
+Objects are named {{ include "kagent-tenant.objectPrefix" . }}<kind>-<name>{{ include "kagent-tenant.objectSuffix" . }}.
+
 Verify the objects landed and resolved:
 
   kubectl get modelconfig,harness,agenttemplate,agent \
@@ -21,8 +23,23 @@ resolved in this namespace, so the pool must exist HERE:
   kubectl get workerpool {{ .Values.workerPool.name }} -n {{ include "kagent-tenant.namespace" . }}
 
 {{- end }}
+{{- if include "kagent-tenant.objectSuffix" . }}
+
+This tenant shares {{ include "kagent-tenant.namespace" . | quote }} (and
+{{ .Values.workerPool.name | quote }}) with other tenants, which is what the
+{{ include "kagent-tenant.objectSuffix" . }} suffix on every name is for: kagent
+resolves each reference by name inside the namespace, so without it a second
+release would adopt the first one's objects. List by owner rather than by name:
+
+  kubectl get agent,secret -n {{ include "kagent-tenant.namespace" . }} -L fleet.local/org-id
+
+Sharing the pool means sharing actor compute, and the namespace's Secrets are
+readable by anyone with get-secret in it. Use a dedicated pool (its own
+tenant-<uuid> namespace) for a tenant that must not sit there.
+{{- end }}
 
 Snapshot prefix for this tenant: {{ .Values.tenant.snapshotRoot }}
-This is enforced isolation: Substrate issues each actor a storage grant scoped
-to its own prefix, so another tenant's objects are unreadable even from one
-namespace. It does not isolate the API — see charts/kagent-tenant/README.md.
+Substrate issues each actor a storage grant scoped to its own prefix, so another
+tenant's snapshots are unreadable even from one namespace. That is snapshot
+isolation only — it does not isolate the API, and it does not isolate the
+namespace's Secrets. See charts/kagent-tenant/README.md.

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canTransition, gateDecision, type OrgStatus } from '../src/lifecycle.ts';
-import { isAlreadyGone, withoutNamespacePolicy, type NamespacePolicy } from '../src/offboarding/steps.ts';
+import { isAlreadyGone, withoutNamespacePolicy } from '../src/offboarding/steps.ts';
+import type { NamespacePolicy } from '../src/clients/substratePolicy.ts';
 import { HttpError } from '../src/clients/http.ts';
 import type { FacadeCall } from '../src/a2a/translate.ts';
 
