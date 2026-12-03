@@ -19,19 +19,23 @@ data:
   DEFAULT_BUDGET_DURATION: 30d
   SWEEPER_INTERVAL_SECONDS: "60"
   # claude-mem (fleet-local, OPTIONAL, local-only): the single switch for
-  # cross-session memory. When set, the BFF A2A facade primes fresh turns with the
-  # compact memory index and records settled turns (src/memory/claudeMem.ts), AND
-  # onboarding renders one claude-mem RemoteMCPServer bound on every harness/template
-  # (onboarding/tenant-values.ts). Unset/empty = fully off: byte-identical wire and
-  # no claude-mem CR. Deploy the service with scripts/fixes/t33-claude-mem.sh (it
+  # cross-session memory. When set, onboarding renders one claude-mem RemoteMCPServer
+  # bound on every harness/template (recall), and the hook-bearing harness (qoder today;
+  # deepseek has no registered hooks yet) gets the worker host/port env plus an
+  # EgressPolicy that swaps the placeholder bearer for the tenant's guard token on that
+  # origin (capture). The BFF
+  # itself is not in the memory path: it only mints the tokens the guard verifies
+  # (src/memory/claudeMem.ts). Unset/empty = fully off: byte-identical render and no
+  # claude-mem CR. Deploy the service with scripts/fixes/t33-claude-mem.sh (it
   # patches this value and re-renders tenants); to flip it by hand:
   #   k -n fleet-system patch configmap fleet-bff-config --type merge \
   #     -p '{"data":{"CLAUDE_MEM_URL":"http://claude-mem.claude-mem.svc.cluster.local:3124/mcp"}}'
   # then bash scripts/fixes/t26-tenant-model-catalog.sh. Left commented so a fresh
   # stack stays memory-free until the operator opts in.
-  # The URL is the GUARD port (3124), never supergateway's 3123: the guard is what
-  # derives the memory project from the caller's token and rewrites any project
-  # argument, so a harness cannot read or write another tenant's memory. Pair it with
+  # The URL is the GUARD port (3124), never supergateway's 3123 or the worker's 3125: the
+  # guard is what derives the memory project from the caller's token, pins it into a
+  # session-init body, and refuses an ingest for a session the caller never opened — so a
+  # harness cannot read or write another tenant's memory. Pair it with
   # CLAUDE_MEM_GUARD_SECRET in fleet-bff-env (the BFF is the only minter; src/config.ts
   # refuses to boot on a URL without the key) — both halves, or the BFF will not start.
   # CLAUDE_MEM_URL: "http://claude-mem.claude-mem.svc.cluster.local:3124/mcp"

@@ -1,19 +1,25 @@
-# claude-mem for fleet-local (LOCAL ONLY): the memory MCP server, packaged as a
-# kind-loaded image and fronted by supergateway as a streamable-HTTP MCP endpoint
-# — the exact shape of deploy/webfetch (see that Dockerfile). Both the BFF A2A
-# facade (src/memory/claudeMem.ts) and every kagent harness (tenant-values.ts
-# binds <tenant>-mcp-claude-mem onto all templates) dial THIS one endpoint.
+# claude-mem for fleet-local (LOCAL ONLY): the upstream runtime, packaged as one
+# kind-loaded image that backs all three containers of the pod in claude-mem.yaml — the
+# worker (bun, run directly), the MCP recall server (stdio fronted by supergateway as
+# streamable-HTTP on :3123, the exact shape of deploy/webfetch), and the guard sidecar
+# (node, script from a ConfigMap) that is the only port the Service publishes. Every
+# kagent harness binds <tenant>-mcp-claude-mem -> guard :3124 -> THIS MCP endpoint for
+# recall, and posts its lifecycle hooks to the same guard for capture.
 #
-# Why just the MCP server and not the whole upstream stack:
+# Why this subset of the upstream stack, and not the whole thing:
 #   claude-mem's upstream docker-compose runs the server-beta runtime — Postgres
 #   + Valkey + a BullMQ worker + an HTTP server on :37877. fleet-local never needs
-#   any of that. Every capability this feature uses — session_start_context,
-#   save_memory, search — lives in the SINGLE-FILE stdio MCP server the harness
-#   binds (plugin/scripts/mcp-server.cjs), which reads and writes the local SQLite
-#   DB directly. The BFF records memory through save_memory (the facade already
-#   holds the whole turn), so the observer worker that auto-compresses hook
-#   activity is not part of the fleet path. One process, one PVC, no third-party
-#   key, no model call: this stays a self-contained local service.
+#   any of that. What it does need is the pair of local processes upstream itself
+#   runs: worker-service.cjs owns the SQLite DB on the PVC and is the sink for hook
+#   capture (the ONLY writer), and mcp-server.cjs is the recall surface a harness binds
+#   — session_start_context, search, save_memory — as an HTTP client of that worker,
+#   not a DB reader. Hence CLAUDE_MEM_WORKER_AUTOSTART=false on the MCP container: the
+#   pod runs the worker as its own container instead of letting supergateway's child
+#   spawn a second one over the same file (and leave it as a zombie, PID 1 here being
+#   node). The observer that auto-summarizes captured turns stays off
+#   (CLAUDE_MEM_OBSERVER_ENABLED=false): this pod holds no model credential and its
+#   egress is DNS-only, so capture stores what the hooks report. One PVC, no
+#   third-party key, no model call: a self-contained local service.
 #
 # The runtime is cloned from the pinned tag at build time (not vendored into the
 # repo) and its plugin dependencies installed exactly as upstream's own
@@ -79,9 +85,10 @@ ENV HOME=/home/cm \
     CLAUDE_MEM_CHROMA_ENABLED=false
 
 EXPOSE 3123
-# Front the pinned MCP server (stdio) as streamable-HTTP on :3123, path /mcp —
-# the endpoint the RemoteMCPServer CR and the BFF both name. mcp-server.cjs is the
-# committed built artifact upstream's own image COPYs and runs via plugin/.mcp.json.
+# Front the pinned MCP server (stdio) as streamable-HTTP on :3123, path /mcp. Nothing
+# outside the pod dials it: the guard on :3124 is the Service port, and it is what the
+# RemoteMCPServer CR names. mcp-server.cjs is the committed built artifact upstream's own
+# image COPYs and runs via plugin/.mcp.json.
 ENTRYPOINT ["supergateway", \
   "--stdio", "node /opt/claude-mem/plugin/scripts/mcp-server.cjs", \
   "--outputTransport", "streamableHttp", \

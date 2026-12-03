@@ -38,9 +38,10 @@ const deepagentRuntimeImage = byoImage('DEEPAGENT_RUNTIME_IMAGE');
 const deepseekRuntimeImage = byoImage('DEEPSEEK_RUNTIME_IMAGE');
 
 // claude-mem is one switch (the URL) and it must not be half-on: the URL points at the
-// guard sidecar, which answers 401 to anything it cannot verify, and the BFF's memory
-// client swallows errors by design. Without the key that looks exactly like an empty
-// memory store, so refuse to boot instead.
+// guard sidecar, which answers 401 to anything it cannot verify. This process only mints
+// the tokens that guard accepts, so a key that does not match the memory pod's never shows
+// an error here — it looks exactly like an empty memory store, because both the harness-side
+// recall tools and the hooks' capture fail closed. Refuse to boot instead.
 const claudeMemUrl = opt('CLAUDE_MEM_URL', '');
 const claudeMemGuardSecret = opt('CLAUDE_MEM_GUARD_SECRET', '');
 if (claudeMemUrl && claudeMemGuardSecret.length < 32) {
@@ -63,19 +64,15 @@ export const config = {
   sessionCookie: '_fleet_sess',
   sessionTtlSeconds: 60 * 60 * 12,
 
-  // claude-mem (fleet-local only): the in-cluster memory service. Empty disables
-  // the whole feature — no A2A context injection, no turn ingest, and the tenant
-  // chart renders no claude-mem RemoteMCPServer — so an unset flag leaves the wire
-  // byte-identical to before. When set, it is the streamable-HTTP MCP endpoint of
-  // the claude-mem GUARD (see deploy/claude-mem/claude-mem.yaml), including the
-  // /mcp path, e.g. http://claude-mem.claude-mem.svc.cluster.local:3124/mcp — the
-  // guard port, never supergateway's 3123. The BFF speaks the same MCP the harnesses
-  // bind (session_start_context / save_memory), so one URL serves both the observer
-  // seam and the agent-side recall tools, and one key authenticates both.
+  // claude-mem (fleet-local only): the in-cluster memory service. Empty disables the whole
+  // feature — the tenant chart renders no claude-mem RemoteMCPServer and no capture env or
+  // egress grant — so an unset flag leaves the render byte-identical to before. When set, it
+  // is the streamable-HTTP MCP endpoint of the claude-mem GUARD (see
+  // deploy/claude-mem/claude-mem.yaml), including the /mcp path, e.g.
+  // http://claude-mem.claude-mem.svc.cluster.local:3124/mcp — the guard port, never
+  // supergateway's 3123. Its HOST:PORT is also what the hook env is derived from, so one URL
+  // serves recall and capture and one key authenticates both.
   claudeMemUrl,
-  // Best-effort budget for one memory call; a dead/slow worker must never add
-  // latency to a chat turn, so every memory request is bounded and swallowed.
-  claudeMemTimeoutMs: Number(opt('CLAUDE_MEM_TIMEOUT_MS', '5000')),
   // Per-project memory scoping. One org's memory must never surface in another's,
   // so the claude-mem project key is namespaced by the tenant's own ids.
   claudeMemProjectPrefix: opt('CLAUDE_MEM_PROJECT_PREFIX', 'fleet'),
@@ -87,13 +84,10 @@ export const config = {
   claudeMemGuardSecret,
   claudeMemGuardIssuer: opt('CLAUDE_MEM_GUARD_ISSUER', 'fleet-local-claude-mem'),
   claudeMemGuardAudience: opt('CLAUDE_MEM_GUARD_AUDIENCE', 'claude-mem-mcp'),
-  // Per-call lifetime for the BFF's own observer token. Short because the BFF can
-  // mint another at any time; the tenant binding cannot, so it gets the long one.
-  claudeMemCallTokenTtlSeconds: Number(opt('CLAUDE_MEM_CALL_TOKEN_TTL_SECONDS', '900')),
   // Tenant binding token lifetime. The value is baked into the tenant Secret and
-  // presented by the egress gateway on every MCP call, so it must outlive a run, not
-  // a turn; re-running onboarding or scripts/fixes/t26 re-mints it. When it lapses the
-  // harness-side memory tools fail closed (401) — the BFF-side observer is unaffected.
+  // presented by the egress gateway on every MCP call and every hook delivery, so it must
+  // outlive a run, not a turn; re-running onboarding or scripts/fixes/t26 re-mints it. When
+  // it lapses, the harness-side memory tools and the claude-mem hooks both fail closed.
   claudeMemTenantTokenTtlSeconds: Number(opt('CLAUDE_MEM_TENANT_TOKEN_TTL_SECONDS', '31536000')),
 
   // kagent controller (trusted-proxy auth; NetworkPolicy on :8083 is load-bearing).

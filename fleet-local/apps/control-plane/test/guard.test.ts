@@ -1,11 +1,22 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { enforceRpcMessage, mintGuardToken, PROJECT_TOOLS, startGuard, verifyGuardToken } from '../../../deploy/claude-mem/guard.mjs';
+import {
+  createSessionLedger,
+  enforceRpcMessage,
+  mintGuardToken,
+  pinSessionInitBody,
+  PROJECT_TOOLS,
+  SPOOL_KINDS,
+  spoolSessionId,
+  startGuard,
+  verifyGuardToken,
+} from '../../../deploy/claude-mem/guard.mjs';
 import { config } from '../src/config.ts';
 import { memoryProjectKey, mintGuardToken as mintBffToken } from '../src/memory/claudeMem.ts';
 
@@ -146,6 +157,178 @@ test('a JSON-RPC batch is refused rather than half-enforced', () => {
     const verdict = enforceRpcMessage(body as unknown, { project: PINNED, sub: 't' });
     assert.equal(verdict.decision, 'reject');
   }
+});
+
+// ---- capture: the two hook paths the runtime image posts (decision A2) ----
+
+const entry = (kind: string, payload: Record<string, unknown>) => ({ protocolVersion: 1, entry: { kind, payload, enqueuedAtEpochMs: Date.now() } });
+
+test('session init is pinned to the caller token and its scope arguments are dropped', () => {
+  const { body, sessionId } = pinSessionInitBody(
+    { contentSessionId: 'sess-1', project: OTHER, cwd: '/home/elsewhere', projectKeySource: 'git-remote', prompt: 'hello' },
+    { project: PINNED, sub: 't' },
+  );
+  assert.equal(sessionId, 'sess-1');
+  assert.equal(body.project, PINNED);
+  assert.equal('cwd' in body, false);
+  assert.equal('projectKeySource' in body, false);
+  assert.equal(body.prompt, 'hello', 'the turn content is not the guard\'s to edit');
+  // A caller cannot open a session it cannot later name: an id-less init attributes nothing.
+  assert.ok(pinSessionInitBody({ prompt: 'hi' }, { project: PINNED, sub: 't' }).error);
+});
+
+test('a spool envelope is accepted for every kind and refused without a session', () => {
+  const id = { project: PINNED, sub: 't' };
+  for (const kind of SPOOL_KINDS) {
+    const payload = { contentSessionId: 'sess-1', platformSource: 'qoder' };
+    // The one kind that carries its own scope must name the caller's project.
+    if (kind === 'deliverables') Object.assign(payload, { project: PINNED });
+    assert.equal(spoolSessionId(entry(kind, payload), id).sessionId, 'sess-1', kind);
+  }
+  assert.ok(spoolSessionId(entry('observation', { platformSource: 'qoder' }), id).error);
+  assert.ok(spoolSessionId(entry('team_brain_write', { contentSessionId: 'sess-1' }), id).error);
+  assert.ok(spoolSessionId({ protocolVersion: 99, entry: {} }, id).error);
+  assert.ok(spoolSessionId(entry('deliverables', { contentSessionId: 'sess-1', platformSource: 'qoder', project: OTHER }), id).error,
+    'deliverables resolve the project string from the payload, so a foreign one is refused rather than forwarded');
+});
+
+test('the session ledger round-trips a project and forgets an old one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-ledger-'));
+  let clock = 1_700_000_000_000;
+  const ledger = createSessionLedger(dir, { ttlDays: 1, now: () => clock });
+  assert.equal(ledger.lookup('never-opened'), '');
+  ledger.remember('../../etc/passwd', PINNED);
+  assert.equal(ledger.lookup('../../etc/passwd'), PINNED, 'an id that is not a path is still keyed safely');
+  ledger.remember('sess-1', PINNED);
+  assert.equal(ledger.lookup('sess-1'), PINNED);
+  clock += 2 * 86400_000;
+  assert.equal(ledger.prune(), 2);
+  assert.equal(ledger.lookup('sess-1'), '');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// The guard is the only thing standing between a harness and the worker, so these run
+// the HTTP surface with a stub worker that records the exact bytes it received.
+const captureFixture = async (t: TestContext, opts: { ingestToken?: string; stateDir?: string } = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-guard-capture-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seen: { path: string; auth: string; raw: string }[] = [];
+  const worker = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += String(chunk); });
+    req.on('end', () => {
+      seen.push({ path: req.url ?? '', auth: String(req.headers.authorization ?? ''), raw });
+      res.writeHead(202, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'accepted', receipt: 'r-1' }));
+    });
+  });
+  const base = 43000 + (process.pid % 5000);
+  await new Promise<void>((resolve) => worker.listen(base, '127.0.0.1', resolve));
+  t.after(() => worker.close());
+  const server = startGuard({
+    port: base + 1,
+    upstream: 'http://127.0.0.1:1/mcp',
+    worker: `http://127.0.0.1:${base}`,
+    workerIngestToken: opts.ingestToken ?? 'worker-side-ingest-token',
+    stateDir: opts.stateDir ?? join(dir, 'ledger'),
+    ledgerTtlDays: 30,
+    issuer: 'fleet-local-claude-mem',
+    audience: 'claude-mem-mcp',
+    maxBody: 1048576,
+    ingestMaxBody: 6291456,
+    secret: SECRET,
+    allowUnsigned: false,
+  });
+  t.after(() => server?.close());
+  const url = `http://127.0.0.1:${base + 1}`;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (await fetch(`${url}/healthz`).then((r) => r.ok).catch(() => false)) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const post = async (path: string, body: string, token?: string) => {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${url}${path}`, { method: 'POST', headers, body });
+    return { status: res.status, json: await res.json().catch(() => null), seen: seen[seen.length - 1] };
+  };
+  return { post, seen, dir };
+};
+
+const tokenFor = (project: string) => mintGuardToken({ sub: `tenant:${project}`, project }, SECRET);
+
+test('capture requires a caller identity on both paths', async (t) => {
+  const { post } = await captureFixture(t);
+  for (const path of ['/api/sessions/init', '/api/spool/ingest']) {
+    const anon = await post(path, JSON.stringify({ contentSessionId: 'sess-1' }));
+    assert.equal(anon.status, 401, path);
+    const bad = await post(path, JSON.stringify({ contentSessionId: 'sess-1' }), 'not.a.jwt');
+    assert.equal(bad.status, 401, path);
+  }
+  // Everything else on the worker stays invisible, admin routes included.
+  for (const path of ['/api/admin/shutdown', '/api/backup/run', '/api/memory/save', '/api/context/inject', '/api/settings', '/']) {
+    const res = await post(path, '{}', tokenFor(PINNED));
+    assert.equal(res.status, 404, path);
+  }
+});
+
+test('session init reaches the worker pinned, and ingest reaches it byte-verbatim', async (t) => {
+  const { post, seen } = await captureFixture(t);
+  const token = tokenFor(PINNED);
+  const init = await post('/api/sessions/init', JSON.stringify({ contentSessionId: 'sess-9', project: OTHER, cwd: '/tmp/x', projectKeySource: 'path', prompt: 'p' }), token);
+  assert.equal(init.status, 202);
+  assert.deepEqual(JSON.parse(seen[0].raw).project, PINNED);
+  assert.equal(JSON.parse(seen[0].raw).cwd, undefined);
+  assert.equal(seen[0].auth, '', 'the worker token is never handed to the caller side');
+
+  const raw = JSON.stringify(entry('observation', { contentSessionId: 'sess-9', platformSource: 'qoder', toolName: 'bash', toolResponse: 'x' }));
+  // Same JSON, different bytes: a guard that re-serialized this would change the
+  // digest the client computed for its own copy.
+  const odd = `{  ${raw.slice(1)}`;
+  const ingest = await post('/api/spool/ingest', odd, token);
+  assert.equal(ingest.status, 202);
+  assert.equal(seen[1].raw, odd, 'the body must arrive byte-identical or the client\'s receipt check fails');
+  assert.equal(seen[1].auth, 'Bearer worker-side-ingest-token');
+});
+
+test('an ingest is refused for a session the caller never opened', async (t) => {
+  const { post, seen } = await captureFixture(t);
+  const a = tokenFor(PINNED);
+  const b = tokenFor(OTHER);
+  await post('/api/sessions/init', JSON.stringify({ contentSessionId: 'sess-A', prompt: 'p' }), a);
+
+  const stranger = await post('/api/spool/ingest', JSON.stringify(entry('session_end', { contentSessionId: 'sess-A', platformSource: 'qoder' })), b);
+  assert.equal(stranger.status, 403, 'org B cannot write into a session org A opened');
+  assert.match(String(stranger.json?.error), /another project/);
+
+  const unknown = await post('/api/spool/ingest', JSON.stringify(entry('session_end', { contentSessionId: 'sess-never-opened', platformSource: 'qoder' })), a);
+  assert.equal(unknown.status, 403);
+  assert.match(String(unknown.json?.error), /no session this caller opened/);
+
+  // The same tenant, but a session it opened under its own pin.
+  const own = await post('/api/spool/ingest', JSON.stringify(entry('summarize', { contentSessionId: 'sess-A', platformSource: 'qoder', lastAssistantMessage: 'm' })), a);
+  assert.equal(own.status, 202);
+  assert.equal(seen.filter((s) => s.path === '/api/spool/ingest').length, 1, 'a refused ingest never reaches the worker');
+});
+
+// A ledger the guard cannot write means every later ingest would be unattributable, so
+// init fails closed instead of degrading into a plain pass-through.
+test('an unwritable ledger refuses init rather than accepting untagged memory', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-guard-ro-'));
+  const stateDir = join(dir, 'ledger');
+  writeFileSync(stateDir, 'not a directory');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { post } = await captureFixture(t, { stateDir });
+  const res = await post('/api/sessions/init', JSON.stringify({ contentSessionId: 'sess-1', prompt: 'p' }), tokenFor(PINNED));
+  assert.equal(res.status, 503);
+  assert.match(String(res.json?.error), /ledger/);
+});
+
+test('ingest is disabled, not unauthenticated, when the worker token is absent', async (t) => {
+  const { post } = await captureFixture(t, { ingestToken: '' });
+  const token = tokenFor(PINNED);
+  await post('/api/sessions/init', JSON.stringify({ contentSessionId: 'sess-1', prompt: 'p' }), token);
+  const res = await post('/api/spool/ingest', JSON.stringify(entry('observation', { contentSessionId: 'sess-1', platformSource: 'qoder', toolName: 'bash' })), token);
+  assert.equal(res.status, 503);
 });
 
 // A guard that cannot verify is an open door wearing a lock, so it exits instead of

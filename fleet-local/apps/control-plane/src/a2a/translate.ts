@@ -103,24 +103,6 @@ function carriesParts(list: unknown): boolean {
   });
 }
 
-// The claude-mem recall index rides INSIDE the user's own text part, never as a part of
-// its own. One text part is the shape every published harness runtime image accepts
-// (go/harness/runtime/a2a/executor.go rejected anything else until the digest currently
-// pinned in deploy/bff/configmap.yaml was rebuilt), so a second part made a memory-primed
-// turn fail before a single model call — and fail silently, because the refusal never
-// reached a status.message. Recalled text is model-written, so a note containing the
-// closing delimiter is neutralised: it must not be able to end its own block and pass as
-// the user's words. A part list with no text at all (an attachment-only turn) is returned
-// untouched — the preamble is context for a question, not a substitute for one.
-export function withMemoryPreamble<T extends { text?: string }>(parts: T[], context: string): T[] {
-  const at = parts.findIndex((part) => typeof part?.text === 'string' && part.text !== '');
-  if (at < 0) return parts;
-  const block = `<fleet-memory>\n${context.split('</fleet-memory>').join('<\\/fleet-memory>')}\n</fleet-memory>`;
-  return parts.map((part, index): T =>
-    index === at ? { ...part, text: `${block}\n\n${part.text ?? ''}` } : part,
-  );
-}
-
 // One agent-produced file as it rides the wire: inline bytes or a URI reference.
 // The AG-UI encoder re-speaks this as a CUSTOM event the SPA renders directly.
 export interface WireFile {

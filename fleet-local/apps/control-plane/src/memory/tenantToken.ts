@@ -9,13 +9,13 @@
 //
 // It pins ONE project: the org's onboarding project. A tenant namespace is an org, and
 // an Agent in it is not scoped to a project (one Agent serves every project's chats), so
-// the strongest claim the guard can honour from a static CR is the org's default. The
-// BFF observer path is exact per project, because the facade knows the conversation's.
+// the strongest claim the guard can honour from a static CR is the org's default. Every
+// capture write that agent's hooks make is attributed to that same pinned project.
 
 import { config } from '../config.ts';
 import { patchSecret } from '../clients/k8s.ts';
 import { memoryGuardSecretKey } from '../onboarding/names.ts';
-import { memoryProjectKey, mintGuardToken } from './claudeMem.ts';
+import { memoryEnabled, memoryProjectKey, mintGuardToken } from './claudeMem.ts';
 
 export interface TenantTokenRef {
   namespace: string;
@@ -30,7 +30,7 @@ export interface TenantTokenRef {
 // writes nothing when memory is off, so a memory-free deployment renders exactly the
 // release it rendered before this feature existed.
 export async function ensureTenantGuardToken(ref: TenantTokenRef): Promise<boolean> {
-  if (!config.claudeMemUrl) return false;
+  if (!memoryEnabled()) return false;
   const token = await mintGuardToken({
     sub: `tenant:${ref.orgId}`,
     project: memoryProjectKey(ref.orgId, ref.projectId),

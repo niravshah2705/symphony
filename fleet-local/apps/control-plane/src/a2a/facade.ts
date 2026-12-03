@@ -59,11 +59,9 @@ import {
   inspectFrame,
   rewriteAgentCard,
   turnFromRestBody,
-  withMemoryPreamble,
   type RestTurn,
   type WireFrame,
 } from './translate.ts';
-import { buildMemoryContext, ingestTurn, memoryEnabled, type IngestTurn } from '../memory/claudeMem.ts';
 
 export interface FacadeContext {
   orgId: string;
@@ -80,24 +78,6 @@ export interface FacadeContext {
 export interface ProjectAgent {
   namespace: string;
   agent: string;
-}
-
-// What a caller hands to pumpTurn (or facadeSend) so the settled turn can be
-// recorded. The prompt text is captured BEFORE injection, so the memory note is
-// the user's actual words, not the primed context.
-export interface MemoryHandle {
-  orgId: string;
-  projectId: string;
-  conversationId?: string;
-  userText: string;
-}
-
-// The text a turn's user message carries, concatenated across its text parts.
-function userTextOf(parts: { text?: string }[]): string {
-  return parts
-    .map((part) => part.text ?? '')
-    .filter((text) => text !== '')
-    .join('\n');
 }
 
 function upstreamError(message: string): A2ARequestError {
@@ -152,7 +132,7 @@ export async function facadeAgentCard(ctx: FacadeContext): Promise<Record<string
 export async function openTurn(
   ctx: FacadeContext,
   turn: RestTurn,
-): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent; memory: MemoryHandle }> {
+): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent }> {
   if (turn.pushConfigRequested) {
     throw new A2ARequestError(501, 'this agent does not deliver updates by webhook — stream the response instead', {
       reason: 'push_notifications_unsupported',
@@ -234,21 +214,7 @@ export async function openTurn(
   if (turn.message.metadata) message.metadata = turn.message.metadata;
   if (turn.message.extensions) message.extensions = turn.message.extensions;
 
-  // claude-mem (fleet-local): capture the prompt BEFORE any injection so the note
-  // records what the user actually asked, then — on a FRESH turn only — prepend the
-  // compact memory index as its own delimited text part. A resume carries a taskId
-  // and reuses a conversation already primed at its start, so it is left untouched.
-  const userText = userTextOf(turn.message.parts);
-  const conversationId = session.kagent_session_id ?? turn.message.contextId ?? session.id;
-  const memory: MemoryHandle = { orgId: ctx.orgId, projectId: ctx.projectId, conversationId, userText };
-  if (memoryEnabled() && !taskId && userText) {
-    const context = await buildMemoryContext(ctx.orgId, ctx.projectId, userText, ctx.log).catch(() => undefined);
-    // One text part, not a second one: the pinned harness runtime image accepts exactly
-    // one (go/harness/runtime/a2a/executor.go), so a prepended block made every
-    // memory-primed turn fail before a model call.
-    if (context) message.parts = withMemoryPreamble(message.parts, context);
-  }
-  return { session, message, agent, memory };
+  return { session, message, agent };
 }
 
 export interface Pump {
@@ -272,8 +238,6 @@ export interface Pump {
    */
   onCancel?: (taskId: string) => Promise<void>;
   log?: (message: string, extra?: Record<string, unknown>) => void;
-  /** When present, the settled turn is recorded into claude-mem (best-effort). */
-  memory?: MemoryHandle;
 }
 
 // Read the controller's SSE stream, relay it verbatim, and settle the session row
@@ -294,11 +258,6 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   let agentOutput = false;
   let thoughtOpen = false;
   let readError: string | undefined;
-  // claude-mem: only pay for collecting the turn's text when memory is on, so a
-  // disabled (or unset-flag) deployment runs the exact same pump it always did.
-  const memoryActive = Boolean(pump.memory && memoryEnabled());
-  let answerText = '';
-  const toolNames: string[] = [];
 
   const observe = (data: string): void => {
     const frame = inspectFrame(data);
@@ -315,10 +274,6 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     if (frame.state) state = frame.state;
     if (frame.producesOutput) answered = true;
     if (frame.agentOutput) agentOutput = true;
-    if (memoryActive) {
-      if (frame.answer) answerText += frame.answer;
-      if (frame.toolCalls) for (const call of frame.toolCalls) if (call.name) toolNames.push(call.name);
-    }
     if (frame.statusMessage) failureMessage = frame.statusMessage;
     if (frame.rpcError) rpcError = truncate(String(frame.rpcError.message ?? 'the agent returned an error'));
     pump.onFrame?.(frame);
@@ -385,13 +340,6 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
     pump.log?.(`failed to settle turn: ${err instanceof Error ? err.message : String(err)}`);
   }
   pump.log?.('a2a turn settled', { outcome: settlement.outcome, seconds, frames: framesSeen, task: taskId });
-  // claude-mem: record the settled turn (skipped when the reader abandoned it, so
-  // a half-turn the human walked away from is not memorized). Best-effort and
-  // un-awaited: memory must never hold the response open or fail the turn.
-  if (memoryActive && pump.memory && settlement.outcome !== 'client_abort') {
-    const ingest: IngestTurn = { conversationId: contextId, userText: pump.memory.userText, answerText, tools: toolNames };
-    void ingestTurn(pump.memory.orgId, pump.memory.projectId, ingest, pump.log);
-  }
   return settlement;
 }
 
@@ -423,7 +371,7 @@ export async function facadeStream(
   reply: FastifyReply,
   body: unknown,
 ): Promise<void> {
-  const { session, message, agent, memory } = await openTurn(ctx, turnFromRestBody(body));
+  const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
   const upstream = await streamMessage(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), message);
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text().catch(() => '');
@@ -448,7 +396,6 @@ export async function facadeStream(
       aborted: () => aborted(),
       onCancel: (taskId) => cancelTask(session.agent_namespace, session.agent_name, headers, taskId).then(() => undefined),
       log: ctx.log,
-      memory,
     });
   } finally {
     reply.raw.end();
@@ -459,7 +406,7 @@ export async function facadeStream(
 // POST …/message:send — the blocking variant. Rare for a chat, but a standard
 // A2A client must get a real Task back, and the turn still has to settle.
 export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<RpcResult> {
-  const { session, message, agent, memory } = await openTurn(ctx, turnFromRestBody(body));
+  const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
   const startedAt = Date.now();
   const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message }, 120_000);
   const frame = inspectFrame(JSON.stringify(rpc.body));
@@ -478,13 +425,6 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
   if (settlement.outcome === 'awaiting_input') await pauseTurn(session.id, seconds, settlement.reason);
   else await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
   ctx.log?.('a2a send settled', { outcome: settlement.outcome, seconds, status: rpc.status });
-  // claude-mem: the blocking variant settles in one frame, so record from it the
-  // same best-effort way the streaming pump does.
-  if (memoryEnabled() && settlement.outcome !== 'client_abort') {
-    const tools = (frame?.toolCalls ?? []).map((call) => call.name).filter((name): name is string => Boolean(name));
-    const ingest: IngestTurn = { conversationId: session.kagent_session_id ?? memory.conversationId, userText: memory.userText, answerText: frame?.answer ?? '', tools };
-    void ingestTurn(memory.orgId, memory.projectId, ingest, ctx.log);
-  }
   return rpc;
 }
 

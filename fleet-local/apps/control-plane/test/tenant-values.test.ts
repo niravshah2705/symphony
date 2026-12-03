@@ -15,6 +15,7 @@ import {
   qoderJobTokenPlaceholder,
   QODER_TOKEN_PLACEHOLDER,
   QODER_TOKEN_PLACEHOLDER_ENV,
+  type TenantValues,
   type TenantValuesConfig,
 } from '../src/onboarding/tenant-values.ts';
 
@@ -318,4 +319,92 @@ test('the byo models inherit the tenant LiteLLM endpoint', () => {
   assert.equal(model?.baseUrl, undefined);
   assert.equal(model?.apiKeySecret, undefined);
   assert.equal(model?.defaultHeaders?.['x-fleet-org-id'], 'org-uuid');
+});
+
+// Capture is the runtime image's own work (deploy/claude-mem/guard.mjs): the lifecycle
+// hooks post session-init and spool-ingest at the guard, so a harness whose image carries
+// the hook bundles needs the guard address plus one bearer the gateway can rewrite. The
+// inert value here is the whole point — the tenant's token never enters a release.
+const GUARD_URL = 'http://claude-mem.claude-mem.svc.cluster.local:3124/mcp';
+const MEMORY_ENV = [
+  'CLAUDE_MEM_WORKER_HOST',
+  'CLAUDE_MEM_WORKER_PORT',
+  'CLAUDE_MEM_WORKER_AUTOSTART',
+  'CLAUDE_MEM_HOOK_SPOOL_TRANSPORT',
+  'CLAUDE_MEM_WORKER_INGEST_TOKEN',
+  'CLAUDE_MEM_DATA_DIR',
+];
+const envOf = (values: TenantValues, name: string): Record<string, string> =>
+  Object.fromEntries((values.harnesses.find((h) => h.name === name)?.env ?? []).map((e) => [e.name, e.value]));
+
+test('the hook-bearing harness is told where the guard is', () => {
+  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }), secretName: 'litellm-demo-chat' });
+  for (const name of ['qoder']) {
+    const env = envOf(v, name);
+    for (const key of MEMORY_ENV) assert.ok(key in env, `${name} harness env is missing ${key}`);
+    assert.equal(env.CLAUDE_MEM_WORKER_HOST, 'claude-mem.claude-mem.svc.cluster.local', `${name} must dial the guard service`);
+    assert.equal(env.CLAUDE_MEM_WORKER_PORT, '3124', `${name} must dial the guard port, never supergateway's 3123`);
+    // AUTOSTART=false is what keeps a hook process from spawning a second worker over the
+    // same SQLite file; HOOK_SPOOL_TRANSPORT=http is what selects the remote ingest path
+    // for a plain-http in-cluster host (usesRemoteHookSpool returns true on it unconditionally).
+    assert.equal(env.CLAUDE_MEM_WORKER_AUTOSTART, 'false', name);
+    assert.equal(env.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, 'http', name);
+    assert.equal(env.CLAUDE_MEM_WORKER_INGEST_TOKEN, EGRESS_KEY_PLACEHOLDER, `${name} must hold the inert bearer only`);
+    // The hook outbox holds captured prompt/tool content, so it must not sit under DurableDir:
+    // whatever lands in /data enters the Actor snapshot and survives the tenant that wrote it.
+    assert.ok(env.CLAUDE_MEM_DATA_DIR && !env.CLAUDE_MEM_DATA_DIR.startsWith('/data'), `${name} must keep the hook outbox out of the snapshot`);
+  }
+  // claude/codex run on a musl alpine CLI and deepagent on python-slim: no node runtime to
+  // run hook-service.cjs, so they stay recall-only and get neither env nor a grant. deepseek
+  // runs on node:22-slim and *could* carry the client, but `dsh` registers no hooks, so wiring
+  // it would open a substituted-credential path with no caller — recall-only until the bridge
+  // exists (docs/HARNESS_CAPABILITY_MATRIX.md §6).
+  for (const name of ['app', 'claude', 'codex', 'custom-claude', 'deepagent', 'deepseek']) {
+    const keys = MEMORY_ENV.filter((key) => key in envOf(v, name));
+    assert.deepEqual(keys, [], `${name} must not be given memory capture wiring`);
+  }
+});
+
+test('the memory egress policy substitutes the tenant guard token on the guard origin', () => {
+  const v = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }), secretName: 'litellm-demo-chat' });
+  const policy = v.egress.find((e) => e.name === 'claude-mem');
+  assert.ok(policy, 'the claude-mem egress policy is missing, so every capture path would present a placeholder');
+  // An origin, not the /mcp endpoint: the CRD pattern is ^https?://<host>(:port)?$.
+  assert.deepEqual(policy.destinations, [
+    {
+      origin: 'http://claude-mem.claude-mem.svc.cluster.local:3124',
+      authentication: {
+        header: 'authorization',
+        prefix: 'Bearer ',
+        secretRef: { name: 'litellm-demo-chat', key: 'MEMORY_GUARD_TOKEN' },
+      },
+    },
+  ]);
+  // The credential is named as a Secret reference only, exactly like the MCP binding's
+  // header, so `helm get values` shows a key name rather than a token.
+  assert.equal(JSON.stringify(v).includes('eyJ'), false, 'no minted JWT anywhere in the render');
+  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'claude-mem']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepseek-worker')?.egress, ['litellm', 'otel']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepagent-worker')?.egress, ['litellm', 'otel']);
+  assert.equal(v.agents.find((a) => a.name === 'mock-worker')?.egress, undefined);
+});
+
+test('an empty or unparseable memory URL renders no capture wiring at all', () => {
+  const empty = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: '' }) });
+  assert.equal(empty.egress.find((e) => e.name === 'claude-mem'), undefined);
+  assert.deepEqual(empty.agents.find((a) => a.name === 'qoder-worker'), {
+    name: 'qoder-worker',
+    template: 'qoder-coding',
+    harness: 'qoder',
+    egress: ['qoder', 'otel'],
+  });
+  for (const h of empty.harnesses) {
+    assert.equal((h.env ?? []).some((e) => e.name.startsWith('CLAUDE_MEM_')), false, `${h.name} leaked memory env`);
+  }
+  // A typo is a disabled feature, not a policy pointing at nothing. The MCP binding still
+  // renders from the operator's string, because recall is unaffected by an unparseable host.
+  const bad = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: 'claude-mem.local:3124/mcp' }) });
+  assert.equal(bad.egress.find((e) => e.name === 'claude-mem'), undefined);
+  assert.ok(bad.mcp.some((m) => m.name === 'claude-mem'), 'recall keeps binding the configured URL');
+  assert.deepEqual(MEMORY_ENV.filter((key) => key in envOf(bad, 'qoder')), []);
 });
