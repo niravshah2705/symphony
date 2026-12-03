@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,7 +28,10 @@ func (s *recordingSink) SessionStarted(e runtime.SessionStarted) error {
 	return nil
 }
 func (s *recordingSink) TextDelta(e runtime.TextDelta) error { s.text.WriteString(e.Text); return nil }
-func (s *recordingSink) ToolCall(e runtime.ToolCall) error   { s.calls = append(s.calls, e); return nil }
+func (s *recordingSink) ToolCall(e runtime.ToolCall) error {
+	s.calls = append(s.calls, e)
+	return nil
+}
 func (s *recordingSink) ToolResult(e runtime.ToolResult) error {
 	s.results = append(s.results, e)
 	return nil
@@ -43,11 +47,11 @@ func stubCLI(t *testing.T, body string) string {
 	return path
 }
 
-func newDriver(executable string) *Driver {
+func newDriver(executable, patchFile string) *Driver {
 	return New(Config{Runtime: config.Config{
 		Version: config.Version, Executable: executable,
 		MaxEventBytes: 1 << 20, MaxStderrBytes: 1 << 20, InterruptGraceMillis: 1000,
-	}})
+	}, PatchFile: patchFile})
 }
 
 // stream is one dsh --json run: the session header, a step whose model called a tool, the answer,
@@ -68,15 +72,17 @@ var stream = strings.Join([]string{
 func TestRunMapsToolAndModelCalls(t *testing.T) {
 	cli := stubCLI(t, `cat >/dev/null; printf '%s' `+shellQuote(stream))
 	sink := &recordingSink{}
-	outcome, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
+	outcome, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if outcome.Failure != nil || outcome.Pending != nil {
 		t.Fatalf("unexpected outcome: %+v", outcome)
 	}
-	if sink.sessions != 1 || sink.session == "" {
-		t.Fatalf("SessionStarted called %d times with %q: the driver binds its own ID, not the CLI's", sink.sessions, sink.session)
+	// The continuation is the CLI's own session id, because that is the value
+	// Args passes back as --session-id; a driver-minted id would be refused on resume.
+	if sink.sessions != 1 || sink.session != "session-1" {
+		t.Fatalf("SessionStarted called %d times with %q: want the CLI's session id", sink.sessions, sink.session)
 	}
 	if len(sink.calls) != 1 || sink.calls[0].ID != "c-1" || sink.calls[0].Name != "Bash" {
 		t.Fatalf("tool calls = %+v", sink.calls)
@@ -96,9 +102,27 @@ func TestRunMapsToolAndModelCalls(t *testing.T) {
 	}
 }
 
+func TestRunLeavesTurnUnboundWhenTheCLIIssuesNoSession(t *testing.T) {
+	cli := stubCLI(t, `cat >/dev/null; printf '%s\n' '{"type":"text","text":"hi"}' '{"type":"final","reason":{"kind":"completed"},"text":"hi"}'`)
+	sink := &recordingSink{}
+	if _, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, sink); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if sink.sessions != 0 {
+		t.Fatalf("SessionStarted called %d times with %q for a stream that named no session", sink.sessions, sink.session)
+	}
+}
+
 func TestArgsRequestHeadlessJSONAndUnattendedPermissions(t *testing.T) {
-	args := strings.Join(newDriver("dsh").Args(), " ")
+	args := strings.Join(newDriver("dsh", "/tmp/ephemeral/profile-patch.yml").Args("session-1"), " ")
 	for _, want := range []string{"--profile headless", "--json", "--permission-mode danger-full-access"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("args %q missing %q", args, want)
+		}
+	}
+	// The profile patch is the only channel either of them has, and the session id
+	// is what carries the turn's history into the next one.
+	for _, want := range []string{"--patch /tmp/ephemeral/profile-patch.yml", "--session-id session-1"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args %q missing %q", args, want)
 		}
@@ -111,11 +135,20 @@ func TestArgsRequestHeadlessJSONAndUnattendedPermissions(t *testing.T) {
 	}
 }
 
+func TestArgsOmitThePatchAndSessionTheyDoNotHave(t *testing.T) {
+	args := strings.Join(newDriver("dsh", "").Args(""), " ")
+	for _, forbidden := range []string{"--patch", "--session-id"} {
+		if strings.Contains(args, forbidden) {
+			t.Fatalf("args %q must not contain %q: no patch, and a first turn has no session to resume", args, forbidden)
+		}
+	}
+}
+
 func TestRunPromptTravelsOnStdin(t *testing.T) {
 	cli := stubCLI(t, `cat > "$DSH_TEST_STDIN"; printf '%s' `+shellQuote(stream))
 	dir := t.TempDir()
 	t.Setenv("DSH_TEST_STDIN", filepath.Join(dir, "stdin.txt"))
-	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "line one\nline two"}, &recordingSink{}); err != nil {
+	if _, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "line one\nline two"}, &recordingSink{}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	sent, err := os.ReadFile(filepath.Join(dir, "stdin.txt"))
@@ -132,7 +165,7 @@ func TestRunReportsFailureFromFinalReason(t *testing.T) {
 	cli := stubCLI(t, `cat >/dev/null; printf '%s\n' '{"type":"session","sessionId":"session-1","cwd":"/w"}
 {"type":"final","sessionId":"session-1","reason":{"kind":"blocked","error":{"message":"no API key for llm-deepseek","code":"MISSING_CREDENTIAL"}},"text":""}'`)
 	sink := &recordingSink{}
-	outcome, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
+	outcome, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
 	if err != nil {
 		t.Fatalf("Run returned err %v; want a Failure outcome", err)
 	}
@@ -141,24 +174,59 @@ func TestRunReportsFailureFromFinalReason(t *testing.T) {
 	}
 }
 
-func TestRunFailsWhenTheStreamNeverSettles(t *testing.T) {
-	cli := stubCLI(t, `cat >/dev/null; echo boom >&2; exit 3`)
-	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{}); err == nil ||
-		!strings.Contains(err.Error(), "boom") {
-		t.Fatalf("Run error = %v, want the CLI stderr reported", err)
+func TestRunReportsFailureOnNonzeroExit(t *testing.T) {
+	cli := stubCLI(t, `cat >/dev/null; echo "Error: session \"session-gone\" does not exist" >&2; exit 3`)
+	outcome, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{})
+	if err != nil {
+		t.Fatalf("Run returned err %v; want a Failure outcome the transcript can carry", err)
+	}
+	if outcome.Failure == nil {
+		t.Fatalf("outcome = %+v, want a Failure", outcome)
+	}
+	if !strings.Contains(outcome.Failure.Message, "code 3") ||
+		!strings.Contains(outcome.Failure.Message, "does not exist") {
+		t.Fatalf("failure = %q, want the exit status and the CLI's own error line", outcome.Failure.Message)
+	}
+}
+
+func TestFailureMessageSurvivesTheExecutorLimit(t *testing.T) {
+	// The mask is the reason the driver bounds its own diagnostic: a Node traceback
+	// is not just verbose, it is replaced by "Harness runtime execution failed".
+	traceback := strings.Repeat("    at Object.<anonymous> (/usr/lib/node_modules/dsh/dist/index.js:1:1)\n", 100)
+	cli := stubCLI(t, `cat >/dev/null; printf '%s' `+shellQuote(traceback)+` >&2; exit 1`)
+	outcome, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Failure == nil {
+		t.Fatalf("outcome = %+v, want a Failure", outcome)
+	}
+	if len(outcome.Failure.Message) > 512 {
+		t.Fatalf("failure message is %d bytes; the executor masks anything over 512", len(outcome.Failure.Message))
+	}
+}
+
+func TestFailureMessageKeepsTheExitStatus(t *testing.T) {
+	waitErr := exec.Command("/bin/sh", "-c", "exit 7").Run()
+	message := failureMessage("dsh", waitErr, "dsh: Error: profile \"headless\" is not installed")
+	if !strings.Contains(message, "code 7") {
+		t.Fatalf("message %q lost the exit status", message)
+	}
+	if !strings.Contains(message, "is not installed") {
+		t.Fatalf("message %q lost the CLI's own error line", message)
 	}
 }
 
 func TestRunRejectsUnparseableOutput(t *testing.T) {
 	// Plain text is not the pinned CLI's --json contract, so it must not pass as an answer.
 	cli := stubCLI(t, `cat >/dev/null; printf 'hello\nworld\n'; exit 0`)
-	if _, err := newDriver(cli).Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{}); err == nil {
+	if _, err := newDriver(cli, "").Run(context.Background(), runtime.Turn{Prompt: "go"}, &recordingSink{}); err == nil {
 		t.Fatal("expected an error for a stream that is not the CLI's JSONL protocol")
 	}
 }
 
 func TestRunRejectsEmptyPrompt(t *testing.T) {
-	if _, err := newDriver("unused").Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
+	if _, err := newDriver("unused", "").Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
 		t.Fatal("expected an error for an empty prompt")
 	}
 }

@@ -56,7 +56,6 @@ harnesses:
     env:
       - name: QODER_JOB_TOKEN
         value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
-=======
   # The OpenAI-compatible BYO runtimes have no controller translator, so the image
   # reads the ADK bootstrap document and dials the tenant LiteLLM with an inert key
   # that the `litellm` EgressPolicy rewrites at the gateway.

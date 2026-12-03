@@ -43,13 +43,16 @@ func TestParseRejectsUnknownField(t *testing.T) {
 	}
 }
 
-// dsh headless has no system-prompt flag, so a compiler document that promises one names
-// an option the driver can never pass. An ADK bundle's instruction is unaffected: FromADK
-// drops it, and both authors share Validate.
-func TestParseRejectsSystemPrompt(t *testing.T) {
-	_, err := Parse([]byte(strings.Replace(strictDocument, `"model": "mock-gpt",`, `"model": "mock-gpt", "system_prompt": "be concise",`, 1)))
-	if err == nil || !strings.Contains(err.Error(), "system_prompt") {
-		t.Fatalf("expected a system_prompt rejection, got %v", err)
+// dsh takes no --system-prompt argument, but the instruction is not discarded: the adapter
+// turns SystemPrompt into the persona of the generated profile patch. So a compiler document
+// may declare one, and rejecting it here would silently un-compile a template's instructions.
+func TestParseCarriesSystemPrompt(t *testing.T) {
+	cfg, err := Parse([]byte(strings.Replace(strictDocument, `"model": "mock-gpt",`, `"model": "mock-gpt", "system_prompt": "be concise",`, 1)))
+	if err != nil {
+		t.Fatalf("Parse rejected an instruction: %v", err)
+	}
+	if cfg.SystemPrompt != "be concise" {
+		t.Errorf("system_prompt = %q, want it carried to the profile patch", cfg.SystemPrompt)
 	}
 }
 
@@ -79,8 +82,8 @@ func TestFromADKMapsBundleFields(t *testing.T) {
 	if cfg.Model != "openrouter/deepseek/deepseek-chat" {
 		t.Errorf("model = %q", cfg.Model)
 	}
-	if cfg.SystemPrompt != "" {
-		t.Errorf("system_prompt = %q, want the ADK instruction dropped: dsh headless has no such flag", cfg.SystemPrompt)
+	if !strings.HasPrefix(cfg.SystemPrompt, "You are a concise coding agent") {
+		t.Errorf("system_prompt = %q, want the ADK instruction carried into the profile patch", cfg.SystemPrompt)
 	}
 	if cfg.ControlPlaneURL != "http://kagent-control-plane.kagent.svc" {
 		t.Errorf("control_plane_url = %q", cfg.ControlPlaneURL)
