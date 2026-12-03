@@ -63,17 +63,18 @@ data:
   # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
   # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
   # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
-  # one in-cluster origin. They stay EMPTY until a tenant canaries a turn through
-  # them; setting a digest appends the (experimental) catalog entry and renders the
-  # harness, so no agent is ever offered without an image behind it. These are the
-  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4 in
-  # the same #377 rebuild — the deepseek (dsh) driver is now stream-mapped and both
-  # configs reject a strict `system_prompt` at Parse, which is what keeps an ADK
-  # bundle from failing Load at startup:
-  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
-  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
-  DEEPAGENT_RUNTIME_IMAGE: ""
-  DEEPSEEK_RUNTIME_IMAGE: ""
+  # one in-cluster origin. Setting a digest appends the catalog entry and renders the
+  # harness, so an empty value is what keeps a runtime from being offered with no image
+  # behind it; these two are pinned, and they stay `"experimental": true` — so onboarding
+  # renders but does not wait on them and the chat picker hides them — until a tenant
+  # canaries a turn through each (a new org renders them — t26 leaves a BYO row as the release
+  # has it — then `-check` in the actor, then the flag flips in packages/shared). These are the
+  # index digests build-runtime-images.yml published for :0.2.9 and :0.2.2-rc.4, the
+  # builds whose config.Load accepts an ADK bundle:
+  #   ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1
+  #   ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e
+  DEEPAGENT_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1"
+  DEEPSEEK_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e"
   DEEPAGENT_ADAPTER_COMMAND: /usr/local/bin/deepagent-runtime
   DEEPSEEK_ADAPTER_COMMAND: /usr/local/bin/deepseek-runtime
   # The env names each CLI reads for the model endpoint. They are ours to choose
