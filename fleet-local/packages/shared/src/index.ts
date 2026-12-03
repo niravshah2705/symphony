@@ -142,6 +142,13 @@ export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
 // adapters now read a BYO bundle, but no tenant has canaried a turn through a
 // `byo` Harness for either one yet. `experimental` is what stops onboarding from
 // waiting on an agent that may never go Ready and keeps it out of the chat picker.
+//
+// The two rows are gated on different things, and the configmap digests say which:
+// deepagent's flag is waiting on the in-cluster turn itself, while deepseek cannot be
+// canaried until the pinned image carries the profile patch — a build whose argv is
+// `--profile headless` alone boots and streams, but its profile dials the provider
+// route it ships with, so the LiteLLM origin and the tenant's substituted key are never
+// addressed and the turn ends in MISSING_CREDENTIAL.
 export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'deepagent',
   label: 'Nemotron 550B (DeepAgent runtime)',
