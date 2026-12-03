@@ -35,10 +35,26 @@ locals {
   # narrows publishing to its own identity, which is the better posture once the
   # deployer is a human-usable one.
   kagent_publisher_user = var.kagent_publisher_user != "" ? var.kagent_publisher_user : local.substrate_token_creator_user
+
+  # Where the grant goes: every namespace this root binds to an organization, PLUS
+  # every atespace the deployment declares without this root owning it. The second
+  # set is not optional plumbing — `local.tenants` alone covers only tenants
+  # provisioned up front from var.tenant_bindings, and a tenant onboarded at login has
+  # its namespace created by the provisioner over ateapi. A Role that misses that
+  # namespace is invisible in the plan and reads as a broken CRD install on publish.
+  # Static bindings are merged last so the organization id they carry wins over the
+  # name-only entry from the declared list.
+  kagent_declared_spaces = [
+    for raw in split(",", replace(var.kagent_publisher_namespaces, " ", "")) : trimspace(raw) if trimspace(raw) != ""
+  ]
+  kagent_grant_spaces = var.kagent_enabled ? merge(
+    { for ns in local.kagent_declared_spaces : ns => "" },
+    { for ns, org_id in local.tenants : ns => org_id },
+  ) : {}
 }
 
 resource "kubectl_manifest" "kagent_publisher_role" {
-  for_each = var.kagent_enabled ? local.tenants : {}
+  for_each = local.kagent_grant_spaces
 
   yaml_body = <<-YAML
     apiVersion: rbac.authorization.k8s.io/v1
@@ -48,7 +64,7 @@ resource "kubectl_manifest" "kagent_publisher_role" {
       namespace: ${each.key}
       labels:
         tenant: ${each.key}
-        ai-fleet.internal/organization-id: ${each.value}
+        %{if each.value != ""}ai-fleet.internal/organization-id: ${each.value}%{endif}
     rules:
       - apiGroups: ["api.kagent.dev"]
         resources: ["agents", "agenttemplates", "harnesses", "modelconfigs", "remotemcpservers", "egresspolicies"]
@@ -67,7 +83,7 @@ resource "kubectl_manifest" "kagent_publisher_role" {
 # Kubernetes-native SA in the binding's namespace and would bind nothing, so the
 # publish would 403 while the plan shows a RoleBinding nobody can tell is dead.
 resource "kubectl_manifest" "kagent_publisher_role_binding" {
-  for_each = var.kagent_enabled ? local.tenants : {}
+  for_each = local.kagent_grant_spaces
 
   yaml_body = <<-YAML
     apiVersion: rbac.authorization.k8s.io/v1
@@ -77,7 +93,7 @@ resource "kubectl_manifest" "kagent_publisher_role_binding" {
       namespace: ${each.key}
       labels:
         tenant: ${each.key}
-        ai-fleet.internal/organization-id: ${each.value}
+        %{if each.value != ""}ai-fleet.internal/organization-id: ${each.value}%{endif}
     roleRef:
       apiGroup: rbac.authorization.k8s.io
       kind: Role

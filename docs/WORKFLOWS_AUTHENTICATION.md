@@ -232,14 +232,27 @@ Scope rules behind that shape:
 ### 7.1 What the repo provisions, and what it does not
 
 `deploy/gcp/terraform-substrate-gke/kagent_rbac.tf` renders the Role **and** its
-RoleBinding for every tenant namespace in `var.tenant_bindings`, gated on
-`var.kagent_enabled` (default `false`). The subject is a `User`, not a
-`ServiceAccount`: the control plane reaches GKE through Workload Identity
-Federation, and the auth webhook presents the GCP service account's email as its
-Kubernetes username — a `kind: ServiceAccount` subject names a Kubernetes-native SA
-in the binding's own namespace, binds nothing, and still plans clean. Empty
-`kagent_publisher_user` derives `substrate_token_creator_user`, the identity the
-substrate workflow already federates as.
+RoleBinding for every atespace in `local.kagent_grant_spaces` — the union of the
+namespaces bound in `var.tenant_bindings` and the names declared in
+`var.kagent_publisher_namespaces` — gated on `var.kagent_enabled` (default
+`false`). Both objects fan over that one local, so a publish can never apply an
+Agent into a namespace whose RoleBinding was skipped. The declared half is not
+belt-and-braces: most live tenants are absent from `tenant_bindings`, because their
+atespace is settled at first login by the provisioner over ateapi and this root will
+not adopt a namespace it did not create. `.github/workflows/deploy.yml` fills that
+list from the values of `SUBSTRATE_ATESPACE_BY_ORG`, so the grant follows the
+namespace as the deployment resolves it rather than as terraform happens to own it.
+The subject is a `User`, not a `ServiceAccount`: the control plane reaches GKE
+through Workload Identity Federation, and the auth webhook presents the GCP service
+account's email as its Kubernetes username — a `kind: ServiceAccount` subject names a
+Kubernetes-native SA in the binding's own namespace, binds nothing, and still plans
+clean. Empty `kagent_publisher_user` derives `substrate_token_creator_user`, the
+identity the substrate workflow already federates as.
+
+Because the grant is an identity match and not a namespace one, the acceptance check
+after enabling is `kubectl auth can-i create agents.api.kagent.dev -n <atespace>
+--as=<publisher-user>`. A Role in the right namespace bound to a name the webhook does
+not actually present returns `yes` from nothing and `403` from the publish.
 
 Still an operator decision, and still not written by terraform: **the credential
 itself**. Nothing in `deploy/gcp` puts a Kubernetes token, kubeconfig, or provider key

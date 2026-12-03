@@ -532,18 +532,52 @@ Three things to know before turning it on:
   `p<sha8>-<graphId>-<nodeId>` name prefix — never a new `Namespace` object, because
   provisioning one is a cluster-admin act.
   [`deploy/gcp/terraform-substrate-gke/kagent_rbac.tf`](../deploy/gcp/terraform-substrate-gke/kagent_rbac.tf)
-  renders one Role + RoleBinding per entry in `var.tenant_bindings`, gated on
-  `var.kagent_enabled` (default `false`); the subject is the Workload Identity
+  renders one Role + RoleBinding per **atespace in the grant set** — the union of
+  `var.tenant_bindings` and the names in `var.kagent_publisher_namespaces` — gated
+  on `var.kagent_enabled` (default `false`); the subject is the Workload Identity
   Federation **User** (`substrate_token_creator_user` unless
   `kagent_publisher_user` names another), because a GCP service account arriving
   over WIF is presented with its email as its Kubernetes username and a
-  `kind: ServiceAccount` subject would bind nothing while planning clean. Set
-  `kagent_enabled = true` only when this root's cluster is the one
+  `kind: ServiceAccount` subject would bind nothing while planning clean.
+  The declared-names half exists because `var.tenant_bindings` is not the live
+  tenant list: an organization's atespace is settled at first login by the
+  provisioner (`services/provisioner/src/handler.js` → `ensureAtespace`, over
+  ateapi), and this root deliberately does not import those namespaces — terraform
+  adopting an object it did not create is how a repo-variable typo becomes a
+  destroy of a namespace serving traffic. So the *name* is granted while the
+  namespace keeps its owner. A declared name that does not exist yet fails the
+  apply loudly instead of granting into nothing.
+  Set `kagent_enabled = true` only when this root's cluster is the one
   `KAGENT_API_URL` points at: the env half lives in the Cloud Run root, and a
   publish against an ungranted namespace fails as a `403` from the API server, not
   as a plan error.
   [`deploy/gcp/kagent-tenant-rbac.test.js`](../deploy/gcp/kagent-tenant-rbac.test.js)
-  holds the grant against the adapter's resource list and verb set.
+  holds the grant against the adapter's resource list and verb set, evaluates the
+  union in a backend-free copy of the HCL, and pins both halves to a CI path.
+
+### Turning publishing on in a deployed stack
+
+Both halves are repo variables, so `Deploy to GCP` renders them — and both must be
+set, because the env and the RBAC live in different roots:
+
+```bash
+# the app root (deploy/gcp/terraform) → the gateway's KAGENT_* env
+gh variable set KAGENT_ENABLED             --body true
+gh variable set KAGENT_API_URL             --body https://<kagent-apiserver-host>
+gh variable set KAGENT_TOKEN_FILE          --body /secrets/kagent/token
+gh variable set KAGENT_CA_FILE             --body /secrets/kagent/ca.crt
+# the substrate GKE root (terraform-substrate-gke) → the per-namespace Role
+gh variable set KAGENT_PUBLISHER_USER      --body <federated-sa-email>
+```
+
+`gke_reconcile` derives `kagent_publisher_namespaces` itself from the values of
+`SUBSTRATE_ATESPACE_BY_ORG`, so a tenant that already resolves an atespace is
+granted without anyone re-listing it; `KAGENT_PUBLISHER_NAMESPACES` adds names the
+table does not cover (the `kagent` namespace itself, when publishing for an org
+with no binding). Do not enable this with a hand `terraform apply` in
+`terraform-substrate-gke/`: the module is reconciled with no `-target`, so the next
+merge plans a **delete** of those Roles and the run's destroy gate fails the
+deploy. Enabling is a repo variable for the same reason disabling is.
 
 `terraform output kagent` reports `configured`, `switch`, `api_url`, `namespace`,
 `env_keys` and `services`; `switch: true` with an empty `api_url` is the

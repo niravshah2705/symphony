@@ -65,7 +65,16 @@ for what the pattern is and what this module deliberately does *not* install.
    of beside it, and `docs/LLM_GATEWAY.md` for the two halves that must both
    be asked for.
 7. **Workflow publishing RBAC (`kagent_rbac.tf`)** — when `kagent_enabled`, one
-   namespaced Role + RoleBinding per tenant namespace, granting the control plane
+   namespaced Role + RoleBinding per atespace in the grant set: the namespaces this
+   root creates from `tenant_bindings`, **plus** the names in
+   `kagent_publisher_namespaces`. The second list is not redundancy. Most tenants
+   are not in `tenant_bindings` at all — their atespace is settled at first login by
+   the provisioner over ateapi, and this root will not import a namespace it did not
+   create (adopting live tenant namespaces is how one repo-variable typo turns into a
+   plan that destroys a namespace serving traffic). So the grant follows the *name*,
+   ownership stays where it is, and CI feeds the list from the values of
+   `SUBSTRATE_ATESPACE_BY_ORG` — the same table the gateway resolves spaces from.
+   It grants the control plane
    `get/list/watch/create/update/patch/delete` on the `api.kagent.dev` collections
    `POST /api/workflows/:id/materialize` applies (Agents, Harnesses, ModelConfigs,
    …) plus the prompt ConfigMaps, bound to the Workload Identity Federation **User**
@@ -74,7 +83,11 @@ for what the pattern is and what this module deliberately does *not* install.
    (`deploy/gcp/terraform/kagent.tf`), and a publish against an ungranted namespace
    fails at run time as a `403` rather than at plan time. A project is a **name
    prefix inside** the tenant's namespace — this root creates no `Namespace` per
-   project. `docs/GCP_DEPLOY.md` and `deploy/gcp/kagent-tenant-rbac.test.js` hold the
+   project. Enable both halves with repo variables (`KAGENT_ENABLED`,
+   `KAGENT_PUBLISHER_USER`, `KAGENT_*`), not a hand apply here: this module is
+   reconciled with no `-target`, so Roles created out-of-band are deleted by the next
+   merge and the run's destroy gate fails the deploy.
+   `docs/GCP_DEPLOY.md` and `deploy/gcp/kagent-tenant-rbac.test.js` hold the
    reasoning and the contract.
 
 ## Usage
