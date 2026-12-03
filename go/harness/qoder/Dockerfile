@@ -1,7 +1,7 @@
 # Qoder (qodercli) native harness runtime image.
 # EXPERIMENTAL — published via go/harness/runtime-images.csv; no in-cluster kagent translator yet.
 # Build context is the module root:  docker build -f go/harness/qoder/Dockerfile go
-#   --build-arg RUNTIME_VERSION=1.1.92
+#   --build-arg RUNTIME_VERSION=1.1.97
 # QODER_PERSONAL_ACCESS_TOKEN; CANNOT run under egress proxy (fail closed).
 ARG BASE_IMAGE_REGISTRY=cgr.dev
 ARG BUILDPLATFORM
@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/root/go/pkg/mod,rw \
 FROM oven/bun:${BUN_VERSION} AS claude-mem-bun
 
 FROM node:22-slim
-ARG RUNTIME_VERSION=1.1.92
+ARG RUNTIME_VERSION=1.1.97
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates git curl \
     && rm -rf /var/lib/apt/lists/* \

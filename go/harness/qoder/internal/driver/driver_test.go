@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/niravshah2705/symphony/go/harness/internal/attachmentstest"
 	"github.com/niravshah2705/symphony/go/harness/qoder/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -170,6 +171,28 @@ func TestRunRejectsEmptyPrompt(t *testing.T) {
 	if _, err := d.Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
 		t.Fatal("expected an error for an empty prompt")
 	}
+}
+
+// TestRunPlacesAttachmentsInTheWorkspace covers the half the shared executor cannot check: a driver
+// that declares support but never writes the file drops the upload in silence.
+func TestRunPlacesAttachmentsInTheWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	cli := stubCLI(t, `read -r line; printf '%s\n' "$line" > "$QODER_TEST_STDIN"; printf '{"type":"system","subtype":"init","session_id":"native-1"}\n{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"native-1"}\n'`)
+	t.Setenv("QODER_TEST_STDIN", filepath.Join(dir, "stdin.txt"))
+	d := newDriver(cli)
+	d.workspace = dir
+	attachmentstest.Check(t, d, dir,
+		func(turn runtime.Turn) error {
+			_, err := d.Run(context.Background(), turn, &recordingSink{})
+			return err
+		},
+		func() string {
+			raw, err := os.ReadFile(filepath.Join(dir, "stdin.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(raw)
+		})
 }
 
 func shellQuote(s string) string {

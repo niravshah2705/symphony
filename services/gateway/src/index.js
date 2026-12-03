@@ -9,7 +9,8 @@ const log = require('@software-factory/shared-core/logger');
 const { requireBillingCaller, billingTrustedHeaders } = require('./billing-access');
 const eulaRoutes = require('./routes/eula');
 const { createPipelineRouter } = require('./routes/pipeline');
-const { createWorkflowsRouter } = require('./routes/workflows');
+const { createWorkflowsRouter, publicWorkflowsHandler } = require('./routes/workflows');
+const globalWorkflowStore = require('@software-factory/shared-core/workflow/global-store');
 const { createProxy } = require('./proxy');
 const { blockInternalProxy } = require('./settings-internal-guard');
 const { mountRemovedAgentRouteTombstones } = require('./removed-agent-routes');
@@ -259,6 +260,12 @@ app.use('/api/pipeline', requireAuthenticated(), requirePermission('workspace'),
 // cluster. The substrate adapter is deliberately NOT passed: nothing implements
 // publishProfile over substrate.js yet, and the router's 503
 // substrate_not_configured is the honest answer until that half exists.
+// The anonymous designer view: a frozen projection of the platform lane (claude
+// harness, `demo` namespace) built in code with no store behind it. Mounted BEFORE
+// the authenticated router so an unauthenticated GET answers with the demo instead
+// of a 401; a signed-in caller falls through to the router below, so this is not a
+// second workflow API. GET only, so nothing on this line can write.
+app.get('/api/workflows', publicWorkflowsHandler);
 app.use('/api/workflows', requireAuthenticated(), requirePermission('workspace'), requireOrganizationContext(), createWorkflowsRouter({
   kagentAdapter: kagent,
 }));
@@ -423,6 +430,17 @@ app.use((err, req, res, next) => {
 
 initStore()
   .then(() => {
+    // The platform lane must exist before any tenant's first read, so it is seeded
+    // here rather than lazily on a GET (a read that writes would make every list
+    // call a mutation, and `globalWorkflowsSeededAt` is what keeps a deliberate
+    // deletion from coming back on the next boot). A failure leaves the designer
+    // showing tenant graphs only — worth an error line, not a crashed gateway.
+    try {
+      const seeded = globalWorkflowStore.seedGlobalWorkflows();
+      if (seeded.seeded) log.info(`  → seeded ${seeded.added} platform workflow(s) for every organization`);
+    } catch (err) {
+      log.error(`gateway could not seed platform workflows: ${err && err.message ? err.message : err}`);
+    }
     app.listen(CONFIG.SERVICES.gatewayPort, () => {
       log.info(`Software Factory gateway running at http://localhost:${CONFIG.SERVICES.gatewayPort}`);
       log.info(`  → proxying /api/agent and /api/coder to ${CONFIG.SERVICES.agentUrl}`);

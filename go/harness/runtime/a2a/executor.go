@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	apia2a "github.com/niravshah2705/symphony/go/api/a2a"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
 )
@@ -213,7 +214,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			invocation.SetAttributes(tracing.RequestIdentity(reqCtx.ContextID, string(reqCtx.TaskID), resuming)...)
 		}
 
-		turn, err := validateRequest(reqCtx)
+		turn, err := e.validateRequest(reqCtx)
 		if err != nil {
 			// A refusal the caller cannot read is indistinguishable from a crash, and it
 			// costs the caller real money: the stream ends as a bare TASK_STATE_FAILED, so
@@ -824,7 +825,13 @@ func (e *Executor) deactivate(task *activeTask) bool {
 	return task.cancelRequested
 }
 
-func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
+// maxAttachmentBytes bounds one file and one turn's files together. A browser
+// upload is base64-inflated on its way here and the actor's workspace is a
+// sandbox's disk, so an unbounded part is a denial of service the harness would
+// pay for itself.
+const maxAttachmentBytes = 20 << 20
+
+func (e *Executor) validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if reqCtx == nil || reqCtx.Message == nil {
 		return runtime.Turn{}, fmt.Errorf("A2A request message is required")
 	}
@@ -875,37 +882,53 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 		}
 		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}}, nil
 	}
-	prompt, err := userPrompt(reqCtx.Message.Parts)
-	if err != nil {
-		return runtime.Turn{}, err
-	}
-	return runtime.Turn{Prompt: prompt}, nil
-}
-
-// userPrompt is the turn's words. A client may split one message across several text
-// parts — an injected context block ahead of the question, a wrapped prompt — and the
-// supervisor runs exactly one prompt, so the parts are joined rather than refused.
-// Reasoning parts are skipped: they describe what the model already thought, not what
-// it is being asked. A part that carries no text cannot be represented in runtime.Turn
-// at all, so it is refused by name; answering as though an attachment never arrived
-// would be worse than refusing.
-func userPrompt(parts a2atype.ContentParts) (string, error) {
-	texts := make([]string, 0, len(parts))
-	for _, part := range parts {
+	// A message is the instruction plus the files it refers to. Text parts are
+	// joined in wire order because the facade sends the caption first and a
+	// runtime may split one answer across parts; a reasoning part describes what
+	// the model already thought, not what it is being asked, so it never re-enters
+	// the prompt; file parts become attachments, and a part that is neither
+	// (structured data) is dropped rather than turned into a file nobody asked for.
+	var texts []string
+	var files []runtime.Attachment
+	total := 0
+	for _, part := range reqCtx.Message.Parts {
 		if part == nil || apia2a.IsThought(part) {
 			continue
 		}
-		if _, isText := part.Content.(a2atype.Text); !isText {
-			return "", fmt.Errorf("harness runtime accepts text parts, not %T", part.Content)
-		}
 		if text := part.Text(); text != "" {
 			texts = append(texts, text)
+			continue
 		}
+		raw, url := part.Raw(), part.URL()
+		if len(raw) == 0 && url == "" {
+			continue
+		}
+		if len(raw) > maxAttachmentBytes {
+			return runtime.Turn{}, fmt.Errorf("attachment %q exceeds the %d MB limit", part.Filename, maxAttachmentBytes/(1<<20))
+		}
+		total += len(raw)
+		if total > maxAttachmentBytes {
+			return runtime.Turn{}, fmt.Errorf("the attached files exceed the %d MB limit for one turn", maxAttachmentBytes/(1<<20))
+		}
+		files = append(files, runtime.Attachment{
+			Filename: part.Filename, MediaType: part.MediaType, Raw: raw, URL: string(url),
+		})
 	}
-	if len(texts) == 0 {
-		return "", fmt.Errorf("harness runtime requires at least one non-empty text part")
+	prompt := strings.TrimSpace(strings.Join(texts, "\n"))
+	if len(files) > 0 && !attachments.Supported(e.runner) {
+		// The driver has nowhere to put the bytes the model would read. Name the
+		// files in the prompt instead: an upload that vanishes turns "what is in
+		// this screenshot?" into an answer about something the user never said.
+		prompt = strings.TrimSpace(prompt + attachments.Describe(files))
+		files = nil
 	}
-	return strings.Join(texts, "\n\n"), nil
+	if prompt == "" && len(files) > 0 {
+		prompt = "The user sent the attached file(s) with no message. Open them and answer about their contents."
+	}
+	if prompt == "" {
+		return runtime.Turn{}, fmt.Errorf("harness runtime requires a text part or an attached file")
+	}
+	return runtime.Turn{Prompt: prompt, Attachments: files}, nil
 }
 
 func requiresInput(state a2atype.TaskState) bool {

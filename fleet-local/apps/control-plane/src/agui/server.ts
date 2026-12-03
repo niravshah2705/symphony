@@ -44,7 +44,12 @@ export async function aguiRun(
   body: unknown,
 ): Promise<void> {
   const { run, turn } = turnFromRunAgentInput(body);
+  const startedAt = Date.now();
   const { session, message, agent } = await openTurn(ctx, turn);
+  // Watching starts before the dial: a client that closes during the connection
+  // would otherwise leave the row open, and this leg owes the browser a terminal
+  // event it can never receive.
+  const watch = watchAbort(request, reply);
 
   // The thread handle is the client's own, so the events name what it sent; the
   // run id is this turn's, which is what makes the message ids unique per turn.
@@ -64,7 +69,16 @@ export async function aguiRun(
   // than a second bespoke closing path.
   const upstream = turn.cancelTaskId
     ? cancelStream(await cancelTask(agent.namespace, agent.agent, headers, turn.cancelTaskId))
-    : await streamMessage(agent.namespace, agent.agent, headers, message);
+    : await streamMessage(agent.namespace, agent.agent, headers, message, watch.signal).catch(async (err: Error) => {
+        // Aborted before the first byte: settle the row, then stop. The run head
+        // has not been written, and there is no reader left to see it.
+        if (!watch.aborted()) throw err;
+        await settleTurn(session.id, (Date.now() - startedAt) / 1000, 'client_abort', 'the browser disconnected before the turn finished').catch(
+          (settleErr: Error) => ctx.log?.(`failed to settle aborted turn: ${settleErr.message}`),
+        );
+        return undefined;
+      });
+  if (!upstream) return;
 
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text().catch(() => '');
@@ -82,7 +96,7 @@ export async function aguiRun(
 
   sseHead(reply);
   write(encoder.started());
-  const isAborted = watchAbort(request, reply);
+  const isAborted = watch.aborted;
   let last: { state?: string; taskId?: string; contextId?: string } = {};
   const onFrame = (frame: WireFrame): void => {
     if (frame.state) last.state = frame.state;
@@ -98,6 +112,7 @@ export async function aguiRun(
       thoughts: false,
       onFrame,
       aborted: () => isAborted(),
+      signal: watch.signal,
       // Stop (composer Cancel) aborts the fetch; the task must die with the
       // stream, or kagent keeps running a turn nobody is watching.
       onCancel: (taskId) => cancelTask(agent.namespace, agent.agent, headers, taskId).then(() => undefined),

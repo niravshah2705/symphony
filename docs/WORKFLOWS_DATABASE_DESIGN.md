@@ -13,8 +13,8 @@ for who may write.
 
 | Root | Holds | Selected by |
 |---|---|---|
-| `aifleet_workspace_<key>` | one tenant's graphs, agent-profile overrides, persona grants, user personas, **and the seed marker** | the verified organization in the request (`runWithWorkspaceContext`) |
-| legacy singleton (`aifleet` / `store.json`) | platform-global default **overrides** (`workflowDefaults`) | no workspace context |
+| `aifleet_workspace_<key>` | one tenant's graphs, agent-profile overrides, persona grants, user personas, project **bindings** (`workflowBindings`), **and the seed marker** | the verified organization in the request (`runWithWorkspaceContext`) |
+| legacy singleton (`aifleet` / `store.json`) | platform-global default **overrides** (`workflowDefaults`), the platform workflow **lanes** (`globalWorkflows`), and the lane seed marker (`globalWorkflowsSeededAt`) | no workspace context |
 
 `<key>` is a digest of the organization id — a raw org id never enters a path or
 a Firestore collection name (`createBackendEntry` in
@@ -36,11 +36,17 @@ aifleet_workspace_<key>
 ├── workflows/<workflowId>         one document per graph
 ├── agents/<profileId>             one document per tenant agent-profile override
 ├── personaGrants/<recordId>       one document per persona override
+├── workflowBindings/<projectId>   one document per project's lane + component overrides
 └── … (jobs, memories, conversations, approvals, billing …)
+
+aifleet                            # the legacy root: platform scope, no tenant
+├── main/<ROOT>                    …, workflowDefaults, globalWorkflowsSeededAt
+└── globalWorkflows/<workflowId>   the shared lanes, `scope: 'global'`, always locked
 ```
 
 Sharding is deliberate: `STORE_COLLECTION_KEYS` (`workflows`, `agents`,
-`personaGrants`) become per-record sub-collections so no single document
+`personaGrants`, `workflowBindings`, `globalWorkflows`) become per-record
+sub-collections so no single document
 approaches Firestore's 1 MB limit, and a tenant that adds a hundred graphs never
 grows one document. `STORE_MAIN_KEYS` stays in one document because those keys
 are small, singleton, and read together on every request.
@@ -49,8 +55,8 @@ are small, singleton, and read together on every request.
 Firestore backend writes exactly `mainKeys` + `collectionKeys`
 (`packages/shared-core/src/store/firestore-backend.js`), so adding a field to
 the model without adding it to the list produces a value that reads back as its
-default forever. `workflowGraphsSeededAt` is listed for that reason, and
-`store.workflow.test.js` asserts it.
+default forever. `workflowGraphsSeededAt` and `globalWorkflowsSeededAt` are listed for that reason, and
+`store.workflow.test.js` asserts them.
 
 ## 3. Document shapes
 
@@ -72,7 +78,9 @@ Written by `normalizeWorkflowGraphV2` → `normalizeWorkflowV2`
   "nodes": [ /* §3.2 */ ],
   "edges": [ { "id": "e1", "source": "n1", "target": "n2", "outcome": "approved" } ],
   "exampleId": "default-adlc",       // only set on a copied platform example
-  "isExample": true                  // only with exampleId
+  "isExample": true,                 // only with exampleId
+  "scope": "global",                 // 'global' for a platform lane; absent/'tenant' otherwise
+  "locked": true                     // only ever true — see §4.1
 }
 ```
 
@@ -211,6 +219,74 @@ platform actually ships today.
 The tenant copy is what the graph stores; a later change to the platform
 defaults never rewrites a saved gate.
 
+### 4.1 Global lanes (`globalWorkflows`, legacy root)
+
+A lane is a whole graph authored **once**, in the legacy root, and read by every
+tenant through the same endpoint — the requirement this section exists for is
+"store the global workflow to avoid duplication of the work", so nothing is
+copied into a tenant on read.
+
+- Written by exactly two paths: `seedGlobalWorkflows()` at boot (marker-guarded,
+  see §6) and `PUT /api/workflows/global/:id` on the platform-admin surface.
+- Ships one lane: `full-lifecycle` — *Full lifecycle - Ideation to Deploy*,
+  `Analyze → Plan → Code → Deploy → Observe`
+  (`DEFAULT_GLOBAL_WORKFLOWS` in `packages/shared-core/src/workflow-defaults.js`).
+  The ADLC and release examples stay tenant-side; the lane is the fixed sequence
+  the default project must follow, so it is the one that is global.
+- **Invariant: `scope: 'global'` implies `locked: true`.** `hydrate()` in
+  `workflow/global-store.js` asserts both on every read, so a hand-edit in the
+  Firestore console that clears `locked` still serves a locked graph — the lock is
+  a property of the data, not of the UI.
+- A tenant write under a lane's id is refused before anything else:
+  `putWorkflow` returns `workflow_reserved_id` and `assertWorkflowWritable`
+  returns `workflow_locked`. The refusal is not inside the guard, so no caller —
+  admin included — can shadow the shared lane with a private document of the same
+  name. `Duplicate` is the supported way to diverge (§4.2).
+
+### 4.2 Project bindings (`workflowBindings`, tenant root)
+
+One document per project: **which** lane it runs, and **what it rebound locally**.
+
+```jsonc
+{
+  "id": "prj_9f2c",                 // = projectId, so a lookup is a document read
+  "projectId": "prj_9f2c",
+  "workflowId": "full-lifecycle",   // global lane id or a tenant graph id
+  "source": "global",               // how the project came to run it
+  "locked": true,                   // stored lock (see below — not the only source)
+  "overrides": {                    // node-level component rebind, applied at READ only
+    "deploy": { "harness": "codex", "model": "gpt-5.6-sol", "taskTier": "complex" }
+  },
+  "namespace": "tenant-acme",       // where its CRs were placed, by the materialize step
+  "crs": [ { "kind": "agent", "name": "p1a2b3c4d-full-lifecycle-deploy", "namespace": "tenant-acme" } ],
+  "materializedAt": "2026-11-30T18:04:11.221Z",
+  "updatedAt": "2026-11-30T18:04:11.221Z",
+  "updatedBy": "build@t.test"
+}
+```
+
+`ensureDefaultProjectBinding()` writes the first three fields for a default
+project on read, so a tenant that has never called anything still resolves the
+lane. Two details that are easy to get wrong from the shape alone:
+
+- `overrides` is whitelisted by `normalizeBindingOverrides`: an unknown node id or
+  an unknown field is dropped, and `applyBindingOverrides` runs at read time. The
+  lane document is therefore byte-stable no matter how many projects rebind it —
+  which is what makes a revised lane reach every tenant on the next read instead
+  of waiting on a per-organization migration.
+- The lock comes from **two** places, because either can be missing on its own.
+  `isDefaultProject` is the org service's verdict on the request — authoritative,
+  and available before any binding row exists — while `binding.locked` is the
+  stored state a demoted project keeps honouring. Only the stored half is
+  overridable, and only by a platform admin repairing a wrong row:
+  `assertProjectUnlocked` refuses on either, `assertWorkflowWritable` refuses on
+  either plus the lane's own `scope`.
+- A project's CRs live in its **namespace prefix** (`p<sha8>` of the project id)
+  inside the org's own namespace — never a `Namespace` object per project, because
+  provisioning one is a cluster-admin act. See §"Object naming" in
+  [`WORKFLOWS_APPLICATION_FLOW.md`](./WORKFLOWS_APPLICATION_FLOW.md) and the grant
+  in [`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md) §7.
+
 ## 5. Revisions and conflict handling
 
 `revision` is owned by the server and incremented by every accepted `PUT`. A
@@ -249,8 +325,17 @@ browser's read still get the normal lazy seed.
 
 The marker lives in the tenant's own main document — the same document the
 `workflows` collection belongs to — because the gateway never consults the org
-service for workflows. An org-side `workflowSeedPending` flag would be written
+service *for the seed*. It does consult the project context it already resolved:
+`isDefaultProject` comes from `project.is_default` on the org response the request
+validator parsed anyway (`context-validator.js`), which is the lock's authoritative
+half. An org-side `workflowSeedPending` flag would be written
 by onboarding and read by nobody.
+
+The **lane** seed is a separate, one-time act in the legacy root, guarded by
+`globalWorkflowsSeededAt` and fired from `initStore()` at gateway boot (fail-soft: a
+store that refuses to seed must not refuse to start). Marking it, rather than
+testing emptiness on every boot, is what keeps a deliberate
+`DELETE /api/workflows/global/:id` from being undone by the next restart.
 
 ## 7. v1 → v2
 
@@ -268,7 +353,11 @@ Migration is one `POST /api/workflows/import` for the whole set — not one
 
 - **No credential material.** No API keys, tokens, kubeconfigs or header values
   in any of the documents above. Binding *names* (`modelConfig.name`,
-  `server`) are stored; what they point at stays in the cluster.
+  `server`) are stored; what they point at stays in the cluster. The same rule
+  survives the trip to Kubernetes: a `ModelConfig` written by
+  `workflow/materialize.js` carries `apiKeySecret`/`apiKeySecretKey` — a
+  *reference* to an in-cluster Secret — and never a value, so a workflow document
+  is not a second place a key lives.
 - **No run history.** A graph is a design; executions live in `jobs` and the
   billing ledger, not here.
 - **No per-user canvas state.** `viewport` is per graph and shared with the

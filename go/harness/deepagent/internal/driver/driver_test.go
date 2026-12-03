@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/niravshah2705/symphony/go/harness/deepagent/config"
+	"github.com/niravshah2705/symphony/go/harness/internal/attachmentstest"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
 
@@ -114,4 +115,26 @@ func TestRunRejectsEmptyPrompt(t *testing.T) {
 	if _, err := newDriver("unused").Run(context.Background(), runtime.Turn{}, &recordingSink{}); err == nil {
 		t.Fatal("expected an error for an empty prompt")
 	}
+}
+
+// TestRunPlacesAttachmentsInTheWorkspace covers the half the shared executor cannot check: a driver
+// that declares support but never writes the file drops the upload in silence.
+func TestRunPlacesAttachmentsInTheWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	cli := stubCLI(t, `printf '%s\n' "$*" > "$DEEPAGENT_TEST_ARGV"; printf 'answer\n'`)
+	t.Setenv("DEEPAGENT_TEST_ARGV", filepath.Join(dir, "argv.txt"))
+	d := newDriver(cli)
+	d.workspace = dir
+	attachmentstest.Check(t, d, dir,
+		func(turn runtime.Turn) error {
+			_, err := d.Run(context.Background(), turn, &recordingSink{})
+			return err
+		},
+		func() string {
+			raw, err := os.ReadFile(filepath.Join(dir, "argv.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(raw)
+		})
 }

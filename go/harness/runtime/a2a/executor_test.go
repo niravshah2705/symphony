@@ -26,18 +26,24 @@ func request(parts ...*a2atype.Part) *a2asrv.ExecutorContext {
 	}
 }
 
-// A client may split one message across several text parts: fleet-local's BFF puts a
-// recalled memory index ahead of the user's question. Refusing that shape cost the user a
-// billed turn that issued no compute, so the parts are joined into the one prompt.
+// validate reaches the same gate Execute does, through a runner that can open files —
+// these cases are about the prompt, not about where the bytes go.
+func validate(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
+	return (&Executor{runner: fileRunner{}}).validateRequest(reqCtx)
+}
+
+// A client may split one message across several text parts: an injected context block
+// ahead of the user's question. Refusing that shape cost the user a billed turn that
+// issued no compute, so the parts are joined into the one prompt.
 func TestValidateRequestJoinsTextParts(t *testing.T) {
-	turn, err := validateRequest(request(
+	turn, err := validate(request(
 		a2atype.NewTextPart("<fleet-memory>\nRecalled: 1 note\n</fleet-memory>"),
 		a2atype.NewTextPart("why is the build red?"),
 	))
 	if err != nil {
 		t.Fatalf("two text parts rejected: %v", err)
 	}
-	if want := "<fleet-memory>\nRecalled: 1 note\n</fleet-memory>\n\nwhy is the build red?"; turn.Prompt != want {
+	if want := "<fleet-memory>\nRecalled: 1 note\n</fleet-memory>\nwhy is the build red?"; turn.Prompt != want {
 		t.Errorf("prompt = %q, want %q", turn.Prompt, want)
 	}
 }
@@ -45,27 +51,27 @@ func TestValidateRequestJoinsTextParts(t *testing.T) {
 func TestValidateRequest(t *testing.T) {
 	file := a2atype.NewFileURLPart("https://example.invalid/diff.patch", "text/plain")
 	for _, tc := range []struct {
-		name    string
-		reqCtx  *a2asrv.ExecutorContext
-		want    string
-		wantErr string
+		name      string
+		reqCtx    *a2asrv.ExecutorContext
+		want      string
+		wantFiles int
+		wantErr   string
 	}{
 		{name: "one part", reqCtx: request(a2atype.NewTextPart("hello")), want: "hello"},
-		{name: "three parts", reqCtx: request(a2atype.NewTextPart("a"), a2atype.NewTextPart("b"), a2atype.NewTextPart("c")), want: "a\n\nb\n\nc"},
+		{name: "three parts", reqCtx: request(a2atype.NewTextPart("a"), a2atype.NewTextPart("b"), a2atype.NewTextPart("c")), want: "a\nb\nc"},
 		// An empty text part carries nothing, and a nil element is what a JSON null inside the
 		// parts array decodes to — Part.Text() panics on it, so it is skipped rather than run.
 		{name: "empty and nil elements", reqCtx: request(nil, a2atype.NewTextPart(""), a2atype.NewTextPart("real")), want: "real"},
 		{name: "thought is not a question", reqCtx: request(thoughtPart("earlier reasoning"), a2atype.NewTextPart("continue")), want: "continue"},
-		{name: "thought only", reqCtx: request(thoughtPart("reasoning")), wantErr: "at least one non-empty text part"},
-		{name: "no parts", reqCtx: request(), wantErr: "at least one non-empty text part"},
-		{name: "all blank", reqCtx: request(nil, a2atype.NewTextPart("")), wantErr: "at least one non-empty text part"},
-		// A file cannot be represented in runtime.Turn at all. Saying so by name is the
-		// honest answer; accepting it would have the agent answer a question whose
-		// attachment silently vanished.
-		{name: "text and file", reqCtx: request(a2atype.NewTextPart("review"), file), wantErr: "accepts text parts, not a2a.URL"},
-		{name: "file only", reqCtx: request(file), wantErr: "accepts text parts, not a2a.URL"},
-		{name: "raw part", reqCtx: request(a2atype.NewRawPart([]byte("bytes"))), wantErr: "accepts text parts, not a2a.Raw"},
-		{name: "data part", reqCtx: request(a2atype.NewDataPart(map[string]any{"k": "v"})), wantErr: "accepts text parts, not a2a.Data"},
+		{name: "thought only", reqCtx: request(thoughtPart("reasoning")), wantErr: "text part or an attached file"},
+		{name: "no parts", reqCtx: request(), wantErr: "text part or an attached file"},
+		{name: "all blank", reqCtx: request(nil, a2atype.NewTextPart("")), wantErr: "text part or an attached file"},
+		{name: "text and file", reqCtx: request(a2atype.NewTextPart("review"), file), want: "review", wantFiles: 1},
+		{name: "file only", reqCtx: request(file), want: "The user sent the attached file(s) with no message. Open them and answer about their contents.", wantFiles: 1},
+		{name: "raw part", reqCtx: request(a2atype.NewRawPart([]byte("bytes"))), want: "The user sent the attached file(s) with no message. Open them and answer about their contents.", wantFiles: 1},
+		// Structured data is neither a word nor a file, so it reaches no driver. It is dropped
+		// rather than turned into an attachment nobody asked for; alone, it leaves nothing.
+		{name: "data part", reqCtx: request(a2atype.NewDataPart(map[string]any{"k": "v"})), wantErr: "text part or an attached file"},
 		{
 			name: "agent role",
 			reqCtx: &a2asrv.ExecutorContext{
@@ -83,7 +89,7 @@ func TestValidateRequest(t *testing.T) {
 		{name: "no request at all", reqCtx: nil, wantErr: "message is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			turn, err := validateRequest(tc.reqCtx)
+			turn, err := validate(tc.reqCtx)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
@@ -95,6 +101,9 @@ func TestValidateRequest(t *testing.T) {
 			}
 			if turn.Prompt != tc.want {
 				t.Errorf("prompt = %q, want %q", turn.Prompt, tc.want)
+			}
+			if len(turn.Attachments) != tc.wantFiles {
+				t.Errorf("attachments = %d, want %d", len(turn.Attachments), tc.wantFiles)
 			}
 		})
 	}
@@ -157,7 +166,7 @@ func TestExecuteRejectsWithAPublishableReason(t *testing.T) {
 	if len(update.Status.Message.Parts) != 1 || update.Status.Message.Parts[0] == nil {
 		t.Fatalf("status message parts = %v, want one text part", update.Status.Message.Parts)
 	}
-	if text := update.Status.Message.Parts[0].Text(); !strings.Contains(text, "at least one non-empty text part") {
+	if text := update.Status.Message.Parts[0].Text(); !strings.Contains(text, "text part or an attached file") {
 		t.Errorf("status message = %q, want the rejection reason", text)
 	}
 }

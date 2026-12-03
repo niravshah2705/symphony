@@ -76,7 +76,7 @@ harnesses:
   # jt-/jrt-/pt- value is rejected, because it is frozen into the Actor snapshot.
   - name: qoder
     type: byo
-    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8
+    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b
     command:
       - /usr/local/bin/qoder-runtime
     env:
@@ -86,7 +86,7 @@ harnesses:
   # placeholder (name list in _helpers.tpl), and the base URL is plain network config.
   - name: deepagent
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:44f0b34ca44a231d4288cc12f1aebe6cb946e1ebd32df32fae4e3a27a68d99c1
+    image: ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:104ee5f3d25773db78600297a0430e4c41cfd7f2f41cf035c1ec2b45f133731f
     command:
       - /usr/local/bin/deepagent-runtime
     env:
@@ -96,7 +96,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: deepseek
     type: byo
-    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:3163d8a6137508d7e36844974ff51ff1e40168efea65c5755ba9beba5b0bae7e
+    image: ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:4e4167cf36c2f18eb199d8a23719860eec2a6f23dfae86c7bb52ff8a93b741c7
     command:
       - /usr/local/bin/deepseek-runtime
     env:

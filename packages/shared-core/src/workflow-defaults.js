@@ -217,6 +217,44 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
   ],
 ));
 
+// The platform's canonical delivery lane, authored ONCE and shared by every
+// tenant rather than copied per org: Analyze -> Plan -> Code -> Deploy -> Observe.
+// It is the graph the design called "Full lifecycle - Ideation to Deploy", and it
+// is what the default org's default project is bound to with no ability to edit it.
+// Storage lives in the legacy singleton root (workflow/global-store.js), NOT in a
+// tenant root, because a per-tenant copy is exactly the duplication this avoids: a
+// fix to the lane would have to be re-applied to every organization by hand.
+//
+// Node `refId`s reuse DEFAULT_AGENT_PROFILES so the lane adds no new agent data.
+// `backend`/`harness`/`modelFamily` are node-level because that is where the runtime
+// binding lives (see renderAgentCrd), and every node here is kagent-backed so the
+// lane maps onto AgentTemplate + Harness + Agent CRs that a tenant can materialize
+// into its own namespace.
+const DEFAULT_FULL_LIFECYCLE_WORKFLOW = deepFreeze({
+  ...defaultWorkflow(
+    'full-lifecycle',
+    'Full lifecycle - Ideation to Deploy',
+    'The platform workflow: analyze the ask, plan the change, code it, deploy it, observe the result. Locked in the default project; duplicate it in a new project to customize the components.',
+    [
+      node('analyze', 'agent', 'requirements', 'Analyze', 40, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('plan', 'agent', 'planning', 'Plan', 320, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('code', 'agent', 'coding', 'Code', 600, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('deploy', 'agent', 'deployment', 'Deploy', 880, 160, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', kagentSpec: kagentBinding('gpt-5') }),
+      node('observe', 'agent', 'monitoring', 'Observe', 1160, 160, { backend: 'kagent', harness: 'deepagent', modelFamily: 'byok', taskTier: 'easy', kagentSpec: kagentBinding('') }),
+    ],
+    [
+      edge('e1', 'analyze', 'plan'),
+      edge('e2', 'plan', 'code'),
+      edge('e3', 'code', 'deploy'),
+      edge('e4', 'deploy', 'observe'),
+    ],
+  ),
+  scope: 'global',
+  locked: true,
+});
+
+const DEFAULT_GLOBAL_WORKFLOWS = deepFreeze([DEFAULT_FULL_LIFECYCLE_WORKFLOW]);
+
 // Namespaced Role the kagent adapter needs (documented in
 // docs/WORKFLOWS_AUTHENTICATION.md); crTemplates seed the adapter defaults.
 const DEFAULT_KAGENT_CR_TEMPLATES = deepFreeze({
@@ -261,6 +299,7 @@ function cloneDefaults() {
   return JSON.parse(JSON.stringify({
     agentProfiles: DEFAULT_AGENT_PROFILES,
     workflows: [DEFAULT_ADLC_WORKFLOW, DEFAULT_QUICKSTART_WORKFLOW],
+    globalWorkflows: DEFAULT_GLOBAL_WORKFLOWS,
     gateTemplate: DEFAULT_GATE_TEMPLATE,
     roleGrants: DEFAULT_ROLE_GRANTS,
     kagentCrTemplates: DEFAULT_KAGENT_CR_TEMPLATES,
@@ -275,6 +314,8 @@ module.exports = {
   DEFAULT_GATE_TEMPLATE,
   DEFAULT_ADLC_WORKFLOW,
   DEFAULT_QUICKSTART_WORKFLOW,
+  DEFAULT_FULL_LIFECYCLE_WORKFLOW,
+  DEFAULT_GLOBAL_WORKFLOWS,
   DEFAULT_KAGENT_CR_TEMPLATES,
   DEFAULT_ROLE_GRANTS,
   DEFAULT_TENANT_SEED,

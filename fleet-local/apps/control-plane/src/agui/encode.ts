@@ -38,7 +38,7 @@ import {
   type UiSpec,
 } from '@fleet-local/shared';
 import { truncate, type Settlement } from '../a2a/contract.ts';
-import type { WireFile, WireFrame } from '../a2a/translate.ts';
+import type { WireFile, WireFrame, WireTextGroup } from '../a2a/translate.ts';
 
 export interface RunIdentity {
   /** The A2A contextId: the conversation this run belongs to. */
@@ -96,6 +96,29 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   const fileIds = new Set<string>();
   const fileKey = (file: WireFile): string =>
     file.uri ?? `${file.name ?? ''}|${file.mimeType ?? ''}|${file.bytes?.length ?? 0}|${file.bytes?.slice(0, 64) ?? ''}`;
+
+  // Answer and reasoning text ride the same replay: kagent streams an artifact chunk
+  // by chunk, then restates it — once as an artifact-update on the SAME artifactId
+  // without `append` (which sets the artifact, per A2A) and again assembled on the
+  // terminal task frame. `inspectFrame` marks a container whole when a frame does not
+  // `append: true` to it, and a whole container only speaks what the chunks missed. An
+  // append chunk is never a replay, so an agent that says "ok" and then "ok" again
+  // keeps both words; a second artifact with the first one's wording is a new container
+  // and is spoken in full.
+  const spokenText = new Map<string, string>();
+  const newText = (key: string, text: string, snapshot: boolean): string => {
+    const spoken = spokenText.get(key) ?? '';
+    if (!snapshot) {
+      spokenText.set(key, `${spoken}${text}`);
+      return text;
+    }
+    spokenText.set(key, text);
+    return text.startsWith(spoken) ? text.slice(spoken.length) : text;
+  };
+  // `answer` / `thought` without groups is a frame a caller built itself rather
+  // than read off the wire; one unkeyed container is the honest reading of it.
+  const textGroups = (grouped?: WireTextGroup[], joined?: string, key = 'answer'): WireTextGroup[] =>
+    grouped ?? (joined ? [{ key, text: joined }] : []);
 
   // Citations are collected across the whole run and spoken once, after the
   // answer: a chip per page the agent's web tools fetched, deduped by URL so the
@@ -221,11 +244,16 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       if (frame.statusMessage) statusMessage = frame.statusMessage;
       if (frame.hitl) hitl = frame.hitl;
       const out: AgUiEvent[] = [];
+      // The task frame is the assembled turn, not a chunk: its artifacts and its
+      // status.message carry everything the streamed frames already said.
+      const snapshot = frame.view === 'task';
 
       // Reasoning first, then the answer: opening the answer closes the thought.
-      if (frame.thought) {
+      for (const group of textGroups(frame.thoughts, frame.thought, 'thought')) {
+        const delta = newText(`t:${group.key}`, group.text, group.snapshot ?? snapshot);
+        if (!delta) continue;
         out.push(...openReasoning());
-        out.push({ type: EventType.REASONING_MESSAGE_CONTENT, messageId: reasoningId, delta: frame.thought });
+        out.push({ type: EventType.REASONING_MESSAGE_CONTENT, messageId: reasoningId, delta });
       }
 
       const failure = frame.state !== undefined && FAILURE_STATES.has(frame.state);
@@ -252,10 +280,14 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       // `inspectFrame` reads a task's status.message as answer text too, so a
       // FAILED frame would otherwise put the error in the transcript and then
       // say it again on RUN_ERROR. Failed state outranks "it is text".
-      if (frame.answer && !failure) {
-        out.push(...openText());
-        textSpoken = true;
-        out.push({ type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: frame.answer });
+      if (!failure) {
+        for (const group of textGroups(frame.answers, frame.answer)) {
+          const delta = newText(`a:${group.key}`, group.text, group.snapshot ?? snapshot);
+          if (!delta) continue;
+          out.push(...openText());
+          textSpoken = true;
+          out.push({ type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta });
+        }
       }
       return out;
     },

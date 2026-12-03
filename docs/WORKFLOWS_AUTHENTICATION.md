@@ -11,9 +11,11 @@ Firebase token ──> principal ──> organization membership ──> store s
 
 ## 1. The middleware stack, and what each link proves
 
-Mounted at `services/gateway/src/index.js:269`:
+Mounted at `services/gateway/src/index.js:268`:
 
 ```js
+app.get('/api/workflows', publicWorkflowsHandler);   // anonymous read → the demo lane, §7.2
+
 app.use('/api/workflows',
   requireAuthenticated(),          // who is this?
   requirePermission('workspace'),  // may they use a workspace at all?
@@ -21,13 +23,18 @@ app.use('/api/workflows',
   createWorkflowsRouter({ kagentAdapter, substrateAdapter }));
 ```
 
+The order is the whole mechanism: `app.get` on the exact path is matched first, so an
+unauthenticated `GET /api/workflows` never reaches the stack below it, and every other
+method — and every sub-path — does. There is one endpoint and one response shape, so the
+designer branches on `locked` instead of carrying a second rendering path for visitors.
+
 The store scope and the validated context come from two earlier global
 middlewares, and they are the load-bearing part:
 
 | Link | Source of truth | Failure |
 |---|---|---|
 | `requireAuthenticated()` | verified Firebase id token → `req.auth = { mode, role, user: { sub, email } }` | `401` |
-| `requirePermission('workspace')` | `services/gateway/src/auth.js`: the level is implied by the HTTP method — `GET` needs `workspace` **read**, every mutation needs `workspace` **write**. `public/js/permissions.js` (`workflows: { domain: 'org', level: 'read' }`) is the browser's own minimum for showing the page | `401` unauthenticated, `403` signed in but not permitted |
+| `requirePermission('workspace')` | `services/gateway/src/auth.js`: the level is implied by the HTTP method — `GET` needs `workspace` **read**, every mutation needs `workspace` **write**. `public/js/permissions.js` (`workflows: { domain: 'workspace', level: 'read' }`) is the browser's own minimum for showing the page — deliberately the same domain the gateway uses, so the nav entry, the route guard and the endpoint agree that a signed-out visitor may *look* (§7.2) | `401` unauthenticated, `403` signed in but not permitted |
 | context validation (`context-validator.js`) | **the org service**: `GET /api/v1/me/context` called with the caller's bearer token and the requested headers; the response's validated pair is stored as `req.fleetContext` | `401` / `403 invalid_context` / `404` (pinned deployment) / `503 context_unavailable` |
 | store scope (`store-context.js`) | `runWithWorkspaceContext(req.fleetContext)` selects `aifleet_workspace_<key>` | — |
 | `requireOrganizationContext()` | a non-empty validated organization | `403 organization_context_required` |
@@ -100,12 +107,14 @@ means `graphPersonaViolations` runs before the write.
 |---|---|---|---|
 | `GET /` | read | — (lazy-seeds the tenant as a side effect) | `403 organization_context_required` |
 | `GET /?migrate=1` | read | same, defers the example copy | — |
-| `POST /` | write + **persona gate on the graph** | new graph must be runnable by the caller | `400` invalid, `409 already_exists`, `403 persona_denied` |
-| `PUT /:id` | write, as above | `If-Match` revision | `409 revision_conflict` (+ server copy), `404` |
-| `DELETE /:id` | write | — | `404` |
-| `POST /:id/duplicate` | write | source graph must be persona-legal | `400`, `404` |
-| `POST /reset` | write | re-copies platform defaults over tenant edits | — |
-| `POST /import` | write + **persona gate on each graph** | refuses while the tenant has graphs | `403 persona_denied`, `400` no valid input |
+| `GET /?scope=tenant\|global` | read | picks the view; `all` (default) merges lanes in as if stored here | — |
+| `GET /` **with no session** | **none** — `publicWorkflowsHandler` is mounted before `requireAuthenticated()` | answers the frozen `demoSurface()` (§7.1); reaches no tenant store, provisions nothing | never `401`: that is the point |
+| `POST /` | write + **persona gate on the graph** | new graph must be runnable by the caller; a global lane's id is reserved | `400` invalid, `409 already_exists`, `409 workflow_reserved_id`, `403 persona_denied`, `403 workflow_locked` |
+| `PUT /:id` | write, as above | `If-Match` revision | `409 revision_conflict` (+ server copy), `403 workflow_locked`, `404` |
+| `DELETE /:id` | write | — | `404`, `403 workflow_locked` |
+| `POST /:id/duplicate` | write | source may be a **platform lane** (read through the merged view); the project lock still applies | `400`, `404`, `403 workflow_locked` |
+| `POST /reset` | write | re-copies platform defaults over tenant edits | `403 workflow_locked` |
+| `POST /import` | write + **persona gate on each graph** | refuses while the tenant has graphs | `403 persona_denied`, `400` no valid input, `403 workflow_locked` |
 | `GET /agents` | read | — | — |
 | `POST /agents`, `PUT /agents/:id` | write | profile fields validated | `400` |
 | `DELETE /agents/:id` | write | a platform-default id cannot be deleted | `400`, `404` |
@@ -117,6 +126,24 @@ means `graphPersonaViolations` runs before the write.
 | `POST /:id/nodes/:nodeId/publish` | write + persona gate on **that node** | adapter enabled | `400` non-agent node, `403`, `404`, `503 kagent_not_configured` / `substrate_not_configured`, `502 kagent_spec_invalid` |
 | `GET /defaults` | read | — | — |
 | `PUT /defaults/:section` | **global admin only** | writes the platform-global root | `403 access_denied`, `400` |
+| `GET /?scope=global` | read | the shared lanes alone — there is no separate `/global` **read** route, deliberately: one endpoint, one shape, so a lane and a tenant graph are rendered by the same code | — |
+| `PUT /global/:id` | **global admin only** | forces `scope: 'global'` + `locked: true` on the body; `If-Match` revision | `403 access_denied`, `409 revision_conflict`, `400` |
+| `POST /:id/materialize` | write | kagent adapter enabled; reads the graph through the merged view, so a default project materializes **the lane plus its own overrides**. `locked` does not refuse it: placement is not an edit of the workflow | `404`, `503 kagent_not_configured`, `502 kagent_spec_invalid`, `403 workflow_locked` (a locked project materializing a *different* graph) |
+| `POST /runtime/ensure` | write | the Harness + ModelConfig half alone | `503 kagent_not_configured`, `404` |
+
+Two of those rows need the reasoning stated, because each looks like a hole until you
+see what it protects:
+
+- **`POST /:id/materialize` is not gated by the project lock.** Locking the default
+  project means its *workflow* cannot change; it does not mean the workflow cannot
+  run. Materializing writes the project's own Agents/Harness in its own namespace and
+  leaves the lane document byte-identical, so refusing it would deny the lock's purpose.
+  What it *cannot* do is point the project at someone else's graph — that combination
+  is the `403` above.
+- **`PUT /global/:id` checks the global admin, not the organization admin.** An org
+  admin may create any number of tenant graphs shaped like the lane; they may not move
+  the lane every other tenant reads. `assertWorkflowWritable` keeps the two surfaces
+  disjoint: no project-path write can reach a global id at all.
 
 Writes that the browser must not attempt for a caller it knows is read-only:
 `workflow-sync.mjs` takes `canWrite` from the caller's organization role in the
@@ -164,35 +191,86 @@ rules that keep it that way:
 
 ## 7. Kubernetes RBAC for the adapter
 
-The adapter writes `api.kagent.dev` resources in `KAGENT_NAMESPACE` (default
-`kagent`) using in-cluster credentials, so the gateway's Kubernetes identity
-needs a **namespaced** Role, not a cluster role:
+The adapter writes `api.kagent.dev` resources using in-cluster credentials, so the
+gateway's Kubernetes identity needs a **namespaced** Role, never a cluster role. One
+Role per namespace, because there are now two distinct placements:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: { name: fleet-workflows-kagent, namespace: kagent }
+metadata: { name: fleet-workflows-kagent, namespace: kagent }   # or the tenant's atespace
 rules:
   - apiGroups: ["api.kagent.dev"]
-    resources: ["agents", "agenttemplates", "harnesses", "modelconfigs", "remotemcpservers"]
-    verbs: ["get", "list", "create", "update", "patch", "delete"]
+    resources: ["agents", "agenttemplates", "harnesses", "modelconfigs", "remotemcpservers", "egresspolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "list", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ```
 
-Scope rules behind that shape: the adapter only ever addresses one namespace, so
-a `ClusterRole` would buy it more than the feature needs; and the long-prompt
-`ConfigMap` is written by the same call, so `configmaps` is required for
-publishes past the inline limit. `get` is not optional decoration: applying an
-existing Agent is a read-then-replace, because the replace has to name the
-stored `resourceVersion`. `delete` covers the un-publish half, which removes the
-Agent and its prompt ConfigMap together. Binding this Role to the gateway's
-service account is an **operator decision and is not provisioned by this repo** —
-`docs/GCP_DEPLOY.md` states the requirement. Until it exists, publishes against a
+Scope rules behind that shape:
+
+- The resource list is the adapter's `PLURALS` table
+  (`packages/shared-core/src/agent/kagent.js`) and nothing more; `egresspolicies` is
+  there because `renderAgentCrd` forwards `kagentSpec.egressPolicyRefs`. A kind in the
+  adapter without a grant is a publish that 403s, which is why
+  `deploy/gcp/kagent-tenant-rbac.test.js` compares the two lists rather than trusting
+  either.
+- `get` is not optional decoration: applying an existing object is a
+  read-then-replace, because the replace must name the stored `resourceVersion`.
+  `delete` covers the un-publish half, which removes the Agent and its prompt
+  ConfigMap together. `configmaps` is a **core-group** rule — `renderAgentCrd` emits a
+  long-prompt ConfigMap beside the Agent that references it, so without that rule the
+  Agent sits `Ready=False / ResolvedRefs` rather than failing the apply.
+- No `resourceNames`. A node publish writes into `KAGENT_NAMESPACE`; a project
+  materialization writes into the organization's namespace with a
+  `p<sha8>-<graphId>-<nodeId>` prefix that is not knowable at plan time, so an
+  explicit name list could not be rendered. The namespace boundary is the control,
+  which is exactly why the grant stays namespaced: org A's publisher must not be able
+  to apply an Agent into org B's atespace.
+
+### 7.1 What the repo provisions, and what it does not
+
+`deploy/gcp/terraform-substrate-gke/kagent_rbac.tf` renders the Role **and** its
+RoleBinding for every tenant namespace in `var.tenant_bindings`, gated on
+`var.kagent_enabled` (default `false`). The subject is a `User`, not a
+`ServiceAccount`: the control plane reaches GKE through Workload Identity
+Federation, and the auth webhook presents the GCP service account's email as its
+Kubernetes username — a `kind: ServiceAccount` subject names a Kubernetes-native SA
+in the binding's own namespace, binds nothing, and still plans clean. Empty
+`kagent_publisher_user` derives `substrate_token_creator_user`, the identity the
+substrate workflow already federates as.
+
+Still an operator decision, and still not written by terraform: **the credential
+itself**. Nothing in `deploy/gcp` puts a Kubernetes token, kubeconfig, or provider key
+into a workflow document, a plan, or an agent container's env — the grant says the
+identity *may* apply Agents; the token it presents comes from the mount named by
+`KAGENT_TOKEN_FILE`. `docs/GCP_DEPLOY.md` states the requirement for a cluster outside
+this root, where the Role is not provisioned: until it exists, publishes against a
 configured cluster answer `502` with the API server's refusal, and
-`GET /kagent/capabilities` reports the same failure instead of looking
-unconfigured.
+`GET /kagent/capabilities` reports the same failure instead of looking unconfigured.
+
+### 7.2 The demo read
+
+`GET /api/workflows` with no session is the one workflow route outside
+`requireAuthenticated()`. It is deliberately a **read of a projection**, not a role:
+
+- it answers `demoSurface()` (`packages/shared-core/src/workflow/demo.js`), built from
+  the shipped fixtures or the stored lane, and marked `locked`/`readOnly` with
+  `canEdit: false` on every graph;
+- it never touches a tenant root, so there is no org id to validate and nothing to
+  leak across tenants — an anonymous caller has no workspace to be routed into;
+- it provisions and mutates nothing: the `demo` namespace is reported as display state
+  only, and the write routes (`POST`, `PUT`, `DELETE`, `/import`, `/reset`,
+  `/:id/materialize`, `/runtime/ensure`, `/global/:id`) all stay behind
+  `requireAuthenticated() + requirePermission('workspace') +
+  requireOrganizationContext()`.
+
+`publicAuthConfig()` therefore grants `publicPermissions: { workspace: 'read' }` and
+`publicWorkflows: 'demo'` — the browser's `permissions.js` mirrors that so the nav
+entry and the route match what the gateway will actually answer. Never widen the
+public level beyond `read`: `workspace: 'write'` would put every mutating workflow
+route behind nothing more than an org header.
 
 ## Related documents
 

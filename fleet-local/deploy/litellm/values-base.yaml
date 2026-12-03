@@ -84,9 +84,14 @@ proxy_config:
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
   model_list:
+    # The public slug `anthropic/claude-sonnet-4` was retired upstream and now 404's,
+    # while LiteLLM still answers /model/info with the name listed here — so the
+    # picker offered a model that only failed on the first generation. The
+    # model_name stays as-is: tenant ModelConfigs already carry it, and retargeting
+    # the upstream is what heals them without re-onboarding anyone.
     - model_name: claude-sonnet-4
       litellm_params:
-        model: openrouter/anthropic/claude-sonnet-4
+        model: openrouter/anthropic/claude-sonnet-4.6
         api_key: os.environ/OPENROUTER_API_KEY
     - model_name: openrouter/*
       litellm_params:

@@ -184,14 +184,17 @@ function createKagentClient(config = CONFIG.KAGENT, requestImpl = null) {
     return Boolean(cfg && request);
   }
 
-  function collectionPath(kind, name) {
-    const ns = cfg.namespace;
+  function collectionPath(kind, name, ns = null) {
+    // The rendered object carries its own namespace: the platform publishes into the
+    // configured one, while a per-project materialization writes into the tenant's.
+    // Defaulting to cfg.namespace keeps every existing caller on the same path.
+    const target = ns || cfg.namespace;
     let base;
-    if (kind === 'configMap') base = `/api/v1/namespaces/${ns}/configmaps`;
+    if (kind === 'configMap') base = `/api/v1/namespaces/${target}/configmaps`;
     else {
       const plural = PLURALS[kind];
       if (!plural) throw new Error(`Unknown kagent kind ${kind}`);
-      base = `/apis/${cfg.group}/${cfg.version}/namespaces/${ns}/${plural}`;
+      base = `/apis/${cfg.group}/${cfg.version}/namespaces/${target}/${plural}`;
     }
     return name ? `${base}/${encodeURIComponent(name)}` : base;
   }
@@ -202,8 +205,8 @@ function createKagentClient(config = CONFIG.KAGENT, requestImpl = null) {
     return (res.body && res.body.items) || [];
   }
 
-  async function get(kind, name) {
-    const res = await request('GET', collectionPath(kind, name));
+  async function get(kind, name, ns = null) {
+    const res = await request('GET', collectionPath(kind, name, ns));
     if (res.status === 404) return null;
     if (res.status !== 200) throw new Error(`kagent get ${kind}/${name} failed: ${res.status}`);
     return res.body;
@@ -226,10 +229,11 @@ function createKagentClient(config = CONFIG.KAGENT, requestImpl = null) {
       : Object.keys(PLURALS).find((key) => String(object.kind).toLowerCase() === key.toLowerCase());
     if (!kindLower) throw new Error(`Cannot apply ${object.kind} from this adapter`);
     const name = object.metadata.name;
-    const collection = collectionPath(kindLower);
-    const named = collectionPath(kindLower, name);
+    const ns = object.metadata.namespace || null;
+    const collection = collectionPath(kindLower, null, ns);
+    const named = collectionPath(kindLower, name, ns);
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const live = await get(kindLower, name);
+      const live = await get(kindLower, name, ns);
       if (!live) {
         const post = await request('POST', collection, object);
         if (post.status === 201 || post.status === 200) return { ok: true, created: true, body: post.body };
@@ -321,6 +325,10 @@ module.exports = {
   kagentConfig,
   dnsLabel,
   PLURALS,
+  // The module-level client itself, for a caller that needs `apply`/`get` on a
+  // per-object namespace rather than the publish helpers — a per-project CR
+  // materialization writes into the tenant namespace, not the configured one.
+  client: () => shared,
   enabled: () => shared.enabled(),
   capabilities: () => shared.capabilities(),
   publishProfile: (profile) => shared.publishProfile(profile),

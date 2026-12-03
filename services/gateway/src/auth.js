@@ -215,6 +215,12 @@ function publicAuthConfig(config = CONFIG.AUTH) {
     // What an unauthenticated visitor may do — lets the SPA render the public
     // (read-only Agent) surface and hide everything else before sign-in.
     publicPermissions: PUBLIC_PERMISSIONS,
+    // The workflow surface an anonymous visitor gets is the frozen demo lane, not
+    // a tenant workspace: `workspace: 'read'` above says the endpoint is reachable,
+    // this says what comes back is the read-only `demo` projection
+    // (packages/shared-core/src/workflow/demo.js). A separate key because 'read'
+    // would imply an editable workspace the visitor does not have.
+    publicWorkflows: 'demo',
   });
 }
 

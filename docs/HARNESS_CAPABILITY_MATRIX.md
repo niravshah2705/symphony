@@ -60,6 +60,7 @@ and the CLI's contract for it is unconfirmed.
 | MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
+| Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
 | Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ❓ | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
 | In-cluster kagent execution | ✅ | ✅ | ◑ (`byo` Harness, uncanaried) | ◑ (`byo` Harness, uncanaried) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
 | Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
@@ -78,6 +79,20 @@ Notes:
 - `⛔` on resume and HITL is structural, not missing polish: these drivers start a fresh process per
   turn, bind their own continuation id (`agentstream.OwnSessionSink`), and never hand a tool call
   back for approval — the CLI runs it unattended inside the sandbox instead.
+- `Attached files reach the agent` is ONE mechanism, not ten: `attachments.Prepare` writes the upload
+  to `<workspace>/.fleet/attachments/<name>` (mode `0600`, browser-supplied name sanitised) and
+  appends the workspace-relative path to the prompt, and every driver now runs its turn through it.
+  No driver passes a native attachment flag — `codex exec -i`, `opencode run -f` and pi's `@files`
+  exist on the versions installed on a dev laptop, but those drift from the image this repo pins
+  (`opencode` 2.1.4 local against 1.19.6 pinned) and an option the pinned CLI rejects ends the turn.
+  The row claims only what is proven here: the bytes reach the sandbox. Whether an *image* reaches
+  the model is a second question, answered by each CLI's own file tool and unverified per CLI.
+  A part that arrived as a URL only is never fetched (an actor's egress is a capability),
+  and one turn is capped at 20 MB per file and in total by the executor.
+  `go/harness/internal/attachmentstest` is what proves the wiring per driver — a driver that declared
+  support without calling `Prepare` would silently drop the upload, because the executor stops
+  describing the file the moment support is declared. Claude and Codex are wired through the same
+  helper but are untested at driver level: those two `internal/driver` packages have no test harness.
 - Claude `✅`/`◑` cells come from the checked lists in `go/harness/claude/README.md:21-31,99-104`
   (streaming over A2A, built-in tools, shared local subagents, standalone+plugin skills, HTTP/SSE
   MCP whole-server, HITL MCP approval; **not yet**: per-tool MCP selection, dedicated/nested subagents).

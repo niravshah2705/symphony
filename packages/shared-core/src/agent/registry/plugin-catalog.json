@@ -749,7 +749,7 @@
           "version": "17.1.1",
           "cliKey": "qodercli",
           "mcp": false,
-          "runtimeImage": "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:ae3b3fbbc22899b1db705254d817b39e1f2453f1c3d5ff26e97a99491dd611e8",
+          "runtimeImage": "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b",
           "limitations": [
             "The one column where capture exists, and it exists in the image rather than the bundle: go/harness/qoder/Dockerfile bakes hook-service.cjs, bun-runner.js and bun, and registers /data/.qoder/hooks/hooks.json. The pinned runtime digest predates that layer, so the cell is live only on an image rebuilt from it.",
             "No committed four-CR manifest: scripts/gen-kagent-manifests.js passes no workload image or entrypoint, which buildCrSet requires of the byo engine, so a byo cell has no generated manifest until that pipeline exists. Apply it from the tenant chart instead, which renders the hook env and the egress grant together.",

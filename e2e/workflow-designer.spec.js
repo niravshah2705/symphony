@@ -4,7 +4,21 @@ const { test, expect } = require('@playwright/test');
 
 // The same template the gateway hands the browser: a spec that seeds a gate
 // node should be proving the shipping cards, not a stand-in of my own writing.
-const { DEFAULT_GATE_TEMPLATE } = require('../packages/shared-core/src/workflow-defaults.js');
+const { DEFAULT_GATE_TEMPLATE, DEFAULT_GLOBAL_WORKFLOWS } = require('../packages/shared-core/src/workflow-defaults.js');
+
+// The signed-out read is served by the same function the gateway's
+// `publicWorkflowsHandler` calls, so the demo case proves the designer against the
+// shipping payload — an anonymous visitor gets a claude harness on every step and no
+// tenant graphs, and a hand-written stand-in could drift from that without the test
+// noticing. An empty data dir keeps the store read (stored global lanes) out of it.
+process.env.SOFTWARE_FACTORY_DATA_DIR = process.env.SOFTWARE_FACTORY_DATA_DIR
+  || require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'e2e-workflow-demo-'));
+const { demoSurface } = require('../packages/shared-core/src/workflow/demo.js');
+
+// The platform lane, exactly as the store seeds it. The designer must render it
+// read-only, so the specs assert against the shipping graph rather than an
+// invented one that could drift from what PUT /api/workflows/global/:id accepts.
+const FULL_LIFECYCLE_LANE = () => DEFAULT_GLOBAL_WORKFLOWS.find((graph) => graph.id === 'full-lifecycle');
 
 const USER_ID = 'firebase|workflow-operator';
 const PRIMARY_ORG = Object.freeze({
@@ -45,6 +59,28 @@ const FIREBASE_AUTH_STUB = `
   export class OAuthProvider { credential() { return {}; } setCustomParameters() {} }
   export async function signInWithCredential() { return { user }; }
   export async function signInWithPopup() { return { user }; }
+  export async function signOut() {}
+`;
+
+// The same boot with no persisted session: what a visitor who never signed in gets,
+// and the only way the demo surface reaches a browser in these specs.
+const SIGNED_OUT_FIREBASE_AUTH_STUB = `
+  export const browserLocalPersistence = {};
+  export const browserPopupRedirectResolver = {};
+  export function initializeAuth(_app, options) {
+    if (options.persistence !== browserLocalPersistence || 'popupRedirectResolver' in options) {
+      throw new Error('unexpected eager auth initialization');
+    }
+    return { currentUser: null };
+  }
+  export function onAuthStateChanged(_auth, callback) {
+    Promise.resolve().then(() => callback(null));
+    return () => {};
+  }
+  export class GoogleAuthProvider { static credential() { return {}; } setCustomParameters() {} }
+  export class OAuthProvider { credential() { return {}; } setCustomParameters() {} }
+  export async function signInWithCredential() { return { user: null }; }
+  export async function signInWithPopup() { return { user: null }; }
   export async function signOut() {}
 `;
 
@@ -137,8 +173,21 @@ function createWorkflowStore(defaults, initial = {}) {
 
 async function installDesignerStubs(page, {
   organizations = [PRIMARY_ORG],
-  permissions = { org: 'read' },
+  // The designer route is workspace-gated (`MENU_PERMISSIONS.workflows`), matching the
+  // gateway mount of /api/workflows under requirePermission('workspace').
+  permissions = { org: 'read', workspace: 'write' },
   workflows = {},
+  // Platform lanes the merged read serves beside the tenant's own graphs, and the
+  // project-level lock: `true` is the default org's default project, where every
+  // graph — including the tenant's — reads back as not editable.
+  globals = [],
+  projectLocked = false,
+  namespace = null,
+  // The demo surface is the lane and nothing else: a signed-out visitor has no tenant
+  // examples to be merged in beside it.
+  tenantGraphs = true,
+  // An anonymous visitor: no session, no organization, and the demo surface instead.
+  authenticated = true,
   // The designer reads the cluster the way the gateway does: a disabled kagent
   // is a normal deployment, so that is the default a spec opts out of.
   kagent = { enabled: false, reason: 'kagent_not_configured' },
@@ -161,6 +210,30 @@ async function installDesignerStubs(page, {
   const { createInitialState } = await import('../public/js/workflow-designer-model.mjs');
   const store = createWorkflowStore(createInitialState().workflows, workflows);
 
+  /**
+   * The merged read, in the shape `GET /api/workflows` answers with: platform lanes
+   * first, every row carrying its own editability, and the project-level `locked`.
+   */
+  function mergedRead(body) {
+    const lanes = globals.map((graph) => ({
+      ...graph, revision: 1, scope: 'global', locked: true, canEdit: false,
+      ...(namespace ? { namespace } : {}),
+    }));
+    const tenant = (tenantGraphs ? body.workflows : []).map((graph) => ({
+      ...graph,
+      scope: 'tenant',
+      locked: projectLocked || graph.locked === true,
+      canEdit: !(projectLocked || graph.locked === true),
+    }));
+    return {
+      ...body,
+      locked: projectLocked,
+      scope: 'all',
+      ...(namespace ? { namespace } : {}),
+      workflows: [...lanes, ...tenant],
+    };
+  }
+
   await page.addInitScript(() => {
     localStorage.setItem('ai-fleet.locale', 'en');
   });
@@ -172,7 +245,7 @@ async function installDesignerStubs(page, {
   await page.route('**/vendor/firebase/firebase-auth.js', (route) => route.fulfill({
     status: 200,
     contentType: 'text/javascript',
-    body: FIREBASE_AUTH_STUB,
+    body: authenticated ? FIREBASE_AUTH_STUB : SIGNED_OUT_FIREBASE_AUTH_STUB,
   }));
   await page.route('**/api/**', (route) => {
     const request = route.request();
@@ -190,7 +263,9 @@ async function installDesignerStubs(page, {
       }
     };
     if (pathname === '/api/workflows' && request.method() === 'GET') {
-      return json(route, store.read(organizationHeader));
+      // No session, no tenant: the gateway answers the demo surface, not a merge.
+      if (!authenticated) return json(route, demoSurface());
+      return json(route, mergedRead(store.read(organizationHeader)));
     }
     if (pathname === '/api/workflows' && request.method() === 'POST') {
       const created = store.create(organizationHeader, postedGraph());
@@ -287,9 +362,16 @@ async function installDesignerStubs(page, {
           authDomain: 'demo-proj.firebaseapp.com',
           projectId: 'demo-proj',
         },
+        // What the gateway advertises to an anonymous caller: the read-only Agent
+        // workspace, and the demo projection in place of a tenant's workflows.
+        publicPermissions: { workspace: 'read' },
+        publicWorkflows: 'demo',
       });
     }
     if (pathname === '/api/auth/me') {
+      if (!authenticated) {
+        return json(route, { authenticated: false, role: 'public', permissions: { workspace: 'read' }, user: null });
+      }
       return json(route, {
         authenticated: true,
         role: 'viewer',
@@ -302,6 +384,9 @@ async function installDesignerStubs(page, {
       });
     }
     if (pathname === '/api/org/me/context') {
+      // A signed-out visitor has no organizations; the view then renders the demo lane
+      // rather than the organization picker an org-less signed-in user is routed to.
+      if (!authenticated) return json(route, { user: null, organizations: [] });
       return json(route, {
         user: {
           id: USER_ID,
@@ -313,10 +398,10 @@ async function installDesignerStubs(page, {
     }
     if (pathname === '/api/config') {
       return json(route, {
-        authenticated: true,
+        authenticated,
         status: 'shared',
         gatewayUrl: '',
-        orgName: organizations[0]?.name || null,
+        orgName: authenticated ? (organizations[0]?.name || null) : null,
       });
     }
     if (pathname === '/api/locale/suggestions') {
@@ -354,8 +439,12 @@ function profileField(form, name) {
     .first();
 }
 
-async function selectCanvasNode(page, name) {
-  const node = page.locator('.workflow-node').filter({ hasText: name });
+async function selectCanvasNode(page, name, { nodeId = null } = {}) {
+  // A lane whose nodes share words in their descriptions ("Code" inside "Coding
+  // agent") needs the id, not the label, to reach one node.
+  const node = nodeId
+    ? page.locator(`.workflow-node[data-node-id="${nodeId}"]`)
+    : page.locator('.workflow-node').filter({ hasText: name });
   await expect(node).toHaveCount(1);
   await node.focus();
   await node.press('Enter');
@@ -1088,4 +1177,103 @@ test('an authenticated user without an organization is routed to organization on
   await expect(page.locator('.workflow-designer')).toHaveCount(0);
   // With no active organization there is no tenant to read graphs for.
   expect(recording.workflowApiRequests).toEqual([]);
+});
+
+test('the shared platform lane opens read-only and is never written back', async ({ page }) => {
+  const recording = await installDesignerStubs(page, { globals: [FULL_LIFECYCLE_LANE()] });
+
+  await openDesigner(page);
+
+  // The merged read puts the lane first, so the designer opens on it — and it opens as
+  // a document, not an editor: no canvas affordance, no Save.
+  await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'false');
+  await expect(page.locator('.workflow-scope-badge')).toHaveText('Platform lane · read-only');
+  await expect(page.getByRole('note')).toContainText('shared by every project');
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  for (const node of await page.locator('.workflow-node').all()) {
+    await expect(node).toHaveAttribute('data-readonly', 'true');
+  }
+  await expect(page.getByRole('combobox', { name: 'Active workflow' }))
+    .toContainText('Full lifecycle - Ideation to Deploy · platform');
+
+  // Duplicating is the customize path: the lane cannot be edited, but a project can
+  // fork it and edit the copy.
+  await expect(page.getByRole('button', { name: 'Duplicate', exact: true })).toBeEnabled();
+
+  // Selecting a node reads its profile; it does not open an editor.
+  await selectCanvasNode(page, 'Code', { nodeId: 'code' });
+  await expect(page.locator('.workflow-inspector input').first()).toBeDisabled();
+
+  // The tenant's own graph is still editable, so the lock is per graph and not a
+  // property of the view.
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Independent operations · example' });
+  await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'true');
+  await expect(page.locator('.workflow-scope-badge')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+
+  expectWorkflowReadsOnly(recording);
+});
+
+test('the locked default project refuses every edit, on its own graphs too', async ({ page }) => {
+  const recording = await installDesignerStubs(page, {
+    globals: [FULL_LIFECYCLE_LANE()],
+    projectLocked: true,
+    namespace: 'tenant-default',
+  });
+
+  await openDesigner(page);
+
+  await expect(page.getByRole('note')).toContainText('locked platform workflow');
+  await expect(page.getByRole('button', { name: 'New blank', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Duplicate', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Reset examples', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+
+  // A tenant graph inside the locked project is locked with it: the lock is about the
+  // project, not about which collection the graph came from.
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Independent operations · example · read-only' });
+  await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'false');
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+
+  expectWorkflowReadsOnly(recording);
+});
+
+test('a signed-out visitor reads the demo lane and gets no editor at all', async ({ page }) => {
+  const recording = await installDesignerStubs(page, {
+    authenticated: false,
+    globals: [FULL_LIFECYCLE_LANE()],
+    projectLocked: true,
+    tenantGraphs: false,
+    namespace: 'demo',
+  });
+
+  await openDesigner(page);
+
+  await expect(page.locator('.workflow-title')).toHaveText('Platform workflow');
+  await expect(page.locator('.workflow-scope-badge')).toHaveText('Demo · platform lane');
+  // The banner is read by class, not by role: a guest session also carries the
+  // app-wide #guest-banner, and `getByRole('note')` would resolve to both.
+  const lockNote = page.locator('.workflow-readonly-banner');
+  await expect(lockNote).toContainText('Demo workflow, shown read-only');
+  await expect(lockNote).toContainText('demo namespace');
+  await expect(page.locator('.workflow-node')).toHaveCount(5);
+  // The claude actor the demo is specified to run: every step of the lane renders
+  // claude-code, including Deploy and Observe, which are codex/deepagent in the
+  // stored platform graph.
+  for (const id of ['analyze', 'plan', 'code', 'deploy', 'observe']) {
+    await expect(page.locator(`.workflow-node[data-node-id="${id}"]`)).toContainText('claude-code');
+  }
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'New blank', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'New custom agent', exact: true })).toBeDisabled();
+  // Publishing a runtime is a role grant, not a graph edit, and an anonymous visitor
+  // holds no role at all.
+  await selectCanvasNode(page, 'Code', { nodeId: 'code' });
+  await expect(page.getByRole('button', { name: 'Publish this node to kagent' })).toBeDisabled();
+  // The cluster is never read for a session that cannot see it.
+  expect(recording.capabilitiesReads).toEqual([]);
+
+  expectWorkflowReadsOnly(recording);
 });
