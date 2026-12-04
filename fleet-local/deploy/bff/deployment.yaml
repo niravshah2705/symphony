@@ -38,6 +38,16 @@ spec:
                 secretKeyRef:
                   name: google-oauth
                   key: client-id
+            # kind has no Workload Identity, so the Firestore drop-box consume path
+            # (secretShare.ts) authenticates with a narrow SA key JSON mounted here.
+            # Secret/fleet-bff-gcp-creds is optional: absent = the key file is missing,
+            # ADC fails, and the guarded pre-probe returns a clean 422 instead.
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /run/secrets/gcp/credentials.json
+          volumeMounts:
+            - name: gcp-creds
+              mountPath: /run/secrets/gcp
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -56,6 +66,14 @@ spec:
               memory: 256Mi
             limits:
               memory: 1Gi
+      volumes:
+        - name: gcp-creds
+          secret:
+            secretName: fleet-bff-gcp-creds
+            optional: true
+            items:
+              - key: credentials.json
+                path: credentials.json
 ---
 apiVersion: v1
 kind: Service

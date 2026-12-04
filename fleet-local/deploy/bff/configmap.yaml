@@ -165,5 +165,8 @@ data:
   # (source=none). On hosted GKE, scripts/setup/s10-gcp-identity.sh patches the real
   # project here AND binds the fleet-bff k8s SA to a GCP SA via Workload Identity so
   # the Node Admin SDK's ADC resolves. Never put a credential/ADC key file in this
-  # ConfigMap — identity comes from Workload Identity alone.
-  SECRETS_FIRESTORE_PROJECT: ""
+  # ConfigMap — identity comes from Workload Identity alone. On this kind stack
+  # Workload Identity does not exist, so ADC resolves through the narrow SA key
+  # mounted by deployment.yaml (Secret/fleet-bff-gcp-creds); absent or malformed,
+  # the tab still renders and POST /secure-credential fails with a clean error.
+  SECRETS_FIRESTORE_PROJECT: "adlc-9e72f"
