@@ -193,9 +193,12 @@ What then differs per runtime is whether its image can read the bundle, and that
 - `deepseek` is gated on its image, not on a turn: a build whose argv stops at `--profile headless` boots,
   streams, and fails `MISSING_CREDENTIAL` for the provider route that profile ships with, so nothing dials
   the LiteLLM origin until a published image carries the profile patch.
-- `opencode` decodes the ADK bundle in this branch (`go/harness/internal/adkconfig` + `config.Load`), but the
-  pinned digest was built from main before that landed, so it still fails at config load until the
-  `rebuild: all` dispatch publishes it and the pin is re-read from that run.
+- `opencode` settled a turn through exactly this path: its digest is the `rebuild: all` dispatch of the
+  branch that added the ADK reader (`go/harness/internal/adkconfig` + `config.Load`), and a tenant's
+  `message:stream` came back `COMPLETED` with the CLI's text. The settled turn named `mock-gpt`, not the
+  row's Nemotron id, because OpenRouter caps free models account-wide (50/day) and the quota was spent;
+  the Nemotron request had already reached the tenant LiteLLM router, so what the quota blocked was the
+  answer, not the wiring.
 - `gemini`, `pi`, `kilo`, `goose` have no ADK loader in their `config` package at all, so the image pin is what
   makes them visible in the create-org list and the code half is still to write.
 

@@ -58,8 +58,7 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   {
     id: 'opencode',
     label: 'Nemotron 550B (OpenCode runtime)',
-    note: 'The OpenCode CLI on the tenant LiteLLM. Its Go loader and generated provider config landed in this branch, but the pinned image was built before them, so nothing turns through it until the image is rebuilt and re-pinned.',
-    experimental: true,
+    note: 'The OpenCode CLI on the tenant LiteLLM. Its Go loader reads the BYO bundle and generates the provider config, and a turn settled through it in-cluster.',
   },
   {
     id: 'gemini',

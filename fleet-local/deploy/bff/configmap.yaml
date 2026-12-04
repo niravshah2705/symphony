@@ -145,21 +145,19 @@ data:
   # <RUNTIME>_MODEL_KEY_ENV or <RUNTIME>_MODEL_BASE_URL_ENV only where a build disagrees.
   #
   # What each of these digests can actually do, since only the image decides whether a row can
-  # turn — and every one of them is `"experimental": true` in packages/shared, so onboarding
-  # renders them, never waits on them, and the chat picker hides them:
-  #   opencode — its Go code now decodes the ADK bundle and generates the provider config
-  #     (go/harness/opencode/{config,internal}), and the CLI contract was driven by hand against
-  #     this digest: provider/model split on the first slash, `{env:…}` references honoured,
-  #     `--agent` resolving the generated agent, OPENCODE_CONFIG plus
-  #     OPENCODE_DISABLE_PROJECT_CONFIG beating a repo opencode.json. But 5e99c2d9 was built from
-  #     main on 2026-12-03 and carries none of that Go work (grepping the binary for the ADK
-  #     branch finds nothing), so a turn through it still dies at config load. It needs the
-  #     `rebuild: all` dispatch — the trap above, where a Go-only adapter change publishes
-  #     nothing — and its digest must be re-pinned from that run before the flag flips.
+  # turn. Every row here is `"experimental": true` in packages/shared — onboarding renders them,
+  # never waits on them, and the chat picker hides them — except the ones noted as settled:
+  #   opencode — decodes the ADK bundle and generates the provider config
+  #     (go/harness/opencode/{config,internal}). fd5c17e2 is the `rebuild: all` dispatch of that
+  #     Go code (branch ref, 2026-12-04); the main-built 5e99c2d9 before it failed at config
+  #     load with `json: unknown field "runtime"`, which is what the digest pin decides.
+  #     A tenant turn now COMPLEtes through it, so the row is offered — the settled turn ran
+  #     against mock-gpt because OpenRouter caps free models account-wide at 50/day and that
+  #     hour had none left; the Nemotron id itself reached the LiteLLM router.
   #   gemini, pi, kilo, goose — published builds of working CLIs whose config package has no ADK
   #     loader yet, so they boot with `decode config: json: unknown field "runtime"`. The image
   #     pin is what makes them visible in the create-org list; the code half is still to write.
-  OPENCODE_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:5e99c2d98a2f0a10b26eb181cbd7a9bdb018bdd69c87e360773358ec37a4180f"
+  OPENCODE_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:fd5c17e2b57f511e6e3668838d34ad2f38078c1ba27271d26fdea7b9fb161a13"
   GEMINI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:fbcdc0f3b4d508d7d7ab3b953190e9e6c1f7d9fccc283fce484bc6f1dfad2019"
   PI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/pi-runtime@sha256:28cf8fde6d4d30e79f77eeba8cceeec6896cc8738d790ede81af7797bc0a4e5f"
   KILO_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:678b7918e053d4d75a6a06af83d969a8a1755bdb0e9ff054d9947301346d8a21"

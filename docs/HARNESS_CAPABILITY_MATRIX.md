@@ -15,7 +15,7 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
 | `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator and no durable HITL. Resume is per-runtime — see the capability row, since it depends on whether the CLI will re-open its own session from an id. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
 | `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. All eight are mounted on the generic `byo` Harness door in fleet-local, and each has a catalog row (see the note under §1); `qoder` and `deepagent` settle a tenant turn, `deepseek` and `opencode` are gated on their image pin, and `gemini`, `pi`, `kilo`, `goose` have no ADK config loader yet — those six stay `experimental: true`, so they render but are never waited on and never offered in the picker. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. All eight are mounted on the generic `byo` Harness door in fleet-local, and each has a catalog row (see the note under §1); `qoder`, `deepagent` and `opencode` settle a tenant turn, `deepseek` is gated on its image pin, and `gemini`, `pi`, `kilo`, `goose` have no ADK config loader yet — those five stay `experimental: true`, so they render but are never waited on and never offered in the picker. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -61,8 +61,8 @@ and the CLI's contract for it is unconfirmed.
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
 | Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ◑ (substitution renders; the pinned image never boots to the request) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) | ⛔ (hosted-only) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) |
-| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ◑ (`byo` Harness; `config.FromADK` is in this branch, the pinned digest was built from main without it) | ◑ (`byo` Harness; no ADK loader, so a bundle fails at config decode) | ◑ (`byo` Harness; no ADK loader) | ✅ (`byo` Harness) | ◑ (`byo` Harness; no ADK loader) | ◑ (`byo` Harness; no ADK loader) |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ✅ (a tenant turn reached the LiteLLM origin and had its key substituted) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) | ⛔ (hosted-only) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) |
+| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ✅ (`byo` Harness; the digest now carries `config.FromADK` and a tenant turn completed) | ◑ (`byo` Harness; no ADK loader, so a bundle fails at config decode) | ◑ (`byo` Harness; no ADK loader) | ✅ (`byo` Harness) | ◑ (`byo` Harness; no ADK loader) | ◑ (`byo` Harness; no ADK loader) |
 | Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
@@ -122,15 +122,15 @@ Notes:
   document itself. See `docs/RUNTIME_IMAGES.md` and
   `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. Two halves then decide
   whether a turn is possible:
-  - **Decode the bundle.** `qoder`, `deepagent` and `deepseek` compile it in
-    `config.FromADK`, and `opencode` does from this branch
-    (`go/harness/internal/adkconfig` + `config.Load`). `gemini`, `pi`, `kilo` and `goose`
-    still decode only their own strict native schema, so a `byo` bundle dies at
-    `decode config: json: unknown field "runtime"` before the CLI starts.
-  - **Boot the image that carries it.** `qoder` and `deepagent` are `✅`: a tenant turn ran
-    through each. `deepseek` is `◑` because no published image routes it at the tenant
-    LiteLLM, and `opencode` is `◑` because its pinned digest was built from main before the
-    loader landed — both are image gates, not missing turns.
+  - **Decode the bundle.** `qoder`, `deepagent`, `deepseek` and `opencode` compile it in
+    `config.FromADK` (`opencode` through `go/harness/internal/adkconfig` + `config.Load`).
+    `gemini`, `pi`, `kilo` and `goose` still decode only their own strict native schema, so a
+    `byo` bundle dies at `decode config: json: unknown field "runtime"` before the CLI starts.
+  - **Boot the image that carries it.** `qoder`, `deepagent` and `opencode` are `✅`: a tenant
+    turn ran through each (`opencode`'s digest is the rebuild carrying its loader; the turn
+    settled on `mock-gpt` because OpenRouter's free-tier daily quota was spent, the row's own
+    Nemotron id having reached the tenant router). `deepseek` is `◑` because no published image
+    routes it at the tenant LiteLLM — an image gate, not a missing turn.
   The door is not parity: a `byo` run has no translator, so its model credential arrives by
   EgressPolicy header substitution — for qoder, on Qoder's own bearer origins; for every
   LiteLLM-dialing runtime (`byoDialsTenantLitellm`), the tenant virtual key on the in-cluster

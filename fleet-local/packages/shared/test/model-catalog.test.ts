@@ -79,16 +79,16 @@ test('the shipped catalog carries no byo runtime by default', () => {
   assert.equal(QODER_CATALOG_ENTRY.experimental, undefined);
 });
 
-// A row loses `experimental` only when a turn settled through it in-cluster. qoder and
-// deepagent have; deepseek has a second gate on the image rather than the turn — a build
-// without the profile patch dials the provider route its profile ships with, never the
-// tenant LiteLLM. The last four have the third gate: their published image predates an ADK
-// config loader, so the harness cannot even boot from the bundle the controller hands it.
+// A row loses `experimental` only when a turn settled through it in-cluster. qoder,
+// deepagent and opencode have. deepseek has a second gate on the image rather than the
+// turn — a build without the profile patch dials the provider route its profile ships
+// with, never the tenant LiteLLM. The last four have a third gate: their published image
+// predates an ADK config loader, so the harness cannot even boot from the bundle the
+// controller hands it.
 test('only proven rows are offered in the picker', () => {
-  const proven = { qoder: QODER_CATALOG_ENTRY, deepagent: DEEPAGENT_CATALOG_ENTRY };
+  const proven = { qoder: QODER_CATALOG_ENTRY, deepagent: DEEPAGENT_CATALOG_ENTRY, opencode: OPENCODE_CATALOG_ENTRY };
   const gated = {
     deepseek: DEEPSEEK_CATALOG_ENTRY,
-    opencode: OPENCODE_CATALOG_ENTRY,
     gemini: GEMINI_CATALOG_ENTRY,
     pi: PI_CATALOG_ENTRY,
     kilo: KILO_CATALOG_ENTRY,

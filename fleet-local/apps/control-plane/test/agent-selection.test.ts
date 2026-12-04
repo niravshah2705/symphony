@@ -182,7 +182,7 @@ test('the picker offers exactly the selected, proven rows', () => {
   // back — the assertion has to say which rows the picker hides and which it shows.
   assert.deepEqual(
     chatModels(selectCatalog(fullCatalog, [])).map((m) => m.id).sort(),
-    [...DEFAULT_MODEL_CATALOG.map((m) => m.id), 'qoder', 'deepagent'].sort(),
+    [...DEFAULT_MODEL_CATALOG.map((m) => m.id), 'qoder', 'deepagent', 'opencode'].sort(),
   );
 });
 

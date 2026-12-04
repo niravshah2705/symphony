@@ -29,8 +29,9 @@ intentional. Integrating them behind `substratePlannerImage` /
 > `spec.<runtime>` CRD key or a controller translator. On that path `strict_version` is off — a BYO bundle
 > cannot assert the image's CLI pin — and no translator exists, so nothing validates the
 > Agent↔Harness wiring for it. `fleet-local` renders all eight from one list (`BYO_RUNTIMES` in
-> `fleet-local/packages/shared/src/index.ts`). Two of them settle a turn today, `qoder` and `deepagent`;
-> the rest are `experimental` in the catalog because no tenant has canaried a turn through them. Whether
+> `fleet-local/packages/shared/src/index.ts`). Three of them settle a turn today, `qoder`,
+> `deepagent` and `opencode`; the rest are `experimental` in the catalog because no tenant has
+> canaried a turn through them. Whether
 > one boots at all is its `config.Load`: `qoder`, `deepagent`, `deepseek` and `opencode` compile
 > `config.FromADK`; `gemini`, `pi`, `kilo` and `goose` still decode only the compiler's strict document, so
 > an ADK bundle fails at config load (`json: unknown field "runtime"`). As OpenAI-compatible CLIs, every

@@ -155,12 +155,12 @@ harnesses:
       - name: OPENAI_BASE_URL
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   # The five newly pinned images, on the identical env pair: the adapter holds no credential,
-  # so what lands in the release is the inert value and the in-cluster base URL. These digests
-  # are the builds published before this branch's Go changes — see deploy/bff/configmap.yaml
-  # for which of them can decode a BYO bundle today.
+  # so what lands in the release is the inert value and the in-cluster base URL. opencode's digest
+  # is the rebuild that carries this branch's ADK loader; gemini, pi, kilo and goose are builds of
+  # a config package that still has none. See deploy/bff/configmap.yaml for what each can do.
   - name: opencode
     type: byo
-    image: ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:5e99c2d98a2f0a10b26eb181cbd7a9bdb018bdd69c87e360773358ec37a4180f
+    image: ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:fd5c17e2b57f511e6e3668838d34ad2f38078c1ba27271d26fdea7b9fb161a13
     command:
       - /usr/local/bin/opencode-runtime
     env:
