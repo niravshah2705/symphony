@@ -69,18 +69,20 @@ data:
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
   # config.ts refuses to boot on one. This is the index digest that
   # .github/workflows/build-runtime-images.yml published for
-  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.92 after #377, which rewrote
-  # the driver's event stream so a2a/tracing.go sees ToolCall/ToolResult events
-  # instead of a TextDelta passthrough (and carries the #362 ADK-boot fix, without
-  # which no BYO bundle can be read at all). Same version tag, new digest: a
-  # Go-adapter change moves nothing in the manifest, so this build came from a
-  # manual `rebuild: all` dispatch, not from the merge trigger.
+  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.97 on the push of 566220f6,
+  # i.e. the first build carrying #394 — validateRequest accepts a text part
+  # beside a file part and maps the file onto runtime.Turn.Attachments. The
+  # digest before it (1.1.92 / 4f8d7f09) rejected any message that was not
+  # exactly one text part *and* published no status.message, so an attachment
+  # turn died as a bare TASK_STATE_FAILED and the BFF could only write it off as
+  # "refused before it started". It also carries #380's rejection sentence and
+  # the claude-mem hook layer in the qoder image.
   # Confirmed against the registry: an OCI image index with linux/amd64 and
   # linux/arm64 sub-manifests. NOT re-booted locally — the ADK bundle arrives over
   # a controller descriptor, so the boot path is covered by go/harness/qoder/config
   # tests until the in-cluster canary turn closes it.
   # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
-  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b"
+  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:8dbd52327b868dd90e114712f68c26bc91c05e1f0eba1dbc8b11409746538500"
   # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
   # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
   # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
