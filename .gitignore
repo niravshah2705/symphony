@@ -48,7 +48,6 @@ agent-layout.png
 registry-bundle-out/
 registry-bundle/
 # Added by code-review-graph
-.code-review-graph/
 .agent/skills/cashfree-skills/
 .claude/skills/
 .agents/skills/cashfree-skills/
@@ -66,7 +65,6 @@ docs/flexprice-spike/results.json
 # subchart dependencies stripped (scripts/flexprice-helm.js). Derived from the
 # checkout on every run; committing it would fork 2000 lines of AGPL templates.
 deploy/flexprice/helm/build/
-docs/code-graph/
 
 # kagent plugin/skill artifact build scratch: the fetched upstream checkout at the
 # pinned commit, the composed bundle/ that becomes the docker context, the stamped
@@ -85,3 +83,5 @@ __pycache__/
 # routes. Local review artifacts; the committed record is the stamp in each
 # stylesheet's first 40 lines.
 .hallmark/
+# Added by code-review-graph
+.code-review-graph/
