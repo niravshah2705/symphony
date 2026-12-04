@@ -195,10 +195,7 @@ What then differs per runtime is whether its image can read the bundle, and that
   the LiteLLM origin until a published image carries the profile patch.
 - `opencode` settled a turn through exactly this path: its digest is the `rebuild: all` dispatch of the
   branch that added the ADK reader (`go/harness/internal/adkconfig` + `config.Load`), and a tenant's
-  `message:stream` came back `COMPLETED` with the CLI's text. The settled turn named `mock-gpt`, not the
-  row's Nemotron id, because OpenRouter caps free models account-wide (50/day) and the quota was spent;
-  the Nemotron request had already reached the tenant LiteLLM router, so what the quota blocked was the
-  answer, not the wiring.
+  `message:stream` came back `COMPLETED` with the model's own answer for the row's Nemotron id.
 - `gemini`, `pi`, `kilo`, `goose` have no ADK loader in their `config` package at all, so the image pin is what
   makes them visible in the create-org list and the code half is still to write.
 

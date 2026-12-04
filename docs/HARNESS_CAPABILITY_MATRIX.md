@@ -126,11 +126,10 @@ Notes:
     `config.FromADK` (`opencode` through `go/harness/internal/adkconfig` + `config.Load`).
     `gemini`, `pi`, `kilo` and `goose` still decode only their own strict native schema, so a
     `byo` bundle dies at `decode config: json: unknown field "runtime"` before the CLI starts.
-  - **Boot the image that carries it.** `qoder`, `deepagent` and `opencode` are `✅`: a tenant
-    turn ran through each (`opencode`'s digest is the rebuild carrying its loader; the turn
-    settled on `mock-gpt` because OpenRouter's free-tier daily quota was spent, the row's own
-    Nemotron id having reached the tenant router). `deepseek` is `◑` because no published image
-    routes it at the tenant LiteLLM — an image gate, not a missing turn.
+  - **Boot the image that carries it.** `qoder`, `deepagent` and `opencode` are `✅`: a tenant turn ran
+    through each (`opencode`'s digest is the rebuild carrying its loader, and the turn answered on
+    the row's own Nemotron id). `deepseek` is `◑` because no published image routes it at the tenant
+    LiteLLM — an image gate, not a missing turn.
   The door is not parity: a `byo` run has no translator, so its model credential arrives by
   EgressPolicy header substitution — for qoder, on Qoder's own bearer origins; for every
   LiteLLM-dialing runtime (`byoDialsTenantLitellm`), the tenant virtual key on the in-cluster

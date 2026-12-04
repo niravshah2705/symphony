@@ -151,9 +151,10 @@ data:
   #     (go/harness/opencode/{config,internal}). fd5c17e2 is the `rebuild: all` dispatch of that
   #     Go code (branch ref, 2026-12-04); the main-built 5e99c2d9 before it failed at config
   #     load with `json: unknown field "runtime"`, which is what the digest pin decides.
-  #     A tenant turn now COMPLEtes through it, so the row is offered — the settled turn ran
-  #     against mock-gpt because OpenRouter caps free models account-wide at 50/day and that
-  #     hour had none left; the Nemotron id itself reached the LiteLLM router.
+  #     A tenant turn now COMPLEtes with this row's own Nemotron id, so the row is offered.
+  #     (An earlier attempt died on OpenRouter's free-models-per-day cap — account-wide, so
+  #     every Nemotron row in every tenant — which is a LiteLLM credential, not a harness
+  #     gate: rotate secret/litellm-fleet-secrets OPENROUTER_API_KEY and restart the proxy.)
   #   gemini, pi, kilo, goose — published builds of working CLIs whose config package has no ADK
   #     loader yet, so they boot with `decode config: json: unknown field "runtime"`. The image
   #     pin is what makes them visible in the create-org list; the code half is still to write.

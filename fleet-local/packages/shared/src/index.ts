@@ -189,13 +189,10 @@ export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
 // The four that follow are the remaining published runtime images. They are BYO in
 // the same shape as deepagent/deepseek — an OpenAI-compatible CLI dialing the
 // tenant's LiteLLM with an inert key the EgressPolicy replaces — and opencode is the
-// second one to settle a turn: its Go config decodes the ADK bundle
-// (`go/harness/opencode/config`), the digest pinned in `deploy/bff/configmap.yaml` is
-// the rebuild that carries that loader, and a tenant's `message:stream` turn reached
-// LiteLLM with the row's own model group and came back COMPLETED. The settled turn ran
-// against `mock-gpt` because OpenRouter's free tier is capped account-wide at 50
-// requests/day and was exhausted that hour — the Nemotron id itself reached the router,
-// so the row has one gate left, and it is a quota rather than a config.
+// third to settle a turn: its Go config decodes the ADK bundle
+// (`go/harness/opencode/config`), and the digest pinned in `deploy/bff/configmap.yaml`
+// is the rebuild that carries it. A tenant's `message:stream` turn came back COMPLETED
+// with this row's own Nemotron id answering, which was the whole gate.
 //
 // gemini, pi, kilo and goose boot with `decode config: json: unknown field "runtime"`
 // because their loader has not been written. So each of those carries `experimental` —
