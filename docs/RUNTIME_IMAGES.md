@@ -12,30 +12,32 @@ own `deploy/gcp/Dockerfile.coder` or the GCP Artifact Registry pipeline — that
 intentional. Integrating them behind `substratePlannerImage` /
 `harness-catalog.json` is a separate effort.
 
-> **Experimental, published-but-not-in-cluster.** Six additional harness scaffolds —
+> **Experimental, published and mounted.** Six additional harness scaffolds —
 > `opencode`, `gemini`, `pi`, `qoder`, `kilo`, `goose` — now have a single `current: true` row each in
 > `go/harness/runtime-images.csv`, so `build-runtime-images.yml` resolves, preflights and publishes their
 > images, and `scripts/verify-runtime-images.sh` knows their upstream feeds (`resolve_url`). Each pins a
 > real, resolvable CLI release (opencode-ai, @google/gemini-cli, @earendil-works/pi-coding-agent,
-> @qoder-ai/qodercli, @kilocode/cli, goose) and asserts it at runtime (`StrictVersion: true`). What they
-> still do **not** have is the in-cluster path: no upstream kagent CRD `spec.<runtime>` key and no controller
-> translator, and their drivers are bounded stdout→TextDelta passthroughs. So the images build and run
-> standalone, and — except through the `byo` door below — the fleet cannot dispatch a turn to them
-> through kagent yet. `qoder` additionally fails closed under the egress proxy (see
-> `docs/HARNESS_CAPABILITY_MATRIX.md`).
+> @qoder-ai/qodercli, @kilocode/cli, goose) and asserts it at runtime (`StrictVersion: true`). What none of
+> them has is the upstream half of the path: no kagent CRD `spec.<runtime>` key, and no controller
+> translator to compile one. So they reach the cluster through the `byo` door below, and each is gated by
+> two independent things — whether its own `config` package can read an ADK bundle, and whether the digest
+> fleet-local pins was built from a commit that carries that reader.
 >
-> **Three of them share a generic door.** `qoder-runtime`, `deepagent-runtime` and
-> `deepseek-runtime` read either configuration author: the compiler's strict document, or
-> the ADK document a kagent `byo` Harness hands an unmanaged runtime
-> (`harness/<runtime>/config.Load`). So each can be mounted in-cluster as a `byo` Harness
-> with `workload.image` + `workload.command`, without waiting for a `spec.<runtime>` CRD
-> key or a controller translator. On that path `strict_version` is off — a BYO bundle
+> **Eight runtimes share a generic door.** `qoder-runtime`, `deepagent-runtime`, `deepseek-runtime`,
+> `opencode-runtime`, `gemini-runtime`, `pi-runtime`, `kilo-runtime` and `goose-runtime` are all mounted
+> in-cluster as a kagent `byo` Harness with `workload.image` + `workload.command`, without waiting for a
+> `spec.<runtime>` CRD key or a controller translator. On that path `strict_version` is off — a BYO bundle
 > cannot assert the image's CLI pin — and no translator exists, so nothing validates the
-> Agent↔Harness wiring for it. `fleet-local` renders all three that way (catalog runtimes
-> `qoder`, `deepagent`, `deepseek`); the latter two are `experimental` because no tenant
-> has canaried a turn through them yet, and because they are OpenAI-compatible CLIs they
-> dial the tenant's LiteLLM with the virtual key substituted by an `EgressPolicy` rather
-> than a credential anyone compiles.
+> Agent↔Harness wiring for it. `fleet-local` renders all eight from one list (`BYO_RUNTIMES` in
+> `fleet-local/packages/shared/src/index.ts`). Two of them settle a turn today, `qoder` and `deepagent`;
+> the rest are `experimental` in the catalog because no tenant has canaried a turn through them. Whether
+> one boots at all is its `config.Load`: `qoder`, `deepagent`, `deepseek` and `opencode` compile
+> `config.FromADK`; `gemini`, `pi`, `kilo` and `goose` still decode only the compiler's strict document, so
+> an ADK bundle fails at config load (`json: unknown field "runtime"`). As OpenAI-compatible CLIs, every
+> one of them except `qoder` dials the tenant's LiteLLM with the virtual key substituted by an
+> `EgressPolicy` rather than a credential anyone compiles; `qoder` instead dials its own vendor cloud with
+> a minted job token (that switch is `byoDialsTenantLitellm()` — one function, mirrored by
+> `BYO_VENDOR_RUNTIMES` in `fleet-local/scripts/fixes/_catalog.sh`).
 
 ## Layout
 
@@ -99,6 +101,12 @@ Two consequences worth knowing:
   `workflow_dispatch` with `rebuild: all`. The buildx cache is scoped per runtime
   (`scope=runtime-<name>`), so that run reuses the compiled adapter layer rather
   than starting cold, and a version rotation reuses it too.
+- **A `workflow_dispatch` builds the source of the ref you select.** That is the
+  only way to publish an image carrying Go code that is not on `main` yet: dispatch
+  `rebuild: all` with `runtime=<name>` on the branch, re-pin the digest it publishes
+  in `fleet-local/deploy/bff/configmap.yaml`, then merge. Dispatching on `main`
+  *before* the merge instead builds the adapter that is not landed yet, and the
+  pinned digest quietly lacks it.
 
 ## Rotating versions (the normal workflow)
 
@@ -107,7 +115,8 @@ Two consequences worth knowing:
      to retain it as the one previous release),
    - keep at most one `current: false` row (the last release); drop any older ones,
    - for **claude/codex**, fill `amd64_sha256` / `arm64_sha256` (see below). For
-     deepagent/deepseek the checksum columns stay empty (uv/npm resolve integrity).
+     deepagent/deepseek and the six scaffolds the checksum columns stay empty
+     (uv/npm resolve integrity, and their Dockerfiles take no such build arg).
 2. Run the preflight:
    ```bash
    scripts/verify-runtime-images.sh           # checks every version still resolves
