@@ -19,7 +19,7 @@ const express = require('express');
 const store = require('@software-factory/shared-core/store');
 const gate = require('@software-factory/shared-core/billing/gate');
 const { SHARED_ORG_ID } = require('@software-factory/shared-core/billing/org-context');
-const { EVENT_PROPERTIES } = require('@software-factory/shared-core/billing/billing-outbox');
+const { EVENT_PROPERTIES, AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
 const { createFlexpriceReadsRouter, bucketCreditRows, CREDIT_METER, DIMENSIONS } = require('./flexprice-reads');
 
 const WALLET = 'wallet_test_1';
@@ -91,7 +91,7 @@ function fakeFlexprice(overrides = {}) {
     if (typeof overrides.usage === 'function') return overrides.usage(query);
     if (overrides.usage && overrides.usage.fail) throw new Error('usage read refused');
     if (overrides.usage && overrides.usage.scalarOnly) {
-      return { value: overrides.usage.value ?? 5000, eventName: 'fleet.llm_cost', type: 'SUM' };
+      return { value: overrides.usage.value ?? 5000, eventName: AI_USAGE.eventName, type: 'SUM' };
     }
     if (overrides.usage && overrides.usage.results) return { results: overrides.usage.results };
     return {
@@ -99,7 +99,7 @@ function fakeFlexprice(overrides = {}) {
         windowSize: `${iso}T00:00:00.000Z`,
         value: dayOf(iso).getTime() % (7 * 86400000) === 0 ? 700 : 100,
       })),
-      eventName: 'fleet.llm_cost',
+      eventName: AI_USAGE.eventName,
       type: 'SUM',
     };
   }
@@ -283,7 +283,7 @@ test('heatmap is ONE windowed read for 91 cells and clamps the window', async ()
     assert.equal(arg.startTime, '2026-08-22T00:00:00.000Z');
     assert.equal(arg.endTime, '2026-11-21T00:00:00.000Z');
     assert.equal(arg.filters, undefined, 'an unfiltered grid sends no filter object');
-    assert.equal(arg.eventName, 'fleet.llm_cost');
+    assert.equal(arg.eventName, AI_USAGE.eventName);
     assert.equal(arg.propertyName, 'token_credits');
     assert.equal(arg.aggregationType, 'SUM');
     // The header number and the grid are the same response, so they cannot differ.
@@ -366,7 +366,7 @@ test('trend filters by bare property names and never by a dotted path', async ()
     // tenant total (findings §7c): the exact keys are the whole correctness here.
     assert.deepEqual(usage[0].arg.filters, { project_id: ['p-1'], agent_id: ['a-2'] });
     assert.equal(usage[0].arg.propertyName, 'token_credits');
-    assert.equal(usage[0].arg.eventName, 'fleet.llm_cost');
+    assert.equal(usage[0].arg.eventName, AI_USAGE.eventName);
     assert.equal(usage[0].arg.aggregationType, 'SUM');
     assert.equal(usage[0].arg.externalCustomerId, orgId);
     assert.equal(usage[0].arg.windowSize, 'DAY');
@@ -637,8 +637,8 @@ test('an event provenance property is never a group-by dimension', () => {
   const provenance = EVENT_PROPERTIES.map(([, property]) => property);
   assert.deepEqual(provenance, ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
     'provider_cost', 'provider_currency', 'fx_rate_to_inr', 'inr_cost']);
-  assert.deepEqual(Object.values(DIMENSIONS), ['project_id', 'user_id', 'agent_id', 'tier'],
-    'the filterable set is the id-shaped four it has always been');
+  assert.deepEqual(Object.values(DIMENSIONS), ['project_id', 'raw_user', 'agent_id', 'tier'],
+    'the filterable set is the id-shaped four, spelled as the gateway event emits them');
   assert.deepEqual(Object.values(DIMENSIONS).filter((p) => provenance.includes(p)), []);
 });
 

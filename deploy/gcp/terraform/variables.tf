@@ -791,6 +791,14 @@ variable "billing_reconcile_schedule" {
   default     = "30 3 * * *"
 }
 
+variable "billing_usage_debit_schedule" {
+  # Every 30 minutes, not every tick: each window is a meter SUM read plus at most one
+  # debit per org, and the cadence is what a customer's balance lags their spend by.
+  type        = string
+  description = "Cron for the LLM usage debit Job (usage-debit-job.js)."
+  default     = "*/30 * * * *"
+}
+
 variable "scheduler_time_zone" {
   type    = string
   default = "Etc/UTC"
@@ -814,6 +822,29 @@ variable "billing_job_task_timeout" {
   type        = string
   description = "Max wall-clock for one billing Job task. Cloud Run Job task timeout maxes at 24h."
   default     = "600s"
+}
+
+variable "usage_debit_enabled" {
+  # Deliberately its own switch, and NOT derived from flexprice_billing_cutover_enabled.
+  # Enabling this debit and retiring the ₹83 `LLM Passthrough Cost (INR)` price are one
+  # cutover decision: while the passthrough line is published, a live credit debit bills the
+  # same tokens twice. False means the Job runs in shadow mode and logs the debit it would
+  # have made, which is the evidence the flip is taken from.
+  type        = bool
+  description = "Debit wallets from the ai-llm-token-credits meter. False = shadow: compute and log, never move money."
+  default     = false
+}
+
+variable "usage_debit_lag_ms" {
+  type        = number
+  description = "How far behind now a usage window ends, so batched gateway event ingestion is not lost."
+  default     = 300000
+}
+
+variable "usage_debit_max_window_ms" {
+  type        = number
+  description = "Largest single usage window the debit Job will read. Longer backlogs are walked in bounded steps."
+  default     = 604800000
 }
 
 # --- FlexPrice (external HTTPS endpoint; keys live in Secret Manager) ------------

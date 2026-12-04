@@ -172,6 +172,7 @@ Money moves in a one-shot Cloud Run **Job**, not in the 5-minute tick:
 | `*/5 * * * *` (`billing-tick` scheduler) | `POST /pubsub/billing-tick` on billing | usage aggregation, watermark, retention prune — **no charges** |
 | `0 * * * *` (`billing-auto-recharge-tick` scheduler) | Run Admin API `jobs/billing-auto-recharge:run` as `billing-scheduler-sa` | one execution of the `billing-auto-recharge` Job |
 | Job execution | `services/billing/src/auto-recharge-job.js` | select → validate → charge → alert |
+| `*/30 * * * *` (`billing-usage-debit-tick` scheduler) | Run Admin API `jobs/billing-usage-debit:run` | `usage-debit-job.js`: one metered-window credit debit per org, idempotent on the window. Ships with `USAGE_DEBIT_ENABLED=false`, so it logs the debit it would make and moves nothing — enabling it and retiring the ₹83 passthrough price are one decision (`docs/BILLING_FLEXPRICE.md` §12) |
 
 Why the split: the aggregation tick used to loop **every** account and post an ON-DEMAND
 `/subscriptions/pay` charge each time, while the success check read a field

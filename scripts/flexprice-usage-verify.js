@@ -15,8 +15,12 @@
 // It deliberately does NOT assert that the wallet balance falls. findings §2 measured
 // that consumption does not debit at ingest: events accumulate into meter usage and
 // the balance moves when an invoice finalizes. So the money-correct assertion is on
-// the METER sum, and the credit balance is asserted NOT to have moved — if it ever
-// does, the gate would be double-counting the same usage. The other half of that
+// the METER sum, and the credit balance is asserted NOT to have moved *by ingest* — the
+// only thing allowed to move it is a windowed debit from `usage-debit-job.js`, which this
+// script never runs for real (step 9 runs it `--validate` and then checks no `llm-usage:`
+// transaction landed). A balance that falls on ingest alone means FlexPrice grew a second
+// billing authority behind the meter, and every number in this file is then wrong.
+// The other half of that
 // expectation, that the real-time projection's `current_period_usage` would show the
 // accrued amount, measured FALSE (§14): it answers "0" on every wallet in this
 // stack, even one a manual debit drove to −2900, because it is anchored to the
@@ -228,6 +232,7 @@ async function main() {
   const drain = require('@software-factory/shared-core/billing/outbox-drain');
   const gate = require('@software-factory/shared-core/billing/gate');
   const { recordUsage } = require('@software-factory/shared-core/billing/usage');
+  const usageDebit = require(path.join(ROOT, 'services/billing/src/usage-debit-job.js'));
   const { FLEXPRICE } = flexpriceConfig;
   const client = createFlexpriceClient({ config: FLEXPRICE });
 
@@ -256,8 +261,15 @@ async function main() {
     const health = await client.getHealth().catch((err) => ({ error: err.message }));
     check('FlexPrice API answers /health', Boolean(health) && !health.error, JSON.stringify(health).slice(0, 120));
     const meterIds = await drain.resolveMeterIds(client);
-    check('all three provisioned meters exist', ['llm-token-credits', 'actor-compute', 'deployment-minutes']
-      .every((name) => meterIds.has(name)), [...meterIds.keys()].join(','));
+    // The OUTBOX meter is what these steps deliver to; the credit number the cost page
+    // reads is `ai-llm-token-credits` on `ai.usage`, written by the gateway callback. A
+    // stack provisioned before that feed existed has the second name missing, and every
+    // money read then resolves nothing — a healthy customer with an empty usage series,
+    // which looks like a quiet month rather than a broken provision. So both are checked.
+    check('the outbox meters and the live credit meter exist', [outbox.METERS.llmTokenCredits.meter,
+      outbox.METERS.actorCompute.meter, outbox.METERS.deploymentMinutes.meter, outbox.AI_USAGE.meter]
+      .every((name) => meterIds.has(name)),
+    `${[...meterIds.keys()].join(',')} — missing ${outbox.AI_USAGE.meter}: run scripts/flexprice-provision.js`);
 
     // 1. Fund the org through the real spine, so there is a customer, a wallet and a
     //    known credit total. The ₹2,000 package's 3,500 credits (2,000 prepaid + 1,500
@@ -388,7 +400,7 @@ async function main() {
       Number(projection.currentPeriodUsage || 0) === 0,
       `current_period_usage=${projection.currentPeriodUsage} with ${EXPECTED_TOKEN_CREDITS}tc metered`);
     const afterUsage = Number((await client.walletRealTimeBalance(walletId)).realTimeCreditBalance);
-    check('the credit balance has NOT moved (billing, not finalization)', afterUsage === FUNDED_CREDITS,
+    check('the credit balance has NOT moved (ingest bills nothing; step 9 owns the debit path)', afterUsage === FUNDED_CREDITS,
       `real_time_credit_balance=${afterUsage}`);
     const fund = await gate.ensureFundStatus(orgId);
     check('the gate reports the wallet in token credits', fund.balanceTokenCredits === FUNDED_TOKEN_CREDITS && fund.state === 'available',
@@ -449,6 +461,105 @@ async function main() {
       (off.out.match(/billing_gate_policy.*/) || [''])[0].slice(0, 160));
     check('the unconfigured gate admits rather than blocking',
       /balanceTokenCredits=null fundsAvailable=true/.test(offLine), offLine.trim());
+
+    // 9. The cutover evidence. Two channels can charge an org for the same tokens: the
+    //    ₹83 `LLM Passthrough Cost (INR)` price (a per-`reported_cost` invoice line) and the
+    //    per-window credit debit `usage-debit-job.js` posts. They are meant to be mutually
+    //    exclusive, and the day one is enabled without the other being retired is the day
+    //    every subscribed tenant pays twice — so the decision needs a number, not an intention.
+    //    Nothing here moves money: the debit runs `--validate`, and the price scan is a read.
+    section('9. only one LLM channel may carry money per period');
+    const cursorIso = new Date(Date.parse(occurredAt) - 60_000).toISOString();
+    const dry = await usageDebit.debitAccount(
+      { id: orgId, flexprice: { ...(store.getBillingAccount(orgId) || {}).flexprice, walletId, usageDebitCursor: cursorIso } },
+      {
+        client,
+        // The meter THIS fixture writes to is the outbox one; production money is drawn from
+        // `ai-llm-token-credits` (existence asserted in boot above — the gateway callback owns
+        // that feed, so this script cannot fabricate it). What is proven here is the
+        // derivation: window read → parse → floor/carry, with no side effect.
+        meterId: meterIds.get(outbox.METERS.llmTokenCredits.meter),
+        nowMs: Date.now() + 10 * 60_000,
+        enabled: true,
+        dryRun: true,
+        storeApi: store,
+        gateApi: { invalidate: () => {} },
+        logImpl: { warn: () => {}, error: () => {}, info: () => {} },
+        lagMs: 0,
+        maxWindowMs: 24 * 3600 * 1000,
+      },
+    );
+    check('a dry-run debit derives the card figure from the meter sum',
+      dry.status === 'validated' && dry.tokenCredits === EXPECTED_TOKEN_CREDITS,
+      `status=${dry.status} tokenCredits=${dry.tokenCredits} of ${EXPECTED_TOKEN_CREDITS}`);
+    check('as whole credits with the remainder carried, never rounded away',
+      dry.credits === Math.floor(EXPECTED_TOKEN_CREDITS / 100) && dry.carryOutTokenCredits === EXPECTED_TOKEN_CREDITS % 100,
+      `credits=${dry.credits} carry=${dry.carryOutTokenCredits}`);
+    check('and committed nothing', (store.getBillingAccount(orgId).flexprice || {}).usageDebitCursor === cursorIso,
+      `cursor=${(store.getBillingAccount(orgId).flexprice || {}).usageDebitCursor}`);
+
+    const idemKeyOf = (row) => String((row && (row.idempotency_key || row.idempotencyKey)) || (row && row.metadata && row.metadata.idempotency_key) || '');
+    const txns = (await client.walletTransactionsSearch({ id: walletId, type: 'debit', limit: 50 }).catch(() => ({ items: [] }))).items || [];
+    const usageDebits = txns.filter((row) => idemKeyOf(row).startsWith('llm-usage:'));
+    check('a shadow or dry pass left no usage debit on the wallet', usageDebits.length === 0,
+      usageDebits.map((row) => idemKeyOf(row)).join(','));
+
+    const retired = (price) => String((price.metadata || {}).fleet_retired || '').toLowerCase() === 'true';
+    // Two shapes, measured live against this stack: `prices/search` comes back through the
+    // SDK's camelCase models (`meterId`, `displayName`), while `GET /v1/meters` is a raw
+    // route and stays snake_case (`event_name`). A filter spelled against the other one
+    // matches nothing, and a check that matches nothing does not fail — it passes. So read
+    // both spellings, and assert below that the scan actually saw the shadow line.
+    const priceMeter = (price) => String(price.meterId || price.meter_id || '');
+    const priceName = (price) => `${price.displayName || price.display_name || ''} ${price.lookupKey || price.lookup_key || ''}`;
+    const billable = (price) => Number(price.amount) > 0 && !retired(price)
+      && !/archived|inactive|draft/i.test(String(price.status || ''));
+    const live = [];
+    for (let offset = 0, guard = 0; offset < 5000; offset += 200) {
+      const page = await client.searchPrices({ limit: 200, offset });
+      const items = page.items || [];
+      guard += 1;
+      live.push(...items);
+      if (items.length < 200 || guard > 40) break;
+    }
+    const creditMeterId = meterIds.get(outbox.AI_USAGE.meter);
+    const onCreditMeter = live.filter((price) => priceMeter(price) === creditMeterId);
+    check('the price scan can see the credit meter at all', onCreditMeter.length > 0,
+      `${live.length} prices scanned, none on meter ${creditMeterId} — field shape changed, the checks below are blind`);
+
+    // Every meter that sums the SAME `ai.usage` event is a potential second charge for the
+    // same tokens, not just the ₹83 line. Measured on the local stack: seven legacy meters
+    // aggregate `ai.usage` (the untagged input/output/passthrough trio plus the tag-filtered
+    // MCP, Skill and Planning pair), so retiring the passthrough price alone leaves the credit
+    // debit billing tokens that are still invoiced elsewhere.
+    const meterRows = (await client.listMeters().catch(() => null));
+    const meters = (meterRows && (meterRows.items || meterRows.data)) || [];
+    const metersReadable = Array.isArray(meters) && meters.length > 0;
+    check('the meter list is readable by this plane key', metersReadable,
+      'listMeters failed, so the ai.usage double-charge scan is blind');
+    const sameEvent = (m) => (m.eventName || m.event_name) === outbox.AI_USAGE.eventName
+      && String(m.id) !== String(creditMeterId);
+    const otherAiUsageMeters = new Set(meters.filter(sameEvent).map((m) => String(m.id)));
+    const otherCarriers = live.filter((price) => otherAiUsageMeters.has(priceMeter(price)) && billable(price));
+
+    const passthrough = live.filter((price) => /passthrough/i.test(priceName(price)) && billable(price));
+    const creditLine = onCreditMeter.filter(billable);
+    check('the credit line is still the shadow price it was provisioned as', creditLine.length === 0,
+      `${creditLine.map((p) => `${priceName(p).trim()}=${p.amount}`).join(',')} — non-zero means the debit line is live`);
+    // The invariant: the rupee lines and the credit debit are two ways of charging for one
+    // thing. A stack may have the legacy ai.usage prices live, or the credit debit, never both.
+    const debitOn = ['1', 'true', 'yes', 'on'].includes(String(process.env.USAGE_DEBIT_ENABLED || '').toLowerCase());
+    const creditLive = creditLine.length > 0 || debitOn;
+    check('at most one LLM channel carries money',
+      !(creditLive && (passthrough.length || otherCarriers.length)),
+      `passthrough=${passthrough.map((p) => `${priceName(p).trim()} ₹${p.amount}`).join(',') || 'none'} `
+      + `other ai.usage prices=${otherCarriers.map((p) => `${priceName(p).trim()} ₹${p.amount}`).join(',') || 'none'} `
+      + `credit line=${creditLine.map((p) => `${priceName(p).trim()}=${p.amount}`).join(',') || '₹0 (shadow)'} `
+      + `USAGE_DEBIT_ENABLED=${process.env.USAGE_DEBIT_ENABLED || '(unset)'}`);
+    console.log(`  note: ${passthrough.length ? 'the ₹ passthrough line is live' : 'no passthrough line on this stack'};`
+      + ` ${otherCarriers.length} other priced meter(s) also sum ${outbox.AI_USAGE.eventName}`
+      + ` [${[...new Set(otherCarriers.map((p) => priceName(p).trim()))].join(', ') || 'none'}].`
+      + ' docs/BILLING_FLEXPRICE.md §12 lists what must be retired with the credit debit.');
 
     section('summary');
     for (const r of results) if (!r.ok) console.log(`  FAIL ${r.name} — ${r.detail}`);

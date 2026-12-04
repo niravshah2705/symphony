@@ -38,6 +38,21 @@ locals {
       internal = false
       env      = {}
     }
+    usage-debit = {
+      name     = "${var.billing_job_name_prefix}-usage-debit"
+      script   = "services/billing/src/usage-debit-job.js"
+      schedule = var.billing_usage_debit_schedule
+      cashfree = false
+      internal = false
+      env = {
+        # Shadow by default: it logs the debit it WOULD make. Enabling it and retiring the
+        # ₹83 LLM Passthrough Cost price are ONE decision (docs/BILLING_FLEXPRICE.md), so
+        # this is deliberately not derived from flexprice_billing_cutover_enabled.
+        USAGE_DEBIT_ENABLED       = tostring(var.usage_debit_enabled)
+        USAGE_DEBIT_LAG_MS        = tostring(var.usage_debit_lag_ms)
+        USAGE_DEBIT_MAX_WINDOW_MS = tostring(var.usage_debit_max_window_ms)
+      }
+    }
     reconcile = {
       name     = "${var.billing_job_name_prefix}-reconcile"
       script   = "services/billing/src/reconcile-gateway-spend.js"

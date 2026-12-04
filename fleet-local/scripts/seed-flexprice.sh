@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Idempotent Flexprice seed: 7 ai.usage meters + actor-compute meter + plan + usage prices
-# (backdated; USD + one INR passthrough for the BFF's INR subscriptions) + tenant
-# spend-alert toggle + FLEXPRICE_PLAN_ID publish to fleet-bff-config. Configuration only.
+# Idempotent Flexprice seed: 8 ai.usage meters (token totals, passthrough cost, tag
+# splits, and the token-credit meter behind the shadow line) + actor-compute meter + plan
+# + usage prices (backdated; USD + one INR passthrough for the BFF's INR subscriptions)
+# + tenant spend-alert toggle + FLEXPRICE_PLAN_ID publish to fleet-bff-config.
+# Configuration only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -68,14 +70,21 @@ curlf -G "$FP_BASE/v1/prices" --data-urlencode 'limit=200' \
   --data-urlencode "entity_type=PLAN" --data-urlencode "entity_id=$PLAN_ID" \
   | jq -r '(.prices // .items // [])[] | [.id, .display_name] | @tsv' > "$tmp/prices.tsv"
 i=0
+# prices[i] is attached to meters[i] BY INDEX: the <METER_ID_*> placeholders in
+# prices-plan.json are never substituted, so the two files must be appended to in the
+# same order. A price whose meter is missing resolves to an empty meter_id and Flexprice
+# rejects the create — now a hard failure rather than a "created price X -> null" line.
 while read -r p; do
   meter_name=$(jq -r ".[$i].name" deploy/flexprice/meters.json)
   display=$(jq -r '.display_name' <<<"$p")
   pid=$(awk -F'\t' -v n="$display" '$2==n{print $1; exit}' "$tmp/prices.tsv")
   if [ -z "$pid" ]; then
-    body=$(jq --arg plan "$PLAN_ID" --arg meter "$(meter_id "$meter_name")" --arg start "$PRICE_START" \
-      '.entity_id=$plan | .meter_id=$meter | .start_date=$start' <<<"$p")
-    pid=$(curlf -X POST "$FP_BASE/v1/prices" -d "$body" | jq -r '.id')
+    mid=$(meter_id "$meter_name")
+    [ -n "$mid" ] || { echo "FAILED to create price $display: meter '$meter_name' has no id (meters.json[$i] and prices-plan.json prices[$i] are out of lockstep)" >&2; exit 1; }
+    resp=$(curlf -X POST "$FP_BASE/v1/prices" -d "$(jq --arg plan "$PLAN_ID" --arg meter "$mid" --arg start "$PRICE_START" \
+      '.entity_id=$plan | .meter_id=$meter | .start_date=$start' <<<"$p")")
+    pid=$(jq -r '.id // empty' <<<"$resp" 2>/dev/null)
+    [ -n "$pid" ] || { echo "FAILED to create price $display: $(head -c 300 <<<"$resp")" >&2; exit 1; }
     echo "created price $display -> $pid"
   else
     echo "exists  price $display -> $pid"

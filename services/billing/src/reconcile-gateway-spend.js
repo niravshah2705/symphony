@@ -64,7 +64,7 @@ const { CONFIG } = require('@software-factory/shared-core/config');
 const log = require('@software-factory/shared-core/logger');
 const store = require('@software-factory/shared-core/store');
 const creditRates = require('@software-factory/shared-core/billing/credit-rates');
-const { METERS } = require('@software-factory/shared-core/billing/billing-outbox');
+const { AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
 const { decimalToScaled, formatScaled, roundDiv } = require('@software-factory/shared-core/billing/money-wire');
 const { fetchS2sSecrets } = require('@software-factory/shared-core/secrets/s2s-resolver');
 const { createFlexpriceClient, rowsOf } = require('@software-factory/shared-core/billing/flexprice-client');
@@ -269,11 +269,14 @@ function compare(actual, expected, {
 async function resolveLlmCostMeter(client) {
   if (!client) return { available: false, reason: 'flexprice_unconfigured' };
   try {
-    // The outbox's own table, not a literal: a FlexPrice meter binds to one aggregation
-    // property at creation, so the pre-rename `llm-cost` meter answers a real zero for
-    // every post-cutover window — which this job would then report as `we_are_ahead`.
+    // The outbox module's own table, not a literal: a FlexPrice meter binds to one
+    // aggregation property at creation, so the retired `llm-token-credits` meter answers a
+    // real zero for every post-cutover window — which this job would then report as
+    // `we_are_ahead` forever. The gateway's `ai.usage` feed is the number to reconcile
+    // against, and this resolves by NAME, so a stack where the meter was never created
+    // reports `flexprice_meter_unavailable` rather than a false agreement.
     const matches = rowsOf(await client.listMeters())
-      .filter((meter) => meter && meter.name === METERS.llmTokenCredits.meter);
+      .filter((meter) => meter && meter.name === AI_USAGE.meter);
     if (matches.length !== 1 || !matches[0].id) {
       return { available: false, reason: matches.length ? 'flexprice_meter_ambiguous' : 'flexprice_meter_unavailable' };
     }
