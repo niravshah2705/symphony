@@ -187,6 +187,13 @@ const PlainText: FC = () => <MessagePartPrimitive.Text className="aui-text" comp
 // come back yet, which is what the running status and the summary say.
 const MAX_TOOL_JSON = 4000;
 
+/** The live tail of a stream: the last few words, so the row shows progress without dominating the transcript. */
+function tailWords(text: string, count = 10): string {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '';
+  return `${words.length > count ? '… ' : ''}${words.slice(-count).join(' ')}`;
+}
+
 function prettyToolJson(value: string): string {
   let text = value;
   try {
@@ -198,12 +205,13 @@ function prettyToolJson(value: string): string {
 }
 
 const ToolCall: FC<ToolCallMessagePartProps> = ({ toolName, argsText, result, status }) => {
-  const pending = result === undefined && status?.type === 'running';
+  const tail = result !== undefined ? tailWords(typeof result === 'string' ? result : argsText) : tailWords(argsText);
   return (
-    <details className="aui-toolcall" open={pending}>
+    <details className="aui-toolcall">
       <summary>
         <span className="aui-toolcall-name">{toolName}</span>
-        {result === undefined ? (status?.type === 'running' ? ' running…' : '') : ' returned'}
+        <span className="aui-toolcall-state">{result === undefined ? (status?.type === 'running' ? 'running…' : '') : 'returned'}</span>
+        {tail ? <span className="aui-toolcall-tail">{tail}</span> : null}
       </summary>
       {argsText ? <pre className="aui-toolcall-json">{prettyToolJson(argsText)}</pre> : null}
       {result !== undefined ? (
@@ -213,14 +221,17 @@ const ToolCall: FC<ToolCallMessagePartProps> = ({ toolName, argsText, result, st
   );
 };
 
-// Open while the thought streams so the human sees the agent working; closed
-// once it ends so the answer, not the scratchpad, holds the transcript. The
-// details element keeps the browser's own toggle for after that.
+// One line while the thought streams — the last words of it, live — and the
+// full scratchpad only behind the disclosure, so the answer, not the thinking,
+// holds the transcript.
 const Reasoning: FC<{ text: string; status?: { type: string } }> = ({ text, status }) => {
   const running = status?.type === 'running';
   return (
-    <details className="aui-reasoning" open={running}>
-      <summary>{running ? 'Thinking…' : 'Thought'}</summary>
+    <details className="aui-reasoning">
+      <summary>
+        <span className="aui-reasoning-label">{running ? 'Thinking…' : 'Thought'}</span>
+        {text ? <span className="aui-toolcall-tail">{tailWords(text)}</span> : null}
+      </summary>
       <pre>{text}</pre>
     </details>
   );
