@@ -37,6 +37,9 @@ const { SHARED_ORG_ID } = require('./org-context');
 // carried, under its old unit spelling. The integers are identical, so a before/after
 // window comparison still means something.
 const METERS = Object.freeze({
+  // What the outbox posts, and the meter a pre-cutover window is read from:
+  // `fleet.llm_cost` stopped being the ingestion path when the gateway callback took over,
+  // but the history this meter holds stays readable (see the retired `llm-cost` above).
   llmTokenCredits: { meter: 'llm-token-credits', eventName: 'fleet.llm_cost', field: 'token_credits', unit: 'tokenCredits' },
   actorCompute: {
     meter: 'actor-compute',
@@ -53,6 +56,29 @@ const METERS = Object.freeze({
 });
 
 const QUANTITY_FIELD = { tokenCredits: 'quantityTokenCredits', seconds: 'quantitySeconds', minutes: 'quantityMinutes' };
+
+/**
+ * The credit feed that does NOT come through this module: `ai.usage`, posted per gateway
+ * call by the LiteLLM cost callback (fleet-local/deploy/litellm/flexprice_callback.py),
+ * with `token_credits` priced from deploy/billing/credit-rates.yaml. Same aggregation
+ * property as `llm-token-credits`, different event — and a deployed meter cannot be
+ * repointed between events, so the cutover needed a new meter rather than an edit.
+ *
+ * It lives beside `METERS` because this file is where the meter/event/property names are
+ * authoritative, and a quantity posted under any other property name is acknowledged with
+ * 202 and contributes nothing. It is deliberately NOT a `METERS` key: `enqueue` accepts
+ * every key in that map, and queueing this event from the orchestrator as well would count
+ * the same run twice — once from the gateway, once from here.
+ *
+ * scripts/flexprice-provision.js and fleet-local/deploy/flexprice/meters.json create this
+ * exact name, because the billing reads resolve the credit meter by name in both stacks.
+ */
+const AI_USAGE = Object.freeze({
+  meter: 'ai-llm-token-credits',
+  eventName: 'ai.usage',
+  field: 'token_credits',
+  unit: 'tokenCredits',
+});
 
 /**
  * The audit payload of an LLM event: `[row field, event property]`.
@@ -345,6 +371,7 @@ function prune(beforeIso) {
 
 module.exports = {
   METERS,
+  AI_USAGE,
   EVENT_PROPERTIES,
   FAILED_AFTER_ATTEMPTS,
   isEnabled,

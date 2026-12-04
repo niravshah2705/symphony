@@ -82,6 +82,36 @@ models:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
 
+# Names the fleet-local gateway actually serves. The platform rows above are orchestrator
+# model ids; a tenant's ModelConfig instead carries whatever name it asked LiteLLM for, and
+# fleet-local's `openrouter/*` wildcard route makes an upstream slug a first-class request
+# name. A call whose name has no row here is priced from `defaults` and tagged
+# `rate_match: Default` on the event, so unpriced traffic is countable rather than silently
+# wrong — which is also why the free and mock models get explicit zeros: a mock costing
+# ₹1305/MTok would be the most expensive thing about the local stack.
+#
+# The LiteLLM callback reads this same file from its ConfigMap
+# (fleet-local/scripts/setup/s03-litellm.sh) and prices per call in Python;
+# deploy/billing/credit-rates-parity.test.js pins the two implementations together.
+  claude-sonnet-4:
+    input_inr_per_mtok: "261"
+    output_inr_per_mtok: "1305"
+  openrouter/anthropic/claude-sonnet-4:
+    input_inr_per_mtok: "261"
+    output_inr_per_mtok: "1305"
+  openrouter/openai/gpt-4o-mini:
+    input_inr_per_mtok: "217.5"
+    output_inr_per_mtok: "870"
+  openrouter/nvidia/nemotron-3-ultra-550b-a55b:free:
+    input_inr_per_mtok: "0"
+    output_inr_per_mtok: "0"
+  mock-gpt:
+    input_inr_per_mtok: "0"
+    output_inr_per_mtok: "0"
+  openai/mock-gpt:
+    input_inr_per_mtok: "0"
+    output_inr_per_mtok: "0"
+
 # Provider fallback, used only when the model itself has no row (`priceFor` reports
 # `match: 'Provider'`). Local/self-hosted providers genuinely cost nothing per call
 # and are still metered, so the token volume shows on the cost page at zero spend.

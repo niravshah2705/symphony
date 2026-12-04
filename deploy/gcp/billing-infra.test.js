@@ -47,6 +47,7 @@ const JOBS = {
   recharge: 'services/billing/src/auto-recharge-job.js',
   'platform-charge': 'services/billing/src/platform-charge-job.js',
   'credit-expiry': 'services/billing/src/credit-expiry-job.js',
+  'usage-debit': 'services/billing/src/usage-debit-job.js',
   reconcile: 'services/billing/src/reconcile-gateway-spend.js',
 };
 
@@ -141,15 +142,32 @@ test('FlexPrice env uses the names the code reads, and production posture', () =
 
 test('Cashfree secrets go to the recharge Job only; internal token to recharge and reconcile', () => {
   assert.match(jobEntry('recharge'), /cashfree\s*=\s*true/);
-  for (const key of ['platform-charge', 'credit-expiry', 'reconcile']) {
+  for (const key of ['platform-charge', 'credit-expiry', 'usage-debit', 'reconcile']) {
     assert.match(jobEntry(key), /cashfree\s*=\s*false/, `${key} must not get Cashfree secrets`);
   }
   for (const key of ['recharge', 'reconcile']) assert.match(jobEntry(key), /internal\s*=\s*true/);
-  for (const key of ['platform-charge', 'credit-expiry']) assert.match(jobEntry(key), /internal\s*=\s*false/);
+  for (const key of ['platform-charge', 'credit-expiry', 'usage-debit']) assert.match(jobEntry(key), /internal\s*=\s*false/);
   const job = block(jobTf, 'resource "google_cloud_run_v2_job" "billing"');
   assert.match(job, /each\.value\.cashfree \? local\.billing_job_cashfree_secrets : \{\}/);
   assert.match(jobEntry('reconcile'), /SETTINGS_URL\s*=\s*local\.settings_url/);
   assert.match(jobEntry('reconcile'), /LITELLM_URL\s*=\s*local\.litellm_url/);
+});
+
+// The usage debit moves money off a metered window instead of an invoice, so the two
+// things that make it safe to deploy before the decision is taken are that it starts in
+// shadow mode and that the shadow flag is NOT implied by the FlexPrice cutover gate. An
+// apply that merely opens the cutover must not silently double-bill every subscribed tenant.
+test('the usage debit Job is deployed in shadow mode and is not implied by the cutover gate', () => {
+  assert.match(jobEntry('usage-debit'), /USAGE_DEBIT_ENABLED\s*=\s*tostring\(var\.usage_debit_enabled\)/);
+  assert.match(block(variablesTf, 'variable "usage_debit_enabled"'), /default\s*=\s*false/);
+  // Check the env assignments, not the block: the rationale comment names the cutover gate
+  // precisely to say it does not drive this one.
+  const envLines = (jobEntry('usage-debit').match(/^\s*[A-Z_]+\s*=.*$/gm) || []).join('\n');
+  assert.ok(envLines.includes('USAGE_DEBIT_ENABLED'), 'the usage-debit Job sets no environment at all');
+  assert.doesNotMatch(envLines, /flexprice_billing_cutover_enabled|flexprice_enabled/, 'the cutover gate must not imply the money-moving debit');
+  // Its own id, not the recharge one: a Job that shares a name replaces the other.
+  assert.match(jobEntry('usage-debit'), /name\s*=\s*"\$\{var\.billing_job_name_prefix\}-usage-debit"/);
+  assert.match(block(variablesTf, 'variable "billing_usage_debit_schedule"'), /default\s*=\s*"\*\/30 \* \* \* \*"/);
 });
 
 test('schedulers call jobs/<name>:run with an OAuth token from a run.invoker-only SA', () => {

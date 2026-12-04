@@ -432,7 +432,7 @@ tree and fails on any of: reading `account.balanceTokenCredits` (or any of its a
 calling `postEntry`/`refreshBalance`/`balanceFromLedger`/`currentBalanceTokenCredits`/
 `maybeAutoRecharge`, calling `listLedgerEntries(` outside `store.js`, moving credits
 outside the files allowed to (`flexprice-client.js`, `recharge-settle.js`,
-`platform-charge-job.js`, and the four provisioning/spike scripts), a
+`platform-charge-job.js`, `usage-debit-job.js`, and the four provisioning/spike scripts), a
 `balancePaise`/`balanceTokenCredits` anywhere under `public/`, naming an event's
 provenance tuple (`provider_cost`, `fx_rate_to_inr`, `inr_cost`) outside the files that
 author or audit it, a credit surface declaring a second currency formatter or wrapping a
@@ -440,6 +440,14 @@ credit figure in `inr()`, or a reference to the deleted
 `/api/billing/ledger` route. It covers `packages`,
 `services`, `public`, `scripts`, `e2e` and `e2e-live` — the last two because a test
 fixture that still claims the old money model teaches it to the next reader.
+
+The allowlist carries **two debit authorities**, deliberately, and they are not the same
+act. `platform-charge-job.js` debits one monthly **statement**, keyed on the billing period,
+from an invoice total. `usage-debit-job.js` debits one **time window**, keyed on
+`llm-usage:<org>:<start>--<end>`, from the `ai-llm-token-credits` meter sum the gateway
+callback feeds. Both are idempotent on their own key, so a replayed tick cannot double-move
+either. What makes the pair safe is not the list but the price: the credit line is provisioned
+at ₹0, so exactly one of the two carries money at any moment — see §12's cutover note.
 
 Still standing, on purpose: the Cashfree `SUBSCRIPTION_PAYMENT_SUCCESS` mandate
 spine (Phase 6). It is the one credit path with no quote and therefore no intent,
@@ -611,22 +619,27 @@ provisioner or `billing:flexprice:inspect` rather than copying them into code.
 is not committed. What the split is proven to do (probe D) and what it is not
 proven to do are different sentences — see §6 before describing it as a boundary.
 
-**Meters** — all `SUM`, all `reset_usage: DAILY`, and **two of them share one event
-name** because a deployed meter's aggregation cannot be repointed:
+**Meters** — all `SUM`, all `reset_usage: DAILY`, and **three of them share two event
+names** because a deployed meter's aggregation cannot be repointed:
 
 | Meter | event_name | aggregation field | Emitted by |
 |---|---|---|---|
-| `llm-token-credits` | `fleet.llm_cost` | `token_credits` | the outbox today (`billing-outbox.js`) |
+| `ai-llm-token-credits` | `ai.usage` | `token_credits` | **the live feed**: the LiteLLM cost callback, one event per gateway call (`fleet-local/deploy/litellm/flexprice_callback.py`, priced from `deploy/billing/credit-rates.yaml`) |
+| `llm-token-credits` | `fleet.llm_cost` | `token_credits` | the outbox (`billing-outbox.js`) — still written, no longer what the money reads answer from |
 | `llm-cost` | `fleet.llm_cost` | `cost_paise` | **nothing** — retired, kept published so the history it holds stays readable |
 | `actor-compute` | `fleet.actor_compute` | `duration_seconds` | Phase 4 runner STOP |
 | `deployment-minutes` | `fleet.deployment_minutes` | `minutes` | **nothing** (D8 — meter defined, no emitter; the UI renders it inert, not zero) |
 
 The rename of the subunit (`paise` → token credits) therefore needed a NEW meter rather
-than an edit, and a window that straddles it must be read from both: `llm-token-credits`
-for post-cutover days, `llm-cost` for the ones before. The integers are identical —
-nothing was rescaled — so a before/after comparison still means something. On a fresh
-stack `llm-cost` is never created (there is no history to preserve), and the provisioner
-says `retired / not created` rather than inventing an empty meter.
+than an edit, and so did the move of the writer (orchestrator outbox → gateway callback):
+a window that straddles either boundary must be read from both. The integers are identical
+across all three — nothing was rescaled — so a before/after comparison still means
+something. `services/billing/src/flexprice-reads.js` resolves `AI_USAGE` (`billing-outbox.js`)
+by NAME, so `fleet-local/deploy/flexprice/meters.json` and this provisioner publish the
+identical string; a stack missing it reports the credit meter as unavailable rather than
+showing a healthy customer with zero usage. On a fresh stack `llm-cost` is never created
+(there is no history to preserve), and the provisioner says `retired / not created` rather
+than inventing an empty meter.
 
 **Prices** — attached to the `fleet-catalog` plan, all INR:
 
@@ -636,12 +649,14 @@ says `retired / not created` rather than inventing an empty meter.
   (`§4`), so nothing may treat their presence as the reason a GST line was
   charged; and nothing may read `invoice.total_tax` as the GST amount, because it
   is always `0` on our invoices.
-- `meter-llm-token-credits` / `meter-llm-cost` / `meter-actor-compute` /
-  `meter-deployment-minutes` — usage prices, `USAGE`/`ARREAR`, **all at ₹0.00**.
-  `actor-compute` is 0 per D4; the two LLM lines are 0 because the debit for a run is
+- `meter-ai-llm-token-credits` / `meter-llm-token-credits` / `meter-llm-cost` /
+  `meter-actor-compute` / `meter-deployment-minutes` — usage prices, `USAGE`/`ARREAR`,
+  **all at ₹0.00**.
+  `actor-compute` is 0 per D4; the three LLM lines are 0 because the debit for a run is
   made from the usage record, priced by the YAML card (§1), so a non-zero per-unit price
-  on either would bill the same usage a second time to any tenant attached to a
-  subscription. `ensurePrice` converges the amount rather than reporting `existing`, which
+  on any of them would bill the same usage a second time to any tenant attached to a
+  subscription — and moving `meter-ai-llm-token-credits` off ₹0 IS the cutover decision,
+  which has to be taken together with (or instead of) the per-run debit job, never beside it. `ensurePrice` converges the amount rather than reporting `existing`, which
   is what takes a stack that was minted at ₹0.01 down to ₹0.00; its metadata is merged,
   not replaced, so `fleet_meter` survives the PUT.
 - `rate-<provider>-input` / `rate-<provider>-output` × 7 providers — **no longer
@@ -933,6 +948,51 @@ debit at ingest), the ingest outage is a **closed port** rather than a container
 restart, `gate.js` carries no usage field, and `pricing.js usdToPaise` is decimal
 arithmetic rather than the display-only helper D9 assumed it was.
 
+### The per-window usage debit, and its cutover
+
+`services/billing/src/usage-debit-job.js` is what makes a wallet actually fall on gateway
+traffic, and therefore what makes the gate's `exhausted`/`negative` answer mean something.
+Per org per tick it reads the `ai-llm-token-credits` meter for `(cursor, now − 5min]`,
+converts token credits to wallet credits at 100:1, and posts one `debitWallet` keyed on that
+window. The remainder below one credit is **carried**, not rounded away; an unreadable meter
+skips the tick rather than billing zero; a 409 closes the window and carries the whole amount,
+because the gate — not the job — is what stops an org earning more debt. The cursor, the carry
+and the debit commit together, and `commitCursor` rewrites the whole `flexprice` subdoc because
+`upsertBillingAccount` shallow-merges.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `USAGE_DEBIT_ENABLED` | `false` | Shadow: compute and log `usage_debit_shadow`, never call the wallet. |
+| `USAGE_DEBIT_LAG_MS` | `300000` | How far behind now a window ends, so batched event ingestion is not lost. |
+| `USAGE_DEBIT_MAX_WINDOW_MS` | `604800000` | Largest single window; longer backlogs are walked in bounded steps. |
+| `BILLING_JOB_DRY_RUN` / `--validate` | off | No wallet call **and** no cursor write, so the real run reads the same window. |
+
+**The cutover is one decision, not two.** The ₹83 `LLM Passthrough Cost (INR)` price still
+produces an invoice line for the same tokens, so enabling this job without retiring that line
+bills every subscribed tenant twice. That is why the job is shadow by default and why
+`meter-ai-llm-token-credits` is provisioned at ₹0: the shadow log lines and the passthrough
+invoice lines are the pair you diff to decide the flip. `scripts/flexprice-usage-verify.js`
+step 9 holds that invariant mechanically — the dry-run derivation must reproduce the rate
+card's figure, no `llm-usage:` transaction may exist while the pass is a shadow, and the
+passthrough line and the credit channel must not both be live. Taking the cutover means all
+three halves: retire the passthrough price, move `meter-ai-llm-token-credits` off ₹0, and set
+`usage_debit_enabled = true` — then re-run the verifier and watch the wallet fall.
+
+**The passthrough line is not the only double-charge.** Measured live on the local stack,
+eight meters aggregate `ai.usage`, and six of the seven legacy ones carry a non-zero price:
+`LLM Input/Output Tokens (untagged)` and `LLM Passthrough Cost (untagged)` (filter
+`tagged=false`), plus `MCP Tokens`, `Skill Tokens`, `Planning Input/Output Tokens`
+(`tag_mcp` / `tag_skill` / `tag_planning`). An untagged run is therefore priced by the
+passthrough line *and* the untagged token pair today, and would be priced a third time by the
+credit debit; a tagged run would be priced by its tag meters *and* the credit debit. Because
+`meter-ai-llm-token-credits` carries no `filters`, it sums every `ai.usage` event — so the
+retire list at cutover is **all** priced `ai.usage` meters, not the one ₹83 row. Step 9
+enumerates them from `GET /v1/meters` rather than trusting the passthrough name alone, and
+fails the check if the credit debit is live while any of them is still priced.
+
+Until an org is enabled, its first tick only **seeds** the cursor, so no historical window is
+ever retro-billed.
+
 ### Phase 5 operating runbook
 
 **Monthly platform statement.** Run `npm run billing:platform:charge -- --validate`
@@ -984,7 +1044,7 @@ capability and is not a read boundary.
 
 FlexPrice is an external HTTPS endpoint. Terraform creates the secret containers
 `flexprice-api-key-ingest` and `flexprice-api-key-money` (readable by `billing-sa`
-only) and never their values. The billing service and four Cloud Run Jobs share one
+only) and never their values. The billing service and five Cloud Run Jobs share one
 FlexPrice env map (`BILLING_GATE_POLICY=enforced`, `FLEXPRICE_DEPLOYMENT_MODE=production`):
 
 | Job | Entrypoint | Default schedule |
@@ -992,12 +1052,14 @@ FlexPrice env map (`BILLING_GATE_POLICY=enforced`, `FLEXPRICE_DEPLOYMENT_MODE=pr
 | `billing-auto-recharge` | `auto-recharge-job.js` | `0 * * * *` |
 | `billing-platform-charge` | `platform-charge-job.js` | `0 2 1 * *` |
 | `billing-credit-expiry` | `credit-expiry-job.js` | `15 * * * *` |
+| `billing-usage-debit` | `usage-debit-job.js` | `*/30 * * * *` |
 | `billing-reconcile` | `reconcile-gateway-spend.js` | `30 3 * * *` |
 
 Cloud Scheduler calls `jobs/<name>:run` directly as `billing-scheduler-sa`
 (`run.invoker` on each Job only). `/pubsub/billing-tick` now runs only the usage
-sweep, actor-session sweep and outbox drain. Locally, run a Job with
-`npm run job:<recharge|platform-charge|credit-expiry|reconcile> -w @software-factory/billing`.
+sweep, actor-session sweep and outbox drain — it moves no money, and the debit is a Job
+precisely so its cadence is an operator variable rather than a tick. Locally, run a Job with
+`npm run job:<recharge|platform-charge|credit-expiry|usage-debit|reconcile> -w @software-factory/billing`.
 
 1. Add each key: `printf '%s' "$KEY" | gcloud secrets versions add flexprice-api-key-ingest --data-file=-`
    (same for `-money`). The deploy fails closed until both have an enabled version.

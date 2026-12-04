@@ -761,6 +761,44 @@ trail of why each line exists.
     `EXPECT=P8-CODEX-HARNESS-OK WIRE=responses scripts/fixes/t28-claude-harness-probe.sh
     test-agent-nemotron-codex-worker`.
 
+31. **`ai.usage` events were landing but the cost page showed nothing (2026-12-04).**
+    Ingestion was healthy — events are 1:1 with LiteLLM calls — and the money was dead for
+    four independent reasons, all now fixed in `deploy/litellm/`:
+    (a) **Attribution.** `external_customer_id` came from `user_api_key_team_id`, which is a
+    fleet **project**, so 87% of events billed to a uuid no wallet is keyed by. The key
+    metadata is the authority: read `metadata.user_api_key_auth_metadata.fleet_org` FIRST
+    (team id is the project fallback, never the customer). Note `user_api_key_metadata` is
+    NOT a standard-logging-payload field at all — LiteLLM copies only
+    `_STANDARD_LOGGING_METADATA_KEYS` into `slp["metadata"]`, so an invented key reads back
+    empty and looks like a data problem. A key that carries no org stays `unknown` and logs
+    `flexprice_unattributed` with the team id and key alias.
+    (b) **No credit measure.** The callback now prices every call from the ONE rate card
+    (`deploy/billing/credit-rates.yaml`, mounted into the pod as `/callbacks/credit-rates.yaml`
+    beside `credit_rates.py`; `deploy/billing/credit-rates-parity.test.js` pins the Python and
+    JS readers together) and emits `token_credits` + `rate_match`
+    (`Card|Provider|Default|NotBilled|Missing`). `seed-flexprice.sh` adds the
+    `ai-llm-token-credits` meter (SUM of `token_credits` on `ai.usage` — the name is
+    load-bearing: `services/billing/src/flexprice-reads.js` resolves the credit meter by
+    name, and `scripts/flexprice-provision.js` publishes the same name on the platform
+    stack) and the `LLM Token Credits (INR)` price at **amount 0** — a shadow line while
+    `LLM Passthrough Cost (INR)` (₹83) remains the rupee charge. Cutover is that amount →
+    `0.01` (100 token credits = ₹1).
+    (c) **Failures billed as usage.** `slp["status"]` is now carried as `status` with
+    `error_type` from `error_information.error_class`; a failed call emits
+    `token_credits=0`, `rate_match=NotBilled`, `ai_call_count=1`. `error_message` is
+    deliberately never sent — it can contain prompt text.
+    (d) **Tail loss.** A sub-threshold batch used to wait for the NEXT request, so a quiet org
+    never sent what it had. There is now a flush ticker, an `atexit` flush, and a bounded
+    re-queue on a failed post (`FLEXPRICE_MAX_BUFFER`, default 5000, drop-oldest + log).
+    Two things this does NOT fix: `Skill Tokens`/`MCP Tokens` stay at zero until something
+    tags traffic — key-level `tags` are Enterprise-only (T-04) and the claude/codex harnesses
+    reserve their env and reject ModelConfig `defaultHeaders` (T-28), so the supported
+    transports are the request body's `metadata.tags` and the `x-fleet-tags` header (comma
+    list, e.g. `planning`); the callback reads all of them into `tag_*` + `tagged`
+    properties, so no re-seed is needed once traffic carries a tag. And the read side
+    still resolves the old empty `llm-token-credits` meter until it repoints to
+    `ai.usage`/`token_credits`.
+
 ## T-16 P9 agent internet access — webfetch MCP (no built-in web tool in kagent 1.0)
 
 The chat run `https://www.archagentix.com/ summarise what's it says` failed on the

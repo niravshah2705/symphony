@@ -47,5 +47,11 @@
     "aggregation": { "type": "SUM", "field": "total_tokens" },
     "filters": [{ "key": "tag_mcp", "values": ["mcp"] }],
     "reset_usage": "BILLING_PERIOD"
+  },
+  {
+    "name": "ai-llm-token-credits",
+    "event_name": "ai.usage",
+    "aggregation": { "type": "SUM", "field": "token_credits" },
+    "reset_usage": "BILLING_PERIOD"
   }
 ]

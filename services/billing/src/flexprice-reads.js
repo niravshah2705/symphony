@@ -60,22 +60,27 @@ const { ORG_ID_RE } = require('./trusted-caller');
 // posted under any other property name is acknowledged with 202 and contributes
 // nothing (billing-outbox.js:28-31), so a read that spells them differently would
 // silently report zero usage.
-const { METERS } = require('@software-factory/shared-core/billing/billing-outbox');
+const { AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
 
-const LLM = METERS.llmTokenCredits;
+// The gateway's credit feed, not the outbox's. Before the cutover every window read here
+// resolved `llm-token-credits` on `fleet.llm_cost` — an event nothing writes any more, so
+// the money view showed a healthy customer and a zero usage series.
+const LLM = AI_USAGE;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// `llm-token-credits` is the only meter that can produce a credit number:
+// `ai-llm-token-credits` is the only meter that can produce a credit number:
 // `actor-compute` and `deployment-minutes` are deliberately priced at ₹0 (decision D8),
-// so reading them would add calls without adding consumption. It is also the only meter
-// the outbox still writes: its predecessor `llm-cost` binds to the property name the
-// events carried before the rename, so reading it now would answer an honest zero.
+// so reading them would add calls without adding consumption. `llm-token-credits` is the
+// same sum on the retired `fleet.llm_cost` event and stays readable for the history it
+// holds — `scripts/flexprice-usage-verify.js` compares the two rather than trusting either.
 const CREDIT_METER = LLM.meter;
 
 /** The filterable event properties, keyed by the query name the page uses. */
 const DIMENSIONS = Object.freeze({
   project: 'project_id',
-  user: 'user_id',
+  // `raw_user` is what the gateway callback emits; the old `user_id` spelling matched no
+  // property on `ai.usage`, so a user filter would have answered an empty series.
+  user: 'raw_user',
   agent: 'agent_id',
   tier: 'tier',
 });
@@ -598,7 +603,7 @@ function createFlexpriceReadsRouter({ resolveCallerOrg, deps = {} } = {}) {
   }
 
   /**
-   * One windowed UTC-day SUM over the org's `fleet.llm_cost` events.
+   * One windowed UTC-day SUM over the org's `ai.usage` events.
    *
    * `external_customer_id` is server-derived and is the ONLY org selector the
    * route accepts: FlexPrice scopes by tenant+environment from the key, and the

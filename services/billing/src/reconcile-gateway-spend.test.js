@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const creditRates = require('@software-factory/shared-core/billing/credit-rates');
+const { AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
 const job = require('./reconcile-gateway-spend');
 
 const ORG = '7e2ce8ba-57d3-4d80-bdba-ec18a8d2d348';
@@ -276,7 +277,7 @@ test('a reconcile run writes one report per org and touches no money API', async
       fetchS2sSecrets: async () => ({ litellmApiKey: 'virtual-key' }),
       fetchGatewaySpend: async () => ({ available: true, requests: 2, spendUsd: 0.1 }),
       flexpriceClient: {
-        listMeters: async () => ({ items: [{ id: 'meter_llm', name: 'llm-token-credits' }] }),
+        listMeters: async () => ({ items: [{ id: 'meter_llm', name: AI_USAGE.meter }] }),
         eventsUsageMeter: async (query) => {
           meterCalls.push(query);
           return { value: 4250 };
@@ -343,7 +344,7 @@ test('a dropped FlexPrice event diverges independently while LiteLLM remains int
       flexpriceClient: {
         listMeters: async () => {
           meterLists += 1;
-          return { items: [{ id: 'meter_llm', name: 'llm-token-credits' }] };
+          return { items: [{ id: 'meter_llm', name: AI_USAGE.meter }] };
         },
         eventsUsageMeter: async () => ({ value: 4000 }),
       },

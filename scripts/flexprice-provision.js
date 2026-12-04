@@ -61,7 +61,15 @@ const CATALOG_FLAT_PRICES = [
 ];
 
 const METERS = [
-  // The live meter: it sums `token_credits`, the property the outbox posts today.
+  // The LIVE credit meter: it sums `token_credits` on the `ai.usage` events the LiteLLM
+  // cost callback posts (fleet-local/deploy/litellm/flexprice_callback.py), priced from
+  // deploy/billing/credit-rates.yaml. `services/billing/src/flexprice-reads.js` resolves
+  // the money view by this NAME, so fleet-local/deploy/flexprice/meters.json carries the
+  // identical string — a meter the read side cannot find reads as zero usage.
+  { name: 'ai-llm-token-credits', event_name: 'ai.usage', field: 'token_credits' },
+  // The outbox's meter, now legacy-write: `fleet.llm_cost` events stopped being the
+  // ingestion path when the gateway callback took over, but the history this meter holds
+  // is what a pre-cutover window is read from.
   { name: 'llm-token-credits', event_name: 'fleet.llm_cost', field: 'token_credits' },
   // Retired, kept readable for the history it already holds. It binds to the property
   // name the pre-rename events carried — which the stack reports, so this row does not
@@ -385,10 +393,13 @@ async function ensurePrices(client, planId, meterIds) {
   // FLAT_FEE charges once per window regardless of quantity, and PER_UNIT is not
   // in the allowed list for a SUM aggregation (measured 400).
   const meterPrice = {
-    // Zero on purpose. A per-unit price on a SUM meter is what an invoice line is
-    // computed from, and the debit for a run already comes from the rate card through
-    // the usage record — so a live price here would charge the same usage twice for
-    // any tenant ever attached to a subscription. The meter exists to be aggregated.
+    // Zero on purpose, and the same reason for the live meter: a per-unit price on a SUM
+    // meter is what an invoice line is computed from, and the debit for a run comes from
+    // the rate card through the usage record — so a live price here would charge the same
+    // usage twice for any tenant ever attached to a subscription. The meter exists to be
+    // aggregated. Moving `ai-llm-token-credits` off zero IS the cutover decision, and it
+    // has to be taken together with the per-run debit job or the spend double-counts.
+    'ai-llm-token-credits': { unit_paise: 0, note: 'shadow line: the rate card + the per-run debit job charge the run; this meter only aggregates it' },
     'llm-token-credits': { unit_paise: 0, note: 'the rate card prices the run; this meter only aggregates it' },
     // The retired meter's price is converged too rather than left as first minted:
     // early runs published it at ₹0.01 per token credit, and a live 0.01 line on any

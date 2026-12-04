@@ -112,6 +112,22 @@
       "meter_id": "<METER_ID_MCP_TOKENS>",
       "invoice_cadence": "ARREAR",
       "transform_quantity": { "divide_by": 1000, "round": "up" }
+    },
+    {
+      "display_name": "LLM Token Credits (INR)",
+      "amount": "0",
+      "currency": "INR",
+      "entity_type": "PLAN",
+      "entity_id": "<PLAN_ID>",
+      "type": "USAGE",
+      "price_unit_type": "FIAT",
+      "billing_period": "MONTHLY",
+      "billing_period_count": 1,
+      "billing_model": "PACKAGE",
+      "meter_id": "<METER_ID_TOKEN_CREDITS>",
+      "invoice_cadence": "ARREAR",
+      "transform_quantity": { "divide_by": 1 },
+      "description": "Shadow line: 1 unit = 1 token credit (100 credits = ₹1, the same card deploy/billing/credit-rates.yaml debits the wallet from). Amount is deliberately 0 while the rupee charge stays on LLM Passthrough Cost (INR); flipping this to 0.01 is the cutover, and the per-run debit job is what actually moves the balance."
     }
   ]
 }

@@ -148,10 +148,17 @@ if ! kc -n flexprice exec sts/flexprice-postgres -- \
   kc -n litellm delete job litellm-migrations --ignore-not-found >/dev/null 2>&1 || true
 fi
 
+# The callback ConfigMap is /callbacks in the pod (values-base.yaml volumeMounts), and
+# credit-rates.yaml rides in it because the callback prices every call from the SAME card
+# the orchestrator uses — a copy of the rates in Python would be the fourth rate table.
+# scripts/30-litellm.sh builds this same ConfigMap for an existing release: the two lists
+# must stay identical, or re-running one silently reverts the other.
 kc -n litellm create configmap litellm-callback \
   --from-file=flexprice_callback.py=deploy/litellm/flexprice_callback.py \
   --from-file=fleet_metadata.py=deploy/litellm/fleet_metadata.py \
   --from-file=fleet_identity.py=deploy/litellm/fleet_identity.py \
+  --from-file=credit_rates.py=deploy/litellm/credit_rates.py \
+  --from-file=credit-rates.yaml=../deploy/billing/credit-rates.yaml \
   --dry-run=client -o yaml | kc apply -f -
 kc -n litellm create configmap llm-mock-srv \
   --from-file=server.py=deploy/litellm/llm-mock-server.py \

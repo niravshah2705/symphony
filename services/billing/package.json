@@ -11,6 +11,7 @@
     "job:recharge": "node --env-file-if-exists=../../.env src/auto-recharge-job.js",
     "job:platform-charge": "node --env-file-if-exists=../../.env src/platform-charge-job.js",
     "job:credit-expiry": "node --env-file-if-exists=../../.env src/credit-expiry-job.js",
+    "job:usage-debit": "node --env-file-if-exists=../../.env src/usage-debit-job.js",
     "job:reconcile": "node --env-file-if-exists=../../.env src/reconcile-gateway-spend.js"
   },
   "engines": {

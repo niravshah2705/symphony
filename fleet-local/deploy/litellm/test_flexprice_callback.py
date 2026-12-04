@@ -1,0 +1,345 @@
+"""Unit tests for the vendored LiteLLM -> FlexPrice callback.
+
+Run with:  python3 -m unittest discover -s fleet-local/deploy/litellm -p 'test_*.py'
+
+pytest is not installed in the litellm image or this repo's toolchain, so these are
+`unittest` cases. `litellm` is stubbed before import: the real package is a 400MB import
+that this module only needs for a base class, and the pure helpers under test must be
+runnable in CI without it.
+"""
+
+import json
+import os
+import sys
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+sys.path.insert(0, HERE)
+
+os.environ.setdefault("FLEXPRICE_API_URL", "http://flexprice.invalid")
+os.environ.setdefault("FLEXPRICE_API_KEY", "test-key")
+os.environ["FLEET_CREDIT_RATES_FILE"] = os.path.join(ROOT, "deploy", "billing", "credit-rates.yaml")
+
+if "litellm" not in sys.modules:
+    _litellm = types.ModuleType("litellm")
+    _integrations = types.ModuleType("litellm.integrations")
+    _custom_logger = types.ModuleType("litellm.integrations.custom_logger")
+
+    class CustomLogger:  # noqa: D101 - a base-class stand-in
+        pass
+
+    _custom_logger.CustomLogger = CustomLogger
+    _integrations.custom_logger = _custom_logger
+    _litellm.integrations = _integrations
+    sys.modules["litellm"] = _litellm
+    sys.modules["litellm.integrations"] = _integrations
+    sys.modules["litellm.integrations.custom_logger"] = _custom_logger
+
+import credit_rates  # noqa: E402
+import flexprice_callback as fc  # noqa: E402
+from fleet_identity import identity_from_slp  # noqa: E402
+
+ORG = "482f3225-0000-4000-8000-000000000000"
+PROJECT = "013a1d80-0000-4000-8000-000000000000"
+
+
+def asyncio_run(scenario):
+    """Run `scenario()` on a fresh loop, so `_add`'s lock/executor paths are real."""
+    import asyncio
+
+    asyncio.run(scenario())
+
+
+def make_slp(**over):
+    """A standard logging payload shaped like the real one.
+
+    Field names come from litellm.StandardLoggingPayload (types/utils.py:3763) and the
+    metadata keys from StandardLoggingUserAPIKeyMetadata (:2976), which is what
+    `slp["metadata"]` is restricted to.
+    """
+    meta = {
+        "user_api_key_team_id": PROJECT,
+        "user_api_key_org_id": "",
+        "user_api_key_alias": "fleet-tenant",
+        "user_api_key_auth_metadata": {"fleet_org": ORG, "fleet_project": PROJECT},
+        "usage_object": {"total_tokens": 120000, "prompt_tokens_details": {"cached_tokens": 0}},
+        "requester_custom_headers": {},
+        "requester_metadata": {"headers": {}},
+    }
+    slp = {
+        "id": "req-1",
+        "status": "success",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "model_group": "claude-sonnet-5",
+        "custom_llm_provider": "openrouter",
+        "prompt_tokens": 100000,
+        "completion_tokens": 20000,
+        "total_tokens": 120000,
+        "response_cost": 0.0,
+        "end_time": "2026-12-04T04:00:14Z",
+        "request_tags": ["User-Agent:python-httpx/0.28.1"],
+        "error_information": None,
+        "metadata": meta,
+    }
+    for key, value in over.pop("meta", {}).items():
+        meta[key] = value
+    for key, value in over.items():
+        if key == "metadata":
+            meta.update(value)
+        else:
+            slp[key] = value
+    return slp
+
+
+class IdentityTest(unittest.TestCase):
+    def test_key_metadata_is_the_org_not_the_team_id(self):
+        # The whole point of the fix: a LiteLLM team is a fleet PROJECT, and FlexPrice
+        # customers are keyed by ORG. Before this, 87% of events billed to a project uuid.
+        ident = identity_from_slp(make_slp())
+        self.assertEqual(ident["org"], ORG)
+        self.assertEqual(ident["project"], PROJECT)
+
+    def test_event_is_attributed_to_the_org(self):
+        event = fc._to_event(make_slp())
+        self.assertEqual(event["external_customer_id"], ORG)
+        self.assertNotEqual(event["external_customer_id"], PROJECT)
+        self.assertEqual(event["properties"]["organisation_id"], ORG)
+        self.assertEqual(event["properties"]["project_id"], PROJECT)
+        self.assertEqual(event["event_name"], "ai.usage")
+
+    def test_org_id_beats_headers_when_key_metadata_is_absent(self):
+        slp = make_slp(metadata={"user_api_key_auth_metadata": {}, "user_api_key_org_id": ORG,
+                                 "requester_custom_headers": {"x-fleet-org-id": "hdr"}})
+        self.assertEqual(fc._to_event(slp)["external_customer_id"], ORG)
+
+    def test_baggage_is_used_when_the_key_carries_nothing(self):
+        bag = "fleet_org_id={},fleet_project_id={},gen_ai.conversation.id=sess-9".format(ORG, PROJECT)
+        slp = make_slp(metadata={"user_api_key_auth_metadata": {}, "user_api_key_org_id": "",
+                                 "user_api_key_team_id": "",
+                                 "requester_metadata": {"headers": {"baggage": bag}}})
+        event = fc._to_event(slp)
+        self.assertEqual(event["external_customer_id"], ORG)
+        self.assertEqual(event["properties"]["session_id"], "sess-9")
+
+    def test_team_id_is_never_the_billing_entity(self):
+        # A key with no fleet_org must NOT be billed to its team id. `unknown` is the
+        # honest answer: the master key and the dashboard keys have no tenant.
+        slp = make_slp(metadata={"user_api_key_auth_metadata": {}})
+        event = fc._to_event(slp)
+        self.assertEqual(event["external_customer_id"], "unknown")
+        self.assertEqual(event["properties"]["project_id"], PROJECT)
+
+    def test_unattributed_events_are_logged(self):
+        slp = make_slp(metadata={"user_api_key_auth_metadata": {}})
+        with self.assertLogs("flexprice_callback", level="WARNING") as caught:
+            fc._to_event(slp)
+        self.assertTrue(any("flexprice_unattributed" in line for line in caught.output))
+
+
+class CreditsTest(unittest.TestCase):
+    def test_token_credits_match_the_rate_card_figure(self):
+        props = fc._to_event(make_slp())["properties"]
+        self.assertEqual(props["token_credits"], "5220")
+        self.assertEqual(props["rate_match"], "Card")
+
+    def test_unpriced_model_reports_the_fallback_instead_of_hiding_it(self):
+        props = fc._to_event(make_slp(model_group="openrouter/nvidia/whatever:free",
+                                      custom_llm_provider="openrouter"))["properties"]
+        self.assertEqual(props["rate_match"], "Default")
+        self.assertEqual(props["token_credits"], "5220")  # defaults mirror the claude row
+
+    def test_cache_reads_are_not_billed_at_the_input_rate(self):
+        counts = fc._token_counts(
+            {"usage_object": {"prompt_tokens_details": {"cached_tokens": 20000}}},
+            {"prompt_tokens": 100000, "completion_tokens": 20000},
+        )
+        self.assertEqual(counts, {"inputTokens": 80000, "outputTokens": 20000,
+                                  "cacheReadTokens": 20000, "cacheWriteTokens": 0})
+
+    def test_event_carries_every_token_component(self):
+        props = fc._to_event(make_slp(metadata={
+            "usage_object": {"prompt_tokens_details": {"cached_tokens": 20000,
+                                                       "cache_creation_input_tokens": 1000}},
+        }))["properties"]
+        self.assertEqual(props["input_tokens"], "79000")
+        self.assertEqual(props["cache_read_tokens"], "20000")
+        self.assertEqual(props["cache_write_tokens"], "1000")
+        self.assertEqual(props["total_tokens"], "120000")
+
+    def test_no_card_means_a_loud_zero(self):
+        credit_rates.reset_card()
+        credit_rates.DEFAULT_CARD_PATHS = ("/nonexistent/credit-rates.yaml",)
+        os.environ["FLEET_CREDIT_RATES_FILE"] = "/nonexistent/credit-rates.yaml"
+        try:
+            props = fc._to_event(make_slp())["properties"]
+            self.assertEqual(props["token_credits"], "0")
+            self.assertEqual(props["rate_match"], "Missing")
+        finally:
+            os.environ["FLEET_CREDIT_RATES_FILE"] = os.path.join(
+                ROOT, "deploy", "billing", "credit-rates.yaml")
+            credit_rates.DEFAULT_CARD_PATHS = ("/callbacks/credit-rates.yaml",
+                                               os.path.join(HERE, "credit-rates.yaml"))
+            credit_rates.reset_card()
+
+
+class StatusTest(unittest.TestCase):
+    def test_failure_is_visible_and_unbilled(self):
+        props = fc._to_event(make_slp(
+            status="failure", prompt_tokens=0, completion_tokens=0, total_tokens=0,
+            error_information={"error_class": "RateLimitError", "error_code": "429"},
+        ))["properties"]
+        self.assertEqual(props["status"], "failure")
+        self.assertEqual(props["error_type"], "RateLimitError")
+        self.assertEqual(props["token_credits"], "0")
+        self.assertEqual(props["rate_match"], "NotBilled")
+        self.assertEqual(props["ai_call_count"], "1")
+
+    def test_error_message_is_not_carried(self):
+        props = fc._to_event(make_slp(
+            status="failure",
+            error_information={"error_class": "BadRequestError", "error_message": "prompt leaked here"},
+        ))["properties"]
+        self.assertNotIn("prompt leaked here", json.dumps(props))
+        self.assertEqual(props["error_type"], "BadRequestError")
+
+
+class TagTest(unittest.TestCase):
+    def test_only_billable_tags_route(self):
+        props = fc._to_event(make_slp(request_tags=["planning", "User-Agent:curl"]))["properties"]
+        self.assertEqual(props["tag_planning"], "planning")
+        self.assertEqual(props["tag_skill"], "")
+        self.assertEqual(props["tagged"], "true")
+
+    def test_untagged_traffic_is_still_billable(self):
+        props = fc._to_event(make_slp())["properties"]
+        self.assertEqual(props["tagged"], "false")
+        self.assertEqual(props["token_credits"], "5220")
+
+    def test_header_tags_route_when_the_body_cannot_carry_any(self):
+        # Key-level `tags` are Enterprise-only (T-04) and the claude/codex harnesses
+        # reserve their env and reject ModelConfig defaultHeaders (T-28), so `x-fleet-tags`
+        # is the one transport every harness can use.
+        slp = make_slp(metadata={"requester_metadata": {"headers": {"x-fleet-tags": "skill, not-a-tag"}}})
+        props = fc._to_event(slp)["properties"]
+        self.assertEqual(props["tag_skill"], "skill")
+        self.assertEqual(props["tag_planning"], "")
+        self.assertEqual(props["tagged"], "true")
+
+    def test_a_header_tag_does_not_change_the_price(self):
+        # A caller picks its own meter, never its own rate: the tag moves spend between
+        # meters, the card still sets the number.
+        plain = fc._to_event(make_slp())["properties"]
+        tagged = fc._to_event(make_slp(metadata={
+            "requester_metadata": {"headers": {"x-fleet-tags": "planning"}},
+        }))["properties"]
+        self.assertEqual(tagged["token_credits"], plain["token_credits"])
+        self.assertEqual(tagged["rate_match"], plain["rate_match"])
+
+
+class BufferTest(unittest.TestCase):
+    """The flush contract: batch, retry without losing, and never grow unbounded.
+
+    Each case clears its buffer on cleanup — a logger with events pending would otherwise
+    run its atexit flush against a real hostname after the suite finishes.
+    """
+
+    def _logger(self, post_batch, flush_now=True):
+        import time
+
+        original = fc._post_batch
+        fc._post_batch = post_batch
+        self.addCleanup(setattr, fc, "_post_batch", original)
+        logger = fc.FlexpriceLogger()
+        # `clear`, not `addCleanup(logger._buffer.clear)`: a failed send REBINDS
+        # `self._buffer` to a new list, so a method bound to the current one is stale.
+        self.addCleanup(lambda: logger._buffer.clear())
+        if flush_now:
+            # Force every _add down the send path instead of waiting out FLUSH_SECONDS.
+            logger._last_flush = time.monotonic() - fc.FLUSH_SECONDS - 1
+        return logger
+
+    def test_ticker_flushes_an_org_with_no_further_traffic(self):
+        # The reason a low-traffic org looks like it is "not populating": a sub-threshold
+        # batch used to wait for the NEXT request, and a quiet org never sends it.
+        import asyncio
+        import time
+
+        posted = []
+        logger = self._logger(lambda events: posted.extend(events), flush_now=False)
+        saved = fc.FLUSH_SECONDS
+        fc.FLUSH_SECONDS = 0.01
+        self.addCleanup(setattr, fc, "FLUSH_SECONDS", saved)
+
+        async def scenario():
+            logger._last_flush = time.monotonic()
+            await logger._add({"event_id": "a"})
+            self.assertEqual(posted, [])  # below BUFFER_SIZE and inside the window: still queued
+            logger._ticker = None
+            logger._start_ticker()
+            await asyncio.sleep(0.08)
+            self.assertEqual([e["event_id"] for e in posted], ["a"])
+            logger._ticker.cancel()
+
+        asyncio_run(scenario)
+
+    def test_requeue_keeps_the_batch_after_a_failed_post(self):
+        logger = self._logger(lambda events: (_ for _ in ()).throw(RuntimeError("flexprice is down")))
+
+        async def scenario():
+            with self.assertRaises(RuntimeError):
+                await logger._add({"event_id": "a"})
+            self.assertEqual([e["event_id"] for e in logger._buffer], ["a"])
+            logger._last_flush = logger._last_flush + fc.FLUSH_SECONDS * 2
+            await logger._add({"event_id": "b"})
+
+        asyncio_run(scenario)
+        self.assertEqual([e["event_id"] for e in logger._buffer], ["a", "b"])
+
+    def test_a_successful_post_empties_the_buffer(self):
+        posted = []
+        logger = self._logger(lambda events: posted.extend(events))
+
+        async def scenario():
+            await logger._add({"event_id": "a"})
+
+        asyncio_run(scenario)
+        self.assertEqual([e["event_id"] for e in posted], ["a"])
+        self.assertEqual(logger._buffer, [])
+
+    def test_buffer_is_bounded(self):
+        logger = self._logger(lambda events: (_ for _ in ()).throw(RuntimeError("down")))
+        saved = fc.MAX_BUFFER
+        fc.MAX_BUFFER = 3
+        self.addCleanup(setattr, fc, "MAX_BUFFER", saved)
+
+        async def scenario():
+            for i in range(10):
+                try:
+                    await logger._add({"event_id": str(i)})
+                except RuntimeError:
+                    pass  # requeued, then re-dropped by the cap — that is the behaviour under test
+
+        asyncio_run(scenario)
+        self.assertLessEqual(len(logger._buffer), 3)
+        self.assertGreater(len(logger._buffer), 0)
+
+
+class EventContractTest(unittest.TestCase):
+    def test_event_id_is_the_request_id_so_bulk_dedup_holds(self):
+        self.assertEqual(fc._to_event(make_slp())["event_id"], "req-1")
+        made = fc._to_event(make_slp(id=""))
+        self.assertTrue(made["event_id"].startswith("litellm-"))
+        self.assertNotEqual(made["event_id"], fc._to_event(make_slp(id=""))["event_id"])
+
+    def test_properties_are_all_strings(self):
+        # FlexPrice's ingest DTO takes string property values; an int in that map is a
+        # 400 on the whole batch, which is how a batch of 200 becomes zero events.
+        props = fc._to_event(make_slp())["properties"]
+        for key, value in props.items():
+            self.assertIsInstance(value, str, f"{key} is {type(value).__name__}")
+
+
+if __name__ == "__main__":
+    unittest.main()

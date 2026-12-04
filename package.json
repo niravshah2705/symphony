@@ -54,6 +54,7 @@
     "billing:flexprice:provision": "node scripts/flexprice-provision.js",
     "billing:flexprice:phase1-probes": "node scripts/flexprice-phase1-probes.js",
     "billing:platform:charge": "node services/billing/src/platform-charge-job.js",
+    "billing:usage:debit": "node services/billing/src/usage-debit-job.js",
     "billing:expiry:check": "node services/billing/src/credit-expiry-job.js",
     "billing:phase5:verify": "node scripts/flexprice-phase5-verify.js",
     "billing:zoho:contract": "ZOHO_MODE=fake node scripts/flexprice-zoho-contract.js",

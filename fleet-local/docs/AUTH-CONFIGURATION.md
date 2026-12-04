@@ -123,8 +123,8 @@ wizard; adopted, never re-minted, on re-runs):
 | Hop | Carries | Mechanism |
 |---|---|---|
 | BFF → controller | user ID token + `traceparent` + `baggage: fleet_org_id,fleet_project_id,fleet_user_id` | kagent proxy |
-| actor → LiteLLM | `baggage` survives (`OTEL_PROPAGATORS=tracecontext,baggage` in Harness env) + static `x-fleet-org-id` / `x-fleet-project-id` (`ModelConfig.defaultHeaders`) | team key identifies org/team; headers identify project |
-| LiteLLM → billing | `fleet_metadata.fleet_hook` pre-call copies baggage → `data["user"]` + `litellm_metadata` (tags, session_id, fleet UUIDs); vendored `flexprice_callback` posts `ai.usage` with `external_customer_id = <org uuid>` (bare, no prefix) | Langfuse gets userId=email, sessionId=context |
+| actor → LiteLLM | `baggage` survives (`OTEL_PROPAGATORS=tracecontext,baggage` in Harness env) + `x-fleet-org-id` / `x-fleet-project-id`, **where the harness can add a header** — claude/codex ModelConfigs reject `defaultHeaders` (T-28), so those runs carry no fleet header at all | the tenant virtual key identifies the org; headers are the fallback, not the source |
+| LiteLLM → billing | vendored `flexprice_callback` prices each call from `deploy/billing/credit-rates.yaml` and posts `ai.usage` with `external_customer_id = <org uuid>` (bare, no prefix); org order is key `metadata.fleet_org` → `user_api_key_org_id` → header/baggage → `unknown` | `fleet_metadata.fleet_hook` is for Langfuse userId=session attribution ONLY: a pre-call mutation of `data["metadata"]`/`data["user"]` never reaches the logging payload, which LiteLLM snapshots before hooks run |
 
 Budget enforcement is pure configuration: LiteLLM native
 `max_budget`/`budget_duration` on org/team/key (429 at limit) + Flexprice
