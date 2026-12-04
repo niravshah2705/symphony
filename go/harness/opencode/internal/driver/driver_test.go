@@ -101,7 +101,7 @@ func TestArgsRequestJSONFormatAndUnattendedApprovals(t *testing.T) {
 	d := newDriver("opencode")
 	d.runtime.Model = "openai/gpt-5.4-mini"
 	args := strings.Join(d.Args(), " ")
-	for _, want := range []string{"run", "--format json", "--auto", "--model openai/gpt-5.4-mini"} {
+	for _, want := range []string{"run", "--format json", "--auto", "--model fleet/openai/gpt-5.4-mini"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args %q missing %q", args, want)
 		}
@@ -109,6 +109,37 @@ func TestArgsRequestJSONFormatAndUnattendedApprovals(t *testing.T) {
 	// opencode rejects an unknown option outright, and --system-prompt is not one of its flags.
 	if strings.Contains(args, "--system-prompt") {
 		t.Fatalf("args %q must not contain --system-prompt", args)
+	}
+}
+
+// The fleet scope is what makes an OpenRouter-shaped id resolvable without
+// rewriting it: the CLI splits --model on its first slash, so the tenant LiteLLM
+// still sees the full alias. An id that already carries the scope must not get a
+// second one, and --agent names the generated agent only when there is one.
+func TestArgsScopeTheModelToFleetProvider(t *testing.T) {
+	unscoped := newDriver("opencode")
+	unscoped.runtime.Model = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+	if got := strings.Join(unscoped.Args(), " "); !strings.Contains(
+		got, "--model fleet/openrouter/nvidia/nemotron-3-ultra-550b-a55b:free") {
+		t.Fatalf("args %q must scope an unqualified model to the fleet provider", got)
+	}
+	// No instruction, so no agent block was materialized and none may be named.
+	if strings.Contains(strings.Join(unscoped.Args(), " "), "--agent") {
+		t.Fatalf("args %q must not name an agent the config did not declare", unscoped.Args())
+	}
+
+	scoped := newDriver("opencode")
+	scoped.runtime.Model = "fleet/openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+	scoped.runtime.SystemPrompt = "You are a concise coding agent."
+	args := strings.Join(scoped.Args(), " ")
+	if !strings.Contains(args, "--model fleet/openrouter/nvidia/nemotron-3-ultra-550b-a55b:free") {
+		t.Fatalf("args %q must not double-prefix an already scoped model", args)
+	}
+	if strings.Contains(args, "fleet/fleet/") {
+		t.Fatalf("args %q carry the provider scope twice", args)
+	}
+	if !strings.Contains(args, "--agent fleet") {
+		t.Fatalf("args %q must select the agent that carries the instruction", args)
 	}
 }
 

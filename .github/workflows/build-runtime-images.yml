@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       runtime:
-        description: "Only build this runtime (claude|codex|deepagent|deepseek). Leave empty for all."
+        description: "Only build this runtime (any runtime with rows in go/harness/runtime-images.csv). Leave empty for all."
         required: false
         default: ""
       rebuild:

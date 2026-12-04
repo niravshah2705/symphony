@@ -15,7 +15,7 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
 | `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator and no durable HITL. Resume is per-runtime — see the capability row, since it depends on whether the CLI will re-open its own session from an id. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
 | `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. `qoder`, `deepagent` and `deepseek` are in-cluster regardless, through the generic `byo` Harness mount (see the note under §1); the other five publish an image with no mount and no catalog row, so nothing renders them. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. All eight are mounted on the generic `byo` Harness door in fleet-local, and each has a catalog row (see the note under §1); `qoder` and `deepagent` settle a tenant turn, `deepseek` and `opencode` are gated on their image pin, and `gemini`, `pi`, `kilo`, `goose` have no ADK config loader yet — those six stay `experimental: true`, so they render but are never waited on and never offered in the picker. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -61,8 +61,8 @@ and the CLI's contract for it is unconfirmed.
 | MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
 | Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ◑ (substitution renders; the pinned image never boots to the request) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) | ⛔ (hosted-only) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) |
+| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ◑ (`byo` Harness; `config.FromADK` is in this branch, the pinned digest was built from main without it) | ◑ (`byo` Harness; no ADK loader, so a bundle fails at config decode) | ◑ (`byo` Harness; no ADK loader) | ✅ (`byo` Harness) | ◑ (`byo` Harness; no ADK loader) | ◑ (`byo` Harness; no ADK loader) |
 | Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
@@ -114,19 +114,29 @@ Notes:
   driver has a confirmed event protocol, but it maps no subagent/skill/plugin/MCP *configuration*
   from the compiled spec. Those become `✅`/`⛔` per runtime once the harness passes the equivalent
   of what `go/harness/claude/internal/adapter` writes for Claude.
-- Three scaffolds share the generic in-cluster door: `qoder`, `deepagent` and
-  `deepseek`. The Harness CRD has exactly one key per adapter it knows
-  (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>` key or a
-  controller translator — each image accepts the ADK bootstrap document a kagent
-  **`byo`** Harness hands it (`config.Load` in each package), and the tenant renders
-  it as `workload.image` + `workload.command`. See `docs/RUNTIME_IMAGES.md` and
-  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The door is not
-  the same as parity: a `byo` run has no translator, so its model credential arrives
-  by EgressPolicy header substitution (for qoder, on Qoder's own bearer origins; for
-  deepagent/deepseek, the tenant virtual key on the in-cluster LiteLLM origin) and the
-  Actor is handed an inert placeholder. `qoder` and `deepagent` are `✅` because a tenant
-  turn has run through each; `deepseek` is `◑` because no published image routes it at the
-  tenant LiteLLM — its row stays `experimental` on that image gate, not on a missing turn.
+- Eight runtimes share the generic in-cluster door: `qoder`, `deepagent`, `deepseek`,
+  `opencode`, `gemini`, `pi`, `kilo`, `goose`. The Harness CRD has exactly one key per
+  adapter it knows (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>`
+  key or a controller translator — the tenant renders each as a **`byo`** Harness
+  (`workload.image` + `workload.command`) and the image must read the ADK bootstrap
+  document itself. See `docs/RUNTIME_IMAGES.md` and
+  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. Two halves then decide
+  whether a turn is possible:
+  - **Decode the bundle.** `qoder`, `deepagent` and `deepseek` compile it in
+    `config.FromADK`, and `opencode` does from this branch
+    (`go/harness/internal/adkconfig` + `config.Load`). `gemini`, `pi`, `kilo` and `goose`
+    still decode only their own strict native schema, so a `byo` bundle dies at
+    `decode config: json: unknown field "runtime"` before the CLI starts.
+  - **Boot the image that carries it.** `qoder` and `deepagent` are `✅`: a tenant turn ran
+    through each. `deepseek` is `◑` because no published image routes it at the tenant
+    LiteLLM, and `opencode` is `◑` because its pinned digest was built from main before the
+    loader landed — both are image gates, not missing turns.
+  The door is not parity: a `byo` run has no translator, so its model credential arrives by
+  EgressPolicy header substitution — for qoder, on Qoder's own bearer origins; for every
+  LiteLLM-dialing runtime (`byoDialsTenantLitellm`), the tenant virtual key on the in-cluster
+  LiteLLM origin — and the Actor is handed an inert placeholder. Every row that is not `✅`
+  stays `experimental` in the fleet-local catalog: rendered, never waited on, absent from the
+  chat picker.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
@@ -202,12 +212,17 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 
 | Harness | Executable | Update control (verified against the pinned bundle) | Other env (proposed) |
 |---|---|---|---|
-| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | `opencode.json` provider keys via `{env:…}`; OpenAI/Anthropic-compatible base URLs |
+| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | **no longer proposed — implemented:** the adapter writes `opencode.json` with provider `fleet` (`npm @ai-sdk/openai-compatible`, baseURL/API key as `{env:OPENAI_BASE_URL}` / `{env:OPENAI_API_KEY}` references), `models` keyed by the full `openrouter/…` alias, and agent `fleet` (`mode: primary`, the bundle instruction verbatim); `OPENCODE_CONFIG` points at it and `OPENCODE_DISABLE_PROJECT_CONFIG=1` keeps a repo `opencode.json` from overriding the tenant's model. Driver passes `--model fleet/<alias>` and `--agent fleet` |
 | Gemini CLI | `gemini` | no env: the adapter writes `{"general":{"enableAutoUpdate":false}}` to `$GEMINI_CLI_HOME/.gemini/settings.json` (the CLI treats `GEMINI_CLI_HOME` as the user's home, so a file beside that directory is never read) | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GEMINI_SYSTEM_MD` (instruction file the adapter materializes); `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | Pi | `pi` | `PI_OFFLINE` + `PI_SKIP_VERSION_CHECK` — both set. pi's own `--offline` flag is only a writer for these two (`main.js`: `args.includes("--offline") \|\| isTruthyEnvFlag(process.env.PI_OFFLINE)` → sets both), and `tools-manager.js` reads `PI_OFFLINE` alone, so the version-check name on its own would still let the managed-tool downloads through | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
 | Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
 | Kilo | `kilo` | none: no update-control name exists in `@kilocode/cli`'s bundle | `@kilocode/cli`; Claude/OpenAI-compat provider env *(low confidence)* |
 | Goose | `goose` | none: `goose update` is a subcommand the adapter never runs, and no version-check env exists | `GOOSE_PROVIDER`, `GOOSE_MODEL`; overrides `~/.config/goose/config.yaml` |
+
+The column above is *provider env the CLI reads*. What gates a `byo` mount is a different
+thing: whether that runtime's `config` package decodes the ADK bundle at all. `qoder`,
+`deepagent`, `deepseek` and `opencode` do; `gemini`, `pi`, `kilo` and `goose` do not, so their
+rows above describe the native-config path, and a `byo` release renders for them but cannot boot.
 
 Where a CLI has no update-control variable, the guarantee that a turn runs against the audited
 build is the image pin plus `Validate`'s `--version` assertion — never an environment variable.
@@ -258,7 +273,9 @@ guards in `go/harness/README.md`.
 The platform-managed `Harness` selects the runtime; the `Agent` references it (`harnessRef`) and
 defines behavior inline. Only `spec.claude`/`spec.codex` exist today. The blocks below are the
 **proposed** shape for the new runtimes and **require upstream kagent CRD support** that is not in
-this repo — they are documentation of intent, not deployable manifests.
+this repo — they are documentation of intent, not deployable manifests. Nothing here is what
+fleet-local deploys: its chart renders one `spec.byo` Harness per mounted runtime
+(`image` + `command` + inert env), which is why no `spec.<runtime>` key has ever been needed.
 
 ```yaml
 # REQUIRES upstream kagent CRD support — spec.opencode is not in this repo

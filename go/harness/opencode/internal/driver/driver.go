@@ -63,17 +63,38 @@ func (d *Driver) Validate(ctx context.Context) error {
 //
 // --auto approves the permissions a run would otherwise ask about. Headless has no reviewer, and
 // without it a tool the agent reaches for is declined rather than executed.
+//
+// Every claim here was verified against opencode 1.19.6 in the published image, including that
+// "--model fleet/openrouter/nvidia/…:free" parses on the FIRST slash: the request log shows
+// providerID=fleet with modelID=openrouter/nvidia/nemotron-3-ultra-550b-a55b:free on the wire,
+// which is the string the tenant LiteLLM matches.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+4)
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+6)
 	args = append(args, "run", "--format", "json", "--auto")
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
-		// opencode expects the provider-qualified id, and rejects one its catalog does not list.
-		args = append(args, "--model", model)
+		// opencode rejects a model its catalog does not list, and the adapter's
+		// generated config lists exactly this one under the fleet provider.
+		args = append(args, "--model", modelArgument(model))
 	}
-	// opencode has no system-prompt option: instructions belong to a named agent in its config,
-	// so --system-prompt would end the run with an unknown-option error instead of guiding it.
+	if sp := strings.TrimSpace(d.runtime.SystemPrompt); sp != "" {
+		// opencode has no system-prompt option, so the instruction travels as the
+		// named agent the adapter materialized. Naming it only when that agent
+		// exists keeps a config-less run on the CLI's own default agent.
+		args = append(args, "--agent", config.AgentID)
+	}
 	return args
+}
+
+// modelArgument adds the provider scope the CLI requires. A model id such as
+// "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free" is not provider-qualified
+// even though it contains slashes, so only the fleet prefix is missing; an
+// author who spelled it already must not receive it twice.
+func modelArgument(model string) string {
+	if strings.HasPrefix(model, config.ProviderID+"/") {
+		return model
+	}
+	return config.ProviderID + "/" + model
 }
 
 // SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
