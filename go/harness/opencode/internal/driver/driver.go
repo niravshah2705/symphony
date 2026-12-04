@@ -64,13 +64,18 @@ func (d *Driver) Validate(ctx context.Context) error {
 // --auto approves the permissions a run would otherwise ask about. Headless has no reviewer, and
 // without it a tool the agent reaches for is declined rather than executed.
 //
+// --thinking is what makes the CLI project its reasoning parts. Without it a thinking block is
+// still fetched and counted — a live Nemotron turn reported 79 reasoning tokens on step_finish
+// while its --format json stream carried no reasoning event at all — so the scratchpad would be
+// metered and never shown.
+//
 // Every claim here was verified against opencode 1.19.6 in the published image, including that
 // "--model fleet/openrouter/nvidia/…:free" parses on the FIRST slash: the request log shows
 // providerID=fleet with modelID=openrouter/nvidia/nemotron-3-ultra-550b-a55b:free on the wire,
 // which is the string the tenant LiteLLM matches.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+6)
-	args = append(args, "run", "--format", "json", "--auto")
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+7)
+	args = append(args, "run", "--format", "json", "--auto", "--thinking")
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		// opencode rejects a model its catalog does not list, and the adapter's

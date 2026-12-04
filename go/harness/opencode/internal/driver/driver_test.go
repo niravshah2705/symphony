@@ -110,7 +110,7 @@ func TestArgsRequestJSONFormatAndUnattendedApprovals(t *testing.T) {
 	d := newDriver("opencode")
 	d.runtime.Model = "openai/gpt-5.4-mini"
 	args := strings.Join(d.Args(), " ")
-	for _, want := range []string{"run", "--format json", "--auto", "--model fleet/openai/gpt-5.4-mini"} {
+	for _, want := range []string{"run", "--format json", "--auto", "--thinking", "--model fleet/openai/gpt-5.4-mini"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args %q missing %q", args, want)
 		}

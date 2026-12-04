@@ -80,7 +80,9 @@ Notes:
 - `Thinking blocks reach the reader` is `runtime.EventSink.ReasoningDelta` → an A2A text part
   carrying `kagent.dev/a2a/thought`, which is what the BFF's `isThoughtPart` and the SPA's
   "Thinking…" row read. Four dialects report the block as text the parser can forward: dsh's
-  `thinking`, opencode/kilo's `reasoning` part, and goose's `thinking` content block. The others
+  `thinking`, opencode/kilo's `reasoning` part, and goose's `thinking` content block — and
+  opencode/kilo need `run --thinking`, which their drivers pass, because the CLI otherwise counts
+  reasoning tokens without ever writing the block to its stream. The others
   carry thinking at most as a token count (`ModelCall.ReasoningOutputTokens`), so the answer stays
   clean and the reasoning is invisible to a reader; gemini maps neither. A `⛔` here is not a
   missing feature in the CLI — these tools do emit thinking blocks — it is what our parser carries

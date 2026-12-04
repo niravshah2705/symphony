@@ -183,8 +183,11 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   executor streams as its own artifact run of text parts marked
   `kagent.dev/a2a/thought` — the marker the BFF and the SPA's "Thinking…" row
   read. `dsh`'s `thinking`, opencode/kilo's `reasoning` part and goose's
-  `thinking` block carry text today; the claude-derivative and pi dialects and the
-  codex driver report thinking only as a token count, and gemini reports neither. A
+  `thinking` block carry text today; the claude and pi dialects and the codex
+  driver report thinking only as a token count, and gemini reports neither. opencode
+  and kilo additionally have to be asked: `run --thinking` is what projects the
+  block into the stream, and without it a turn still counts reasoning tokens on
+  `step_finish` while emitting no reasoning event, so both drivers pass it. A
   driver that suppresses the answer's text cannot pick up thinking by accident,
   because the two arrive on different sink methods.
 - **Unattended tool approval is deliberate and widened on purpose.** These runs are
