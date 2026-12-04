@@ -1,17 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BYO_CATALOG_ENTRIES,
+  BYO_RUNTIMES,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
   DIGEST_PIN,
+  GEMINI_CATALOG_ENTRY,
+  GOOSE_CATALOG_ENTRY,
+  KILO_CATALOG_ENTRY,
+  OPENCODE_CATALOG_ENTRY,
+  PI_CATALOG_ENTRY,
   QODER_CATALOG_ENTRY,
+  byoDialsTenantLitellm,
   parseModelCatalog,
   withByoCatalog,
 } from '../src/index.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'3'.repeat(64)}`;
 const images = { qoder: digest };
+
+// The image is what an operator pins, so a digest built for one runtime must not be
+// reused as another's in these fixtures: each row gets its own.
+function imageFor(runtime: string): string {
+  return `ghcr.io/niravshah2705/symphony/${runtime}-runtime@sha256:${'4'.repeat(64)}`;
+}
+const allImages = Object.fromEntries(BYO_RUNTIMES.map((r) => [r, imageFor(r)])) as Record<string, string>;
 
 test('parseModelCatalog accepts the byo runtimes and keeps experimental', () => {
   const catalog = parseModelCatalog(
@@ -20,18 +35,26 @@ test('parseModelCatalog accepts the byo runtimes and keeps experimental', () => 
       { id: 'qoder', label: 'Qoder', model: 'openrouter/qwen/qwen3.8-flash', runtime: 'qoder', experimental: true },
       { id: 'deepagent', label: 'DeepAgent', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'deepagent' },
       { id: 'deepseek', label: 'DeepSeek', model: 'openrouter/deepseek/deepseek-chat', runtime: 'deepseek' },
+      { id: 'opencode', label: 'OpenCode', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'opencode' },
+      { id: 'gemini', label: 'Gemini', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'gemini' },
+      { id: 'pi', label: 'Pi', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'pi' },
+      { id: 'kilo', label: 'Kilo', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'kilo' },
+      { id: 'goose', label: 'Goose', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'goose' },
     ]),
   );
   assert.equal(catalog[1]?.runtime, 'qoder');
   assert.equal(catalog[1]?.experimental, true);
   assert.equal(catalog[2]?.runtime, 'deepagent');
   assert.equal(catalog[3]?.runtime, 'deepseek');
+  for (const [index, runtime] of (['opencode', 'gemini', 'pi', 'kilo', 'goose'] as const).entries()) {
+    assert.equal(catalog[4 + index]?.runtime, runtime);
+  }
 });
 
-test('parseModelCatalog rejects an unknown runtime, naming all six', () => {
+test('parseModelCatalog rejects an unknown runtime, naming all eleven', () => {
   assert.throws(
-    () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'opencode' }])),
-    /runtime must be kagent\|claude\|codex\|qoder\|deepagent\|deepseek/,
+    () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'not-a-runtime' }])),
+    /runtime must be kagent\|claude\|codex\|qoder\|deepagent\|deepseek\|opencode\|gemini\|pi\|kilo\|goose/,
   );
 });
 
@@ -43,7 +66,7 @@ test('parseModelCatalog rejects a non-boolean experimental flag', () => {
 });
 
 test('the shipped catalog carries no byo runtime by default', () => {
-  for (const runtime of ['qoder', 'deepagent', 'deepseek'] as const) {
+  for (const runtime of BYO_RUNTIMES) {
     assert.equal(
       DEFAULT_MODEL_CATALOG.some((m) => m.runtime === runtime),
       false,
@@ -56,32 +79,62 @@ test('the shipped catalog carries no byo runtime by default', () => {
   assert.equal(QODER_CATALOG_ENTRY.experimental, undefined);
 });
 
-// deepagent settled a turn through a byo Harness in-cluster, so it is offered like
-// every other runtime. deepseek is still gated, and on the image rather than the turn:
-// a build without the profile patch dials the provider route its profile ships with.
-test('the deepagent row is proven and the deepseek row is gated', () => {
-  assert.equal(DEEPAGENT_CATALOG_ENTRY.runtime, 'deepagent');
-  assert.equal(DEEPAGENT_CATALOG_ENTRY.experimental, undefined);
-  assert.equal(DEEPSEEK_CATALOG_ENTRY.runtime, 'deepseek');
-  assert.equal(DEEPSEEK_CATALOG_ENTRY.experimental, true);
+// A row loses `experimental` only when a turn settled through it in-cluster. qoder and
+// deepagent have; deepseek has a second gate on the image rather than the turn — a build
+// without the profile patch dials the provider route its profile ships with, never the
+// tenant LiteLLM. The last four have the third gate: their published image predates an ADK
+// config loader, so the harness cannot even boot from the bundle the controller hands it.
+test('only proven rows are offered in the picker', () => {
+  const proven = { qoder: QODER_CATALOG_ENTRY, deepagent: DEEPAGENT_CATALOG_ENTRY };
+  const gated = {
+    deepseek: DEEPSEEK_CATALOG_ENTRY,
+    opencode: OPENCODE_CATALOG_ENTRY,
+    gemini: GEMINI_CATALOG_ENTRY,
+    pi: PI_CATALOG_ENTRY,
+    kilo: KILO_CATALOG_ENTRY,
+    goose: GOOSE_CATALOG_ENTRY,
+  };
+  for (const [runtime, entry] of Object.entries(proven)) {
+    assert.equal(entry.runtime, runtime);
+    assert.equal(entry.experimental, undefined, `${runtime} must be offered once its canary passed`);
+  }
+  for (const [runtime, entry] of Object.entries(gated)) {
+    assert.equal(entry.runtime, runtime);
+    assert.equal(entry.experimental, true, `${runtime} must stay gated until a turn settles through it`);
+  }
 });
 
+// The image, not the runtime, is what decides whether a row appears: a deployment
+// without a digest pin must never render a harness nothing can pull.
 test('withByoCatalog appends only the runtimes with an image', () => {
   const base = [...DEFAULT_MODEL_CATALOG];
   assert.equal(withByoCatalog(base, {}), base);
   const withQ = withByoCatalog(base, images);
   assert.equal(withQ.length, base.length + 1);
   assert.equal(withQ.at(-1)?.runtime, 'qoder');
-  const withAll = withByoCatalog(base, {
+  const withSome = withByoCatalog(base, {
     qoder: digest,
-    deepagent: `ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:${'4'.repeat(64)}`,
+    deepagent: imageFor('deepagent'),
+    opencode: imageFor('opencode'),
   });
-  assert.deepEqual(withAll.slice(base.length).map((m) => m.runtime), ['qoder', 'deepagent']);
+  assert.deepEqual(withSome.slice(base.length).map((m) => m.runtime), ['qoder', 'deepagent', 'opencode']);
+  const withAll = withByoCatalog(base, allImages);
+  assert.deepEqual(withAll.slice(base.length).map((m) => m.runtime), [...BYO_RUNTIMES]);
   // Appending must not mutate the caller's array or the shared entries.
   assert.equal(base.length, 5);
   withAll.at(-1)!.label = 'mutated';
   assert.notEqual(DEEPAGENT_CATALOG_ENTRY.label, 'mutated');
   assert.notEqual(QODER_CATALOG_ENTRY.label, 'mutated');
+  assert.notEqual(GOOSE_CATALOG_ENTRY.label, 'mutated');
+});
+
+// The append order is the byte-identical-values contract: two deployments with the
+// same images must render the same document.
+test('BYO_RUNTIMES and BYO_CATALOG_ENTRIES cover the same set, in order', () => {
+  assert.deepEqual(Object.keys(BYO_CATALOG_ENTRIES), [...BYO_RUNTIMES]);
+  for (const runtime of BYO_RUNTIMES) {
+    assert.equal(BYO_CATALOG_ENTRIES[runtime].runtime, runtime);
+  }
 });
 
 test('an explicit byo row in FLEET_MODELS wins over the appended one', () => {
@@ -93,4 +146,30 @@ test('DIGEST_PIN accepts a manifest digest and refuses a tag', () => {
   assert.equal(DIGEST_PIN.test(digest), true);
   assert.equal(DIGEST_PIN.test('ghcr.io/niravshah2705/symphony/qoder-runtime:latest'), false);
   assert.equal(DIGEST_PIN.test('qoder-runtime@sha256:abc'), false);
+});
+
+// The selection list is Nemotron-byway-of-openrouter for every harness: qoder excepted,
+// because that row dials Qoder's own endpoint with a Qoder-native id and its EgressPolicy
+// grants no LiteLLM or openrouter.ai hop for an openrouter/* alias to travel over.
+const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+
+test('every harness but qoder offers a Nemotron row', () => {
+  const catalog = withByoCatalog([...DEFAULT_MODEL_CATALOG], allImages);
+  for (const runtime of ['kagent', 'claude', 'codex', 'deepagent', 'deepseek', 'opencode', 'gemini', 'pi', 'kilo', 'goose'] as const) {
+    assert.ok(
+      catalog.some((m) => (m.runtime ?? 'kagent') === runtime && m.model === NEMOTRON),
+      `no ${NEMOTRON} row for the ${runtime} harness`,
+    );
+  }
+  assert.notEqual(QODER_CATALOG_ENTRY.model, NEMOTRON);
+});
+
+// This is what the renderer uses to decide whether a BYO agent needs the litellm
+// EgressPolicy at all: an agent whose harness dials a vendor cloud must not be granted a
+// in-cluster key, and one that dials LiteLLM must not be left without it.
+test('only qoder dials a vendor cloud instead of the tenant LiteLLM', () => {
+  assert.equal(byoDialsTenantLitellm('qoder'), false);
+  for (const runtime of BYO_RUNTIMES.filter((r) => r !== 'qoder')) {
+    assert.equal(byoDialsTenantLitellm(runtime), true, `${runtime} must route through the tenant LiteLLM`);
+  }
 });

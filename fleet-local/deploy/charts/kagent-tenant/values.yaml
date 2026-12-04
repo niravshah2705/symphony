@@ -124,9 +124,10 @@ harnesses:
     # ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY, LITELLM_API_KEY,
     # DEEPSEEK_API_KEY) unless it also sets allowLiteralKey: true, which
     # acknowledges the plaintext. The one exception is the inert value
-    # `kagent-egress-placeholder`: an OpenAI-compatible byo runtime (deepagent,
-    # deepseek) needs *a* key to satisfy its own client, and the EgressPolicy
-    # rewrites the header at the gateway, so nothing secret is ever rendered here.
+    # `kagent-egress-placeholder`: a byo runtime that dials the tenant LiteLLM —
+    # every one except qoder — needs *a* key to satisfy its own client. The
+    # EgressPolicy rewrites the header at the gateway, so nothing secret is ever
+    # rendered here.
     env: []
     # byo only, and only to opt in to the credential-env exception above.
     allowLiteralKey: false
@@ -172,10 +173,10 @@ egress: []
   #         secretRef: { name: secrets-litellm, key: QODER_API_KEY }
   #     - origin: https://*.qoder.sh         # model hosts: granted, no credential
   # - name: litellm                          # an OpenAI-compatible byo runtime
-  #   destinations:                          # (deepagent, deepseek) dials the tenant's
-  #     - origin: http://litellm.litellm.svc.cluster.local:4000   # LiteLLM, so this is
-  #       authentication:                    # the one place Secret key "key" may be
-  #         prefix: "Bearer "               # substituted — on its own origin.
+  #   destinations:                          # (every one but qoder) dials the
+  #     - origin: http://litellm.litellm.svc.cluster.local:4000   # tenant's LiteLLM, so
+  #       authentication:                    # this is the one place Secret key
+  #         prefix: "Bearer "               # "key" may be substituted, here only.
   #         secretRef: { name: litellm-acme-default, key: key }
 
 # AgentTemplate objects: what an agent does. `modelConfig` is an unprefixed

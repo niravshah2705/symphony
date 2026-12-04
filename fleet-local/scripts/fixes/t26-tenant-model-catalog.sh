@@ -14,7 +14,7 @@
 # agent-<id>-worker) without a single hardcoded name.
 #
 # The DEPLOYMENT catalog is read back from the pod, not from cm/fleet-bff-config:
-# withByoCatalog appends the BYO rows that a pinned DEEP*_RUNTIME_IMAGE brings, and FLEET_MODELS
+# withByoCatalog appends the BYO rows that a pinned <RUNTIME>_RUNTIME_IMAGE brings, and FLEET_MODELS
 # is only that function's input. scripts/fixes/_catalog.sh (the bash mirror of selectCatalog)
 # then narrows it per org, because orgs.agent_ids is a restriction and the merge must know which
 # NAMES this run owns before it can carry everything else over. A global derivation would re-add
@@ -30,8 +30,8 @@
 #   selected byo row       -> left exactly as the release has it. The render request carries
 #                             excludeByo, so no byo harness, egress substitution or Secret key
 #                             reference is emitted here even though buildTenantValues could
-#                             build them: qoder/deepagent/deepseek belong to
-#                             t32-qoder-harness.sh and to steps/workflow.ts, and re-stamping a
+#                             build them: a byo row belongs to steps/workflow.ts
+#                             (qoder's image and PAT seed also to t32-qoder-harness.sh), and re-stamping a
 #                             running byo Harness from a sync run is how it loses a PAT seed.
 #                             Consequence, learned the hard way: `kubectl patch harness …  image`
 #                             is NOT a way to re-pin a live tenant. The next run of this script

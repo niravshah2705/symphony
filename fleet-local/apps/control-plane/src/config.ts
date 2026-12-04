@@ -2,8 +2,9 @@
 // k8s Secrets in deploy/bff); nothing secret is baked into the repo. Defaults
 // point at the in-cluster service DNS of the kind cluster `flexprice-local`.
 
-import { DIGEST_PIN, parseModelCatalog, withByoCatalog } from '@fleet-local/shared';
+import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, type ByoRuntime } from '@fleet-local/shared';
 import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
+import type { ByoRuntimeSpec } from './onboarding/tenant-values.ts';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -22,10 +23,8 @@ function splitList(value: string): string[] {
     .filter((s) => s !== '');
 }
 
-// BYO runtime images. Empty image ⇒ no harness/agent is rendered for that
-// runtime anywhere, so a deployment without the digest-pinned image cannot
-// produce a dead agent. The CRD rejects a tag with a worse error, after
-// onboarding has mutated the tenant, so validate the pin here.
+// A BYO runtime image reference, refused unless it is digest-pinned: the kagent Harness
+// CRD rejects a tag, and it does so at apply time, after onboarding has mutated the tenant.
 function byoImage(env: string): string {
   const image = opt(env, '');
   if (image && !DIGEST_PIN.test(image)) {
@@ -34,9 +33,39 @@ function byoImage(env: string): string {
   return image;
 }
 
-const qoderRuntimeImage = byoImage('QODER_RUNTIME_IMAGE');
-const deepagentRuntimeImage = byoImage('DEEPAGENT_RUNTIME_IMAGE');
-const deepseekRuntimeImage = byoImage('DEEPSEEK_RUNTIME_IMAGE');
+// One entry per BYO runtime, in BYO_RUNTIMES order. Iterating the shared list is the
+// point: a runtime added there arrives configured here, whereas the previous per-runtime
+// literals meant a new catalog row could exist with no image env to bind it to, and the
+// omission only surfaced as a picker row that never rendered an agent.
+//
+// Empty image ⇒ no harness/agent is rendered for that runtime anywhere, so a deployment
+// without the digest-pinned image cannot produce a dead agent.
+const byoRuntimes = {} as Record<ByoRuntime, ByoRuntimeSpec>;
+for (const runtime of BYO_RUNTIMES) {
+  const upper = runtime.toUpperCase();
+  const image = byoImage(`${upper}_RUNTIME_IMAGE`);
+  // Every published runtime image puts its adapter at /usr/local/bin/<runtime>-runtime
+  // (the ENTRYPOINT of go/harness/<runtime>/Dockerfile), so the default is derived.
+  byoRuntimes[runtime] = {
+    image,
+    command: opt(`${upper}_ADAPTER_COMMAND`, `/usr/local/bin/${runtime}-runtime`),
+    // The env names the pinned CLI reads for the model endpoint. A runtime that dials a
+    // vendor cloud has none: qoder builds its own request to api.qoder.sh, so naming an
+    // env it never consults would claim a credential path that does not exist. For the
+    // LiteLLM-dialing runtimes these default to the OpenAI convention, and each pair is
+    // unverified until a turn settles through that image — a name the CLI ignores fails
+    // as an auth error from the vendor, not as a render error.
+    modelKeyEnv: byoDialsTenantLitellm(runtime) ? opt(`${upper}_MODEL_KEY_ENV`, 'OPENAI_API_KEY') : '',
+    modelBaseUrlEnv: byoDialsTenantLitellm(runtime) ? opt(`${upper}_MODEL_BASE_URL_ENV`, 'OPENAI_BASE_URL') : '',
+  };
+}
+
+// The catalog only needs the image half of that table: withByoCatalog appends a row for a
+// runtime whose image is set and skips the rest.
+const byoImages = Object.fromEntries(BYO_RUNTIMES.map((runtime) => [runtime, byoRuntimes[runtime].image])) as Record<
+  ByoRuntime,
+  string
+>;
 
 // claude-mem is one switch (the URL) and it must not be half-on: the URL points at the
 // guard sidecar, which answers 401 to anything it cannot verify. This process only mints
@@ -137,27 +166,7 @@ export const config = {
   sweeperIntervalSeconds: Number(opt('SWEEPER_INTERVAL_SECONDS', '60')),
   // P6 model catalog (id/label/litellm model per chat-selectable model).
   // Each BYO runtime appends itself only when its runtime image is configured.
-  qoderRuntimeImage,
-  qoderAdapterCommand: opt('QODER_ADAPTER_COMMAND', '/usr/local/bin/qoder-runtime'),
-  // DeepAgent / DeepSeek BYO harnesses. Their images publish with the adapter at
-  // the path below (the Dockerfile ENTRYPOINT), and the CLI reaches the model from
-  // its own environment, so these name the env vars the pinned CLI reads. Verify
-  // each pair against the installed bundle before enabling the image: a name the
-  // CLI ignores fails as an auth error from the vendor, not from LiteLLM.
-  deepagentRuntimeImage,
-  deepagentAdapterCommand: opt('DEEPAGENT_ADAPTER_COMMAND', '/usr/local/bin/deepagent-runtime'),
-  deepagentModelKeyEnv: opt('DEEPAGENT_MODEL_KEY_ENV', 'OPENAI_API_KEY'),
-  deepagentModelBaseUrlEnv: opt('DEEPAGENT_MODEL_BASE_URL_ENV', 'OPENAI_BASE_URL'),
-  deepseekRuntimeImage,
-  deepseekAdapterCommand: opt('DEEPSEEK_ADAPTER_COMMAND', '/usr/local/bin/deepseek-runtime'),
-  // The env name (and tenant Secret key) each BYO CLI reads for the model
-  // endpoint. Nothing here is verified against an installed bundle: the adapter
-  // compiles no model config for a byo image (it passes the container env through),
-  // so the name must be the one the pinned CLI honours. Both default to the OpenAI
-  // convention; confirm per runtime before setting its image, because a name the CLI
-  // ignores fails as an auth error rather than a render error.
-  deepseekModelKeyEnv: opt('DEEPSEEK_MODEL_KEY_ENV', 'OPENAI_API_KEY'),
-  deepseekModelBaseUrlEnv: opt('DEEPSEEK_MODEL_BASE_URL_ENV', 'OPENAI_BASE_URL'),
+  byo: byoRuntimes,
   // Env name (and tenant Secret key) carrying the org's Qoder token, which the
   // EgressPolicy substitutes into the Authorization header on each call. It is a
   // name we author, not a qodercli built-in; it is NOT the LiteLLM virtual key.
@@ -206,11 +215,7 @@ export const config = {
   // OpenRouter with this Secret's OPENROUTER_API_KEY, so it is the effective source.
   platformSecretName: opt('PLATFORM_SECRET_NAME', 'litellm-fleet-secrets'),
   platformSecretNamespace: opt('PLATFORM_SECRET_NAMESPACE', 'litellm'),
-  modelCatalog: withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), {
-    qoder: qoderRuntimeImage,
-    deepagent: deepagentRuntimeImage,
-    deepseek: deepseekRuntimeImage,
-  }),
+  modelCatalog: withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), byoImages),
 } as const;
 
 // A model id longer than this cannot be rendered as a shared-mode template name

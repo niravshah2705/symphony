@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BYO_RUNTIMES,
+  byoDialsTenantLitellm,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
+  OPENCODE_CATALOG_ENTRY,
   QODER_CATALOG_ENTRY,
+  type ByoRuntime,
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import {
@@ -15,6 +19,7 @@ import {
   qoderJobTokenPlaceholder,
   QODER_TOKEN_PLACEHOLDER,
   QODER_TOKEN_PLACEHOLDER_ENV,
+  type ByoRuntimeSpec,
   type TenantValues,
   type TenantValuesConfig,
 } from '../src/onboarding/tenant-values.ts';
@@ -24,24 +29,49 @@ const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'a'.repeat
 const claudeDigest = `ghcr.io/niravshah2705/symphony/claude-runtime@sha256:${'b'.repeat(64)}`;
 const deepagentDigest = `ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:${'c'.repeat(64)}`;
 const deepseekDigest = `ghcr.io/niravshah2705/symphony/deepseek-runtime@sha256:${'d'.repeat(64)}`;
+const opencodeDigest = `ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:${'e'.repeat(64)}`;
+
+// The deployment's BYO table, in the same shape config.ts builds. An empty image is the
+// unconfigured state the renderer filters on, and the runtimes with no image here are the
+// ones whose rows a test opts into by overriding — so the byte-shape assertions below keep
+// rendering the document they were written against.
+const configuredByo: Partial<Record<ByoRuntime, string>> = {
+  qoder: digest,
+  deepagent: deepagentDigest,
+  deepseek: deepseekDigest,
+};
+// A CLI that ignores the env name it is handed fails as a vendor auth error, not a render
+// error, so one runtime here reads non-default names and asserts they reach spec.env.
+const byoEnvNames: Partial<Record<ByoRuntime, readonly [string, string]>> = {
+  deepseek: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'],
+};
+const byo = (over: Partial<Record<ByoRuntime, string>> = {}): Record<ByoRuntime, ByoRuntimeSpec> =>
+  Object.fromEntries(
+    BYO_RUNTIMES.map((runtime) => {
+      const [keyEnv = 'OPENAI_API_KEY', baseUrlEnv = 'OPENAI_BASE_URL'] = byoEnvNames[runtime] ?? [];
+      // A runtime that dials a vendor cloud names no model env: config.ts leaves these
+      // empty for exactly that reason.
+      const litellm = byoDialsTenantLitellm(runtime);
+      return [
+        runtime,
+        {
+          image: over[runtime] ?? configuredByo[runtime] ?? '',
+          command: `/usr/local/bin/${runtime}-runtime`,
+          modelKeyEnv: litellm ? keyEnv : '',
+          modelBaseUrlEnv: litellm ? baseUrlEnv : '',
+        },
+      ];
+    }),
+  ) as Record<ByoRuntime, ByoRuntimeSpec>;
 const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   snapshotRoot: 's3://ate-snapshots',
   litellmUrl: 'http://litellm.litellm.svc.cluster.local:4000',
-  qoderRuntimeImage: digest,
-  qoderAdapterCommand: '/usr/local/bin/qoder-runtime',
+  byo: byo(),
   qoderApiKeyEnv: 'QODER_API_KEY',
   qoderBearerOrigins: ['https://openapi.qoder.sh', 'https://center.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   customClaudeImage: claudeDigest,
-  deepagentRuntimeImage: deepagentDigest,
-  deepagentAdapterCommand: '/usr/local/bin/deepagent-runtime',
-  deepagentModelKeyEnv: 'OPENAI_API_KEY',
-  deepagentModelBaseUrlEnv: 'OPENAI_BASE_URL',
-  deepseekRuntimeImage: deepseekDigest,
-  deepseekAdapterCommand: '/usr/local/bin/deepseek-runtime',
-  deepseekModelKeyEnv: 'DEEPSEEK_API_KEY',
-  deepseekModelBaseUrlEnv: 'DEEPSEEK_BASE_URL',
   claudeMemUrl: '',
   ...over,
 });
@@ -238,7 +268,7 @@ test('every byo runtime is granted the collector, and only the byo ones', () => 
 });
 
 test('a qoder catalog entry with no image renders no qoder objects', () => {
-  const v = input({ cfg: cfg({ qoderRuntimeImage: '' }) });
+  const v = input({ cfg: cfg({ byo: byo({ qoder: '' }) }) });
   for (const list of ['harnesses', 'models', 'templates', 'agents', 'egress'] as const) {
     assert.equal(
       v[list].some((e) => JSON.stringify(e).includes('qoder')),
@@ -337,6 +367,40 @@ test('deepagent and deepseek bind a byo harness on their pinned images', () => {
   }
 });
 
+// The renderer keeps no list of BYO names of its own: opencode reaches the cluster through
+// the same loop, so a runtime added to the shared BYO_RUNTIMES gets its harness, its inert
+// key, and both egress grants without an edit here. This is the case that fails if the loop
+// ever regresses to per-runtime literals — the silent version is a picker row that renders
+// an agent with no LiteLLM grant, which fails at the first turn instead of at the apply.
+test('a byo runtime beyond the first three renders from the shared list alone', () => {
+  const v = input({
+    catalog: [...DEFAULT_MODEL_CATALOG, { ...OPENCODE_CATALOG_ENTRY }],
+    cfg: cfg({ byo: byo({ opencode: opencodeDigest }) }),
+  });
+  const harness = v.harnesses.find((h) => h.name === 'opencode');
+  assert.ok(harness, 'opencode harness missing');
+  assert.equal(harness.type, 'byo');
+  assert.equal(harness.image, opencodeDigest);
+  assert.deepEqual(harness.command, ['/usr/local/bin/opencode-runtime']);
+  assert.equal(harnessName('opencode'), 'opencode');
+  const env = harness.env as { name: string; value: string }[];
+  assert.deepEqual(
+    env.filter((e) => e.name.startsWith('OPENAI_')),
+    [
+      { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },
+      { name: 'OPENAI_BASE_URL', value: 'http://litellm.litellm.svc.cluster.local:4000/v1' },
+    ],
+  );
+  assert.equal(
+    env.some((e) => e.name === QODER_TOKEN_PLACEHOLDER_ENV),
+    false,
+    'the qoder job-token envelope belongs to qoder alone',
+  );
+  assert.deepEqual(v.agents.find((a) => a.name === 'opencode-worker')?.egress, ['litellm', 'otel']);
+  assert.ok(v.egress.some((e) => e.name === 'litellm'), 'the litellm grant must exist for a runtime this file never names');
+  assert.ok(v.egress.some((e) => e.name === 'otel'));
+});
+
 // spec.env has no valueFrom, so what lands in the release is the inert placeholder
 // plus a base URL that is not a secret. The live key is substituted at the gateway.
 test('the byo harness env carries the inert key and the LiteLLM base url', () => {
@@ -375,7 +439,7 @@ test('the litellm policy substitutes the tenant virtual key on the in-cluster or
 });
 
 test('a byo runtime with no image renders no harness, agent, or egress grant', () => {
-  const v = input({ catalog: byoCatalog, cfg: cfg({ deepagentRuntimeImage: '', deepseekRuntimeImage: '' }) });
+  const v = input({ catalog: byoCatalog, cfg: cfg({ byo: byo({ deepagent: '', deepseek: '' }) }) });
   assert.equal(v.harnesses.map((h) => h.name).join(','), 'app,claude,codex,custom-claude,qoder');
   assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel');
   assert.equal(v.agents.some((a) => /deepagent|deepseek/.test(a.name)), false);

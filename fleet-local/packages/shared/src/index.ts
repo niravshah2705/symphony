@@ -46,12 +46,26 @@ export const MODELS = {
 
 // P6: the chat model is configuration. FLEET_MODELS (BFF configmap) holds a JSON
 // array of these entries; MODELS remains the fallback for the two originals.
-export type HarnessRuntime = 'kagent' | 'claude' | 'codex' | 'qoder' | 'deepagent' | 'deepseek';
+export type HarnessRuntime =
+  | 'kagent'
+  | 'claude'
+  | 'codex'
+  | 'qoder'
+  | 'deepagent'
+  | 'deepseek'
+  | 'opencode'
+  | 'gemini'
+  | 'pi'
+  | 'kilo'
+  | 'goose';
 
 // The runtimes that have no kagent CRD key, so they reach the cluster as a `byo`
 // Harness running a fleet-published image. Each one needs its own image to be
 // configured before its catalog entry is offered.
-export type ByoRuntime = Extract<HarnessRuntime, 'qoder' | 'deepagent' | 'deepseek'>;
+export type ByoRuntime = Extract<
+  HarnessRuntime,
+  'qoder' | 'deepagent' | 'deepseek' | 'opencode' | 'gemini' | 'pi' | 'kilo' | 'goose'
+>;
 
 export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
   'kagent',
@@ -60,6 +74,11 @@ export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
   'qoder',
   'deepagent',
   'deepseek',
+  'opencode',
+  'gemini',
+  'pi',
+  'kilo',
+  'goose',
 ];
 
 export interface ModelCatalogEntry {
@@ -74,10 +93,11 @@ export interface ModelCatalogEntry {
   // the OpenAI wire + headers. 'qoder' compiles a kagent `byo` Harness running
   // the published qoder-runtime image, dialing Qoder directly with the org's own
   // token (Secret key QODER_API_KEY) substituted per call by an EgressPolicy.
-  // 'deepagent' and 'deepseek' are also `byo` Harnesses on their published
-  // images, but they are OpenAI-compatible CLIs: like 'kagent' they dial the
-  // tenant's LiteLLM, with the virtual key substituted per call by an
-  // EgressPolicy instead of compiled by a controller translator.
+  // 'deepagent', 'deepseek', 'opencode', 'gemini', 'pi', 'kilo' and 'goose' are
+  // also `byo` Harnesses on their published images, but they are OpenAI-compatible
+  // CLIs: like 'kagent' they dial the tenant's LiteLLM, with the virtual key
+  // substituted per call by an EgressPolicy instead of compiled by a controller
+  // translator.
   runtime?: HarnessRuntime;
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
@@ -160,9 +180,57 @@ export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
 
 export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'deepseek',
-  label: 'DeepSeek Chat (DeepSeek runtime)',
-  model: 'openrouter/deepseek/deepseek-chat',
+  label: 'Nemotron 550B (DeepSeek runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
   runtime: 'deepseek',
+  experimental: true,
+};
+
+// The four that follow are the remaining published runtime images. They are BYO in
+// the same shape as deepagent/deepseek — an OpenAI-compatible CLI dialing the
+// tenant's LiteLLM with an inert key the EgressPolicy replaces — but only opencode
+// can actually settle a turn yet: its Go config decodes the ADK bundle
+// (`go/harness/opencode/config`), and the other four boot with
+// `decode config: json: unknown field "runtime"` because their loader has not been
+// written. So each carries `experimental` — rendered, never waited on, absent from
+// the chat picker — until a turn returns through it.
+export const OPENCODE_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'opencode',
+  label: 'Nemotron 550B (OpenCode runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'opencode',
+  experimental: true,
+};
+
+export const GEMINI_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'gemini',
+  label: 'Nemotron 550B (Gemini CLI runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'gemini',
+  experimental: true,
+};
+
+export const PI_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'pi',
+  label: 'Nemotron 550B (Pi runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'pi',
+  experimental: true,
+};
+
+export const KILO_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'kilo',
+  label: 'Nemotron 550B (Kilo runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'kilo',
+  experimental: true,
+};
+
+export const GOOSE_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'goose',
+  label: 'Nemotron 550B (Goose runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'goose',
   experimental: true,
 };
 
@@ -170,11 +238,33 @@ export const BYO_CATALOG_ENTRIES: Readonly<Record<ByoRuntime, ModelCatalogEntry>
   qoder: QODER_CATALOG_ENTRY,
   deepagent: DEEPAGENT_CATALOG_ENTRY,
   deepseek: DEEPSEEK_CATALOG_ENTRY,
+  opencode: OPENCODE_CATALOG_ENTRY,
+  gemini: GEMINI_CATALOG_ENTRY,
+  pi: PI_CATALOG_ENTRY,
+  kilo: KILO_CATALOG_ENTRY,
+  goose: GOOSE_CATALOG_ENTRY,
 };
 
 // Append order is stable so two deployments rendering the same images produce
 // byte-identical values documents.
-export const BYO_RUNTIMES: readonly ByoRuntime[] = ['qoder', 'deepagent', 'deepseek'];
+export const BYO_RUNTIMES: readonly ByoRuntime[] = [
+  'qoder',
+  'deepagent',
+  'deepseek',
+  'opencode',
+  'gemini',
+  'pi',
+  'kilo',
+  'goose',
+];
+
+// Whether a BYO runtime dials the tenant's LiteLLM. Every one of them does except
+// qoder, which dials Qoder's own endpoint with a minted job token — so this is the
+// single source for "needs the litellm EgressPolicy" rather than a per-runtime list
+// the renderer has to remember to extend.
+export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
+  return runtime !== 'qoder';
+}
 
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is
 // rejected at apply time, after onboarding has already mutated the tenant.

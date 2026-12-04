@@ -51,8 +51,38 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   },
   {
     id: 'deepseek',
-    label: 'DeepSeek Chat (DeepSeek runtime)',
-    note: 'Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    label: 'Nemotron 550B (DeepSeek runtime)',
+    note: 'The same Nemotron model driven by the DeepSeek harness. Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    experimental: true,
+  },
+  {
+    id: 'opencode',
+    label: 'Nemotron 550B (OpenCode runtime)',
+    note: 'The OpenCode CLI on the tenant LiteLLM. Its Go loader and generated provider config landed in this branch, but the pinned image was built before them, so nothing turns through it until the image is rebuilt and re-pinned.',
+    experimental: true,
+  },
+  {
+    id: 'gemini',
+    label: 'Nemotron 550B (Gemini CLI runtime)',
+    note: 'The Gemini CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet, so it cannot boot from the bundle the controller hands it.',
+    experimental: true,
+  },
+  {
+    id: 'pi',
+    label: 'Nemotron 550B (Pi runtime)',
+    note: 'The Pi coding agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
+    experimental: true,
+  },
+  {
+    id: 'kilo',
+    label: 'Nemotron 550B (Kilo runtime)',
+    note: 'The Kilo Code CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
+    experimental: true,
+  },
+  {
+    id: 'goose',
+    label: 'Nemotron 550B (Goose runtime)',
+    note: 'The Goose agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
     experimental: true,
   },
   {

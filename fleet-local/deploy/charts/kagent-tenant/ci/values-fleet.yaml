@@ -59,7 +59,50 @@ models:
       x-fleet-project-id: PROJECT_UUID
   - name: deepseek
     provider: OpenAI
-    model: openrouter/deepseek/deepseek-chat
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  # opencode/gemini/pi/kilo/goose are the same shape again: the chart owns no list of BYO
+  # runtime names, so a new one is only a new set of objects here and in tenant-values.ts.
+  # These exist so helm lint and the install-path test see eight of them, not three.
+  - name: opencode
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: gemini
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: pi
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: kilo
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: goose
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
     apiFormat: chatCompletions
     stream: true
     defaultHeaders:
@@ -111,6 +154,60 @@ harnesses:
         value: kagent-egress-placeholder
       - name: OPENAI_BASE_URL
         value: http://litellm.litellm.svc.cluster.local:4000/v1
+  # The five newly pinned images, on the identical env pair: the adapter holds no credential,
+  # so what lands in the release is the inert value and the in-cluster base URL. These digests
+  # are the builds published before this branch's Go changes — see deploy/bff/configmap.yaml
+  # for which of them can decode a BYO bundle today.
+  - name: opencode
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:5e99c2d98a2f0a10b26eb181cbd7a9bdb018bdd69c87e360773358ec37a4180f
+    command:
+      - /usr/local/bin/opencode-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: gemini
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:fbcdc0f3b4d508d7d7ab3b953190e9e6c1f7d9fccc283fce484bc6f1dfad2019
+    command:
+      - /usr/local/bin/gemini-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: pi
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/pi-runtime@sha256:28cf8fde6d4d30e79f77eeba8cceeec6896cc8738d790ede81af7797bc0a4e5f
+    command:
+      - /usr/local/bin/pi-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: kilo
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:678b7918e053d4d75a6a06af83d969a8a1755bdb0e9ff054d9947301346d8a21
+    command:
+      - /usr/local/bin/kilo-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: goose
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/goose-runtime@sha256:68b7021508c4a98f9309da26e424edb34aefc002cf30306cfc15d9989f3b9297
+    command:
+      - /usr/local/bin/goose-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
 templates:
   - name: coding
     modelConfig: mock
@@ -132,6 +229,31 @@ templates:
     description: Fleet coding workflow (DeepSeek runtime)
     systemPrompt: |
       You are a concise coding agent. Plan, then act.
+  - name: opencode-coding
+    modelConfig: opencode
+    description: Fleet coding workflow (OpenCode runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: gemini-coding
+    modelConfig: gemini
+    description: Fleet coding workflow (Gemini CLI runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: pi-coding
+    modelConfig: pi
+    description: Fleet coding workflow (Pi runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: kilo-coding
+    modelConfig: kilo
+    description: Fleet coding workflow (Kilo runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: goose-coding
+    modelConfig: goose
+    description: Fleet coding workflow (Goose runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
 agents:
   - name: worker
     template: coding
@@ -151,6 +273,39 @@ agents:
   - name: deepseek-worker
     template: deepseek-coding
     harness: deepseek
+    egress:
+      - litellm
+      - otel
+  # Every LiteLLM-dialing BYO row has this identical pair: litellm because the harness
+  # env carries only the inert key, otel because the harness advertises the collector
+  # endpoint unconditionally.
+  - name: opencode-worker
+    template: opencode-coding
+    harness: opencode
+    egress:
+      - litellm
+      - otel
+  - name: gemini-worker
+    template: gemini-coding
+    harness: gemini
+    egress:
+      - litellm
+      - otel
+  - name: pi-worker
+    template: pi-coding
+    harness: pi
+    egress:
+      - litellm
+      - otel
+  - name: kilo-worker
+    template: kilo-coding
+    harness: kilo
+    egress:
+      - litellm
+      - otel
+  - name: goose-worker
+    template: goose-coding
+    harness: goose
     egress:
       - litellm
       - otel
