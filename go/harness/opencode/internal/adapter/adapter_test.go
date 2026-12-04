@@ -52,7 +52,7 @@ func strictConfig(t *testing.T, executable, model, instruction string) []byte {
 		"version": config.Version, "executable": executable,
 		"expected_version": config.PinnedOpenCodeVersion, "strict_version": true,
 		"control_plane_url": "https://cp.example", "model": model,
-		"system_prompt": instruction,
+		"system_prompt":   instruction,
 		"max_event_bytes": 1 << 20, "max_stderr_bytes": 1 << 16, "interrupt_grace_millis": 2000,
 	})
 	if err != nil {
@@ -61,7 +61,9 @@ func strictConfig(t *testing.T, executable, model, instruction string) []byte {
 	return encoded
 }
 
-func configPath(dirs paths) string { return filepath.Join(dirs.durable, "opencode", config.ConfigFileName) }
+func configPath(dirs paths) string {
+	return filepath.Join(dirs.durable, "opencode", config.ConfigFileName)
+}
 
 func readConfig(t *testing.T, dirs paths) document {
 	t.Helper()
@@ -258,8 +260,9 @@ func TestNewTakesTheRouteFromTheByoAdkDocument(t *testing.T) {
 // silentSink discards the stream; this test asserts the child environment.
 type silentSink struct{}
 
-func (silentSink) SessionStarted(runtime.SessionStarted) error  { return nil }
-func (silentSink) TextDelta(runtime.TextDelta) error            { return nil }
-func (silentSink) ToolCall(runtime.ToolCall) error              { return nil }
-func (silentSink) ToolResult(runtime.ToolResult) error          { return nil }
-func (silentSink) ModelCall(runtime.ModelCall)                  {}
+func (silentSink) SessionStarted(runtime.SessionStarted) error { return nil }
+func (silentSink) TextDelta(runtime.TextDelta) error           { return nil }
+func (silentSink) ReasoningDelta(runtime.ReasoningDelta) error { return nil }
+func (silentSink) ToolCall(runtime.ToolCall) error             { return nil }
+func (silentSink) ToolResult(runtime.ToolResult) error         { return nil }
+func (silentSink) ModelCall(runtime.ModelCall)                 {}

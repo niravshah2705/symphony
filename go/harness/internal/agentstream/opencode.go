@@ -76,11 +76,13 @@ type opencodeToken struct {
 }
 
 type opencodeParser struct {
-	dialect      string
-	session      string
-	step         time.Time
-	open         map[string]bool
-	text         map[string]struct{}
+	dialect string
+	session string
+	step    time.Time
+	open    map[string]bool
+	// emitted holds the ID of every text-bearing part already spoken, because a
+	// part the CLI restates is the same block arriving again, not a second one.
+	emitted      map[string]struct{}
 	pendingError string
 	progress     bool
 	terminal     bool
@@ -97,7 +99,7 @@ func ParseOpencode(ctx context.Context, r io.Reader, in Input, emit func(Event) 
 	if in.MaxEventBytes <= 0 {
 		return fmt.Errorf("max event bytes must be positive")
 	}
-	p := &opencodeParser{dialect: cmp.Or(in.Dialect, "opencode"), open: map[string]bool{}, text: map[string]struct{}{}}
+	p := &opencodeParser{dialect: cmp.Or(in.Dialect, "opencode"), open: map[string]bool{}, emitted: map[string]struct{}{}}
 	err := eachLine(r, in.MaxEventBytes, p.dialect, func(line []byte, arrived time.Time) error {
 		return p.parse(line, arrived, emit)
 	})
@@ -152,15 +154,26 @@ func (p *opencodeParser) parse(line []byte, arrived time.Time, emit func(Event) 
 		}
 		p.progress = true
 		if event.Part.ID != "" {
-			if _, seen := p.text[event.Part.ID]; seen {
+			if _, seen := p.emitted[event.Part.ID]; seen {
 				return nil
 			}
-			p.text[event.Part.ID] = struct{}{}
+			p.emitted[event.Part.ID] = struct{}{}
 		}
 		return emit(Event{Kind: EventTextDelta, Text: event.Part.Text})
 	case "reasoning":
-		// The runtime event model has no reasoning event, so a thinking block is not part of the answer.
-		return nil
+		// A thinking block is the model's scratchpad. It reaches the caller marked as
+		// reasoning, so the answer the human reads is still only the text parts.
+		if event.Part == nil || event.Part.Text == "" {
+			return nil
+		}
+		p.progress = true
+		if event.Part.ID != "" {
+			if _, seen := p.emitted[event.Part.ID]; seen {
+				return nil
+			}
+			p.emitted[event.Part.ID] = struct{}{}
+		}
+		return emit(Event{Kind: EventReasoning, Text: event.Part.Text})
 	case "tool_use":
 		return p.tool(event.Part, emit)
 	case "step_finish":

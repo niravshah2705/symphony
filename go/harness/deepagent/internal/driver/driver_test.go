@@ -19,6 +19,7 @@ import (
 type recordingSink struct {
 	sessions []string
 	text     strings.Builder
+	thought  strings.Builder
 	failWith error
 }
 
@@ -28,6 +29,14 @@ func (s *recordingSink) SessionStarted(e runtime.SessionStarted) error {
 	}
 	return s.failWith
 }
+
+// ReasoningDelta records thinking apart from the answer, so a test can assert
+// the two never merge.
+func (s *recordingSink) ReasoningDelta(e runtime.ReasoningDelta) error {
+	s.thought.WriteString(e.Text)
+	return nil
+}
+
 func (s *recordingSink) TextDelta(e runtime.TextDelta) error {
 	s.text.WriteString(e.Text)
 	return s.failWith

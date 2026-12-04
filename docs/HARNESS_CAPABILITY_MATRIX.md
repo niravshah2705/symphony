@@ -47,6 +47,7 @@ and the CLI's contract for it is unconfirmed.
 | Capability | Claude Code | Codex | DeepAgent | DeepSeek | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ◑ (per message) | ◑ (per part) | ◑ (per message) | ✅ | ✅ | ◑ (per part) | ◑ (per message) |
+| Thinking blocks reach the reader (`Thought` part) | ⛔ (token count only) | ⛔ (token count only) | ⛔ | ✅ | ✅ | ⛔ (no usage field mapped) | ⛔ (token count only) | ⛔ (token count only) | ✅ | ✅ |
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
@@ -76,6 +77,14 @@ Notes:
   event: those become a usage-only `ModelCall` (counters, no `chat` span and no timing), which is
   what gemini and goose do. opencode/kilo report per `step_finish`, and no opencode/kilo/dsh event
   ever names the model, so the executor labels those calls with the configured model.
+- `Thinking blocks reach the reader` is `runtime.EventSink.ReasoningDelta` → an A2A text part
+  carrying `kagent.dev/a2a/thought`, which is what the BFF's `isThoughtPart` and the SPA's
+  "Thinking…" row read. Four dialects report the block as text the parser can forward: dsh's
+  `thinking`, opencode/kilo's `reasoning` part, and goose's `thinking` content block. The others
+  carry thinking at most as a token count (`ModelCall.ReasoningOutputTokens`), so the answer stays
+  clean and the reasoning is invisible to a reader; gemini maps neither. A `⛔` here is not a
+  missing feature in the CLI — these tools do emit thinking blocks — it is what our parser carries
+  out of the stream today.
 - `⛔` on HITL is structural, not missing polish: these drivers start a fresh process per turn and
   never hand a tool call back for approval — the CLI runs it unattended inside the sandbox instead.
 - `⛔` on resume means the same fresh process, and that alone does not decide the cell: what decides

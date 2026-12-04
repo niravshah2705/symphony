@@ -178,6 +178,15 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   tokens once per run (usage, not a chat span), opencode/kilo and dsh never name
   the model on the stream, and opencode/kilo write no terminal event, so the end
   of the stream settles the turn.
+- **Thinking is a separate event, never folded into the answer.** A dialect that
+  sees the CLI report a thinking block emits `EventReasoning`, which the shared
+  executor streams as its own artifact run of text parts marked
+  `kagent.dev/a2a/thought` — the marker the BFF and the SPA's "Thinking…" row
+  read. `dsh`'s `thinking`, opencode/kilo's `reasoning` part and goose's
+  `thinking` block carry text today; the claude-derivative and pi dialects and the
+  codex driver report thinking only as a token count, and gemini reports neither. A
+  driver that suppresses the answer's text cannot pick up thinking by accident,
+  because the two arrive on different sink methods.
 - **Unattended tool approval is deliberate and widened on purpose.** These runs are
   headless inside the gVisor sandbox, with no one to answer a tool prompt, so the
   driver passes `--permission-mode bypass_permissions` (qoder),

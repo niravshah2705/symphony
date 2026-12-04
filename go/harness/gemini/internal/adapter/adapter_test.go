@@ -33,6 +33,7 @@ type recordingSink struct{}
 
 func (recordingSink) SessionStarted(runtime.SessionStarted) error { return nil }
 func (recordingSink) TextDelta(runtime.TextDelta) error           { return nil }
+func (recordingSink) ReasoningDelta(runtime.ReasoningDelta) error { return nil }
 func (recordingSink) ToolCall(runtime.ToolCall) error             { return nil }
 func (recordingSink) ToolResult(runtime.ToolResult) error         { return nil }
 func (recordingSink) ModelCall(runtime.ModelCall)                 {}

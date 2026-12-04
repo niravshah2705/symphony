@@ -22,6 +22,8 @@ func Emit(event Event, sink runtime.EventSink, terminal bool) (*runtime.Outcome,
 		return nil, sink.SessionStarted(runtime.SessionStarted{ContinuationID: event.SessionID})
 	case EventTextDelta:
 		return nil, sink.TextDelta(runtime.TextDelta{Text: event.Text})
+	case EventReasoning:
+		return nil, sink.ReasoningDelta(runtime.ReasoningDelta{Text: event.Text})
 	case EventToolActivity:
 		switch event.ToolPhase {
 		case "started":

@@ -30,6 +30,17 @@ func SetTimelinePosition(carrier a2atype.MetadataCarrier, position time.Time) {
 	carrier.SetMeta(TimelinePositionMetadataKey, position.UTC().Format(time.RFC3339Nano))
 }
 
+// NewThoughtPart is the text part a reader must show as the model's reasoning
+// rather than as its answer: IsThought is the counterpart, and a caller that
+// collects answers and thoughts separately reads the marker to keep the two
+// apart. Marking at construction is the only safe place, because a plain text
+// part that reaches a reader unmarked is indistinguishable from the answer.
+func NewThoughtPart(text string) *a2atype.Part {
+	part := a2atype.NewTextPart(text)
+	part.SetMeta(ThoughtMetadataKey, true)
+	return part
+}
+
 // TimelinePosition reads the temporary task-timeline ordering key.
 func TimelinePosition(carrier a2atype.MetadataCarrier) (time.Time, bool) {
 	if carrier == nil {
