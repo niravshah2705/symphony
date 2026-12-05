@@ -1,8 +1,10 @@
 # OpenCode (opencode) native harness runtime image.
-# EXPERIMENTAL — published via go/harness/runtime-images.csv; no in-cluster kagent translator yet.
+# EXPERIMENTAL — published via go/harness/runtime-images.csv, and mounted in-cluster as a kagent
+# `byo` Harness: there is no upstream `spec.opencode` key, so no controller translator compiles it.
 # Build context is the module root:  docker build -f go/harness/opencode/Dockerfile go
 #   --build-arg RUNTIME_VERSION=1.19.6
-# providers via env substitution in opencode.json; BYOK / OpenAI-compatible.
+# The adapter generates opencode.json at boot: one OpenAI-compatible provider whose baseURL and key
+# are {env:…} references to the tenant LiteLLM, with an inert key the EgressPolicy replaces.
 ARG BASE_IMAGE_REGISTRY=cgr.dev
 ARG BUILDPLATFORM
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE_REGISTRY}/chainguard/go:latest AS builder

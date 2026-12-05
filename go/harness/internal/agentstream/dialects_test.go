@@ -214,6 +214,34 @@ func TestPumpOpencodeMapsTerminalToolPartsAndStepUsage(t *testing.T) {
 	}
 }
 
+func TestPumpOpencodeReportsReasoningApartFromTheAnswer(t *testing.T) {
+	// The part types are the CLI's own: its binary serializes a thinking block as a
+	// reasoning part whose text rides the same field the text part uses. The repeat of
+	// prt_r1 is the same block restated, which must not double the thought.
+	stream := streamLines(
+		`{"type":"step_start","timestamp":1796056383000,"sessionID":"ses_1","part":{"id":"prt_1","messageID":"msg_1","sessionID":"ses_1","type":"step-start"}}`,
+		`{"type":"reasoning","timestamp":1796056384000,"sessionID":"ses_1","part":{"id":"prt_r1","messageID":"msg_1","sessionID":"ses_1","type":"reasoning","text":"list the files first, "}}`,
+		`{"type":"reasoning","timestamp":1796056384100,"sessionID":"ses_1","part":{"id":"prt_r1","messageID":"msg_1","sessionID":"ses_1","type":"reasoning","text":"list the files first, "}}`,
+		`{"type":"reasoning","timestamp":1796056384200,"sessionID":"ses_1","part":{"id":"prt_r2","messageID":"msg_1","sessionID":"ses_1","type":"reasoning","text":"then answer."}}`,
+		`{"type":"tool_use","timestamp":1796056385000,"sessionID":"ses_1","part":{"id":"prt_2","messageID":"msg_1","sessionID":"ses_1","type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"a file"}}}`,
+		`{"type":"step_finish","timestamp":1796056386000,"sessionID":"ses_1","part":{"id":"prt_3","reason":"stop","messageID":"msg_1","sessionID":"ses_1","type":"step-finish","tokens":{"input":9,"output":3,"reasoning":6,"cache":{"read":0,"write":0}}}}`,
+	)
+	outcome, got, err := pumpDialect(t, "opencode", stream)
+	if err != nil || outcome.Failure != nil {
+		t.Fatalf("Pump = %+v, %v", outcome, err)
+	}
+	if got.thought.String() != "list the files first, then answer." {
+		t.Fatalf("thought = %q", got.thought.String())
+	}
+	// The scratchpad is not the reply: a run that only thinks has no answer text.
+	if got.text.String() != "" {
+		t.Fatalf("text = %q, want the thinking kept out of the answer", got.text.String())
+	}
+	if len(got.calls) != 1 || len(got.results) != 1 {
+		t.Fatalf("tool activity = %+v, %+v", got.calls, got.results)
+	}
+}
+
 func TestPumpOpencodeReportsAnUnsupersededErrorEvent(t *testing.T) {
 	// The live failure line of a pinned run with an unreachable base URL: a step_start, the error, and exit.
 	stream := streamLines(
@@ -276,6 +304,9 @@ func TestPumpDeepseekMapsStepsToolsAndFinalReason(t *testing.T) {
 	}
 	if got.text.String() != "the answer" {
 		t.Fatalf("text = %q, want the committed text once", got.text.String())
+	}
+	if got.thought.String() != "I should list files" {
+		t.Fatalf("thought = %q, want the thinking block reported apart from the answer", got.thought.String())
 	}
 	if len(got.calls) != 1 || got.calls[0].Name != "Bash" || got.calls[0].Arguments["command"] != "ls" {
 		t.Fatalf("tool calls = %+v", got.calls)
@@ -340,7 +371,12 @@ func TestPumpGooseMapsBlocksAndRunTotals(t *testing.T) {
 		t.Fatalf("outcome = %+v, want success", outcome.Failure)
 	}
 	if got.text.String() != "GOOSE_ANSWER" {
-		t.Fatalf("text = %q", got.text.String())
+		t.Fatalf("text = %q, want the answer text alone", got.text.String())
+	}
+	// The thinking block of the captured run is reported, and it is reported apart
+	// from the answer the model finally gave.
+	if got.thought.String() != "done" {
+		t.Fatalf("thought = %q, want the thinking block", got.thought.String())
 	}
 	if len(got.calls) != 1 || got.calls[0].Name != "bash" || got.calls[0].Arguments["command"] != "echo GOOSETOOL" {
 		t.Fatalf("tool calls = %+v", got.calls)

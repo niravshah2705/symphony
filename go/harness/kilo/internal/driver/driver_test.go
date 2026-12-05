@@ -17,6 +17,7 @@ type recordingSink struct {
 	session  string
 	sessions int
 	text     strings.Builder
+	thought  strings.Builder
 	calls    []runtime.ToolCall
 	results  []runtime.ToolResult
 	models   []runtime.ModelCall
@@ -27,6 +28,14 @@ func (s *recordingSink) SessionStarted(e runtime.SessionStarted) error {
 	s.sessions++
 	return nil
 }
+
+// ReasoningDelta records thinking apart from the answer, so a test can assert
+// the two never merge.
+func (s *recordingSink) ReasoningDelta(e runtime.ReasoningDelta) error {
+	s.thought.WriteString(e.Text)
+	return nil
+}
+
 func (s *recordingSink) TextDelta(e runtime.TextDelta) error { s.text.WriteString(e.Text); return nil }
 func (s *recordingSink) ToolCall(e runtime.ToolCall) error   { s.calls = append(s.calls, e); return nil }
 func (s *recordingSink) ToolResult(e runtime.ToolResult) error {
@@ -101,7 +110,7 @@ func TestArgsRequestJSONFormatAndUnattendedApprovals(t *testing.T) {
 	d := newDriver("kilo")
 	d.runtime.Model = "openai/gpt-5.4-mini"
 	args := strings.Join(d.Args(), " ")
-	for _, want := range []string{"run", "--format json", "--auto", "--model openai/gpt-5.4-mini"} {
+	for _, want := range []string{"run", "--format json", "--auto", "--thinking", "--model openai/gpt-5.4-mini"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args %q missing %q", args, want)
 		}

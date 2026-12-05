@@ -63,9 +63,13 @@ func (d *Driver) Validate(ctx context.Context) error {
 //
 // --auto approves the permissions a run would otherwise ask about. Headless has no reviewer, and
 // without it a tool the agent reaches for is declined rather than executed.
+//
+// --thinking is what makes the CLI project its reasoning parts: without it the same run reports
+// reasoning tokens on step_finish while its stream carries no reasoning event. Verified against
+// kilo 7.8.40's own `run --help`, which lists it beside --variant.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+4)
-	args = append(args, "run", "--format", "json", "--auto")
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+5)
+	args = append(args, "run", "--format", "json", "--auto", "--thinking")
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		// kilo expects the provider-qualified id, and rejects one its catalog does not list.

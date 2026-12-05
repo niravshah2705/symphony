@@ -302,6 +302,11 @@ function locateFrame(payload: unknown): { view: FrameView; node: Obj } | undefin
     const { kind: _kind, ...rest } = payload;
     return { view, node: rest };
   }
+  // A GetTask reply IS the Task: neither binding wraps it in a `task` key, and the JSON-RPC
+  // `result` was already unwrapped by the caller. Streamed frames carry a wrapper, so this
+  // shape only ever arrives from a read — which is why a reload that trusts it must recognise
+  // it or the pause it is fetching reads as "no frame".
+  if (str(payload.id) && isObj(payload.status)) return { view: 'task', node: payload };
   return undefined;
 }
 

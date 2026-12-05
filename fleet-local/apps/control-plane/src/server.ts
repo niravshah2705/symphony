@@ -9,6 +9,7 @@ import { a2aRoutes } from './routes/a2a.ts';
 import { aguiRoutes } from './routes/agui.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
+import { startApprovalTimeoutSweep } from './hitl/timeout.ts';
 import { startQoderTokenLoop } from './credentials/qoderTokens.ts';
 import { shutdownMetrics } from './metering/otlp.ts';
 
@@ -54,11 +55,16 @@ async function main() {
   await migrate();
   const app = await build();
   const sweeper = startSweeper();
+  // Same interval as the metering sweep, separate timer: an approval that never gets
+  // answered is a stuck task, not a billing problem, and the two must not share an error
+  // boundary.
+  const approvalSweep = startApprovalTimeoutSweep();
   const qoderTokens = startQoderTokenLoop();
   await app.listen({ port: config.port, host: config.host });
 
   const shutdown = async () => {
     clearInterval(sweeper);
+    clearInterval(approvalSweep);
     clearInterval(qoderTokens);
     await app.close();
     await shutdownMetrics().catch(() => undefined);

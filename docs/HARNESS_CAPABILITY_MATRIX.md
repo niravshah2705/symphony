@@ -15,7 +15,7 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | `native-full` | Real native runtime: controller translator + durable HITL + a machine-readable event protocol (stream-JSON / JSON-RPC). Runs end-to-end. | `go/harness/claude`, `go/harness/codex` (built images, README checklists) |
 | `stream-mapped` | Runs a CLI subprocess and maps **that CLI's own JSONL event stream** onto the runtime event model, so a turn produces `execute_tool` spans and token usage and not only text. One-shot per turn: no controller translator and no durable HITL. Resume is per-runtime — see the capability row, since it depends on whether the CLI will re-open its own session from an id. | `go/harness/internal/agentstream` (one parser per dialect, each fixture taken from a pinned live run) |
 | `passthrough-bounded` | Runs a CLI subprocess but only maps **stdout lines → TextDelta**; the CLI has no confirmed event protocol, so no tool/subagent/MCP events. | `go/harness/deepagent` (`driver.go` NOTE — `deepagents-code` 0.2.9's `--json` covers subcommands only) |
-| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. `qoder`, `deepagent` and `deepseek` are in-cluster regardless, through the generic `byo` Harness mount (see the note under §1); the other five publish an image with no mount and no catalog row, so nothing renders them. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
+| `scaffold-experimental` | **Published image** (one pinned `current` version, `StrictVersion` asserted, `verify-runtime-images.sh` resolves the feed) and source compiles + unit-tests offline — but there is still NO controller translator and NO upstream kagent CRD `spec.<runtime>` key, so it never runs as a *native* kagent runtime. All eight are mounted on the generic `byo` Harness door in fleet-local, and each has a catalog row (see the note under §1); `qoder`, `deepagent` and `opencode` settle a tenant turn, `deepseek` is gated on its image pin, and `gemini`, `pi`, `kilo`, `goose` have no ADK config loader yet — those five stay `experimental: true`, so they render but are never waited on and never offered in the picker. | the 6 new dirs (CSV row + build/vet/test green; in-cluster translator absent) |
 
 ## Harnesses covered
 
@@ -47,10 +47,11 @@ and the CLI's contract for it is unconfirmed.
 | Capability | Claude Code | Codex | DeepAgent | DeepSeek | OpenCode | Gemini CLI | Pi | Qoder | Kilo | Goose |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ◑ (per message) | ◑ (per part) | ◑ (per message) | ✅ | ✅ | ◑ (per part) | ◑ (per message) |
+| Thinking blocks reach the reader (`Thought` part) | ⛔ (token count only) | ⛔ (token count only) | ⛔ | ✅ | ✅ | ⛔ (no usage field mapped) | ⛔ (token count only) | ⛔ (token count only) | ✅ | ✅ |
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the process, so it is not a `PendingTurn` park; nothing compiles `ask_tools`, and no `byo` row may claim `hitl`, so deployed runs are unattended by design) | ⛔ | ⛔ |
 | Session / continuation resume | ✅ | ✅ | ✅ (CLI thread) | ✅ (CLI session) | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
 | Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
@@ -58,11 +59,11 @@ and the CLI's contract for it is unconfirmed.
 | Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ◑ (ask rules accept `mcp__<server>__*`, but no BYO harness wires an MCP server for one to gate) | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
 | Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ❓ | ❓ | ❓ | ⛔ (hosted-only) | ❓ | ❓ |
-| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ⛔ | ⛔ | ⛔ | ✅ (`byo` Harness) | ⛔ | ⛔ |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ✅ (a tenant turn reached the LiteLLM origin and had its key substituted) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ⛔ (hosted-only) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) |
+| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ✅ (`byo` Harness; the digest now carries `config.FromADK` and a tenant turn completed) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ✅ (`byo` Harness) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) |
 | Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
@@ -76,8 +77,20 @@ Notes:
   event: those become a usage-only `ModelCall` (counters, no `chat` span and no timing), which is
   what gemini and goose do. opencode/kilo report per `step_finish`, and no opencode/kilo/dsh event
   ever names the model, so the executor labels those calls with the configured model.
-- `⛔` on HITL is structural, not missing polish: these drivers start a fresh process per turn and
-  never hand a tool call back for approval — the CLI runs it unattended inside the sandbox instead.
+- `Thinking blocks reach the reader` is `runtime.EventSink.ReasoningDelta` → an A2A text part
+  carrying `kagent.dev/a2a/thought`, which is what the BFF's `isThoughtPart` and the SPA's
+  "Thinking…" row read. Four dialects report the block as text the parser can forward: dsh's
+  `thinking`, opencode/kilo's `reasoning` part, and goose's `thinking` content block — and
+  opencode/kilo need `run --thinking`, which their drivers pass, because the CLI otherwise counts
+  reasoning tokens without ever writing the block to its stream. The others
+  carry thinking at most as a token count (`ModelCall.ReasoningOutputTokens`), so the answer stays
+  clean and the reasoning is invisible to a reader; gemini maps neither. A `⛔` here is not a
+  missing feature in the CLI — these tools do emit thinking blocks — it is what our parser carries
+  out of the stream today.
+- `⛔` on HITL is structural, and it is also the shipped decision: these drivers start a fresh
+  process per turn and never hand a tool call back for approval — the CLI runs it unattended inside
+  the sandbox. A risk-only gate needs a list of tools to ask about, and the `byo` door has no source
+  for one, so an ask port there would be armed by nothing (see the two-shapes note below).
 - `⛔` on resume means the same fresh process, and that alone does not decide the cell: what decides
   it is whether the CLI keeps its own session state on disk and will re-open it from an id. DeepAgent
   and DeepSeek are `✅` for exactly that reason — each binds the continuation **from the CLI's own id**
@@ -114,19 +127,46 @@ Notes:
   driver has a confirmed event protocol, but it maps no subagent/skill/plugin/MCP *configuration*
   from the compiled spec. Those become `✅`/`⛔` per runtime once the harness passes the equivalent
   of what `go/harness/claude/internal/adapter` writes for Claude.
-- Three scaffolds share the generic in-cluster door: `qoder`, `deepagent` and
-  `deepseek`. The Harness CRD has exactly one key per adapter it knows
-  (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>` key or a
-  controller translator — each image accepts the ADK bootstrap document a kagent
-  **`byo`** Harness hands it (`config.Load` in each package), and the tenant renders
-  it as `workload.image` + `workload.command`. See `docs/RUNTIME_IMAGES.md` and
-  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. The door is not
-  the same as parity: a `byo` run has no translator, so its model credential arrives
-  by EgressPolicy header substitution (for qoder, on Qoder's own bearer origins; for
-  deepagent/deepseek, the tenant virtual key on the in-cluster LiteLLM origin) and the
-  Actor is handed an inert placeholder. `qoder` and `deepagent` are `✅` because a tenant
-  turn has run through each; `deepseek` is `◑` because no published image routes it at the
-  tenant LiteLLM — its row stays `experimental` on that image gate, not on a missing turn.
+- Eight runtimes share the generic in-cluster door: `qoder`, `deepagent`, `deepseek`,
+  `opencode`, `gemini`, `pi`, `kilo`, `goose`. The Harness CRD has exactly one key per
+  adapter it knows (`kagent|codex|claude|byo`), so none of them needs a `spec.<runtime>`
+  key or a controller translator — the tenant renders each as a **`byo`** Harness
+  (`workload.image` + `workload.command`) and the image must read the ADK bootstrap
+  document itself. See `docs/RUNTIME_IMAGES.md` and
+  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. Two halves then decide
+  whether a turn is possible:
+  - **Decode the bundle.** All eight compile it in `config.FromADK`. Five (`opencode`, `gemini`, `pi`,
+    `kilo`, `goose`) share `go/harness/internal/adkconfig` behind `config.Load`; `qoder`, `deepagent`
+    and `deepseek` still carry a local projection of the same document. Until the last four of the
+    eight gained their reader, a `byo` bundle died at
+    `decode config: json: unknown field "runtime"` before the CLI started — so this half is only
+    decidable from the image each row pins, not from the source tree.
+  - **Boot the image that carries it.** `qoder`, `deepagent` and `opencode` are `✅`: a tenant turn ran
+    through each (`opencode`'s digest is the rebuild carrying its loader, and the turn answered on
+    the row's own Nemotron id). `deepseek` is `◑` because no published image routes it at the tenant
+    LiteLLM — an image gate, not a missing turn.
+  The door is not parity: a `byo` run has no translator, so its model credential arrives by
+  EgressPolicy header substitution — for qoder, on Qoder's own bearer origins; for every
+  LiteLLM-dialing runtime (`byoDialsTenantLitellm`), the tenant virtual key on the in-cluster
+  LiteLLM origin — and the Actor is handed an inert placeholder. Every row that is not `✅`
+  stays `experimental` in the fleet-local catalog: rendered, never waited on, absent from the
+  chat picker.
+- **HITL has two shapes, and only one of them is a park.** `claude` and `codex` return a
+  `runtime.PendingTurn`: the turn is paused with state the Actor can restore, so the request survives
+  a restart and a resume continues it. `qoder` implements the live tier instead — qodercli's
+  `--permission-prompt-tool stdio` writes a `control_request` on stdout and blocks until the driver
+  answers on stdin, so the pause lives inside the CLI process. An Actor restart mid-ask therefore
+  loses the turn, and the executor refuses the resume ("runtime has no parked turn to continue")
+  rather than inventing a decision. Two invariants hold that up: `ask_tools` must name at least one
+  rule — projected into `--settings` as `{"permissions":{"ask":[…]}}` inline JSON, because
+  `--permission-mode default` on its own produces no asks at all — and in ask mode the prompt is
+  positional, since `--permission-prompt-tool stdio` conflicts with `--input-format stream-json`.
+  Nothing upstream compiles `ask_tools`, and no `byo` harness materializes `agent.http_tools` into
+  its CLI's MCP config, so the risk-only boundary `claude` draws at protected MCP servers has no
+  counterpart on the `byo` door yet: there is no server there for a gate to gate. That is the shipped
+  choice rather than a backlog item — the `byo` runtimes stay unattended, and a `hitl` claim on such
+  a row is refused by `parseModelCatalog` (`HITL_CAPABLE_RUNTIMES`) so the picker cannot promise a
+  pause the harness will never raise.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
@@ -202,12 +242,17 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 
 | Harness | Executable | Update control (verified against the pinned bundle) | Other env (proposed) |
 |---|---|---|---|
-| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | `opencode.json` provider keys via `{env:…}`; OpenAI/Anthropic-compatible base URLs |
+| OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | **no longer proposed — implemented:** the adapter writes `opencode.json` with provider `fleet` (`npm @ai-sdk/openai-compatible`, baseURL/API key as `{env:OPENAI_BASE_URL}` / `{env:OPENAI_API_KEY}` references), `models` keyed by the full `openrouter/…` alias, and agent `fleet` (`mode: primary`, the bundle instruction verbatim); `OPENCODE_CONFIG` points at it and `OPENCODE_DISABLE_PROJECT_CONFIG=1` keeps a repo `opencode.json` from overriding the tenant's model. Driver passes `--model fleet/<alias>` and `--agent fleet` |
 | Gemini CLI | `gemini` | no env: the adapter writes `{"general":{"enableAutoUpdate":false}}` to `$GEMINI_CLI_HOME/.gemini/settings.json` (the CLI treats `GEMINI_CLI_HOME` as the user's home, so a file beside that directory is never read) | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GEMINI_SYSTEM_MD` (instruction file the adapter materializes); `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | Pi | `pi` | `PI_OFFLINE` + `PI_SKIP_VERSION_CHECK` — both set. pi's own `--offline` flag is only a writer for these two (`main.js`: `args.includes("--offline") \|\| isTruthyEnvFlag(process.env.PI_OFFLINE)` → sets both), and `tools-manager.js` reads `PI_OFFLINE` alone, so the version-check name on its own would still let the managed-tool downloads through | npm-pinned `@earendil-works/pi-coding-agent`; OpenAI-compatible provider env |
 | Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
 | Kilo | `kilo` | none: no update-control name exists in `@kilocode/cli`'s bundle | `@kilocode/cli`; Claude/OpenAI-compat provider env *(low confidence)* |
 | Goose | `goose` | none: `goose update` is a subcommand the adapter never runs, and no version-check env exists | `GOOSE_PROVIDER`, `GOOSE_MODEL`; overrides `~/.config/goose/config.yaml` |
+
+The column above is *provider env the CLI reads*. What gates a `byo` mount is a different
+thing: whether that runtime's `config` package decodes the ADK bundle at all. `qoder`,
+`deepagent`, `deepseek` and `opencode` do; `gemini`, `pi`, `kilo` and `goose` do not, so their
+rows above describe the native-config path, and a `byo` release renders for them but cannot boot.
 
 Where a CLI has no update-control variable, the guarantee that a turn runs against the audited
 build is the image pin plus `Validate`'s `--version` assertion — never an environment variable.
@@ -258,7 +303,9 @@ guards in `go/harness/README.md`.
 The platform-managed `Harness` selects the runtime; the `Agent` references it (`harnessRef`) and
 defines behavior inline. Only `spec.claude`/`spec.codex` exist today. The blocks below are the
 **proposed** shape for the new runtimes and **require upstream kagent CRD support** that is not in
-this repo — they are documentation of intent, not deployable manifests.
+this repo — they are documentation of intent, not deployable manifests. Nothing here is what
+fleet-local deploys: its chart renders one `spec.byo` Harness per mounted runtime
+(`image` + `command` + inert env), which is why no `spec.<runtime>` key has ever been needed.
 
 ```yaml
 # REQUIRES upstream kagent CRD support — spec.opencode is not in this repo

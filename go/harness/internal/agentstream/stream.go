@@ -40,6 +40,19 @@ func readStamped(r io.Reader, max int, done <-chan struct{}, dialect string) <-c
 	return lines
 }
 
+// LineReader yields one transcript line at a time, and io.EOF once the writer is gone.
+type LineReader func() ([]byte, error)
+
+// NewLineReader reads a stream synchronously instead of through the goroutine readStamped runs
+// for a one-shot parse. A driver that stops inside a stream — to answer the CLI, then keep
+// reading — needs that: a prefetched reader keeps pulling bytes after the parse stops, so
+// whatever it took off the pipe while nobody was listening is gone when the next stretch begins.
+// One reader, held for the life of the process, is what makes the pause lossless.
+func NewLineReader(r io.Reader, max int, dialect string) LineReader {
+	buffered := bufio.NewReaderSize(r, min(max+1, 64*1024))
+	return func() ([]byte, error) { return readBoundedLine(buffered, max, dialect) }
+}
+
 func readBoundedLine(r *bufio.Reader, max int, dialect string) ([]byte, error) {
 	var line []byte
 	for {

@@ -50,8 +50,9 @@ type gooseMessage struct {
 }
 
 type gooseBlock struct {
-	Type      string `json:"type"`
-	Text      string `json:"text"`
+	Type string `json:"type"`
+	Text string `json:"text"`
+	// type thinking
 	Thinking  string `json:"thinking"`
 	Signature string `json:"signature"`
 	ID        string `json:"id"`
@@ -165,6 +166,13 @@ func (p *gooseParser) message(message *gooseMessage, emit func(Event) error) err
 	}
 	for _, block := range message.Content {
 		switch block.Type {
+		case "thinking":
+			if message.Role != "assistant" || block.Thinking == "" {
+				continue
+			}
+			if err := emit(Event{Kind: EventReasoning, Text: block.Thinking}); err != nil {
+				return err
+			}
 		case "text":
 			if message.Role != "assistant" || block.Text == "" {
 				continue

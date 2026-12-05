@@ -151,7 +151,8 @@ cleanly and then never reconcile:
   Reference the Secret from `models[].apiKeySecret` / `apiKeySecretKey` instead;
   `allowLiteralKey: true` acknowledges the plaintext deliberately. The one value that
   is always allowed is the inert `kagent-egress-placeholder`, which is what an
-  OpenAI-compatible `byo` runtime (deepagent, deepseek) is handed so its own client
+  OpenAI-compatible `byo` runtime (every one except the vendor-dialing `qoder`) is
+  handed so its own client
   will build a request — the `EgressPolicy` rewrites the header at the gateway, so no
   secret ever lands in the release. A
   `QODER_JOB_TOKEN` that carries a live `jt-`/`jrt-`/`pt-` value is refused even
@@ -171,7 +172,8 @@ cleanly and then never reconcile:
   — the tenant's LiteLLM virtual key — only on the destination that *is* the tenant's
   LiteLLM origin (`litellm.baseUrl`, stripped to `scheme://host:port`). Any other
   origin would be handed the platform's billing credential. That is how a `byo`
-  runtime with no controller translator (deepagent, deepseek) reaches the model: the
+  runtime with no controller translator reaches the model — any `byo` one except
+  `qoder`, which dials a vendor cloud. The
   in-cluster origin and the virtual key belong together, and the match is exact, so a
   typo'd host is refused rather than silently granted.
 - Every `egress[]` entry is referenced by at least one agent. A policy nothing

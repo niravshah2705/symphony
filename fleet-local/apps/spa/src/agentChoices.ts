@@ -30,6 +30,11 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
     note: 'Anthropic provider on the kagent runtime.',
   },
   {
+    id: 'claude-hitl',
+    label: 'Nemotron 550B (Claude runtime, approvals on)',
+    note: 'The Nemotron model the other rows use, on the release claude harness, with the webfetch tool bound for approval: a turn that wants it pauses here for a yes/no instead of fetching on its own.',
+  },
+  {
     id: 'nemotron-codex',
     label: 'Nemotron 550B (Codex runtime)',
     note: 'OpenAI-compatible wire, responses API.',
@@ -51,8 +56,37 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   },
   {
     id: 'deepseek',
-    label: 'DeepSeek Chat (DeepSeek runtime)',
-    note: 'Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    label: 'Nemotron 550B (DeepSeek runtime)',
+    note: 'The same Nemotron model driven by the DeepSeek harness. Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    experimental: true,
+  },
+  {
+    id: 'opencode',
+    label: 'Nemotron 550B (OpenCode runtime)',
+    note: 'The OpenCode CLI on the tenant LiteLLM. Its Go loader reads the BYO bundle and generates the provider config, and a turn settled through it in-cluster.',
+  },
+  {
+    id: 'gemini',
+    label: 'Nemotron 550B (Gemini CLI runtime)',
+    note: 'The Gemini CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet, so it cannot boot from the bundle the controller hands it.',
+    experimental: true,
+  },
+  {
+    id: 'pi',
+    label: 'Nemotron 550B (Pi runtime)',
+    note: 'The Pi coding agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
+    experimental: true,
+  },
+  {
+    id: 'kilo',
+    label: 'Nemotron 550B (Kilo runtime)',
+    note: 'The Kilo Code CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
+    experimental: true,
+  },
+  {
+    id: 'goose',
+    label: 'Nemotron 550B (Goose runtime)',
+    note: 'The Goose agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
     experimental: true,
   },
   {

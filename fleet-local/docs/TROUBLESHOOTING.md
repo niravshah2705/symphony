@@ -1197,6 +1197,24 @@ script now waits for `/healthz` (bounded by `READY_WAIT`) instead of a fixed
 > A `helm upgrade` of the gateway is what applies it (a BFF roll does not touch
 > the proxy config). Until that upgrade lands the `claude` option still shows its
 > 404 inline and bills nothing, which is the correct behaviour, not a fix.
+>
+> **Rotated again on 2026-12-04, because of a quota rather than a dead key.** The
+> symptom was a turn that hung ~2 minutes and then said only `Harness runtime
+> execution failed`. Nothing in the actor's logs named a cause — the only line was
+> `context deadline exceeded` — but LiteLLM's log had the whole answer: `429
+> Rate limit exceeded: free-models-per-day` from OpenRouter,
+> `X-RateLimit-Limit: 50`. That cap is **account-wide and covers every `:free`
+> model**, so one spent account makes every Nemotron row fail in every tenant at
+> once, and the CLI retries the 429 with backoff until the invocation deadline
+> kills the task. Three things to take from it: (1) a BYO runtime that boots,
+> dials the tenant LiteLLM with the right model group and still fails is a
+> *credential/quota* problem, not a harness problem — read `kubectl -n litellm
+> logs deploy/litellm` before touching the image; (2) the generic message is a
+> real gap: an upstream 4xx reaches the chat as `Harness runtime execution
+> failed` with no provider reason, which is why the quota read is the fastest
+> diagnosis; (3) the rotation is the same two commands as above, and the proof it
+> worked is a generation call (`/api/v1/models` and `/api/v1/auth/key` both answer
+> 200 for a key with no free-tier requests left), followed by one settled turn.
 
 ---
 

@@ -111,8 +111,13 @@ func (p *deepseekParser) parse(line []byte, arrived time.Time, emit func(Event) 
 	case "status":
 		return p.status(event, arrived, emit)
 	case "thinking":
-		// The runtime event model has no reasoning event, so a thinking block is not part of the answer.
-		return nil
+		// A thinking block is a commit point in the durable session log, so it is
+		// reported once and reaches the caller as reasoning rather than as answer
+		// text — the two are separate events precisely so they cannot be confused.
+		if event.Text == "" {
+			return nil
+		}
+		return emit(Event{Kind: EventReasoning, Text: event.Text})
 	case "text":
 		if event.Text == "" {
 			return nil

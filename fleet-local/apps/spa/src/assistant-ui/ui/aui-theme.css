@@ -169,6 +169,52 @@
   font-size: 0.75rem;
 }
 
+/* The rest is the card's own chrome around the A2UI form: the after-state title, the
+   queue of calls still waiting (one decision goes out per resume, so the others are
+   next, not answerable), and the deadline line. */
+.aui-hitl-title {
+  margin: 0;
+  font-weight: 600;
+  color: hsl(var(--aui-foreground));
+}
+
+.aui-hitl-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding-left: 1rem;
+  color: hsl(var(--aui-muted-foreground));
+}
+
+.aui-hitl-tool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.aui-hitl-tool-name {
+  font-family: ui-monospace, monospace;
+  color: hsl(var(--aui-foreground));
+}
+
+.aui-hitl-tool-state {
+  font-size: 0.75rem;
+  font-style: italic;
+}
+
+.aui-hitl-note {
+  margin: 0;
+  color: hsl(var(--aui-muted-foreground));
+  font-size: 0.75rem;
+}
+
+.aui-hitl-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
 /* Files are content, not scaffolding: a thumbnail sits in the answer's flow at
    reading width, and a non-image is a chip whose extension carries the weight. */
 .aui-file {

@@ -9,8 +9,10 @@ endpoint.
 Controller-side compilation for the **native-full** runtimes does not live here. It is under
 [`core/internal/translator`](../core/internal/translator), where Kubernetes resources are
 resolved into an immutable runtime revision and a versioned harness config. Note: the translator
-packages are not vendored into every checkout; the `scaffold-experimental` runtimes below have
-no controller translator and no published image — they compile and unit-test only.
+packages are not vendored into every checkout. The `scaffold-experimental` runtimes below have
+no controller translator and no `spec.<runtime>` key of their own — fleet-local mounts each one
+as a `byo` Harness, so the half that decides whether it boots is its own `config` package, not
+the controller.
 
 ## Request flow
 
@@ -39,8 +41,9 @@ runtime events -> runtime/a2a      private A2A task stream
 | --- | --- |
 | [`claude`](claude/README.md) | Claude Code configuration, materialization, process protocol, and image |
 | [`codex`](codex/README.md) | Codex App Server configuration, JSON-RPC driver, and image |
-| [`opencode`](opencode), [`gemini`](gemini), [`pi`](pi), [`qoder`](qoder), [`kilo`](kilo), [`goose`](goose), [`deepseek`](deepseek) | **experimental** — stream-mapped drivers: each runs its CLI headless and maps that CLI's own JSONL event stream onto the runtime event model, so a turn yields tool and usage events rather than text alone (see [`internal/agentstream`](internal/agentstream)). Now **published** in `runtime-images.csv` (one pinned `current` version each, `StrictVersion` asserted against the installed CLI), so the images build and version-check. They still have **no controller translator and no upstream kagent CRD `spec.<runtime>` key**, so they **cannot run in-cluster yet** — except `qoder`, which speaks the ADK `byo` bootstrap. See [`docs/HARNESS_CAPABILITY_MATRIX.md`](../../docs/HARNESS_CAPABILITY_MATRIX.md) |
+| [`opencode`](opencode), [`gemini`](gemini), [`pi`](pi), [`qoder`](qoder), [`kilo`](kilo), [`goose`](goose), [`deepseek`](deepseek) | **experimental** — stream-mapped drivers: each runs its CLI headless and maps that CLI's own JSONL event stream onto the runtime event model, so a turn yields tool and usage events rather than text alone (see [`internal/agentstream`](internal/agentstream)). Now **published** in `runtime-images.csv` (one pinned `current` version each, `StrictVersion` asserted against the installed CLI), so the images build and version-check. None has an upstream kagent CRD `spec.<runtime>` key or a controller translator: fleet-local mounts each as a `byo` Harness, so the bundle arrives as an ADK document — and whether it can be read is per-runtime. `qoder`, `deepagent`, `deepseek` and (from this branch) `opencode` compile it in `config.FromADK`; `gemini`, `pi`, `kilo`, `goose` still decode their strict native schema and fail at config load. See [`docs/HARNESS_CAPABILITY_MATRIX.md`](../../docs/HARNESS_CAPABILITY_MATRIX.md) |
 | [`deepagent`](deepagent) | **experimental** — the one bounded stdout-passthrough driver left: `deepagents-code` 0.2.9 has no machine-readable agent event stream to map. |
+| [`internal/adkconfig`](internal/adkconfig) | The `kagent/config/v1` document a `byo` Harness is handed: `IsDocument` type probe, lenient `Decode`, and nil-safe projections — what an unmanaged runtime compiles its own config from |
 | [`internal/agentstream`](internal/agentstream) | One parser per CLI event dialect (`claude`/`qoder`, `gemini`, `pi`, `opencode`/`kilo`, `deepseek`, `goose`), emitting the normalized runtime events; shared by every stream-mapped driver |
 | [`internal/attachments`](internal/attachments) | Where a turn's uploaded files land: one workspace-relative directory, a sanitised name, and the prompt block that names the path |
 | [`internal/attachmentstest`](internal/attachmentstest) | The per-driver check that a driver declaring attachment support actually routes its turn through `attachments.Prepare` |

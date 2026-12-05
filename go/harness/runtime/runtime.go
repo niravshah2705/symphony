@@ -83,6 +83,10 @@ func (*AskUserResponse) isInputResponse() {}
 type EventSink interface {
 	SessionStarted(SessionStarted) error
 	TextDelta(TextDelta) error
+	// ReasoningDelta is separate from TextDelta rather than a flag on it so that
+	// a sink which assembles an answer from text deltas cannot fold thinking into
+	// that answer by forgetting to look at a field.
+	ReasoningDelta(ReasoningDelta) error
 	ToolCall(ToolCall) error
 	ToolResult(ToolResult) error
 	ModelCallSink
@@ -100,6 +104,14 @@ type SessionStarted struct {
 
 // TextDelta is one ordered fragment of assistant text.
 type TextDelta struct {
+	Text string
+}
+
+// ReasoningDelta is one ordered fragment of the model's thinking: text it
+// produced for itself, which is presented beside the answer as scratchpad and is
+// never part of it. A runtime that reports only the token count of its reasoning
+// emits no delta and still lands it on the usage metric.
+type ReasoningDelta struct {
 	Text string
 }
 

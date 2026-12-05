@@ -168,6 +168,13 @@ function defaultEntry(catalog: readonly ModelCatalogEntry[] = config.modelCatalo
   return entry;
 }
 
+// When a paused approval stops waiting for a human. Measured from the moment the
+// pause is recorded, not from when the harness asked: the wait the platform can
+// actually observe starts when its own row says so.
+export function approvalDeadline(from: Date = new Date()): string {
+  return new Date(from.getTime() + config.hitlTimeoutMinutes * 60_000).toISOString();
+}
+
 export function identityHeaders(ctx: FacadeContext, conversationId?: string): Record<string, string> {
   return a2aHeaders(
     { orgId: ctx.orgId, projectId: ctx.projectId, userEmail: ctx.email, conversationId },
@@ -415,8 +422,15 @@ export async function pumpTurn(pump: Pump): Promise<Settlement> {
   // meter_seconds is cumulative, so the next turn's settle bills this compute
   // too. Swallowing the write error therefore keeps the stream intact.
   try {
-    if (settlement.outcome === 'awaiting_input') await pauseTurn(session.id, seconds, settlement.reason);
-    else await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
+    if (settlement.outcome === 'awaiting_input') {
+      const until = approvalDeadline();
+      const paused = await pauseTurn(session.id, seconds, settlement.reason, until);
+      // The row is the deadline's source of truth: if the write did not land, there is
+      // no expiry to advertise.
+      if (paused?.awaiting_until) settlement.expiresAt = new Date(paused.awaiting_until).toISOString();
+    } else {
+      await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
+    }
   } catch (err) {
     pump.log?.(`failed to settle turn: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -520,6 +534,20 @@ export async function facadeStream(
 // A2A client must get a real Task back, and the turn still has to settle.
 export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<RpcResult> {
   const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
+  return sendTurn(ctx, session, message, agent);
+}
+
+// Dial a resolved turn and write its accounting. Two callers, and they must not
+// disagree: the REST leg above, and the approval-timeout sweep that answers a prompt
+// nobody clicked. Both go through the same classify + settle so a turn that resumes and
+// then completes reads exactly like one a human answered — including that the wait
+// itself is never metered, because `seconds` here is the time this call spent open.
+export async function sendTurn(
+  ctx: FacadeContext,
+  session: SessionRow,
+  message: A2AMessage,
+  agent: ProjectAgent,
+): Promise<RpcResult> {
   const startedAt = Date.now();
   const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message }, 120_000);
   const frame = inspectFrame(JSON.stringify(rpc.body));
@@ -535,8 +563,12 @@ export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<Rpc
     agentOutput: frame?.agentOutput === true,
     elapsedSeconds: seconds,
   });
-  if (settlement.outcome === 'awaiting_input') await pauseTurn(session.id, seconds, settlement.reason);
-  else await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
+  if (settlement.outcome === 'awaiting_input') {
+    const paused = await pauseTurn(session.id, seconds, settlement.reason, approvalDeadline());
+    if (paused?.awaiting_until) settlement.expiresAt = new Date(paused.awaiting_until).toISOString();
+  } else {
+    await settleTurn(session.id, seconds, settlement.outcome, settlement.reason);
+  }
   ctx.log?.('a2a send settled', { outcome: settlement.outcome, seconds, status: rpc.status });
   return rpc;
 }

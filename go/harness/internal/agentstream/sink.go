@@ -22,6 +22,8 @@ func Emit(event Event, sink runtime.EventSink, terminal bool) (*runtime.Outcome,
 		return nil, sink.SessionStarted(runtime.SessionStarted{ContinuationID: event.SessionID})
 	case EventTextDelta:
 		return nil, sink.TextDelta(runtime.TextDelta{Text: event.Text})
+	case EventReasoning:
+		return nil, sink.ReasoningDelta(runtime.ReasoningDelta{Text: event.Text})
 	case EventToolActivity:
 		switch event.ToolPhase {
 		case "started":
@@ -47,37 +49,64 @@ func Emit(event Event, sink runtime.EventSink, terminal bool) (*runtime.Outcome,
 	}
 }
 
+// Collector is the event loop Pump runs internally, exposed for a driver that cannot read the
+// stream in one pass. It translates stream events into sink calls, refuses events that arrive
+// after the terminal result, and reports the outcome once the stream has one.
+//
+// Sink is replaced between reads by a driver that answers the CLI mid-run: each caller that
+// resumes the parked turn brings its own sink, while the parser's state — open calls, tool
+// bookkeeping, usage totals — belongs to the process, not to a caller.
+type Collector struct {
+	Dialect  string
+	Sink     runtime.EventSink
+	terminal *runtime.Outcome
+}
+
+func (c *Collector) Emit(event Event) error {
+	if c.terminal != nil {
+		return fmt.Errorf("agent stream emitted %s after its terminal result", event.Kind)
+	}
+	if event.Kind == EventDeferred {
+		return fmt.Errorf("%s paused for deferred input, which this runtime does not serve", c.Dialect)
+	}
+	outcome, err := Emit(event, c.Sink, false)
+	if err != nil {
+		return err
+	}
+	c.terminal = outcome
+	return nil
+}
+
+// Outcome returns what the stream settled on, and whether it settled at all.
+func (c *Collector) Outcome() (runtime.Outcome, bool) {
+	if c.terminal == nil {
+		return runtime.Outcome{}, false
+	}
+	return *c.terminal, true
+}
+
 // Pump reads a machine-readable stream from r into sink and returns the outcome the stream
 // reported. It is the whole event loop a one-shot driver needs: the caller owns the process,
 // its exit status, and its stderr. Input.Dialect selects the vocabulary the process speaks.
 //
 // A stream that parks on deferred input is a failure here. Serving it needs the CLI's resume
 // protocol and a caller that can answer mid-run, which is what the Claude driver keeps; a
-// one-shot driver has neither.
+// one-shot driver has neither. A driver that can answer mid-run reads the stream with
+// ClaudeStream instead.
 func Pump(ctx context.Context, r io.Reader, in Input, sink runtime.EventSink) (runtime.Outcome, error) {
 	dialect := in.Dialect
 	if dialect == "" {
 		dialect = "claude"
 	}
-	var terminal *runtime.Outcome
-	err := Parse(ctx, r, in, func(event Event) error {
-		if event.Kind == EventDeferred {
-			return fmt.Errorf("%s paused for deferred input, which this runtime does not serve", dialect)
-		}
-		outcome, err := Emit(event, sink, terminal != nil)
-		if err != nil {
-			return err
-		}
-		terminal = outcome
-		return nil
-	})
-	if err != nil {
+	col := &Collector{Dialect: dialect, Sink: sink}
+	if err := Parse(ctx, r, in, col.Emit); err != nil {
 		return runtime.Outcome{}, err
 	}
-	if terminal == nil {
+	outcome, ok := col.Outcome()
+	if !ok {
 		return runtime.Outcome{}, fmt.Errorf("%s stream ended without a result", dialect)
 	}
-	return *terminal, nil
+	return outcome, nil
 }
 
 // Parse reads one stream in the dialect Input.Dialect names. The Claude Code vocabulary is the
