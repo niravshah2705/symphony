@@ -34,51 +34,33 @@ k -n kagent rollout restart deploy/a2ui-tools
 k -n kagent rollout status deploy/a2ui-tools --timeout=300s
 
 echo "== 3) direct MCP handshake + render_choices contract =="
-k -n fleet-system exec -i deploy/fleet-bff -- node -e '
-const [url] = process.argv.slice(1);
-const H = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
-const parse = (t) => { const m = t.match(/(^|\n)(data: )?(\{.*\})\s*$/m); return m ? JSON.parse(m[3]) : JSON.parse(t); };
-(async () => {
-  const init = await fetch(url, { method: "POST", headers: H, body: JSON.stringify(
-    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t35", version: "1" } } }) });
-  const itext = await init.text();
-  if (!/"result"/.test(itext)) { console.error("initialize failed", init.status, itext.slice(0, 200)); process.exit(1); }
-  const sid = init.headers.get("mcp-session-id");
-  console.log("initialize OK (session:", sid || "stateless", ")");
-  const hh = sid ? { ...H, "mcp-session-id": sid } : H;
-  await fetch(url, { method: "POST", headers: hh, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
-  const tl = parse(await (await fetch(url, { method: "POST", headers: hh, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) })).text());
-  const names = (tl.result?.tools ?? []).map((t) => t.name);
-  for (const want of ["render_choices", "render_confirmation"]) {
-    if (!names.includes(want)) { console.error("missing tool", want, "in", names.join(",")); process.exit(1); }
-  }
-  console.log("tools:", names.join(","));
-  const r = parse(await (await fetch(url, { method: "POST", headers: hh, body: JSON.stringify(
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "render_choices", arguments: {
-      prompt: "Which environment?", options: [{ id: "staging", label: "Staging" }, { id: "prod", label: "Production" }] } } }) })).text());
-  const meta = r.result?._meta?.a2ui;
-  if (r.result?.isError || !meta) { console.error("no _meta.a2ui in result:", JSON.stringify(r).slice(0, 400)); process.exit(1); }
-  if (meta.version !== "1.0" || !Array.isArray(meta.messages) || !meta.messages[0]?.createSurface) {
-    console.error("_meta.a2ui shape wrong:", JSON.stringify(meta).slice(0, 300)); process.exit(1);
-  }
-  const payload = JSON.stringify(meta.messages);
-  // v0.9/v0.8 vocabulary would render nothing in the v1.0 processor; fail the probe on it.
-  for (const banned of ["literalString", "explicitList", "MultipleChoice", "usageHint"]) {
-    if (payload.includes(banned)) { console.error("payload contains pre-v1.0 token", banned); process.exit(1); }
-  }
-  console.log("render_choices OK; surface", meta.messages[0].createSurface.surfaceId);
-})().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
-' "$URL"
+# Retry: right after `rollout restart` the Service endpoints flip to the new
+# pod, and a too-early connect from fleet-bff races kube-proxy's table update.
+for attempt in 1 2 3 4 5; do
+  if k -n fleet-system exec -i deploy/fleet-bff -- node -e "$(cat "$ROOT/deploy/a2ui-tools/probe.mjs")" "$URL"; then
+    break
+  fi
+  if [ "$attempt" = 5 ]; then exit 1; fi
+  echo "-- probe attempt $attempt failed; retrying in 3s" >&2
+  sleep 3
+done
 
 echo "== 4) rebuild BFF (tenant a2ui-tools bindings) + re-render tenants via t26 =="
 bash "$ROOT/scripts/50-bff-spa.sh"
+# ORG_FILTER=<slug> scopes t26 to one tenant (t26 reads it from the env). Use it
+# when unrelated scratch orgs carry stale LiteLLM teams/naming and would abort the
+# sweep before the probe tenant is reached.
 bash "$ROOT/scripts/fixes/t26-tenant-model-catalog.sh"
 
 echo "== 5) headless agent probes (one per harness) =="
 # The agent must CALL the tool; the probe prompt asks for it by name. Surface
 # delivery to a human is exercised in the SPA (dev/a2ui-preview.html + HitlCard);
 # headless here proves the RemoteMCPServer binding + tools/list per runtime.
-for pair in "test-agent-nemotron-worker:messages" "test-agent-nemotron-claude-worker:messages" "test-agent-nemotron-codex-worker:responses"; do
+# PAIRS overrides the agent list (space-separated "name:wire" words) for clusters
+# whose test tenants differ, e.g.:
+#   NS=tenant-common PAIRS="agent-nemotron-worker-<org8>:messages ..." bash t35...
+PAIRS=${PAIRS:-test-agent-nemotron-worker:messages test-agent-nemotron-claude-worker:messages test-agent-nemotron-codex-worker:responses}
+for pair in $PAIRS; do
   agent="${pair%%:*}"
   wire="${pair##*:}"
   echo "-- $agent ($wire wire)"
