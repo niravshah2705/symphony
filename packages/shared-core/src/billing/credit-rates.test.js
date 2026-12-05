@@ -30,7 +30,7 @@ limits: { max_package_price_inr: 1000000, max_bonus_bps: 100000 }
 models:
   claude-sonnet-5: { input_inr_per_mtok: "261", output_inr_per_mtok: "1305" }
 providers:
-  ollama: { input_inr_per_mtok: "0", output_inr_per_mtok: "0" }
+  huggingface: { input_inr_per_mtok: "0", output_inr_per_mtok: "0" }
 defaults: { model: { input_inr_per_mtok: "261", output_inr_per_mtok: "1305" } }
 packages:
   - { id: credits-3500, price_inr: "2000", credits: 3500, bonus_valid_days: 30, enabled: true }
@@ -184,8 +184,8 @@ test('an empty package list is refused: a store with no products is a broken dep
 test('priceFor reports how it found the number, and only Default is a guess', () => {
   const card = load(VALID);
   assert.equal(rates.priceFor({ model: 'claude-sonnet-5', provider: 'claude' }, { card }).match, 'Card');
-  assert.equal(rates.priceFor({ model: 'ollama', provider: 'ollama' }, { card }).match, 'Provider');
-  assert.equal(rates.priceFor({ model: 'ollama', provider: ' Ollama ' }, { card }).match, 'Provider',
+  assert.equal(rates.priceFor({ model: 'huggingface', provider: 'huggingface' }, { card }).match, 'Provider');
+  assert.equal(rates.priceFor({ model: 'huggingface', provider: ' HuggingFace ' }, { card }).match, 'Provider',
     'provider keys are case- and space-insensitive, as the usage record spells them');
   const guess = rates.priceFor({ model: 'gpt-9', provider: 'unknown' }, { card });
   assert.equal(guess.match, 'Default');
@@ -199,7 +199,7 @@ test('tokenCreditsFromTokens multiplies on digits and rounds exactly once', () =
   assert.equal(rates.tokenCreditsFromTokens({ inputTokens: 100000 }, claude), 2610);
   assert.equal(rates.tokenCreditsFromTokens({ inputTokens: 100000, outputTokens: 20000 }, claude), 2610 + 2610);
   assert.equal(rates.tokenCreditsFromTokens({ inputTokens: 0, outputTokens: 0 }, claude), 0);
-  assert.equal(rates.tokenCreditsFromTokens({}, rates.priceFor({ provider: 'ollama' }, { card })), 0,
+  assert.equal(rates.tokenCreditsFromTokens({}, rates.priceFor({ provider: 'huggingface' }, { card })), 0,
     'a local run genuinely costs nothing — zero is an answer, not a missing price');
 
   // The case the float path loses: ₹1.005/1M × 1,000,000 tokens is ₹1.005 = 100.5 token

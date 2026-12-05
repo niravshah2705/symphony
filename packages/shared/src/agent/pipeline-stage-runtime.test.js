@@ -18,7 +18,7 @@ const {
 } = require('./pipeline-stage-runtime');
 
 const NOW = '2026-08-13T10:00:00.000Z';
-const MODEL = Object.freeze({ provider: 'ollama', model: 'qwen-test' });
+const MODEL = Object.freeze({ provider: 'huggingface', model: 'qwen-test' });
 const ARTIFACT = Object.freeze({ commitSha: 'a'.repeat(40), treeSha: 'b'.repeat(40) });
 const EFFECTIVE_POLICY = Object.freeze({
   harness: { effective: ['deepagent'] },

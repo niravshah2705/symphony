@@ -121,12 +121,20 @@ test('local model invocation runs in an explicit untraced context', async () => 
   assert.equal(langfuse.isUntraced(), false); // the region ends with the invoke
 });
 
+test('resolveLocalLlm fails closed now that local inference was removed', async () => {
+  const { resolveLocalLlm, LocalIntelligenceError } = require('./local-intelligence');
+  await assert.rejects(
+    () => resolveLocalLlm(),
+    (err) => err instanceof LocalIntelligenceError && /removed/.test(err.message)
+  );
+});
+
 test('normalizeSettingsProposal keeps only primitive-valued keys', () => {
   const out = normalizeSettingsProposal({
     patch: {
       agentRuntime: 'codex-sdk',
       langfuseTracing: false,
-      ollamaTemperature: 0.2,
+      huggingfaceTemperature: 0.2,
       nested: { x: 1 }, // dropped
       list: [1, 2], // dropped
     },
@@ -135,7 +143,7 @@ test('normalizeSettingsProposal keeps only primitive-valued keys', () => {
   assert.deepEqual(out.patch, {
     agentRuntime: 'codex-sdk',
     langfuseTracing: false,
-    ollamaTemperature: 0.2,
+    huggingfaceTemperature: 0.2,
   });
   assert.equal(out.notes, 'set harness to codex');
 });

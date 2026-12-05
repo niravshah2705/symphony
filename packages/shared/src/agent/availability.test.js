@@ -76,20 +76,20 @@ test('repository preflight requires write permission before dispatch', async () 
   );
 });
 
-test('local model preflight verifies that the selected model is loaded', async () => {
+test('model preflight verifies that the selected model is available', async () => {
   await assert.rejects(
     () => probeModelAvailability(
-      { provider: 'ollama', host: 'http://localhost:11434', model: 'wanted:latest' },
-      { fetchImpl: async () => response(200, { models: [{ name: 'another:latest' }] }) }
+      { provider: 'codex', backend: 'api', model: 'gpt-5-missing', accessToken: 'tok' },
+      { discoverModelsImpl: async () => ({ models: [{ id: 'gpt-5-codex', source: 'live' }] }) }
     ),
     (error) => error && error.resource === 'model' && error.code === 'model_not_found'
   );
 
   const ready = await probeModelAvailability(
-    { provider: 'lmstudio', host: 'http://localhost:1234', model: 'local-coder' },
-    { fetchImpl: async () => response(200, { data: [{ id: 'local-coder' }] }) }
+    { provider: 'codex', backend: 'chatgpt', model: 'gpt-5-codex', accessToken: 'tok' },
+    { discoverModelsImpl: async () => ({ models: [{ id: 'gpt-5-codex' }] }) }
   );
-  assert.deepEqual(ready, { available: true, provider: 'lmstudio', model: 'local-coder' });
+  assert.deepEqual(ready, { available: true, provider: 'codex', model: 'gpt-5-codex' });
 });
 
 test('model classifier recognizes hosted authorization and network availability failures', () => {

@@ -57,7 +57,7 @@ test('proxied coding isolates DeepAgent shell and developer-tool contexts', asyn
   });
 
   const result = await executeCodingRuntime({
-    llm: { provider: 'ollama', model: 'fixture', host: 'http://127.0.0.1:4030/ollama' },
+    llm: { provider: 'huggingface', model: 'fixture', baseUrl: 'http://127.0.0.1:4030/agentgw/v1' },
     keys: { agentRuntime: 'deepagent', workflowPattern: 'sequential' },
     apiKey: 'sentinel',
     step: () => {},

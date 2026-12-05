@@ -107,13 +107,13 @@ test('gradeOnce returns a RubricEvaluation from an injected grader', async () =>
     task: 't',
     output: { finalText: 'work' },
     iteration: 1,
-    callJson: async () => ({ json: { criteria: [{ name: 'a', passed: true }, { name: 'b', passed: false, gap: 'x' }], explanation: 'why' }, grader: { provider: 'ollama', model: 'q' } }),
+    callJson: async () => ({ json: { criteria: [{ name: 'a', passed: true }, { name: 'b', passed: false, gap: 'x' }], explanation: 'why' }, grader: { provider: 'huggingface', model: 'q' } }),
   });
   assert.equal(evaluation.iteration, 1);
   assert.equal(evaluation.result, RESULT.NEEDS_REVISION);
   assert.equal(evaluation.explanation, 'why');
   assert.equal(typeof evaluation.gradingRunId, 'string');
-  assert.deepEqual(evaluation.grader, { provider: 'ollama', model: 'q' });
+  assert.deepEqual(evaluation.grader, { provider: 'huggingface', model: 'q' });
 });
 
 test('gradeOnce reports grader_error (fail-open) when the grader throws', async () => {

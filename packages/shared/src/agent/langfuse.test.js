@@ -168,7 +168,7 @@ test('a string "false" pref off-switches tracing too', () => {
   assert.equal(langfuse.langfuseEnabled(), true);
 });
 
-test('private local inference is never exported', async () => {
+test('a provider name alone no longer suppresses export (local providers removed)', async () => {
   // Arrange
   let called = false;
 
@@ -177,14 +177,15 @@ test('private local inference is never exported', async () => {
     { name: 'agent-runtime:deepagent', model: 'local-model', llm: { provider: 'lmstudio' } },
     async () => {
       called = true;
-      return 'private';
+      return 'hosted';
     }
   );
 
-  // Assert
-  assert.equal(observed, 'private');
+  // Assert — the provider-level privacy gate is retired: privacy is an explicit
+  // runUntraced() promise now (covered by the next test), never an implied one.
+  assert.equal(observed, 'hosted');
   assert.equal(called, true);
-  assert.deepEqual(spans(), []);
+  assert.ok(spans().length > 0, 'the run exports like any other');
 });
 
 test('a run inside an untraced region is never exported', async () => {

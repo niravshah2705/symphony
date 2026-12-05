@@ -38,9 +38,9 @@ test('readStore preserves explicitly-configured purpose roles', () => {
     hostedLlmPresetId: 'claude-opus-4-8',
     thinkingLlmProvider: 'codex',
     thinkingLlmPresetId: 'codex-gpt-5-6-sol',
-    executionLlmProvider: 'ollama',
-    executionLlmPresetId: 'ollama-qwen3-coder-30b',
-    testingLlmProvider: 'lmstudio',
+    executionLlmProvider: 'huggingface',
+    executionLlmPresetId: 'huggingface-qwen2-5-coder-32b',
+    testingLlmProvider: 'qoder',
     testingLlmPresetId: 'custom',
     deploymentLlmProvider: 'claude',
     deploymentLlmPresetId: 'claude-haiku-4-5',
@@ -48,9 +48,9 @@ test('readStore preserves explicitly-configured purpose roles', () => {
   const store = readStore();
   assert.equal(store.settings.thinkingLlmProvider, 'codex');
   assert.equal(store.settings.thinkingLlmPresetId, 'codex-gpt-5-6-sol');
-  assert.equal(store.settings.executionLlmProvider, 'ollama');
-  assert.equal(store.settings.executionLlmPresetId, 'ollama-qwen3-coder-30b');
-  assert.equal(store.settings.testingLlmProvider, 'lmstudio');
+  assert.equal(store.settings.executionLlmProvider, 'huggingface');
+  assert.equal(store.settings.executionLlmPresetId, 'huggingface-qwen2-5-coder-32b');
+  assert.equal(store.settings.testingLlmProvider, 'qoder');
   assert.equal(store.settings.deploymentLlmProvider, 'claude');
   assert.equal(store.settings.deploymentLlmPresetId, 'claude-haiku-4-5');
 });

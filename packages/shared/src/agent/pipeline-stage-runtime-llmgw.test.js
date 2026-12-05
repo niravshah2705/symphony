@@ -20,14 +20,14 @@ function command({ request = {} } = {}) {
     workItem: {},
     stageConfiguration: {
       code: {
-        harness: 'deepagent', provider: 'ollama', model: 'qwen2.5-coder:7b',
-        modelId: 'ollama-qwen2.5-coder-7b', providerReady: true, brokered: true,
+        harness: 'deepagent', provider: 'huggingface', model: 'qwen2.5-coder:7b',
+        modelId: 'huggingface-qwen2.5-coder-7b', providerReady: true, brokered: true,
       },
     },
     policy: {
       effectivePolicy: {
         harness: { effective: ['deepagent'] }, tools: { effective: [] }, skills: { effective: [] },
-        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['ollama-qwen2.5-coder-7b'] },
+        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['huggingface-qwen2.5-coder-7b'] },
       },
       prefs: {},
     },
@@ -49,7 +49,7 @@ function dependencies(seen) {
     settings: { linearApiKey: 'linear-key' },
     resolveLlm: async (settings) => {
       seen.push(settings);
-      return { provider: 'ollama', model: 'qwen2.5-coder:7b', host: 'http://ollama' };
+      return { provider: 'huggingface', model: 'qwen2.5-coder:7b', baseUrl: 'http://hf.example.com/v1' };
     },
   };
 }
@@ -67,15 +67,16 @@ test('durable stage resolve merges the admitted llm-gateway flag into settings',
   assert.equal(agent.llm.model, 'qwen2.5-coder:7b');
 });
 
-test('durable stage resolve merges a litellm flag into settings the same way', async () => {
+test('durable stage resolve drops the retired litellm selector from settings', async () => {
   const seen = [];
-  const agent = await resolveStageAgent(
+  await resolveStageAgent(
     command({ request: { llmGateway: 'litellm' } }),
     { role: 'execution', workflowStage: 'coding' },
     dependencies(seen),
   );
-  assert.equal(seen[0].llmGateway, 'litellm');
-  assert.equal(agent.llm.model, 'qwen2.5-coder:7b');
+  // 'litellm' is no longer a known gateway mode: it is dropped at ingestion
+  // exactly like an unknown selector.
+  assert.deepEqual(seen[0], { linearApiKey: 'linear-key' });
 });
 
 test('durable stage resolve leaves settings untouched without the flag', async () => {

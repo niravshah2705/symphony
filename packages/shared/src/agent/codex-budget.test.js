@@ -51,16 +51,16 @@ test('clampStreamRetries bounds to a non-negative integer and defaults sanely', 
 
 test('resolveLlm surfaces the single stream-retry knob on every provider descriptor', async () => {
   const d = await resolveLlm({
-    llmProvider: 'lmstudio',
-    lmstudioModel: 'ornith-1.0-35b',
-    lmstudioContextWindow: 32768,
+    llmProvider: 'huggingface',
+    huggingfaceModel: 'ornith-1.0-35b',
+    huggingfaceContextWindow: 32768,
     llmStreamRetries: 3,
   });
   assert.equal(d.streamRetries, 3);
 });
 
 test('resolveLlm defaults the stream-retry knob to the configured default', async () => {
-  const d = await resolveLlm({ llmProvider: 'lmstudio', lmstudioModel: 'x', lmstudioContextWindow: 8192 });
+  const d = await resolveLlm({ llmProvider: 'huggingface', huggingfaceModel: 'x', huggingfaceContextWindow: 8192 });
   assert.equal(d.streamRetries, CONFIG.LLM_STREAM_RETRIES);
 });
 

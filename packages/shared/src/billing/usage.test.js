@@ -61,7 +61,7 @@ test('the record states the money, the rate and the provider figure it was recor
 
 test('recordUsage skips empty runs (no tokens) to avoid ledger noise', () => {
   const before = store.listUsageRecords().length;
-  const rec = recordUsage({ source: 'planner' }, { usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, costUsd: 0 }, { provider: 'ollama' });
+  const rec = recordUsage({ source: 'planner' }, { usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, costUsd: 0 }, { provider: 'huggingface' });
   assert.equal(rec, null);
   assert.equal(store.listUsageRecords().length, before);
 });
@@ -188,12 +188,12 @@ test('a run that prices into nothing is loud about it', () => {
   }
 });
 
-test('a zero-cost local run is modeled, not missing', () => {
+test('a zero-cost BYoM run is modeled, not missing', () => {
   const rec = recordUsage(
     { orgId: 'org-price-match-local', source: 'coder' },
     { usage: ONE_K },
-    { provider: 'ollama', model: 'qwen' },
+    { provider: 'huggingface', model: 'qwen' },
   );
-  assert.equal(rec.priceMatch, 'Exact', 'ollama is in the card at 0/0 — modeled on purpose');
+  assert.equal(rec.priceMatch, 'Exact', 'huggingface is in the card at 0/0 — modeled on purpose');
   assert.equal(rec.costTokenCredits, 0);
 });

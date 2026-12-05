@@ -16,8 +16,8 @@ const NOW = '2026-08-15T10:00:00.000Z';
 // platform never spent.
 function command({ providerSource } = {}) {
   const stageConfig = {
-    harness: 'deepagent', provider: 'ollama', model: 'qwen2.5-coder:7b',
-    modelId: 'ollama-qwen2.5-coder-7b', providerReady: true, brokered: true,
+    harness: 'deepagent', provider: 'huggingface', model: 'qwen2.5-coder:7b',
+    modelId: 'huggingface-qwen2.5-coder-7b', providerReady: true, brokered: true,
   };
   if (providerSource !== undefined) stageConfig.providerSource = providerSource;
   const preflight = createPreflightSnapshot({
@@ -31,7 +31,7 @@ function command({ providerSource } = {}) {
     policy: {
       effectivePolicy: {
         harness: { effective: ['deepagent'] }, tools: { effective: [] }, skills: { effective: [] },
-        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['ollama-qwen2.5-coder-7b'] },
+        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['huggingface-qwen2.5-coder-7b'] },
       },
       prefs: {},
     },
@@ -51,7 +51,7 @@ function command({ providerSource } = {}) {
 function dependencies() {
   return {
     settings: { linearApiKey: 'linear-key' },
-    resolveLlm: async () => ({ provider: 'ollama', model: 'qwen2.5-coder:7b', host: 'http://ollama' }),
+    resolveLlm: async () => ({ provider: 'huggingface', model: 'qwen2.5-coder:7b', baseUrl: 'http://127.0.0.1:4030/agentgw/v1' }),
   };
 }
 

@@ -148,7 +148,7 @@ test('executeDeepAgent returns skillRouterMetrics and skillPaths when candidate 
     lastText: (r) => r.messages[0].content,
     skillPaths: [skill1, skill2],
     rootDir: tmpDir,
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
   }, 'Solve bug');
 
   assert.equal(res.finalText, 'done');

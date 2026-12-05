@@ -26,14 +26,14 @@ test('sanitizeSettingsPatch accepts valid keys and coerces values', () => {
     agentRuntime: 'codex-sdk',
     workflowPattern: 'supervisor',
     langfuseTracing: false,
-    llmProvider: 'ollama',
-    ollamaTemperature: 5, // clamped to 2
+    llmProvider: 'huggingface',
+    huggingfaceTemperature: 5, // clamped to 2
     huggingfaceHost: 'https://hf.example.com/', // trailing slash trimmed
   });
   assert.equal(patch.agentRuntime, 'codex-sdk');
   assert.equal(patch.workflowPattern, 'supervisor');
   assert.equal(patch.langfuseTracing, false);
-  assert.equal(patch.ollamaTemperature, 2);
+  assert.equal(patch.huggingfaceTemperature, 2);
   assert.equal(patch.huggingfaceHost, 'https://hf.example.com');
   assert.ok(applied.includes('agentRuntime'));
 });
@@ -43,9 +43,10 @@ test('sanitizeSettingsPatch rejects invalid enum/provider values with reasons', 
     agentRuntime: 'not-a-runtime',
     workflowPattern: 'nope',
     byomProvider: 'codex', // not a BYoM provider
+    llmProvider: 'ollama', // local providers removed — no longer accepted
   });
   const keys = rejected.map((r) => r.key).sort();
-  assert.deepEqual(keys, ['agentRuntime', 'byomProvider', 'workflowPattern']);
+  assert.deepEqual(keys, ['agentRuntime', 'byomProvider', 'llmProvider', 'workflowPattern']);
   for (const r of rejected) assert.equal(typeof r.reason, 'string');
 });
 
@@ -76,7 +77,7 @@ test('EDITABLE_KEYS never exposes secret material', () => {
     'langfuseSecretKey',
     'jiraApiToken',
     'asanaAccessToken',
-    'omlxApiKey',
+    'litellmApiKey',
     'codexTokens',
     'claudeTokens',
   ];

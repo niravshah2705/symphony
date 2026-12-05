@@ -32,13 +32,13 @@ test('a run rounds once, at the credit boundary, not once per priced dimension',
   assert.equal(tc, 196);
 });
 
-test('a local run is priced at zero, which is an answer rather than a missing price', () => {
+test('a zero-rate BYoM run is priced at zero, which is an answer rather than a missing price', () => {
   const priced = pricing.priceRun({
     usage: { inputTokens: 500000, outputTokens: 500000 },
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
   });
   assert.equal(priced.tokenCredits, 0);
-  assert.equal(priced.rateMatch, 'Provider', 'ollama is a listed provider at 0/0');
+  assert.equal(priced.rateMatch, 'Provider', 'huggingface is a listed provider at 0/0');
   assert.equal(priced.priceMatch, 'Exact');
 });
 
@@ -89,7 +89,7 @@ test('the four priced dimensions come from whatever the runtime called them', ()
 test('priceMatchOf answers with the label alone, for a caller that will not reprice', () => {
   assert.equal(pricing.priceMatchOf({ model: 'claude-sonnet-5', provider: 'claude' }), 'Exact');
   assert.equal(pricing.priceMatchOf({ provider: 'CLAUDE' }), 'Exact', 'the provider lookup is case-insensitive');
-  assert.equal(pricing.priceMatchOf({ provider: 'ollama' }), 'Exact', 'modeled at zero is still modeled');
+  assert.equal(pricing.priceMatchOf({ provider: 'huggingface' }), 'Exact', 'modeled at zero is still modeled');
   assert.equal(pricing.priceMatchOf({ provider: 'brand-new-runtime' }), 'Default');
   assert.equal(pricing.priceMatchOf({}), 'Default', 'no provider at all is the same finding');
 });
