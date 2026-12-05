@@ -102,9 +102,10 @@ func Parse(b []byte) (Config, error) {
 // in-cluster as a kagent `byo` Harness, so the bootstrap document it is handed is the ADK one and
 // this is the projection of it. The bundle carries no executable or version pin — those belong to
 // the image, which installs exactly PinnedGeminiVersion — so the strict pin is not asserted here and
-// driver.Validate still checks the CLI reports an installed version. The model endpoint is not in
-// this document either: a BYO Harness has no valueFrom, so the Actor is handed an inert key
-// placeholder and kagent's EgressPolicy substitutes the tenant's LiteLLM virtual key at the gateway.
+// driver.Validate still checks the CLI reports an installed version. The bundle names a model and
+// its headers but carries no credential or base URL: a BYO Harness has no valueFrom, so the Actor
+// is handed an inert key placeholder and kagent's EgressPolicy substitutes the tenant's LiteLLM
+// virtual key at the gateway.
 //
 // The instruction lands on SystemPrompt even though gemini has no --system-prompt flag, because
 // that is the field the adapter materializes into the file named by GEMINI_SYSTEM_MD. Dropping it

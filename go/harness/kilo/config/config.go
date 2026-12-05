@@ -80,9 +80,10 @@ func Parse(b []byte) (Config, error) {
 // in-cluster as a kagent `byo` Harness, so the bootstrap document it is handed is the ADK one and
 // this is the projection of it. The bundle carries no executable or version pin — those belong to
 // the image, which installs exactly PinnedKiloVersion — so the strict pin is not asserted here and
-// driver.Validate still checks the CLI reports an installed version. The model endpoint is not in
-// this document either: a BYO Harness has no valueFrom, so the Actor is handed an inert key
-// placeholder and kagent's EgressPolicy substitutes the tenant's LiteLLM virtual key at the gateway.
+// driver.Validate still checks the CLI reports an installed version. The bundle names a model and
+// its headers but carries no credential or base URL: a BYO Harness has no valueFrom, so the Actor
+// is handed an inert key placeholder and kagent's EgressPolicy substitutes the tenant's LiteLLM
+// virtual key at the gateway.
 //
 // The instruction is deliberately not projected: kilo has no slot for a persona, neither a
 // --system-prompt option nor a config file the adapter writes, and Config.Validate refuses
