@@ -32,9 +32,10 @@ intentional. Integrating them behind `substratePlannerImage` /
 > `fleet-local/packages/shared/src/index.ts`). Three of them settle a turn today, `qoder`,
 > `deepagent` and `opencode`; the rest are `experimental` in the catalog because no tenant has
 > canaried a turn through them. Whether
-> one boots at all is its `config.Load`: `qoder`, `deepagent`, `deepseek` and `opencode` compile
-> `config.FromADK`; `gemini`, `pi`, `kilo` and `goose` still decode only the compiler's strict document, so
-> an ADK bundle fails at config load (`json: unknown field "runtime"`). As OpenAI-compatible CLIs, every
+> one boots at all is its `config.Load`: all eight now compile `config.FromADK`, so an ADK bundle
+> projects into the runtime's own config instead of failing at decode — `json: unknown field
+> "runtime"` was the `gemini`, `pi`, `kilo` and `goose` symptom until their readers landed, and a pin
+> built from an earlier commit still carries that failure. As OpenAI-compatible CLIs, every
 > one of them except `qoder` dials the tenant's LiteLLM with the virtual key substituted by an
 > `EgressPolicy` rather than a credential anyone compiles; `qoder` instead dials its own vendor cloud with
 > a minted job token (that switch is `byoDialsTenantLitellm()` — one function, mirrored by
@@ -198,6 +199,11 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   Without one of these, every tool the agent reaches for is declined rather than
   executed. The claude harness makes the same choice with
   `--dangerously-skip-permissions`.
+- **`qoder` is the one runtime that can be attended.** `ask_tools` in its bootstrap document
+  switches the turn from bypass mode to `--permission-prompt-tool stdio`, and the driver answers the
+  CLI's `control_request` from the A2A client's approval or `AskUserQuestion` answer. The pause lives
+  in the CLI process, so it is not a `runtime.PendingTurn` park and a mid-ask Actor restart loses the
+  turn. No upstream compiler emits `ask_tools`, so every deployed `qoder` run is still unattended.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

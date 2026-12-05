@@ -99,8 +99,8 @@ func FromADK(b []byte) (Config, error) {
 	cfg.ExpectedVersion = ""
 	cfg.ControlPlaneURL = doc.ControlPlaneURL()
 	cfg.LogLevel = doc.LogLevel()
-	// kilo rejects a model its own catalog does not list, so the id passes through verbatim,
-	// and an absent one leaves the CLI's default selection in place.
+	// kilo expects the provider-qualified id and rejects one its own catalog does not list, so it
+	// passes through verbatim; a bundle that names none leaves the CLI's default selection in place.
 	cfg.Model = doc.ModelID()
 	// RuntimeTelemetry stays zero: a span may only name a runtime the weaver registry knows, and it
 	// has no kilo entry. A partial identity would also fail Config.Validate, which requires

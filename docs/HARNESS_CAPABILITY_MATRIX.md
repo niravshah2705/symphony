@@ -51,7 +51,7 @@ and the CLI's contract for it is unconfirmed.
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the process, so it is not a `PendingTurn` park; nothing compiles `ask_tools` yet, so deployed runs stay unattended) | ⛔ | ⛔ |
 | Session / continuation resume | ✅ | ✅ | ✅ (CLI thread) | ✅ (CLI session) | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
 | Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
@@ -59,11 +59,11 @@ and the CLI's contract for it is unconfirmed.
 | Plugins | ✅ | ◑ (no hooks/commands/exec/implicit-MCP) | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — remote servers | ◑ HTTP+SSE whole-server | ◑ Streamable-HTTP + allowed-tools | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | MCP — per-tool selection | ⛔ (planned) | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
-| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
+| MCP — HITL approval | ✅ | ✅ | ⛔ | ❓ | ❓ | ❓ | ❓ | ◑ (ask rules accept `mcp__<server>__*`, but no BYO harness wires an MCP server for one to gate) | ❓ | ❓ |
 | Built-in tools | ✅ | ✅ | ◑ | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) | ◑ (CLI defaults) |
 | Attached files reach the agent | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) | ✅ (workspace) |
-| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ✅ (a tenant turn reached the LiteLLM origin and had its key substituted) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) | ⛔ (hosted-only) | ◑ (substitution renders; no ADK loader, so no request) | ◑ (substitution renders; no ADK loader, so no request) |
-| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ✅ (`byo` Harness; the digest now carries `config.FromADK` and a tenant turn completed) | ◑ (`byo` Harness; no ADK loader, so a bundle fails at config decode) | ◑ (`byo` Harness; no ADK loader) | ✅ (`byo` Harness) | ◑ (`byo` Harness; no ADK loader) | ◑ (`byo` Harness; no ADK loader) |
+| Runs under egress proxy (no raw key in agent) | ✅ | ✅ | ✅ | ◑ (substitution renders; no published image dials that origin) | ✅ (a tenant turn reached the LiteLLM origin and had its key substituted) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ⛔ (hosted-only) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) | ◑ (substitution renders; the ADK reader landed, no tenant turn observed yet) |
+| In-cluster kagent execution | ✅ | ✅ | ✅ (`byo` Harness) | ◑ (`byo` Harness, no published image routes the tenant LiteLLM) | ✅ (`byo` Harness; the digest now carries `config.FromADK` and a tenant turn completed) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ✅ (`byo` Harness) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) | ◑ (`byo` Harness; the ADK reader landed, the pinned digest predates it) |
 | Cross-session memory — recall (bound claude-mem MCP server) | ✅ (HTTP+SSE whole-server) | ✅ (Streamable-HTTP) | ⛔ (no MCP config) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | Cross-session memory — capture (lifecycle hooks in the image) | ⛔ (no node/bun runtime) | ⛔ (no node/bun runtime) | ⛔ (python-slim) | ⛔ (no hook file to register) | ⛔ | ⛔ | ⛔ | ◑ (see §6) | ⛔ | ⛔ |
 
@@ -133,10 +133,12 @@ Notes:
   document itself. See `docs/RUNTIME_IMAGES.md` and
   `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts`. Two halves then decide
   whether a turn is possible:
-  - **Decode the bundle.** `qoder`, `deepagent`, `deepseek` and `opencode` compile it in
-    `config.FromADK` (`opencode` through `go/harness/internal/adkconfig` + `config.Load`).
-    `gemini`, `pi`, `kilo` and `goose` still decode only their own strict native schema, so a
-    `byo` bundle dies at `decode config: json: unknown field "runtime"` before the CLI starts.
+  - **Decode the bundle.** All eight compile it in `config.FromADK`. Five (`opencode`, `gemini`, `pi`,
+    `kilo`, `goose`) share `go/harness/internal/adkconfig` behind `config.Load`; `qoder`, `deepagent`
+    and `deepseek` still carry a local projection of the same document. Until the last four of the
+    eight gained their reader, a `byo` bundle died at
+    `decode config: json: unknown field "runtime"` before the CLI started — so this half is only
+    decidable from the image each row pins, not from the source tree.
   - **Boot the image that carries it.** `qoder`, `deepagent` and `opencode` are `✅`: a tenant turn ran
     through each (`opencode`'s digest is the rebuild carrying its loader, and the turn answered on
     the row's own Nemotron id). `deepseek` is `◑` because no published image routes it at the tenant
@@ -147,6 +149,19 @@ Notes:
   LiteLLM origin — and the Actor is handed an inert placeholder. Every row that is not `✅`
   stays `experimental` in the fleet-local catalog: rendered, never waited on, absent from the
   chat picker.
+- **HITL has two shapes, and only one of them is a park.** `claude` and `codex` return a
+  `runtime.PendingTurn`: the turn is paused with state the Actor can restore, so the request survives
+  a restart and a resume continues it. `qoder` implements the live tier instead — qodercli's
+  `--permission-prompt-tool stdio` writes a `control_request` on stdout and blocks until the driver
+  answers on stdin, so the pause lives inside the CLI process. An Actor restart mid-ask therefore
+  loses the turn, and the executor refuses the resume ("runtime has no parked turn to continue")
+  rather than inventing a decision. Two invariants hold that up: `ask_tools` must name at least one
+  rule — projected into `--settings` as `{"permissions":{"ask":[…]}}` inline JSON, because
+  `--permission-mode default` on its own produces no asks at all — and in ask mode the prompt is
+  positional, since `--permission-prompt-tool stdio` conflicts with `--input-format stream-json`.
+  Nothing upstream compiles `ask_tools`, and no `byo` harness materializes `agent.http_tools` into
+  its CLI's MCP config, so the risk-only boundary `claude` draws at protected MCP servers has no
+  counterpart on the `byo` door yet: there is no server there for a gate to gate.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
