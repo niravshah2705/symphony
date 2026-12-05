@@ -1,0 +1,78 @@
+# a2ui-tools: shared A2UI v1.0 surface generator (streamable-HTTP MCP).
+# One platform-wide Deployment/Service in ns kagent (stateless, holds NO
+# credentials); the tenant chart renders one RemoteMCPServer CR per org
+# pointing at this Service — same shape as deploy/webfetch. Image built +
+# kind-loaded by fleet-local/scripts/fixes/t35-a2ui-tools.sh.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: a2ui-tools
+  namespace: kagent
+  labels:
+    app: a2ui-tools
+    app.kubernetes.io/part-of: kagent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: a2ui-tools
+  template:
+    metadata:
+      labels:
+        app: a2ui-tools
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: a2ui-tools
+          image: fleet-a2ui-tools:0.1.0
+          imagePullPolicy: Never
+          ports:
+            - name: mcp
+              containerPort: 8000
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            tcpSocket: { port: mcp }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: a2ui-tools
+  namespace: kagent
+  labels:
+    app: a2ui-tools
+spec:
+  selector:
+    app: a2ui-tools
+  ports:
+    - name: mcp
+      port: 8000
+      targetPort: mcp
+---
+# The tool is pure layout generation: it fetches nothing and calls nothing
+# outward, so the pod is denied ALL egress. A prompt-injected tool call
+# therefore cannot use it as a network pivot.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: a2ui-tools-egress-deny
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app: a2ui-tools
+  policyTypes:
+    - Egress
+  egress: []
