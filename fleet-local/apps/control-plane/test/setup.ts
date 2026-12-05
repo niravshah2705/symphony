@@ -6,9 +6,6 @@ process.env.GOOGLE_CLIENT_ID ??= 'test-client-id.apps.googleusercontent.com';
 process.env.FLEET_SESSION_SECRET ??= 'test-session-secret-not-a-real-key';
 process.env.LITELLM_MASTER_KEY ??= 'sk-test-master';
 process.env.FLEXPRICE_API_KEY ??= 'test-flexprice-key';
-// Not a credential, and it must be set or the flexprice step skips its subscription branch
-// entirely (config reads FLEXPRICE_PLAN_ID at boot, and an empty value is "no subscription").
-process.env.FLEXPRICE_PLAN_ID ??= 'plan_test';
 process.env.LANGFUSE_SECRET_KEY ??= 'sk-lf-test';
 process.env.OTEL_EXPORTER_OTLP_ENDPOINT ??= 'http://127.0.0.1:4318';
 process.env.SWEEPER_INTERVAL_SECONDS ??= '3600';

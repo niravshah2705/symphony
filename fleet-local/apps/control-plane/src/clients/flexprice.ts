@@ -13,11 +13,14 @@ interface ListResponse<T> {
   items?: T[];
   customers?: T[];
   wallets?: T[];
+  plans?: T[];
+  prices?: T[];
+  meters?: T[];
   data?: T[];
 }
 
 function items<T>(res: ListResponse<T>): T[] {
-  return res.items ?? res.customers ?? res.wallets ?? res.data ?? [];
+  return res.items ?? res.customers ?? res.wallets ?? res.plans ?? res.prices ?? res.meters ?? res.data ?? [];
 }
 
 export interface Customer {
@@ -30,6 +33,18 @@ export interface Wallet {
   customer_id?: string;
   currency?: string;
   balance?: string | number;
+}
+export interface Plan {
+  id: string;
+  name?: string;
+}
+export interface Meter {
+  id: string;
+  name?: string;
+}
+export interface Price {
+  id: string;
+  display_name?: string;
 }
 
 export interface FlexpriceEvent {
@@ -108,6 +123,32 @@ export const flexprice = {
       headers: headers(),
       body: { cancellation_type: 'immediate', cancel_immediately_invoice_policy: 'generate_invoice' },
     });
+  },
+  // Plans carry no unique-name constraint, so the lookup is list-then-filter, exactly
+  // like scripts/seed-flexprice.sh resolves it — the two paths must agree on one plan.
+  async findPlanByName(name: string): Promise<Plan | undefined> {
+    const res = await fetchJson<ListResponse<Plan>>(url('/v1/plans?limit=200'), { headers: headers() });
+    return items(res).find((p) => p.name === name);
+  },
+  createPlan(body: Record<string, unknown>) {
+    return fetchJson<Plan>(url('/v1/plans'), { headers: headers(), body });
+  },
+  async findMeterByName(name: string): Promise<Meter | undefined> {
+    const res = await fetchJson<ListResponse<Meter>>(url('/v1/meters?limit=200'), { headers: headers() });
+    return items(res).find((m) => m.name === name);
+  },
+  createMeter(body: Record<string, unknown>) {
+    return fetchJson<Meter>(url('/v1/meters'), { headers: headers(), body });
+  },
+  async listPrices(planId: string): Promise<Price[]> {
+    const res = await fetchJson<ListResponse<Price>>(
+      url(`/v1/prices?entity_type=PLAN&entity_id=${encodeURIComponent(planId)}&limit=200`),
+      { headers: headers() },
+    );
+    return items(res);
+  },
+  createPrice(body: Record<string, unknown>) {
+    return fetchJson<Price>(url('/v1/prices'), { headers: headers(), body });
   },
   bulkEvents(events: unknown[]) {
     return fetchJson(url('/v1/events/bulk'), { headers: headers(), body: { events } });

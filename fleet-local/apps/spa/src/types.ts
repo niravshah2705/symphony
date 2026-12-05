@@ -114,6 +114,7 @@ export type OnboardingStepId =
   | 'org'
   | 'namespace'
   | 'project'
+  | 'plan'
   | 'flexprice'
   | 'key'
   | 'workflow'
@@ -227,6 +228,7 @@ export const STEP_META: StepMeta<OnboardingStepId>[] = [
   { id: 'project', diagram: 2, label: 'Default project' },
   { id: 'workflow', diagram: 3, label: 'Copy coding workflow' },
   { id: 'attach', diagram: 4, label: 'Attach agent to project' },
+  { id: 'plan', diagram: 10, label: 'Flexprice plan (global)' },
   { id: 'flexprice', diagram: 5, label: 'Flexprice customer + wallet' },
   { id: 'namespace', diagram: 6, label: 'Substrate namespace' },
   { id: 'agent', diagram: 7, label: 'Create Agent' },

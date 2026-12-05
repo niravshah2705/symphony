@@ -61,7 +61,7 @@ test('flexpriceStep mints its own wallet when only foreign wallets are listed', 
   const result = await flexpriceStep({
     orgId: '36ed6f95-dd95-4f6d-a97a-52fcb8b09953',
     orgName: 'sample-123',
-    results: {},
+    results: { plan: { planId: 'plan_named' } },
   } as never);
 
   assert.equal(result.walletId, 'wallet_mine');
@@ -73,11 +73,11 @@ test('flexpriceStep mints its own wallet when only foreign wallets are listed', 
   assert.equal(topup.path.split('/')[3], 'wallet_mine');
   assert.ok(!calls.some((c) => c.path.includes('wallet_foreign')), 'a foreign wallet was charged');
 
-  // The plan id comes from config, and a value that no longer exists in the Flexprice
-  // database 404s this call — which is why scripts/seed-flexprice.sh republishes it.
+  // The plan id comes from the global plan step's result — resolved by name at run time,
+  // never from a boot-config literal that goes stale when the Flexprice database is re-seeded.
   const sub = calls.find((c) => c.method === 'POST' && c.path === '/v1/subscriptions');
   assert.ok(sub, 'expected a subscription call');
-  assert.equal(sub.body.plan_id, 'plan_test');
+  assert.equal(sub.body.plan_id, 'plan_named');
   assert.equal(sub.body.currency, 'INR');
   assert.equal(sub.body.billing_period, 'MONTHLY');
 });
