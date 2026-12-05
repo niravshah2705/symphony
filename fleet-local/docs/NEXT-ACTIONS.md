@@ -206,14 +206,21 @@ billing blind spot). Four PRs, one seam:
   tree, 2026-11-24). Still manual: the browser click-through — a normal answer, an
   inline 401 with Retry, a >60 s turn, an `input-required` pause answered by
   typing into the composer.
-- **PR 4 — make the unreachable features real:** `mcp_require_approval` in the
-  tenant chart (no Agent CR sets `requireApproval` today), and HITL extension
-  declaration + approval payload. The card already advertises
-  `https://kagent.dev/extensions/hitl/v1`, so only the CR field and the harness
-  emission are missing. Thought-part emission, which used to head this list,
-  landed with `runtime.EventSink.ReasoningDelta`: `opencode`, `kilo`, `deepseek`
-  and `goose` mark their thinking blocks with `kagent.dev/a2a/thought`, and
-  `claude`/`qoder`/`pi`/`codex` still carry only the reasoning token count.
+- **PR 4 — landed for the reachable half, and its remaining gap is upstream, not
+  in this list.** `requireApproval` is a real chart field
+  (`kagent-tenant/templates/agenttemplate.yaml:39-51`) bound to a catalog row
+  (`onboarding/tenant-values.ts:441-443`), the harness emits the approval request
+  and parses the response, and a pause now carries a deadline: `hitl/timeout.ts`
+  sweeps an `awaiting_input` row past `sessions.awaiting_until` and posts a
+  **denial** — never an approval — so an unanswered request cannot park a task
+  forever, and the wait is not billed. Thought-part emission, which used to head
+  this list, landed with `runtime.EventSink.ReasoningDelta`: `opencode`, `kilo`,
+  `deepseek` and `goose` mark their thinking blocks with `kagent.dev/a2a/thought`,
+  and `claude`/`qoder`/`pi`/`codex` still carry only the reasoning token count.
+  What is still missing is a *source* for the ask list on the `byo` door: nothing
+  compiles `ask_tools` into a bundle, and no `byo` harness materializes
+  `agent.http_tools` into its CLI's MCP config, so there is no server for a
+  risk-only gate to gate (see `docs/HARNESS_CAPABILITY_MATRIX.md`).
 
 The OpenRouter key behind LiteLLM was dead and **was rotated 2026-11-23** into
 `litellm-fleet-secrets` `OPENROUTER_API_KEY` (+ `rollout restart deploy/litellm`);
