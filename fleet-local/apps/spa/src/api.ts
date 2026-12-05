@@ -5,6 +5,7 @@ import type {
   Org,
   OrgRow,
   OrgStatus,
+  PendingInterrupt,
   Project,
   ReconciledCosts,
   Session,
@@ -116,6 +117,13 @@ export const api = {
     ),
   closeSession: (orgId: string, sessionId: string) =>
     json<{ session: Session }>(`/api/orgs/${orgId}/sessions/${sessionId}/close`, { method: 'POST' }),
+  // What a conversation is paused on, read live from the task. The run stream that first
+  // said so is long closed by the time a reload asks, and answering is the run endpoint's
+  // job — this only tells the client there is a question to answer.
+  pendingInterrupt: (orgId: string, projectId: string, threadId: string) =>
+    json<{ interrupt: PendingInterrupt | null }>(
+      `/api/agui/orgs/${orgId}/projects/${projectId}/threads/${encodeURIComponent(threadId)}/interrupt`,
+    ),
   // Owner-only secure credentials. The value is collected client-side-encrypted at
   // secrets.archagentix.com and posted here as {shareId, keyMaterial}; the server
   // decrypts, burns, and stores it. Status is masked to 'tenant' | 'platform' | 'none'.

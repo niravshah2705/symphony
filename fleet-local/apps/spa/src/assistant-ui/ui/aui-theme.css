@@ -168,6 +168,28 @@
   margin-left: auto;
 }
 
+/* The queue of calls still waiting: only one decision goes out per resume, so the
+   rest are shown as what they are — next, not answerable yet. */
+.aui-hitl-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding-left: 1rem;
+  color: hsl(var(--aui-muted-foreground));
+}
+
+.aui-hitl-tool-state {
+  font-size: 0.75rem;
+  font-style: italic;
+}
+
+.aui-hitl-note {
+  margin: 0;
+  color: hsl(var(--aui-muted-foreground));
+  font-size: 0.75rem;
+}
+
 .aui-hitl-question {
   display: flex;
   flex-direction: column;

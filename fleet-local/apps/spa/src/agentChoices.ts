@@ -30,6 +30,11 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
     note: 'Anthropic provider on the kagent runtime.',
   },
   {
+    id: 'claude-hitl',
+    label: 'Nemotron 550B (Claude runtime, approvals on)',
+    note: 'The Nemotron model the other rows use, on the release claude harness, with the webfetch tool bound for approval: a turn that wants it pauses here for a yes/no instead of fetching on its own.',
+  },
+  {
     id: 'nemotron-codex',
     label: 'Nemotron 550B (Codex runtime)',
     note: 'OpenAI-compatible wire, responses API.',
