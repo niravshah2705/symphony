@@ -200,7 +200,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: goose
     type: byo
-    image: ghcr.io/niravshah2705/symphony/goose-runtime@sha256:68b7021508c4a98f9309da26e424edb34aefc002cf30306cfc15d9989f3b9297
+    image: ghcr.io/niravshah2705/symphony/goose-runtime@sha256:7e779396ff6d110c62f4c53e7a22e746eb4bfdcf7c29c07cc26d90fcadec036e
     command:
       - /usr/local/bin/goose-runtime
     env:
