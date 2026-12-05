@@ -164,16 +164,31 @@ export const harnessName = (runtime?: string) =>
         ? runtime
         : 'app';
 
+// A row can name the Harness its Agent binds instead of taking what its runtime implies.
+// The one that exists is `custom-claude`: this repo's claude-runtime image, newer than the
+// release's. It is an override, not a requirement — the release `claude` Harness ships the
+// same journal (`claude-pending`, `requireApproval`, `deferred_tool_use` are in its
+// kagent-claude binary) — and it is only bootable when its Claude CLI equals the
+// `expected_claude_version` the controller writes into the bootstrap. Keep this in sync with
+// the `harnesses` list below: a name that is never rendered makes an Agent whose Harness
+// reference the chart rejects.
+const boundHarness = (m: { runtime?: string; harness?: string }) => m.harness ?? harnessName(m.runtime);
+
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, projectId, naming, cfg } = input;
   const secretName = naming.secret;
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
   // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
   // Harness that does not exist would fail the chart's referential check with a
-  // message that does not name the missing image.
-  const catalog = input.catalog.filter((m) => !isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '');
-  const hasClaude = catalog.some((m) => m.runtime === 'claude');
-  const hasCodex = catalog.some((m) => m.runtime === 'codex');
+  // message that does not name the missing image. A row that names a Harness directly
+  // is held to the same gate — `custom-claude` only exists when the image is pinned.
+  const catalog = input.catalog.filter(
+    (m) =>
+      (!isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '') &&
+      (m.harness !== 'custom-claude' || cfg.customClaudeImage !== ''),
+  );
+  const hasClaude = catalog.some((m) => boundHarness(m) === 'claude');
+  const hasCodex = catalog.some((m) => boundHarness(m) === 'codex');
   // A row survives the image filter only when it is present, so this is the catalog's
   // own view of which BYO harnesses this tenant gets.
   const byoPresent = (runtime: ByoRuntime) => catalog.some((m) => m.runtime === runtime);
@@ -417,12 +432,21 @@ export function buildTenantValues(input: TenantValuesInput) {
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
       systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
-      mcp: [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
+      // An approvals row marks the servers whose calls must pause for a human. Today the
+      // mechanism is this field alone: a harness reads it as the protected-server list
+      // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), so a row
+      // that asks but marks nothing would never ask. webfetch is the marked one because
+      // it is the only server whose call leaves the workspace; claude-mem is not, because
+      // recall runs on every turn and a prompt per read is how approvals get turned off.
+      // A row with no `hitl` sends bare names, so its render is unchanged.
+      mcp: m.hitl
+        ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
+        : [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,
       template: `${m.id}-coding`,
-      harness: harnessName(m.runtime),
+      harness: boundHarness(m),
       // The egress policies an agent needs, in one place (see agentEgress above): the
       // Qoder endpoint is a third-party origin so it is granted explicitly rather than
       // inferred; a BYO deepagent/deepseek run needs the LiteLLM grant too, because no

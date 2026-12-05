@@ -22,7 +22,17 @@ export function chatModels(catalog: readonly ModelCatalogEntry[], available?: st
   const rows = catalog
     .filter((m) => !m.experimental)
     .filter((m) => !installed || installed.has(m.id))
-    .map((m) => ({ id: m.id, label: m.label, model: m.model, default: m.default === true }));
+    .map((m) => ({
+      id: m.id,
+      label: m.label,
+      model: m.model,
+      default: m.default === true,
+      // Which kind of pause this row can produce, so the picker can say "asks before
+      // acting" instead of letting a runtime that auto-approves everything look
+      // equivalent. Undefined means the run never asks. The runtime itself stays
+      // server-side (see the comment above).
+      ...(m.hitl ? { hitl: m.hitl } : {}),
+    }));
   if (!defaultModel) return rows;
   const chosen = rows.some((r) => r.id === defaultModel) ? defaultModel : rows[0]?.id;
   return rows.map((r) => ({ ...r, default: r.id === chosen }));

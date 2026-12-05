@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BYO_RUNTIMES,
   byoDialsTenantLitellm,
+  CLAUDE_HITL_CATALOG_ENTRY,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
@@ -296,6 +297,45 @@ test('an empty CUSTOM_CLAUDE_IMAGE renders no custom-claude harness', () => {
   const v = input({ cfg: cfg({ customClaudeImage: '' }) });
   assert.equal(v.harnesses.some((h) => h.name === 'custom-claude'), false);
   assert.equal(v.harnesses.map((h) => h.name).join(','), 'app,claude,codex,qoder');
+});
+
+// The approvals row is the only thing in the catalog that asks a human, and it is the
+// document's one user of both new fields: `harness` decides which claude the Agent runs on,
+// `hitl` decides whether its MCP binding gates. A render that quietly dropped either would
+// still onboard green.
+test('an approvals row gates its tool binding and rides the runtime claude harness', () => {
+  const v = input({ catalog: [...catalog, { ...CLAUDE_HITL_CATALOG_ENTRY }] });
+  assert.equal(v.agents.find((a) => a.name === 'claude-hitl-worker')?.harness, 'claude');
+  assert.deepEqual(
+    v.templates.find((t) => t.name === 'claude-hitl-coding')?.mcp,
+    [{ name: 'webfetch', requireApproval: true }],
+  );
+  // Every other row keeps the ungated spelling, so an existing tenant's document does not
+  // move when the approvals row is added beside it.
+  assert.deepEqual(v.templates.find((t) => t.name === 'mock-coding')?.mcp, ['webfetch']);
+});
+
+// `harness` overrides what the runtime implies, so an operator can move the row onto the
+// fleet-published claude-runtime. hasClaude/hasCodex are computed from the bound harness, not
+// the runtime, so naming one claude does not render both.
+test('a row naming custom-claude binds it and does not pull in the release claude harness', () => {
+  const v = input({ catalog: [{ ...CLAUDE_HITL_CATALOG_ENTRY, harness: 'custom-claude' }] });
+  assert.equal(v.agents.find((a) => a.name === 'claude-hitl-worker')?.harness, 'custom-claude');
+  assert.deepEqual(v.harnesses.map((h) => h.name), ['app', 'custom-claude']);
+  assert.equal(v.models.map((m) => m.name).join(','), 'claude-hitl');
+});
+
+test('a row naming an unpinned harness is dropped rather than left dangling', () => {
+  const v = input({ catalog: [{ ...CLAUDE_HITL_CATALOG_ENTRY, harness: 'custom-claude' }], cfg: cfg({ customClaudeImage: '' }) });
+  assert.equal(v.models.some((m) => m.name === 'claude-hitl'), false);
+  assert.equal(v.agents.some((a) => a.name === 'claude-hitl-worker'), false);
+  assert.equal(v.templates.some((t) => t.name === 'claude-hitl-coding'), false);
+  assert.equal(v.harnesses.some((h) => h.name === 'custom-claude'), false);
+  // The shipped row names no harness, so no image gates it: the release claude Harness is
+  // rendered from the row's own runtime.
+  const shipped = input({ catalog: [{ ...CLAUDE_HITL_CATALOG_ENTRY }], cfg: cfg({ customClaudeImage: '' }) });
+  assert.equal(shipped.agents.find((a) => a.name === 'claude-hitl-worker')?.harness, 'claude');
+  assert.deepEqual(shipped.harnesses.map((h) => h.name), ['app', 'claude']);
 });
 
 test('the other runtimes render exactly as before', () => {

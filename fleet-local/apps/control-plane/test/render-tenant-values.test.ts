@@ -22,16 +22,31 @@ const names = (values: { models: { name: string }[] }) => values.models.map((m) 
 
 test('excludeByo renders only the rows a sync script is allowed to build', () => {
   const values = renderTenantValues({ ...shared, excludeByo: true });
-  assert.deepEqual(names(values), ['mock', 'claudish', 'codexish']);
+  // `claude-hitl` is not a BYO row: it binds the release claude Harness this render already
+  // produces from its runtime, so excludeByo keeps it and no harness name stays unowned.
+  assert.deepEqual(names(values), ['mock', 'claudish', 'codexish', 'claude-hitl']);
   // No byo row survives, so no byo harness and no egress grant: those names stay owned by
   // the release, which is what keeps a t26 run from replacing a working byo Harness.
-  assert.deepEqual(values.harnesses.map((h: { name: string }) => h.name), ['app', 'claude', 'codex', 'custom-claude']);
+  assert.deepEqual(values.harnesses.map((h: { name: string }) => h.name), ['app', 'claude', 'codex']);
   assert.deepEqual(values.egress, []);
   assert.deepEqual(values.agents.map((a: { name: string; harness: string; egress?: string[] }) => [a.name, a.harness, a.egress]), [
     ['mock-worker', 'app', undefined],
     ['claudish-worker', 'claude', undefined],
     ['codexish-worker', 'codex', undefined],
+    ['claude-hitl-worker', 'claude', undefined],
   ]);
+  // The approvals row is the only one whose MCP binding asks: `requireApproval` is what
+  // reaches spec.tools[].mcp, and the claude adapter reads it as the server set to gate.
+  const templates = values.templates as { name: string; mcp: unknown }[];
+  assert.deepEqual(
+    templates.map((t) => [t.name, t.mcp]),
+    [
+      ['mock-coding', ['webfetch']],
+      ['claudish-coding', ['webfetch']],
+      ['codexish-coding', ['webfetch']],
+      ['claude-hitl-coding', [{ name: 'webfetch', requireApproval: true }]],
+    ],
+  );
   // The mirror this function replaces omitted the MCP description, so the release lost it
   // on every sync.
   assert.deepEqual(values.mcp, [
@@ -45,7 +60,7 @@ test('excludeByo renders only the rows a sync script is allowed to build', () =>
 
 test('the byo rows arrive with their harness, substitution and agent grant', () => {
   const values = renderTenantValues({ ...shared });
-  assert.deepEqual(names(values), ['mock', 'claudish', 'codexish', 'qoder', 'deepagent', 'deepseek']);
+  assert.deepEqual(names(values), ['mock', 'claudish', 'codexish', 'qoder', 'deepagent', 'deepseek', 'claude-hitl']);
   const byo = Object.fromEntries(values.harnesses.map((h: { name: string }) => [h.name, h]));
   assert.equal(byo.qoder.type, 'byo');
   assert.equal(byo.deepagent.image, digest('c'));
@@ -65,7 +80,7 @@ test('the byo rows arrive with their harness, substitution and agent grant', () 
 test('agentIds restricts the document the way onboarding does', () => {
   const values = renderTenantValues({ ...shared, agentIds: ['codexish'], excludeByo: true });
   assert.deepEqual(names(values), ['codexish']);
-  assert.deepEqual(values.harnesses.map((h: { name: string }) => h.name), ['app', 'codex', 'custom-claude']);
+  assert.deepEqual(values.harnesses.map((h: { name: string }) => h.name), ['app', 'codex']);
   // A declined claude row loses its harness too — that is the pruning path catalog_owned
   // hands to catalog_merge.
   assert.equal(values.templates.length, 1);
@@ -106,6 +121,9 @@ test('the deployment catalog is what the BYO pins actually produce', async () =>
     'qoder',
     'deepagent',
     'deepseek',
+    // The approvals row last: withClaudeHitlCatalog appends it unconditionally — no image
+    // gates it, because `runtime: 'claude'` binds the Harness the release itself renders.
+    'claude-hitl',
   ]);
 });
 

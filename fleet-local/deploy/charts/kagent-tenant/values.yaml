@@ -194,7 +194,10 @@ templates:
     outputSchemaFrom: {}
     outputSchemaStrict: false
     tools: []
-    # Unprefixed names from `mcp` above; each renders one tools[].mcp entry.
+    # Entries from `mcp` above; each renders one tools[].mcp binding. Either a bare
+    # name, or {name, requireApproval} — the latter sets spec.tools[].mcp.requireApproval,
+    # which pauses the run before every call of that server's tools (see the
+    # approvalServerNames filter in go/harness/claude/internal/adapter/adapter.go).
     mcp: []
     skills: []
     plugins: []

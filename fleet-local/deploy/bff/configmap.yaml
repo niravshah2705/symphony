@@ -23,6 +23,14 @@ data:
   DEFAULT_PROJECT_BUDGET_USD: "20"
   DEFAULT_BUDGET_DURATION: 30d
   SWEEPER_INTERVAL_SECONDS: "60"
+  # How long an approval prompt stays somebody's decision before it becomes the
+  # platform's problem (src/hitl/timeout.ts). On expiry the sweep posts a DENIAL for a
+  # tool_approval_request and CANCELS an ask_user_request — it never approves, because an
+  # unattended auto-approve is the thing the pause exists to prevent. The same instant
+  # rides to the browser as the interrupt's `expiresAt`, so the countdown it shows and the
+  # deadline the BFF sweeps on are one clock. Bump it for a human-paced demo; 0 or a
+  # non-number falls back to 15.
+  FLEET_HITL_TIMEOUT_MIN: "15"
   # claude-mem (fleet-local, OPTIONAL, local-only): the single switch for
   # cross-session memory. When set, onboarding renders one claude-mem RemoteMCPServer
   # bound on every harness/template (recall), and the hook-bearing harness (qoder today;

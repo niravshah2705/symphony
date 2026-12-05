@@ -2,7 +2,7 @@
 // k8s Secrets in deploy/bff); nothing secret is baked into the repo. Defaults
 // point at the in-cluster service DNS of the kind cluster `flexprice-local`.
 
-import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, type ByoRuntime } from '@fleet-local/shared';
+import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, withClaudeHitlCatalog, type ByoRuntime } from '@fleet-local/shared';
 import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
 import type { ByoRuntimeSpec } from './onboarding/tenant-values.ts';
 
@@ -66,6 +66,30 @@ const byoImages = Object.fromEntries(BYO_RUNTIMES.map((runtime) => [runtime, byo
   ByoRuntime,
   string
 >;
+
+// `custom-claude` is an opt-in Harness: this repo's claude-runtime image, newer than the one
+// the kagent release ships. Empty — the default — renders no such Harness, so no Agent can
+// bind it. The approvals row does not need it: it rides the release's own `claude` Harness,
+// which carries the same pending-turn journal.
+//
+// The version coupling is why this stays an operator decision instead of a repin. The
+// controller writes `expected_claude_version` into the bootstrap descriptor and the runtime
+// exits at boot unless the Claude CLI inside the image equals it — a failure that looks
+// nothing like a version error from outside, because the actor never serves /readyz and the
+// Agent simply loops in ActorTemplateRetrying. kagent 1.0.0 pins 2.1.285 while
+// go/harness/runtime-images.csv publishes 2.1.334, so a published digest only boots next to
+// the kagent release it was built against.
+const customClaudeImage = opt('CUSTOM_CLAUDE_IMAGE', '');
+
+// A pause that expires instantly would answer a human's question before anybody read it, and
+// one that never expires strands the task; so a value that is not a positive number means
+// "the default", never "the number you typed". The sweep's denial and the card's countdown
+// both read this one clamp, which is what keeps them the same instant.
+const DEFAULT_HITL_TIMEOUT_MINUTES = 15;
+const clampHitlTimeout = (raw: string): number => {
+  const minutes = Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_HITL_TIMEOUT_MINUTES;
+};
 
 // claude-mem is one switch (the URL) and it must not be half-on: the URL points at the
 // guard sidecar, which answers 401 to anything it cannot verify. This process only mints
@@ -156,10 +180,7 @@ export const config = {
   // The `custom-claude` Harness runs the claude adapter on a fleet-published
   // claude-runtime image instead of the release-bundled one. Pinned by @sha256
   // digest: the Harness CRD rejects tag references (see kagent-tenant validation).
-  customClaudeImage: opt(
-    'CUSTOM_CLAUDE_IMAGE',
-    'ghcr.io/niravshah2705/symphony/claude-runtime@sha256:d88bbb3b8c823df38b31aebddd1b25469be3db9f43f9e3793aba08efdd27cf45',
-  ),
+  customClaudeImage,
   defaultOrgBudgetUsd: Number(opt('DEFAULT_ORG_BUDGET_USD', '50')),
   defaultProjectBudgetUsd: Number(opt('DEFAULT_PROJECT_BUDGET_USD', '20')),
   budgetDuration: opt('DEFAULT_BUDGET_DURATION', '30d'),
@@ -215,7 +236,14 @@ export const config = {
   // OpenRouter with this Secret's OPENROUTER_API_KEY, so it is the effective source.
   platformSecretName: opt('PLATFORM_SECRET_NAME', 'litellm-fleet-secrets'),
   platformSecretNamespace: opt('PLATFORM_SECRET_NAMESPACE', 'litellm'),
-  modelCatalog: withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), byoImages),
+  modelCatalog: withClaudeHitlCatalog(withByoCatalog(parseModelCatalog(process.env.FLEET_MODELS), byoImages)),
+  // How long a paused turn waits for a human before the platform answers for them.
+  // A tab that closes on an approval prompt would otherwise strand the task forever:
+  // the harness has a parked journal entry, the session row sits in 'awaiting_input'
+  // holding the org's offboarding gate, and nobody is left to click. Expiry is always a
+  // DENIAL — answering on a human's behalf with an approval would be exactly the
+  // unattended execution the pause exists to prevent.
+  hitlTimeoutMinutes: clampHitlTimeout(opt('FLEET_HITL_TIMEOUT_MIN', String(DEFAULT_HITL_TIMEOUT_MINUTES))),
 } as const;
 
 // A model id longer than this cannot be rendered as a shared-mode template name

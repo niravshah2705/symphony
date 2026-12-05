@@ -22,6 +22,9 @@ export interface SessionRow {
   meter_seconds: number | null;
   billed_seconds: number | null;
   awaiting_since: string | null;
+  // When an approval prompt stops being somebody's decision and becomes the
+  // platform's problem. See pauseTurn.
+  awaiting_until: string | null;
   turn: number;
   metered_seconds: number | null;
   metered_outcome: string | null;
@@ -29,7 +32,7 @@ export interface SessionRow {
 }
 
 const COLS =
-  'id, org_id, project_id, user_id, agent_name, agent_namespace, model, kagent_session_id, kagent_task_id, status, tier, started_at, ended_at, duration_seconds, metered_at, outcome, close_reason, meter_seconds, billed_seconds, awaiting_since, turn, metered_seconds, metered_outcome, thread_id';
+  'id, org_id, project_id, user_id, agent_name, agent_namespace, model, kagent_session_id, kagent_task_id, status, tier, started_at, ended_at, duration_seconds, metered_at, outcome, close_reason, meter_seconds, billed_seconds, awaiting_since, turn, metered_seconds, metered_outcome, thread_id, awaiting_until';
 
 export async function createSession(input: {
   orgId: string;
@@ -109,7 +112,7 @@ export async function settleTurn(
         SET status = 'closed', ended_at = now(),
             duration_seconds = EXTRACT(EPOCH FROM (now() - started_at)),
             meter_seconds = COALESCE(meter_seconds, billed_seconds, duration_seconds, 0) + $2,
-            outcome = $3, close_reason = $4, awaiting_since = NULL
+            outcome = $3, close_reason = $4, awaiting_since = NULL, awaiting_until = NULL
       WHERE id = $1 AND status <> 'closed'
       RETURNING ${COLS}`,
     [sessionId, seconds > 0 ? seconds : 0, outcome, reason],
@@ -119,15 +122,27 @@ export async function settleTurn(
 // input-required / auth-required: the agent is waiting on a human. The turn keeps
 // the compute it already spent, but the row stays open so the wait itself is
 // never billed and the conversation can resume.
-export async function pauseTurn(sessionId: string, seconds: number, reason: string | null = null): Promise<SessionRow | undefined> {
+//
+// `until` is the deadline after which the platform answers FOR the human — with a
+// denial, never an approval (see hitl/timeout.ts). It lives on the row rather than in
+// the process that streamed the turn because the reader is gone by then: the pause
+// closed the stream, and a browser tab is not a place a timer can survive in. A NULL
+// deadline means this row was paused before the deadline existed, so the sweep skips
+// it instead of inventing one.
+export async function pauseTurn(
+  sessionId: string,
+  seconds: number,
+  reason: string | null = null,
+  until?: string,
+): Promise<SessionRow | undefined> {
   return one<SessionRow>(
     `UPDATE sessions
-        SET status = 'awaiting_input', awaiting_since = now(), outcome = 'awaiting_input',
+        SET status = 'awaiting_input', awaiting_since = now(), awaiting_until = $4, outcome = 'awaiting_input',
             meter_seconds = COALESCE(meter_seconds, billed_seconds, duration_seconds, 0) + $2,
             close_reason = COALESCE($3, close_reason)
       WHERE id = $1 AND status <> 'closed'
       RETURNING ${COLS}`,
-    [sessionId, seconds > 0 ? seconds : 0, reason],
+    [sessionId, seconds > 0 ? seconds : 0, reason, until ?? null],
   );
 }
 
@@ -139,7 +154,7 @@ export async function beginTurn(sessionId: string): Promise<void> {
   await query(
     `UPDATE sessions
         SET status = 'running', turn = turn + 1, metered_at = NULL, turn_started_at = now(),
-            outcome = NULL, close_reason = NULL, awaiting_since = NULL
+            outcome = NULL, close_reason = NULL, awaiting_since = NULL, awaiting_until = NULL
       WHERE id = $1`,
     [sessionId],
   );
@@ -173,7 +188,7 @@ export async function abandonStaleTurns(cutoff: Date, outcome: Outcome): Promise
     `UPDATE sessions
         SET status = 'closed', ended_at = now(),
             duration_seconds = EXTRACT(EPOCH FROM (now() - started_at)),
-            outcome = $3, close_reason = $1, awaiting_since = NULL
+            outcome = $3, close_reason = $1, awaiting_since = NULL, awaiting_until = NULL
       WHERE status = 'running' AND turn_started_at < $2
       RETURNING ${COLS}`,
     ['the turn outlived the stream reading it — the platform lost it', cutoff, outcome],
@@ -253,4 +268,35 @@ export async function markMetered(sessionId: string, seconds: number, outcome: O
       WHERE id = $1`,
     [sessionId, seconds, outcome],
   );
+}
+
+// Paused turns whose approval deadline has passed, claimed as they are read.
+//
+// The claim IS the read: `FOR UPDATE SKIP LOCKED` inside the subselect means a second
+// replica running the same sweep takes different rows instead of posting the same
+// denial twice, and clearing `awaiting_until` in the same statement means a row that is
+// being answered stops being owed an answer. A row paused before this column existed has
+// no deadline and is skipped rather than back-dated — nobody asked it a question the
+// harness would accept an answer for.
+export async function claimExpiredApprovals(now: Date, limit = 20): Promise<SessionRow[]> {
+  const res = await query<SessionRow>(
+    `UPDATE sessions SET awaiting_until = NULL
+      WHERE id IN (
+        SELECT id FROM sessions
+         WHERE status = 'awaiting_input' AND awaiting_until IS NOT NULL AND awaiting_until <= $1
+         ORDER BY awaiting_until
+         FOR UPDATE SKIP LOCKED
+         LIMIT $2
+      )
+      RETURNING ${COLS}`,
+    [now, limit],
+  );
+  return res.rows;
+}
+
+// The denial could not be delivered — kagent was unreachable, not refusing. Hand the
+// row back to the next sweep instead of leaving a claimed row that waits forever: the
+// pause is real, so the deadline must stay real.
+export async function rearmApprovalDeadline(sessionId: string, until: Date): Promise<void> {
+  await query(`UPDATE sessions SET awaiting_until = $2 WHERE id = $1 AND status = 'awaiting_input'`, [sessionId, until]);
 }
