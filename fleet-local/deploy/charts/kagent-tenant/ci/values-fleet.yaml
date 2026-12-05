@@ -123,7 +123,7 @@ harnesses:
   # jt-/jrt-/pt- value is rejected, because it is frozen into the Actor snapshot.
   - name: qoder
     type: byo
-    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:4f8d7f095ad079f3a044c00bf359e671ae70380575c0d3619d2d445a57bddc6b
+    image: ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:8dbd52327b868dd90e114712f68c26bc91c05e1f0eba1dbc8b11409746538500
     command:
       - /usr/local/bin/qoder-runtime
     env:

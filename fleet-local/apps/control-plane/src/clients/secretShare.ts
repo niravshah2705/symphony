@@ -1,5 +1,6 @@
 import { webcrypto } from 'node:crypto';
 import { Firestore } from '@google-cloud/firestore';
+import { GoogleAuth } from 'google-auth-library';
 import { config } from '../config.ts';
 
 // Consumes a secrets.archagentix.com drop-box share: read the AES-256-GCM
@@ -71,10 +72,24 @@ export async function decryptShare(doc: ShareDoc, keyMaterialB64url: string): Pr
 }
 
 let client: Firestore | undefined;
-function firestore(): Firestore {
+async function firestore(): Promise<Firestore> {
   if (!client) {
     if (!config.secretsFirestoreProject) {
       throw new Error('secure-token collection is not configured (set SECRETS_FIRESTORE_PROJECT)');
+    }
+    // Resolve ADC (or fail) through an awaited call BEFORE constructing the client:
+    // a Firestore built without credentials rejects inside google-gax's background
+    // gRPC stub creation, outside any awaited chain — an unhandledRejection that
+    // kills the process. Checking here turns a misconfigured deployment into a
+    // clean 422 on the consume request.
+    try {
+      const authClient = await new GoogleAuth({
+        projectId: config.secretsFirestoreProject,
+        scopes: ['https://www.googleapis.com/auth/datastore'],
+      }).getClient();
+      await authClient.getAccessToken();
+    } catch {
+      throw new Error('the platform has no Google credentials to read the drop-box — attach a workload identity or leave SECRETS_FIRESTORE_PROJECT unset');
     }
     client = new Firestore({ projectId: config.secretsFirestoreProject, maximumDocumentsPerGet: 5000 });
   }
@@ -84,11 +99,11 @@ function firestore(): Firestore {
 function defaultStore(): ShareStore {
   return {
     async read(id) {
-      const snap = await firestore().collection(config.secretsShareCollection).doc(id).get();
+      const snap = await (await firestore()).collection(config.secretsShareCollection).doc(id).get();
       return snap.exists ? (snap.data() as ShareDoc) : undefined;
     },
     async burn(id) {
-      await firestore().collection(config.secretsShareCollection).doc(id).delete();
+      await (await firestore()).collection(config.secretsShareCollection).doc(id).delete();
     },
   };
 }
