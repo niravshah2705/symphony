@@ -153,6 +153,11 @@ fi
 # the orchestrator uses — a copy of the rates in Python would be the fourth rate table.
 # scripts/30-litellm.sh builds this same ConfigMap for an existing release: the two lists
 # must stay identical, or re-running one silently reverts the other.
+#
+# Nothing below restarts the pod FOR A CALLBACK EDIT: the chart's checksum/config hashes
+# configmap-litellm.yaml only, so when the values are unchanged this upgrade is a no-op and
+# the running proxy keeps its imported modules. Iterating on /callbacks/*.py is
+# scripts/30-litellm.sh --callbacks-only, which restarts explicitly.
 kc -n litellm create configmap litellm-callback \
   --from-file=flexprice_callback.py=deploy/litellm/flexprice_callback.py \
   --from-file=fleet_metadata.py=deploy/litellm/fleet_metadata.py \
