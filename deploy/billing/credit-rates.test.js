@@ -22,24 +22,68 @@ const card = rates.loadCard({ file: CARD_PATH });
 const litellm = YAML.parse(fs.readFileSync(path.join(ROOT, 'deploy', 'litellm', 'config.yaml'), 'utf8'));
 const gatewayModels = litellm.model_list.map((entry) => entry.model_name);
 
+// fleet-local serves a different name set, and it is the one actually running in
+// development: its own model_list, plus whatever the `openrouter/*` wildcard route is
+// asked for. A gate over the platform config alone is what let live traffic price
+// entirely from `defaults` while every test stayed green.
+const localValues = YAML.parse(fs.readFileSync(
+  path.join(ROOT, 'fleet-local', 'deploy', 'litellm', 'values-base.yaml'), 'utf8')).proxy_config;
+const localModels = localValues.model_list.map((entry) => entry.model_name);
+
+// Call names observed in FlexPrice via the wildcard route — legal requests that appear in
+// no model_list. The `:free` and mock rows are explicit zeros because those calls genuinely
+// cost nothing; pricing them from `defaults` would debit real credits for free traffic.
+const wildcardModels = [
+  'openrouter/anthropic/claude-sonnet-4',
+  'openrouter/openai/gpt-4o-mini',
+  'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  'openai/mock-gpt',
+];
+
+// The ONLY names that are allowed to cost nothing. A row outside this list that reads "0" is
+// an unbilled route: the run appears on the cost page with zero spend and nothing ever warns,
+// which is the mirror image of the free-mock-priced-at-claude bug below. Adding a name here is
+// a statement that we pay nothing upstream for it.
+//
+// What this CANNOT check is the other direction — that a non-zero row still matches what the
+// gateway is charging us. LiteLLM's cost map lives inside the pinned base image, not in this
+// repo, so that comparison is `fleet-local/scripts/verify-e2e.sh` against `/model/info` on a
+// running pod. The claude rows here are $3/$15-era list prices and the served map is now
+// $2/$10, so a card row being non-zero is a floor on correctness, not a proof of it.
+const freeRoutes = [
+  'mock-gpt',
+  'openai/mock-gpt',
+  'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+];
+
 test('the shipped card loads from the default path the loader computes', () => {
   assert.equal(rates.DEFAULT_CARD_PATH, CARD_PATH,
     'the Dockerfile COPY target, CREDIT_RATES_FILE and this default are one path');
   assert.equal(rates.rateCard({ file: CARD_PATH }).file, CARD_PATH);
 });
 
+// Names a caller can actually put in a request, across both gateway configs. A wildcard
+// entry is a route pattern, not a priceable name, so it is not a card row.
+const servedModels = [
+  ...new Set([
+    ...gatewayModels,
+    ...localModels.filter((name) => !name.includes('*')),
+    ...wildcardModels,
+  ]),
+];
+
 test('every model the gateway can serve has its own price row', () => {
-  const unpriced = gatewayModels.filter((name) => !card.models[name]);
+  const unpriced = servedModels.filter((name) => !card.models[name]);
   assert.deepEqual(unpriced, [], 'a gateway model with no row is priced from defaults — a guess');
 });
 
 test('the card prices nothing the gateway refuses to serve', () => {
-  const stale = Object.keys(card.models).filter((name) => !gatewayModels.includes(name));
+  const stale = Object.keys(card.models).filter((name) => !servedModels.includes(name));
   assert.deepEqual(stale, [], 'a row for an uncallable model is a stale rate card');
 });
 
 test('every gateway model resolves by name, not by provider fallback', () => {
-  for (const name of gatewayModels) {
+  for (const name of servedModels) {
     const price = rates.priceFor({ model: name }, { card });
     assert.equal(price.match, 'Card', `${name} must have an explicit row`);
     assert.ok(Number(price.input) >= 0 && Number(price.output) >= 0);
@@ -51,11 +95,23 @@ test('the claude and gpt rows carry the numbers the provider table produced', ()
   // old USD/1M list prices (claude 3 / 15, codex 2.5 / 10) at this card's own FX.
   const fx = Number(card.fx.usdToInr);
   for (const [family, usd] of [[/claude/, [3, 15]], [/gpt-/, [2.5, 10]]]) {
-    for (const name of gatewayModels.filter((m) => family.test(m))) {
+    for (const name of servedModels.filter((m) => family.test(m))) {
       const row = card.models[name];
       assert.equal(Number(row.input) / fx, usd[0], `${name} input rate`);
       assert.equal(Number(row.output) / fx, usd[1], `${name} output rate`);
     }
+  }
+});
+
+test('the no-cost routes are priced at zero on purpose', () => {
+  // These are the names the local stack actually serves. If they were ever left to
+  // `defaults`, every mock round-trip in development would debit real credits, and a
+  // `:free` upstream route would bill at the claude rate for a call we pay nothing for.
+  for (const name of ['mock-gpt', 'openai/mock-gpt', 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free']) {
+    const row = card.models[name];
+    assert.ok(row, `${name} must have an explicit row, not fall through to defaults`);
+    assert.equal(Number(row.input), 0, `${name} input rate`);
+    assert.equal(Number(row.output), 0, `${name} output rate`);
   }
 });
 

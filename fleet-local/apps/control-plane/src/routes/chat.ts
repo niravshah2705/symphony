@@ -60,7 +60,11 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
     return agentCard(
       project.agent_namespace,
       project.agent_name,
-      a2aHeaders({ orgId, projectId, userEmail: request.fleetUser!.email }, bearer, makeTraceparent()),
+      a2aHeaders(
+        { orgId, projectId, userId: request.fleetUser!.id, userEmail: request.fleetUser!.email },
+        bearer,
+        makeTraceparent(),
+      ),
     );
   });
 

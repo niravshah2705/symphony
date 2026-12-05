@@ -77,7 +77,7 @@ const dayCells = (count) => Array.from({ length: count }, (_, index) => {
 
 const HEATMAP = {
   degraded: false,
-  meter: 'fleet.llm_cost',
+  meter: 'ai-llm-token-credits',
   weeks: 13,
   total: money(640.88),
   partial: false,
@@ -87,7 +87,7 @@ const HEATMAP = {
 
 const TREND = {
   degraded: false,
-  meter: 'fleet.llm_cost',
+  meter: 'ai-llm-token-credits',
   range: '7d',
   window: { startUtc: '2026-11-14T00:00:00.000Z', endUtc: '2026-11-21T00:00:00.000Z', days: 7 },
   filters: {},

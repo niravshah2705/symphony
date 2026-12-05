@@ -159,7 +159,8 @@ export interface Breakdown {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  usd: number;
+  /** Token credits — the ledger unit (100 token credits = 1 credit = ₹1). Not USD. */
+  credits: number;
 }
 
 export interface CostRow extends Breakdown {
@@ -178,6 +179,12 @@ export interface OrgCosts {
   rows: CostRow[];
 }
 
+// The gateway's own spend ledger. NOT an independent number any more: LiteLLM accrues
+// `spend` from the same marked-up `response_cost` the billing event reads
+// (spend_tracking/spend_tracking_utils.py:851), so these figures are CREDITS (100 = ₹1) for
+// any window after `cost_margin_config` was deployed, and USD for the history before it.
+// A window that straddles that line is mixed-unit, which is why the costs page no longer
+// renders it beside the Flexprice column.
 export interface LitellmCrossCheck {
   globalDaily: { date: string; spend: number }[];
   teamSpend: Record<string, number>;

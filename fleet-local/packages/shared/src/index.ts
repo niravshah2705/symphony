@@ -1,11 +1,22 @@
 export * from './a2a.ts';
 export * from './agui.ts';
 
+// `userId` is the member UUID, `userEmail` the login. They were one field while only the
+// cost page read it; a billing event needs a stable id for attribution and an email is
+// neither stable nor a key, so the UUID keeps the `user_id` name and the email moves out.
 export const FLEET_HEADERS = {
   orgId: 'x-fleet-org-id',
   projectId: 'x-fleet-project-id',
   userId: 'x-fleet-user-id',
+  userEmail: 'x-fleet-user-email',
+  harnessId: 'x-fleet-harness-id',
+  sessionId: 'x-fleet-session-id',
 } as const;
+
+// kagent's own session header (internal/channel/models.go stamps `x-session-id`). The
+// callback reads it as a fallback so a kagent-routed run still carries a session even
+// though kagent does not carry our fleet baggage.
+export const KAGENT_SESSION_HEADER = 'x-session-id' as const;
 
 export const AUTH_HEADERS = {
   email: 'x-auth-request-email',
@@ -26,6 +37,9 @@ export const STRIPPED_CLIENT_HEADERS = [
   'x-fleet-org-id',
   'x-fleet-project-id',
   'x-fleet-user-id',
+  'x-fleet-user-email',
+  'x-fleet-harness-id',
+  'x-fleet-session-id',
   'x-user-id',
   'x-agent-name',
 ] as const;
@@ -34,10 +48,17 @@ export const BAGGAGE_KEYS = {
   orgId: 'fleet_org_id',
   projectId: 'fleet_project_id',
   userId: 'fleet_user_id',
+  userEmail: 'fleet_user_email',
+  harnessId: 'fleet_harness_id',
   conversationId: 'gen_ai.conversation.id',
 } as const;
 
-export const BILLABLE_TAGS = ['planning', 'skill', 'mcp'] as const;
+// The tag vocabulary that routes spend to a billable meter. `mcp` is kept rather than
+// renamed to `tool` because the live meters filter on `tag_planning`/`tag_skill`/`tag_mcp`
+// (fleet-local/deploy/flexprice/meters.json) and a rename orphans them mid-release; `tool`
+// and `plugin` are added beside it. Tag meters are NON-ADDITIVE — `tagged=true` matches any
+// non-empty tag list, so one call lands in every tag meter it belongs to.
+export const BILLABLE_TAGS = ['planning', 'skill', 'mcp', 'tool', 'plugin'] as const;
 
 export const MODELS = {
   mock: 'mock-gpt',
@@ -393,6 +414,55 @@ export function decodeBaggage(header: string | undefined): Record<string, string
   return out;
 }
 
+// The one place the fleet identity channel is built. Every producer of a billable run
+// must stamp through here, because the billing event's attribution is exactly these
+// fields: an org/project that arrives only from the virtual key's metadata is per-tenant
+// by construction, while user/harness/session have no key-side fallback at all, so a
+// caller that skips this helper bills an unattributable run.
+//
+// Baggage is the propagation channel (it survives into the actor when
+// OTEL_PROPAGATORS=tracecontext,baggage); the x-fleet-* headers are the static fallback
+// for the hops that drop it. Both are written from the same object so they cannot
+// disagree. The header VALUES replace whatever a client sent, and every name here is in
+// STRIPPED_CLIENT_HEADERS, so a browser cannot forge attribution on the proxy paths that
+// forward raw headers.
+export interface FleetIdentityFields {
+  orgId?: string;
+  projectId?: string;
+  userId?: string;
+  userEmail?: string;
+  harnessId?: string;
+  sessionId?: string;
+}
+
+export function fleetIdentityHeaders(id: FleetIdentityFields): Record<string, string> {
+  const session = id.sessionId ?? '';
+  const pairs: Record<string, string | undefined> = {
+    [FLEET_HEADERS.orgId]: id.orgId,
+    [FLEET_HEADERS.projectId]: id.projectId,
+    [FLEET_HEADERS.userId]: id.userId,
+    [FLEET_HEADERS.userEmail]: id.userEmail,
+    [FLEET_HEADERS.harnessId]: id.harnessId,
+    [FLEET_HEADERS.sessionId]: session,
+  };
+  // Empty means "this hop does not know", not "the identity is empty" — sending the
+  // header blank would let a later hop's value be overwritten by nothing.
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(pairs)) {
+    if (value) headers[name] = value;
+  }
+  const bag = encodeBaggage({
+    [BAGGAGE_KEYS.orgId]: id.orgId,
+    [BAGGAGE_KEYS.projectId]: id.projectId,
+    [BAGGAGE_KEYS.userId]: id.userId,
+    [BAGGAGE_KEYS.userEmail]: id.userEmail,
+    [BAGGAGE_KEYS.harnessId]: id.harnessId,
+    [BAGGAGE_KEYS.conversationId]: session,
+  });
+  if (bag) headers.baggage = bag;
+  return headers;
+}
+
 // One canonical UUID per org/project across every system and environment: no prefixes.
 export function customerId(orgUuid: string): string {
   return orgUuid;
@@ -494,6 +564,7 @@ export interface CostRow {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  usd: number;
+  /** Token credits, the ledger unit: 100 token credits = 1 credit = ₹1. Never USD. */
+  credits: number;
   actorSeconds: number;
 }

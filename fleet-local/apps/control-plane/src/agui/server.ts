@@ -45,7 +45,7 @@ export async function aguiRun(
 ): Promise<void> {
   const { run, turn } = turnFromRunAgentInput(body);
   const startedAt = Date.now();
-  const { session, message, agent } = await openTurn(ctx, turn);
+  const { session, message, agent, harness } = await openTurn(ctx, turn);
   // Watching starts before the dial: a client that closes during the connection
   // would otherwise leave the row open, and this leg owes the browser a terminal
   // event it can never receive.
@@ -62,7 +62,7 @@ export async function aguiRun(
     for (const event of events) reply.raw.write(sse.encodeSSE(event));
   };
 
-  const headers = identityHeaders(ctx, session.kagent_session_id ?? session.id);
+  const headers = identityHeaders(ctx, session.kagent_session_id ?? session.id, harness);
   // An abandoned question is a CancelTask, not a turn. The controller's reply to
   // the cancel is replayed as a one-frame stream, so settlement, the session row
   // and the encoder all witness an ordinary task that ended cancelled — rather

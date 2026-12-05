@@ -74,8 +74,12 @@ test('the scan actually covers the money code', () => {
     'services/billing/src/billing-api.js',
     'services/billing/src/auto-recharge-job.js',
     'services/billing/src/recharge-settle.js',
-    // It holds the one production exemption below, so the scan has to prove it is in scope.
+    // The gateway-spend reconciler reads usage records for a past window, so it is exactly
+    // where a provenance field would get re-read as money; the scan has to prove it is in scope.
     'services/billing/src/reconcile-gateway-spend.js',
+    // The second debit authority: allowlisted below, so the walker has to prove it reaches
+    // the file the allowlist names.
+    'services/billing/src/usage-debit-job.js',
     'public/js/views/cost.js',
     'e2e/persistent-footer.spec.js',
     'e2e-live/scripts/audit.js',
@@ -111,13 +115,26 @@ test('nothing reads the ledger journal', () => {
 });
 
 test('only approved money paths may move credits in FlexPrice', () => {
-  // One recharge credit site, one platform debit site, and bounded tooling. Anything else
-  // that can add credits is a second way to fund a wallet without an intent — the
-  // double-credit loop this repo had a "manual add credits" button for.
+  // Anything that can add credits without a quoted intent is the double-credit loop this
+  // repo had a "manual add credits" button for. The debit side needs a finer rule than
+  // "one debit site", because there are genuinely two kinds of debit and collapsing them
+  // is how a run ends up charged twice:
+  //   - platform-charge-job debits ONE monthly statement, keyed on the billing period, and
+  //     its quantity is an invoice total assembled from usage records.
+  //   - usage-debit-job debits ONE time window, keyed on `start--end`, and its quantity is
+  //     the meter SUM FlexPrice already computed from the gateway-posted events.
+  // They are distinct authorities with distinct replay keys, and they are mutually
+  // exclusive by price, not by this list: the only money-carrying `ai.usage` meter is
+  // `ai-llm-token-credits`, and the ₹83-per-USD `LLM Passthrough Cost` line that used to sit
+  // beside it is retired from the seed (see docs/BILLING_FLEXPRICE.md), so the month-end
+  // charge and the per-window charge cannot both be live on the same tokens. A THIRD
+  // debiter — one that re-derived a price or keyed on something else — is what this gate
+  // exists to stop.
   const ALLOWED = [
     'packages/shared-core/src/billing/flexprice-client.js', // the transport itself
     'services/billing/src/recharge-settle.js', // quoted intent → credits, once
     'services/billing/src/platform-charge-job.js', // monthly statement → debit, once
+    'services/billing/src/usage-debit-job.js', // metered window → debit, once, idempotent on the window
     'scripts/flexprice-phase5-verify.js', // destructive local money-boundary fixture
     'scripts/flexprice-provision.js', // operator bootstrap: FREE_CREDIT_GRANT
     'scripts/flexprice-phase1-probes.js', // contract probes, no product traffic
@@ -179,12 +196,12 @@ test('event provenance is written and audited, never read as money', () => {
     'packages/shared-core/src/store.js', // re-asserts it on an already-queued outbox row
     'packages/shared-core/src/billing/billing-outbox.js', // stamps it onto the event
     'scripts/flexprice-usage-verify.js', // asserts the stamped payload equals the record
-    // The one production READER, and it reads exactly one of the four: the rate a row was
-    // priced at, so a past window is compared at the rate it carried instead of today's
-    // (a rate move between the run and the report would otherwise invent a delta the size of
-    // the move). It never turns the tuple into a number a customer sees: the debit stays
-    // `token_credits`, and `inr_cost`/`provider_cost`/`provider_currency` stay unread here.
-    'services/billing/src/reconcile-gateway-spend.js',
+    // No production READER is exempted any more. The one that was — the gateway-spend
+    // reconciler, reading the rate a row was priced at so a past window could be compared at
+    // the rate it carried — went away with markup pricing: the gateway accrues credits now,
+    // the same unit the ledger holds, so a rate moves neither side and the join needs nothing
+    // but the multiplier constant. Re-exempting this file means reintroducing a currency
+    // conversion into a money read path.
   ];
   const names = ['providerCost', 'providerCurrency', 'fxRateToInr', 'inrCost',
     'provider_cost', 'provider_currency', 'fx_rate_to_inr', 'inr_cost'];

@@ -137,6 +137,36 @@ attached, representing **money collected**:
 Shape A is one number stated three ways — ₹590 in the header, ₹590 across the
 lines — and a half-written invoice cannot reach the customer's Zoho.
 
+#### Shape A as built (2026-12-05)
+
+The card's `credits-3500` offer, settled: Cashfree collects **₹2,360.00**
+(₹2,000.00 taxable + CGST ₹180.00 + SGST ₹180.00) and `recharge-settle.js` lands
+**3,500 credits** as two wallet rows. The document now written for that money:
+
+```
+POST /v1/invoices      idempotency_key: recharge:<orderId>:invoice
+  invoice_type: ONE_OFF · billing_reason: MANUAL · invoice_status: FINALIZED
+  currency: INR · customer_id: <the org's FlexPrice customer>
+  subtotal = total = amount_due = "2360.00"
+  line 1  "Credits package credits-3500"  "2000.00"   metadata fleet_gst=false,
+          fleet_package_id, fleet_price_lookup_key=package-credits-3500
+  line 2  "CGST @ 9%"                      "180.00"   fleet_price_lookup_key=gst-cgst-9
+  line 3  "SGST @ 9%"                      "180.00"   fleet_price_lookup_key=gst-sgst-9
+  total_tax: 0        metadata: auto_completed=true, fleet_order_id, fleet_org_id,
+            subtotal_paise/gst_paise/collected_paise, fleet_customer_gst_registered,
+            fleet_supplier_name, fleet_supplier_gstin, fleet_customer_gstin,
+            fleet_place_of_supply, fleet_gst_basis, fleet_gst_assumed, fleet_gst_type
+```
+
+Interstate is ONE IGST line at 18% (`gst-igst-18`), because the lines are iterated from
+`gst.quote.components` — the document never computes a split of its own. The call site is
+`rechargeInvoiceBody` + `ensureRechargeInvoice` in `services/billing/src/recharge-settle.js`,
+run as step 6b after the credit and best-effort: an invoice that throws leaves the order
+`SETTLED`, the credits untouched, and the reason on `flexprice_settlement.invoiceError`,
+because a re-run of `settle()` returns early on a settled order and a document can fail
+where an org's cure cannot. `metadata.wallet_transaction_id` is never sent (§4 trap above);
+`payment_status: SUCCEEDED` is reached only through `auto_completed`.
+
 ### Shape B — the statement invoice (zero-tax, used for the platform charge)
 
 Represents **money already consumed**, so GST on it would be a second charge on
@@ -432,7 +462,7 @@ tree and fails on any of: reading `account.balanceTokenCredits` (or any of its a
 calling `postEntry`/`refreshBalance`/`balanceFromLedger`/`currentBalanceTokenCredits`/
 `maybeAutoRecharge`, calling `listLedgerEntries(` outside `store.js`, moving credits
 outside the files allowed to (`flexprice-client.js`, `recharge-settle.js`,
-`platform-charge-job.js`, and the four provisioning/spike scripts), a
+`platform-charge-job.js`, `usage-debit-job.js`, and the four provisioning/spike scripts), a
 `balancePaise`/`balanceTokenCredits` anywhere under `public/`, naming an event's
 provenance tuple (`provider_cost`, `fx_rate_to_inr`, `inr_cost`) outside the files that
 author or audit it, a credit surface declaring a second currency formatter or wrapping a
@@ -440,6 +470,14 @@ credit figure in `inr()`, or a reference to the deleted
 `/api/billing/ledger` route. It covers `packages`,
 `services`, `public`, `scripts`, `e2e` and `e2e-live` — the last two because a test
 fixture that still claims the old money model teaches it to the next reader.
+
+The allowlist carries **two debit authorities**, deliberately, and they are not the same
+act. `platform-charge-job.js` debits one monthly **statement**, keyed on the billing period,
+from an invoice total. `usage-debit-job.js` debits one **time window**, keyed on
+`llm-usage:<org>:<start>--<end>`, from the `ai-llm-token-credits` meter sum the gateway
+callback feeds. Both are idempotent on their own key, so a replayed tick cannot double-move
+either. What makes the pair safe is not the list but the price: the credit line is provisioned
+at ₹0, so exactly one of the two carries money at any moment — see §12's cutover note.
 
 Still standing, on purpose: the Cashfree `SUBSCRIPTION_PAYMENT_SUCCESS` mandate
 spine (Phase 6). It is the one credit path with no quote and therefore no intent,
@@ -611,22 +649,27 @@ provisioner or `billing:flexprice:inspect` rather than copying them into code.
 is not committed. What the split is proven to do (probe D) and what it is not
 proven to do are different sentences — see §6 before describing it as a boundary.
 
-**Meters** — all `SUM`, all `reset_usage: DAILY`, and **two of them share one event
-name** because a deployed meter's aggregation cannot be repointed:
+**Meters** — all `SUM`, all `reset_usage: DAILY`, and **three of them share two event
+names** because a deployed meter's aggregation cannot be repointed:
 
 | Meter | event_name | aggregation field | Emitted by |
 |---|---|---|---|
-| `llm-token-credits` | `fleet.llm_cost` | `token_credits` | the outbox today (`billing-outbox.js`) |
+| `ai-llm-token-credits` | `ai.usage` | `token_credits` | **the live feed**: the LiteLLM cost callback, one event per gateway call (`fleet-local/deploy/litellm/flexprice_callback.py`, priced from `deploy/billing/credit-rates.yaml`) |
+| `llm-token-credits` | `fleet.llm_cost` | `token_credits` | the outbox (`billing-outbox.js`) — still written, no longer what the money reads answer from |
 | `llm-cost` | `fleet.llm_cost` | `cost_paise` | **nothing** — retired, kept published so the history it holds stays readable |
 | `actor-compute` | `fleet.actor_compute` | `duration_seconds` | Phase 4 runner STOP |
 | `deployment-minutes` | `fleet.deployment_minutes` | `minutes` | **nothing** (D8 — meter defined, no emitter; the UI renders it inert, not zero) |
 
 The rename of the subunit (`paise` → token credits) therefore needed a NEW meter rather
-than an edit, and a window that straddles it must be read from both: `llm-token-credits`
-for post-cutover days, `llm-cost` for the ones before. The integers are identical —
-nothing was rescaled — so a before/after comparison still means something. On a fresh
-stack `llm-cost` is never created (there is no history to preserve), and the provisioner
-says `retired / not created` rather than inventing an empty meter.
+than an edit, and so did the move of the writer (orchestrator outbox → gateway callback):
+a window that straddles either boundary must be read from both. The integers are identical
+across all three — nothing was rescaled — so a before/after comparison still means
+something. `services/billing/src/flexprice-reads.js` resolves `AI_USAGE` (`billing-outbox.js`)
+by NAME, so `fleet-local/deploy/flexprice/meters.json` and this provisioner publish the
+identical string; a stack missing it reports the credit meter as unavailable rather than
+showing a healthy customer with zero usage. On a fresh stack `llm-cost` is never created
+(there is no history to preserve), and the provisioner says `retired / not created` rather
+than inventing an empty meter.
 
 **Prices** — attached to the `fleet-catalog` plan, all INR:
 
@@ -636,14 +679,39 @@ says `retired / not created` rather than inventing an empty meter.
   (`§4`), so nothing may treat their presence as the reason a GST line was
   charged; and nothing may read `invoice.total_tax` as the GST amount, because it
   is always `0` on our invoices.
-- `meter-llm-token-credits` / `meter-llm-cost` / `meter-actor-compute` /
-  `meter-deployment-minutes` — usage prices, `USAGE`/`ARREAR`, **all at ₹0.00**.
-  `actor-compute` is 0 per D4; the two LLM lines are 0 because the debit for a run is
+- `meter-ai-llm-token-credits` / `meter-llm-token-credits` / `meter-llm-cost` /
+  `meter-actor-compute` / `meter-deployment-minutes` — usage prices, `USAGE`/`ARREAR`,
+  **all at ₹0.00**.
+  `actor-compute` is 0 per D4; the three LLM lines are 0 because the debit for a run is
   made from the usage record, priced by the YAML card (§1), so a non-zero per-unit price
-  on either would bill the same usage a second time to any tenant attached to a
-  subscription. `ensurePrice` converges the amount rather than reporting `existing`, which
+  on any of them would bill the same usage a second time to any tenant attached to a
+  subscription — and moving `meter-ai-llm-token-credits` off ₹0 IS the cutover decision,
+  which has to be taken together with (or instead of) the per-run debit job, never beside it. `ensurePrice` converges the amount rather than reporting `existing`, which
   is what takes a stack that was minted at ₹0.01 down to ₹0.00; its metadata is merged,
   not replaced, so `fleet_meter` survives the PUT.
+- `package-<card id>` — one `FIXED` line per purchasable package in
+  `deploy/billing/credit-rates.yaml`, at the **taxable subtotal** (₹2,000 for `credits-3500`,
+  not the ₹2,360 Cashfree collects; the `gst-*` rows stay the tax statement). Its metadata
+  mirrors the card's offer (`fleet_package_credits`, `fleet_package_base_credits`,
+  `fleet_package_bonus_credits`, `fleet_bonus_valid_days`, `fleet_coupon_bps`), so an invoice
+  or an analytics query can name what was sold; a package retired in the card
+  (`enabled: false`) is stamped `fleet_retired=true` rather than deleted. **This is a record,
+  never the author** — the card is read to write it, and `settle()` prices a recharge from the
+  frozen intent, so a stale or missing catalog line cannot change what a customer is charged
+  (probe C is the reason: `price_id` on a line is decoration and the total comes from the
+  header). **A recharge now also writes its Shape A invoice** (§4, "Shape A as built"):
+  `settle()` step 6b posts one document per settled order at the collected gross, and it names
+  the catalog by **lookup key in line metadata** — `fleet_price_lookup_key: package-credits-3500`,
+  `gst-cgst-9`, `gst-sgst-9` or `gst-igst-18` — never by a resolved `priceId`. That is deliberate:
+  reading the stack at settle time to find a price id would make an outage on their side a failure
+  on our money path, and probe C measured the id changes nothing about the amount. Two `fleet_*`
+  keys therefore join the reconciliation instead of being replaced by it: the per-recharge objects
+  FlexPrice has are now the invoice, the customer row, and the two wallet credit rows, and
+  `recharge-settle.js` stamps those with `fleet_package_id` too — `fleet_package_base_credits` on
+  the `PURCHASED_CREDIT_DIRECT` row, `fleet_package_bonus_credits` on the expiring
+  `FREE_CREDIT_GRANT` row. Group a recharge by the id, sum the two rows for the landed credits,
+  and read the rupee from the intent or from the invoice header: a row states only the credit it
+  granted, never the advertised total.
 - `rate-<provider>-input` / `rate-<provider>-output` × 7 providers — **no longer
   created.** They were a copy of `pricing.js` × `USD_TO_INR` that nothing read, and their
   own comment said they were a record rather than the money path. The card at
@@ -705,8 +773,27 @@ POST /cashfree/webhook · /razorpay/webhook
                             already settled → the GST recomputes to the intent's
                             own totals → the provider confirms the intent's
                             amount → credit `paiseToCredits(subtotalPaise)` →
-                            read the wallet back → only then status SETTLED.
+                            read the wallet back → **6b the Shape A invoice for the
+                            gross collected** → only then status SETTLED.
+                            6b is best-effort and runs after the credit: a document
+                            that fails is recorded on `flexprice_settlement.invoiceError`
+                            and the order still settles, because the org's cure cannot
+                            wait on an invoice and a re-run returns early on SETTLED.
 ```
+
+**The GST registration is a declaration, not an empty string.** `paymentInfo.gstRegistered`
+is `true` / `false` / `null`, and the PATCH refuses `true` without a GSTIN (`gstin_required`)
+because a GSTIN's first two digits ARE the place of supply. The answer freezes onto the intent
+(`gstRegistered`, `customerGstin`, `customerStateCode`), reaches both credit rows as
+`fleet_customer_gst_registered` / `fleet_place_of_supply` / `fleet_gst_basis`, and is converged
+onto the FlexPrice customer row by `updateCustomer` at settle — written from the same
+`paymentInfo`, never read back into a price, and a failed convergence is a warn
+(`flexprice_customer_not_converged`), never a refused settlement. `asked-and-declined` and
+`never-asked` therefore stay different statements on the document: the UI asks on the recharge
+panel (`public/js/views/cost.js`) and in Organization → Billing
+(`public/js/views/organization.js`), and `gst.quote` reports which basis priced the order
+(`placeOfSupply.basis`: `customer-gstin` or `supplier-state-default`, the latter always with
+`assumed: true`).
 
 `payment-providers.js` is the two adapters behind that seam (Cashfree takes rupees
 as a decimal string, Razorpay takes integer paise; both are verified, neither is
@@ -724,7 +811,7 @@ credited any PAID order with no server-side amount check; it now settles the
 ### Running it
 
 ```bash
-npm run billing:recharge:verify        # 53 checks against the live stack
+npm run billing:recharge:verify        # 72 checks against the live stack, incl. §4b the invoice
 npm run billing:recharge:verify -- --keep
 ```
 
@@ -933,6 +1020,56 @@ debit at ingest), the ingest outage is a **closed port** rather than a container
 restart, `gate.js` carries no usage field, and `pricing.js usdToPaise` is decimal
 arithmetic rather than the display-only helper D9 assumed it was.
 
+### The per-window usage debit, and its cutover
+
+`services/billing/src/usage-debit-job.js` is what makes a wallet actually fall on gateway
+traffic, and therefore what makes the gate's `exhausted`/`negative` answer mean something.
+Per org per tick it reads the `ai-llm-token-credits` meter for `(cursor, now − 5min]`,
+converts token credits to wallet credits at 100:1, and posts one `debitWallet` keyed on that
+window. The remainder below one credit is **carried**, not rounded away; an unreadable meter
+skips the tick rather than billing zero; a 409 closes the window and carries the whole amount,
+because the gate — not the job — is what stops an org earning more debt. The cursor, the carry
+and the debit commit together, and `commitCursor` rewrites the whole `flexprice` subdoc because
+`upsertBillingAccount` shallow-merges.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `USAGE_DEBIT_ENABLED` | `false` | Shadow: compute and log `usage_debit_shadow`, never call the wallet. |
+| `USAGE_DEBIT_LAG_MS` | `300000` | How far behind now a window ends, so batched event ingestion is not lost. |
+| `USAGE_DEBIT_MAX_WINDOW_MS` | `604800000` | Largest single window; longer backlogs are walked in bounded steps. |
+| `BILLING_JOB_DRY_RUN` / `--validate` | off | No wallet call **and** no cursor write, so the real run reads the same window. |
+
+**The cutover is one decision, not two.** Under markup pricing the money carrier is
+`ai-llm-token-credits`: one unit is one token credit, 100 of them are a credit (₹1), and the
+figure comes from the gateway's own `cost_margin_config` spend or the rate card. The
+₹83-per-USD `LLM Passthrough Cost (INR)` line that used to invoice the same tokens has been
+retired from the seed (`scripts/seed-flexprice.sh`, `deploy/flexprice/meters.json`,
+`prices-plan.json`), because at ₹83 per *credit* it would charge 8,300× what the tokens cost.
+A stack that still has it live must retire it in the same release that enables
+`USAGE_DEBIT_ENABLED` — that is the whole reason the job is shadow by default, and why
+`meter-ai-llm-token-credits` is provisioned at ₹0: the shadow log lines are what you diff
+against the invoice you are about to replace. `scripts/flexprice-usage-verify.js` step 9 holds
+that mechanically — the dry-run derivation must reproduce the rate card's figure, no
+`llm-usage:` transaction may exist while the pass is a shadow, exactly one meter sums
+`token_credits`, and no meter prices `gateway_spend_credits` or the retired `reported_cost`.
+Taking the cutover means both halves: move `meter-ai-llm-token-credits` off ₹0, and set
+`usage_debit_enabled = true` — then re-run the verifier and watch the wallet fall.
+
+**The passthrough line was not the only double-charge.** Measured live on the local stack,
+eight meters aggregate `ai.usage`, and six of the seven legacy ones carry a non-zero price:
+`LLM Input/Output Tokens (untagged)` and `LLM Passthrough Cost (untagged)` (filter
+`tagged=false`), plus `MCP Tokens`, `Skill Tokens`, `Planning Input/Output Tokens`
+(`tag_mcp` / `tag_skill` / `tag_planning`). An untagged run is therefore priced by the
+passthrough line *and* the untagged token pair today, and would be priced a third time by the
+credit debit; a tagged run would be priced by its tag meters *and* the credit debit. Because
+`meter-ai-llm-token-credits` carries no `filters`, it sums every `ai.usage` event — so the
+retire list at cutover is **all** priced `ai.usage` meters, not the one ₹83 row. Step 9
+enumerates them from `GET /v1/meters` rather than trusting the passthrough name alone, and
+fails the check if the credit debit is live while any of them is still priced.
+
+Until an org is enabled, its first tick only **seeds** the cursor, so no historical window is
+ever retro-billed.
+
 ### Phase 5 operating runbook
 
 **Monthly platform statement.** Run `npm run billing:platform:charge -- --validate`
@@ -980,11 +1117,51 @@ with the same plane role, update only `FLEXPRICE_API_KEY_INGEST` or
 two credentials, print them, or commit `deploy/flexprice/.env`; the split limits write
 capability and is not a read boundary.
 
+### The credit-exhaustion flag on the organization row
+
+A debit that the wallet refuses (`409 overdrawn`) writes a fact nobody can re-derive
+from a balance read: `Organization.billing_status = 'defunct'`. The org row is the
+single authority for it — the two literals live in
+`services/org/app/models/organization.py:BILLING_STATUSES`, and
+`packages/shared-core/src/billing/org-status.js` is asserted equal to that tuple by
+test rather than restated. `active` and `defunct` are not a fund state:
+`fundState` is what the wallet says right now, the flag is the money decision that was
+taken and must survive the wallet read failing.
+
+| Concern | Where it is enforced | Reads |
+|---|---|---|
+| New workspace, personal project, environment retry | org service `require_solvent_org` → `402 funds_unavailable` | the row, in-process |
+| Sandbox creation | provisioner `handler.js` via the gate | flag + balance (it mounts `INTERNAL_API_TOKEN`) |
+| Scheduled ticks | gate `scheduledCallsDisabled` | flag + balance |
+| Runs enqueued/submitted | orchestrator `agent.js` `refuseUnfunded`, gateway admission | balance; the flag only where a token exists |
+| Login, reads, the billing page, **refill** | never gated | — |
+
+The run-gate row is deliberately partial: `deploy/gcp/pipeline-infra.test.js` requires
+that the orchestrator's *app* container mounts no secret value, so `INTERNAL_API_TOKEN`
+lives on its egress-proxy sidecar only, and `org-status` reports "unconfigured" there —
+one warning, no request, no flag. A defunct org whose balance also reads exhausted is
+refused by the balance; what the flag adds at those two sites is the machine-readable
+`code: 'org_defunct'` telling an operator the refusal is persisted rather than transient.
+Enforcement of the flag itself stays with the two processes that can read the row.
+
+Failure directions are asymmetric on purpose:
+
+- **Flag unreadable** (no token, timeout, 5xx) → the previous cached value is kept and
+  marked stale, and a never-read flag is *not* defunct. An org-service outage must not
+  stop every solvent customer's runs.
+- **Unknown literal, missing row, `404`** → `active`. The writer can only send the two
+  literals; a value from an older deployment is not a reason to refuse.
+- **Fresh solvent balance with the flag still set** → runs are allowed, and the gate
+  logs `billing_org_status_flag_conflict` once. A flag that outranked its own cure would
+  be a lockout: only a settled recharge (`recharge-settle.js` →
+  `PATCH /internal/orgs/{id}/billing_status`) clears it, so a top-up that arrives by any
+  other path leaves `defunct` on the row while the money is already there.
+
 ### Cloud deployment and rollout
 
 FlexPrice is an external HTTPS endpoint. Terraform creates the secret containers
 `flexprice-api-key-ingest` and `flexprice-api-key-money` (readable by `billing-sa`
-only) and never their values. The billing service and four Cloud Run Jobs share one
+only) and never their values. The billing service and five Cloud Run Jobs share one
 FlexPrice env map (`BILLING_GATE_POLICY=enforced`, `FLEXPRICE_DEPLOYMENT_MODE=production`):
 
 | Job | Entrypoint | Default schedule |
@@ -992,12 +1169,14 @@ FlexPrice env map (`BILLING_GATE_POLICY=enforced`, `FLEXPRICE_DEPLOYMENT_MODE=pr
 | `billing-auto-recharge` | `auto-recharge-job.js` | `0 * * * *` |
 | `billing-platform-charge` | `platform-charge-job.js` | `0 2 1 * *` |
 | `billing-credit-expiry` | `credit-expiry-job.js` | `15 * * * *` |
+| `billing-usage-debit` | `usage-debit-job.js` | `*/30 * * * *` |
 | `billing-reconcile` | `reconcile-gateway-spend.js` | `30 3 * * *` |
 
 Cloud Scheduler calls `jobs/<name>:run` directly as `billing-scheduler-sa`
 (`run.invoker` on each Job only). `/pubsub/billing-tick` now runs only the usage
-sweep, actor-session sweep and outbox drain. Locally, run a Job with
-`npm run job:<recharge|platform-charge|credit-expiry|reconcile> -w @software-factory/billing`.
+sweep, actor-session sweep and outbox drain — it moves no money, and the debit is a Job
+precisely so its cadence is an operator variable rather than a tick. Locally, run a Job with
+`npm run job:<recharge|platform-charge|credit-expiry|usage-debit|reconcile> -w @software-factory/billing`.
 
 1. Add each key: `printf '%s' "$KEY" | gcloud secrets versions add flexprice-api-key-ingest --data-file=-`
    (same for `-money`). The deploy fails closed until both have an enabled version.
@@ -1068,3 +1247,45 @@ secret containers.
    same `gst.quote` as a manual recharge) and let `settle()` credit it, or retire the
    mandate and keep recharges manual. The first is Phase 6's assignment; the second
    is a product decision nothing in the code can make.
+9. **Who is the price author for the credit card.** The debit now comes from the
+   gateway's marked-up cost map (`cost_margin_config`), while
+   `deploy/billing/credit-rates.yaml` still carries hand-written model rows that were
+   measured against an *un*marked map and have since drifted from it (−91% to +283%
+   across the priced models). Two ways out, and only one price author at the end:
+   (a) re-base every card row to `map × 100` and keep the card as the published
+   catalog only, or (b) debit the cloud from the gateway's `response_cost` and let the
+   card rows stand as marketing prices with no money attached. (a) is recommended — it
+   is what makes "one credit price author" true instead of aspirational. Until it is
+   chosen, the ±25% card↔map parity assertion is *not* written: it belongs in
+   `fleet-local/scripts/verify-e2e.sh` against the running `/model/info` (the cost map
+   lives inside the digest-pinned image, so a CI check would be comparing a file to a
+   copy of itself), and a gate that fails on a decision nobody took is noise.
+10. **A webhook receiver, eventually.** This release has none: `usage-debit` pulls the
+    meter on a schedule and `reconcile-gateway-spend` compares the two series, so a
+    FlexPrice `wallet.*` event is advisory only, per §5. Nothing may move an amount off
+    a webhook until a receiver exists with signature verification, an idempotency key,
+    and a store of what it already applied. That is a phase of its own, not a flag.
+11. **The recharge invoice is built and has two open dependencies** (§4 "Shape A as built").
+    Neither is a code decision, and both are why the document is written but not yet *proven*:
+    - ◻ **The supplier block is unset on any deployment that has not set it.** Terraform now
+      plumbs `FLEXPRICE_SUPPLIER_GSTIN` / `FLEXPRICE_SUPPLIER_NAME` beside
+      `FLEXPRICE_SUPPLIER_STATE_CODE` (`deploy.yml` passes both to plan and apply, and the
+      GSTIN's first two digits MUST equal the state code — `validateForBoot` refuses the
+      service at boot otherwise). For this product the pair is **27 · `27ABGCA7851D1ZN` ·
+      Archagentix Private Limited**, and `FLEXPRICE_SUPPLIER_STATE_CODE` is still `""` in the
+      repository variables, so every invoice is written with `fleet_supplier_gstin` absent and
+      the place of supply assumed. Setting the three variables is the operator step; nothing
+      in the code guesses the supplier.
+    - ◻ **`auto_completed` on a gross, multi-line document has never been observed live.**
+      It is proven for the zero-tax single-line statement (`docs/FLEXPRICE_FINDINGS.md` item
+      14, `platform-charge-job.js`); probe C recorded `payment_status` without asserting it.
+      `scripts/flexprice-recharge-verify.js` §4b is that first assertion. If it reports
+      `invoiceUnpaid`, the document is PENDING and honest — the fix is *not*
+      `PUT /v1/invoices/:id/payment`, which credits the wallet a second time (rule 3 in
+      `packages/shared-core/src/billing/flexprice-client.js`). A recharge whose invoice could
+      not be written stays unwritten: `settle()` returns early on a SETTLED order, so the gap
+      is visible in `flexprice_settlement.invoiceError` and closed by a backfill script, not
+      by a retry.
+    - **Zoho is out of scope for this change.** No sync, no new push: the earlier push to
+      FlexPrice plus this invoice is the record. The GST lines' rupees remain a disclosure for
+      whoever reads the document, never a figure FlexPrice computed (§4, and item 4 above).

@@ -617,9 +617,14 @@ async function renderOrgBilling(section, organization, isAdmin) {
   const credits = (val) => (val === null || val === undefined ? '—' : `${new Intl.NumberFormat('en-IN').format(Number(val) || 0)} credits`);
   const fundState = summary.fundState || 'unknown';
   const isBlocked = summary.fundsAvailable === false;
+  // The flag and the balance are two authorities, and they can disagree about which one
+  // is holding the account. When the flag is the reason, say the flag: "Out of Credit"
+  // on a wallet that has money on it reads as a bug, not as a state to be cleared.
+  const flagged = summary.billingStatus === 'defunct';
   const statusBadge = el('span', {
     class: `badge ${isBlocked ? 'warn' : (fundState === 'available' ? 'active' : '')}`,
-  }, fundState === 'negative' ? 'Balance Negative'
+  }, flagged && isBlocked ? 'Flagged Out of Credit'
+    : fundState === 'negative' ? 'Balance Negative'
     : fundState === 'exhausted' ? 'Out of Credit'
     : fundState === 'unknown' ? 'Balance Unknown' : 'Funds Available');
   const ar = summary.autoRecharge || {};
@@ -713,11 +718,28 @@ async function renderOrgBilling(section, organization, isAdmin) {
     const billingEmailInput = el('input', { type: 'email', placeholder: 'billing@example.com', value: pi.billingEmail || '' });
     const billingPhoneInput = el('input', { type: 'tel', placeholder: '9876543210', value: pi.billingPhone || '' });
     const taxIdInput = el('input', { type: 'text', placeholder: 'GSTIN / PAN / VAT (optional)', value: pi.taxId || '' });
+    // The three states the server keeps: registered (with a number), not registered, and never
+    // asked. A blank Tax ID alone cannot tell the first from the third, and the invoice has to.
+    const notRegisteredInput = el('input', { type: 'checkbox', ...(pi.gstRegistered === false ? { checked: 'checked' } : {}) });
+    const notRegisteredHint = el('small', { class: 'muted' }, 'GST is charged on the supplier state instead of your own, and the invoice records that you told us so.');
     const addressInput = el('input', { type: 'text', placeholder: 'Street address', value: pi.billingAddress?.line1 || '' });
     const cityInput = el('input', { type: 'text', placeholder: 'City', value: pi.billingAddress?.city || '' });
     const stateInput = el('input', { type: 'text', placeholder: 'State / Province', value: pi.billingAddress?.state || '' });
     const postalCodeInput = el('input', { type: 'text', placeholder: 'Postal code', value: pi.billingAddress?.postalCode || '' });
     const countryInput = el('input', { type: 'text', placeholder: 'IN', value: pi.billingAddress?.country || 'IN' });
+
+    const syncGstDeclaration = () => {
+      taxIdInput.disabled = notRegisteredInput.checked;
+      taxIdInput.value = notRegisteredInput.checked ? '' : taxIdInput.value;
+      notRegisteredHint.textContent = notRegisteredInput.checked
+        ? 'You are billed as an unregistered customer: GST on the supplier state, stated as a declaration on the invoice.'
+        : (taxIdInput.value.trim()
+          ? 'Registered: the GSTIN decides the state, so CGST/SGST or IGST follows its first two digits.'
+          : 'No GSTIN and no declaration: the tax split is assumed, and the invoice says it was.');
+    };
+    notRegisteredInput.addEventListener('change', syncGstDeclaration);
+    taxIdInput.addEventListener('input', syncGstDeclaration);
+    syncGstDeclaration();
 
     const savePiBtn = el('button', { type: 'submit', class: 'btn' }, 'Save Billing Information');
     const piForm = el('form', { class: 'org-form org-form-wide', style: 'display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 10px;' }, [
@@ -730,19 +752,28 @@ async function renderOrgBilling(section, organization, isAdmin) {
       el('label', { class: 'org-inline-field' }, [el('span', { class: 'muted' }, 'State / Region'), stateInput]),
       el('label', { class: 'org-inline-field' }, [el('span', { class: 'muted' }, 'Postal Code'), postalCodeInput]),
       el('label', { class: 'org-inline-field' }, [el('span', { class: 'muted' }, 'Country'), countryInput]),
+      el('div', { class: 'org-inline-field', style: 'grid-column: 1 / -1;' }, [
+        el('label', { class: 'radio-label' }, [notRegisteredInput, el('span', {}, 'Not registered for GST')]),
+        notRegisteredHint,
+      ]),
       el('div', { style: 'grid-column: 1 / -1; margin-top: 6px;' }, [savePiBtn]),
     ]);
 
     piForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       savePiBtn.disabled = true;
+      const taxId = notRegisteredInput.checked ? '' : taxIdInput.value.trim();
       try {
         await api.billing.updateConfig({
           paymentInfo: {
             billingName: billingNameInput.value.trim(),
             billingEmail: billingEmailInput.value.trim(),
             billingPhone: billingPhoneInput.value.trim(),
-            taxId: taxIdInput.value.trim(),
+            taxId,
+            // `true` only ever travels with the number it claims; an unchecked box with no
+            // GSTIN is the third answer, which the server stores as unknown rather than as a
+            // refusal it never heard.
+            gstRegistered: notRegisteredInput.checked ? false : (taxId ? true : null),
             billingAddress: {
               line1: addressInput.value.trim(),
               city: cityInput.value.trim(),

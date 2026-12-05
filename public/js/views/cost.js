@@ -140,12 +140,27 @@ export async function renderCost(view) {
         : ' The FlexPrice wallet could not be read, so runs are still allowed. This resolves itself on the next read.'),
     ]));
   } else if (!summary.fundsAvailable) {
-    const why = summary.fundState === 'negative'
-      ? 'a platform debit exceeded it'
-      : 'the credit is spent';
+    // The org row's flag outranks the balance here: `org_defunct` is the money
+    // decision that was taken and persisted, and it is the one that survives the
+    // wallet read changing underneath it. Its one exception is a fresh solvent
+    // balance, which the gate already resolves in favor of the money.
+    const why = summary.blockCode === 'org_defunct'
+      ? 'the organization is flagged out of credits'
+      : summary.fundState === 'negative'
+        ? 'a platform debit exceeded it'
+        : 'the credit is spent';
     content.push(el('div', { class: 'notice operational-notice operational-notice-warn' }, [
       el('strong', {}, 'Funds Unavailable — Runners & Scheduled Calls Disabled'),
       el('span', {}, ` Organization balance is ${creditAmount(summary.balanceCredits)} because ${why}. Add credits or configure auto-reload${summary.isAdmin ? ' below' : ''} to re-enable runner jobs and scheduled ticks.`),
+    ]));
+  } else if (summary.billingStatus === 'defunct') {
+    // Money came back through a path that is not a settled recharge, so the flag on the
+    // org row outlives the balance that set it. The gate admits runs on the fresh balance;
+    // the org service still refuses to create a workspace. Saying nothing here would make
+    // that 402 look unrelated to this page.
+    content.push(el('div', { class: 'notice operational-notice operational-notice-warn' }, [
+      el('strong', {}, 'Still Flagged Out of Credits'),
+      el('span', {}, ' The balance has recovered, so existing runs proceed, but new workspaces stay refused until a recharge settles and clears the flag.'),
     ]));
   }
 
@@ -342,6 +357,16 @@ function loadCashfreeSdk() {
   });
 }
 
+/**
+ * The tax split, in the words the customer needs: the same ₹360 arrived either because they
+ * told us a GSTIN or because we guessed, and only one of those is a fact on an invoice.
+ */
+function placeOfSupplyNote(pos) {
+  const state = pos.stateCode || '—';
+  if (pos.basis === 'customer-gstin') return `Place of supply: state ${state}, from your GSTIN · ${pos.type}.`;
+  return `Place of supply assumed as state ${state}. Answer the GST question below for the exact split.`;
+}
+
 function adminPanel(view, summary) {
   const ar = summary.autoRecharge || {};
   const currentMode = ar.mode || 'amount';
@@ -363,6 +388,46 @@ function adminPanel(view, summary) {
   const payBtn = el('button', { type: 'button', class: 'btn primary' }, 'Pay and add credits');
   payBtn.disabled = true;
   let chosen = null;
+
+  // An empty GSTIN used to answer two different questions — "this org is not registered" and
+  // "nobody asked" — and a Shape A invoice may not state a guess as a fact. So the panel that
+  // shows the tax line also asks the question, because this is the only screen where the answer
+  // changes a number the admin is about to pay.
+  const declared = summary.paymentInfo || {};
+  const neverAsked = !String(declared.taxId || '').trim()
+    && declared.gstRegistered !== true && declared.gstRegistered !== false;
+  const askNote = el('small', { class: 'muted' }, 'GST is added to every recharge. Registered organizations are billed on their GSTIN state; everyone else on the supplier state.');
+  const gstinInput = el('input', { type: 'text', maxlength: '15', placeholder: 'GSTIN (15 characters)', 'aria-label': 'GSTIN' });
+  const saveGstinBtn = el('button', { type: 'button', class: 'btn' }, 'Save GSTIN');
+  const notRegisteredBtn = el('button', { type: 'button', class: 'btn' }, 'We are not registered');
+  const say = (msg) => clear(askNote).append(el('span', { class: 'muted' }, msg));
+  const saveDeclaration = async (paymentInfo, msg) => {
+    saveGstinBtn.disabled = true;
+    notRegisteredBtn.disabled = true;
+    try {
+      await api.billing.updateConfig({ paymentInfo });
+      toast(msg, 'ok');
+      renderCost(view);
+    } catch (err) {
+      // The server owns what a valid GSTIN is; its refusal is shown in its words, and the
+      // org's previous answer is untouched because nothing was written.
+      say((err && err.message) || 'Could not save that.');
+      saveGstinBtn.disabled = false;
+      notRegisteredBtn.disabled = false;
+    }
+  };
+  saveGstinBtn.addEventListener('click', () => {
+    const taxId = gstinInput.value.trim();
+    if (!taxId) return say('Enter the GSTIN, or choose “We are not registered”.');
+    return saveDeclaration({ taxId, gstRegistered: true }, 'GSTIN saved — re-quote to see the split it produces.');
+  });
+  notRegisteredBtn.addEventListener('click', () => saveDeclaration({ gstRegistered: false },
+    'Recorded as not registered — GST is charged on the supplier state, and the invoice says so.'));
+  const gstAsk = neverAsked ? el('div', { class: 'field-group' }, [
+    el('strong', {}, 'Is this organization registered for GST?'),
+    askNote,
+    el('div', { class: 'row' }, [gstinInput, saveGstinBtn, notRegisteredBtn]),
+  ]) : null;
 
   // The quote comes from the server because it IS the server's: ₹2,000 + CGST ₹180
   // + SGST ₹180 = ₹2,360 for 3,500 credits, and 1 credit = ₹1 on the subtotal, never
@@ -391,8 +456,8 @@ function adminPanel(view, summary) {
         el('strong', {}, `Pay ${inr(q.totalInr)} incl. GST ${inr(q.gstInr)}`),
         el('div', {}, `${formatNumber(q.prepaidCredits)} credits added · 1 credit = ₹1, so the ${inr(q.gstInr)} GST is collected and never spendable`),
         q.bonusTokenCredits ? el('div', { class: 'muted' }, `${formatNumber(Number(q.bonusCredits))} bonus credits, credited separately and expiring ${chosen.bonusValidDays} days after payment`) : null,
-        q.placeOfSupply && q.placeOfSupply.assumed
-          ? el('small', { class: 'muted' }, `Place of supply assumed as state ${q.placeOfSupply.stateCode}. Add your GSTIN in Organization → Billing for the exact split.`)
+        q.placeOfSupply
+          ? el('small', { class: 'muted' }, placeOfSupplyNote(q.placeOfSupply))
           : null,
         ...(data.warnings || []).map((w) => el('small', { class: 'muted' }, w === 'saved_tax_id_invalid'
           ? 'Your saved GSTIN is not valid, so it was ignored for this quote.'
@@ -559,6 +624,7 @@ function adminPanel(view, summary) {
         ]),
       ]),
       quoteBox,
+      gstAsk,
       field('Alert thresholds (credits, comma-separated)', thresholds),
       el('div', { class: 'field-group' }, [
         el('strong', {}, 'Auto-Reload Threshold Method (OpenAI style)'),

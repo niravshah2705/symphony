@@ -181,8 +181,20 @@ export const config = {
   // claude-runtime image instead of the release-bundled one. Pinned by @sha256
   // digest: the Harness CRD rejects tag references (see kagent-tenant validation).
   customClaudeImage,
-  defaultOrgBudgetUsd: Number(opt('DEFAULT_ORG_BUDGET_USD', '50')),
-  defaultProjectBudgetUsd: Number(opt('DEFAULT_PROJECT_BUDGET_USD', '20')),
+  // The opening wallet grant. A top-up number reaches the Flexprice wallet, never a
+  // LiteLLM `max_budget`, and the wallet is INR: 1 credit = ₹1, so ₹50 of opening
+  // credit is the number it has always been. The old name said `Usd` while granting
+  // rupees, which is how a currency step gets "fixed" into it later.
+  defaultOrgTopupCredits: Number(opt('DEFAULT_ORG_TOPUP_CREDITS', '50')),
+  // LiteLLM compares `spend` to `max_budget` numerically, and `spend` accrues AFTER
+  // `litellm_settings.cost_margin_config` (`proxy/spend_tracking/spend_tracking_utils.py:851`),
+  // so on a margin-configured gateway both are credits (1 credit = ₹1). 2,000 credits is
+  // where the old `$20` cap bit: list price × 100 is exactly what the gateway now counts.
+  // Carrying the `20` across unchanged would cap a project at ₹20 — 100× too early, and it
+  // would fail as a 429 that looks like a model error.
+  defaultProjectBudgetCredits: Number(opt('DEFAULT_PROJECT_BUDGET_CREDITS', '2000')),
+  // A duration LiteLLM parses (`30d` = reset every 30 days), not money: the name stays
+  // unitless on purpose so nobody reads it as a budget figure.
   budgetDuration: opt('DEFAULT_BUDGET_DURATION', '30d'),
   sweeperIntervalSeconds: Number(opt('SWEEPER_INTERVAL_SECONDS', '60')),
   // P6 model catalog (id/label/litellm model per chat-selectable model).

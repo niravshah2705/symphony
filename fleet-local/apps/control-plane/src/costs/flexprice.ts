@@ -58,17 +58,22 @@ export interface Breakdown {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  usd: number;
+  /** Token credits: 100 token credits = 1 credit = ₹1. Not dollars, and not USD x FX. */
+  credits: number;
 }
 
-const empty = (): Breakdown => ({ inputTokens: 0, outputTokens: 0, totalTokens: 0, usd: 0 });
+const empty = (): Breakdown => ({ inputTokens: 0, outputTokens: 0, totalTokens: 0, credits: 0 });
 const num = (v: string | undefined) => Number(v ?? 0) || 0;
 
+// `token_credits` is the only money-carrying property on the event. The field this used to
+// sum, `reported_cost`, held the gateway's USD; under markup pricing the gateway reports
+// credits, and a reader that kept the old name would either sum nothing (the property is
+// gone) or read a credit figure as rupees.
 function addUsage(acc: Breakdown, props: Record<string, string>): void {
   acc.inputTokens += num(props.input_tokens);
   acc.outputTokens += num(props.output_tokens);
   acc.totalTokens += num(props.total_tokens);
-  acc.usd += num(props.reported_cost);
+  acc.credits += num(props.token_credits);
 }
 
 export interface OrgCosts {
@@ -108,8 +113,11 @@ export function aggregateCosts(
   for (const ev of usage) {
     const p = ev.properties;
     addUsage(totals, p);
-    if (p.raw_team) addUsage((byProject[p.raw_team] ??= empty()), p);
-    if (p.raw_user) addUsage((byUser[p.raw_user] ??= empty()), p);
+    // Both keys are now emitted by the callback; the aliases were the old spelling, and
+    // `raw_user` held an email. Breaking down by the UUID means a user who changes their
+    // login does not split their own spend across two rows.
+    if (p.project_id) addUsage((byProject[p.project_id] ??= empty()), p);
+    if (p.user_id) addUsage((byUser[p.user_id] ??= empty()), p);
   }
   for (const ev of compute) {
     const secs = num(ev.properties.duration_seconds);
@@ -126,7 +134,7 @@ export function aggregateCosts(
     inputTokens: b.inputTokens,
     outputTokens: b.outputTokens,
     totalTokens: b.totalTokens,
-    usd: b.usd,
+    credits: b.credits,
     actorSeconds: actorByProject[projectId] ?? 0,
   }));
 

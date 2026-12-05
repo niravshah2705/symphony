@@ -49,6 +49,21 @@ if [ -n "$ORG_UUID" ]; then
     && ok "Flexprice events exist for $ORG_UUID" || bad "no Flexprice events for $ORG_UUID"
   bare=$(echo "$ev" | jq -r '(.events // .items // [])[0].external_customer_id // empty' 2>/dev/null)
   [ "$bare" = "$ORG_UUID" ] && ok "external_customer_id is bare UUID" || bad "customer id not bare UUID ($bare)"
+  # Identity completeness, reported by the callback itself: `missing_fields` is set per request
+  # when a billable call arrived without organisation_id / project_id / user_id / session_id /
+  # harness / model (fleet-local/deploy/litellm/flexprice_callback.py). A non-empty one is an
+  # event that spent credits no invoice can attribute, and the field list names the hop that
+  # dropped them — kagent stamps its own x-session-id and forwards none of the fleet baggage,
+  # so a `harness`/`user_id` gap is the kagent path, not the browser one.
+  ukev=$(fpcurl -G "http://api.flexprice.local/v1/events" --data-urlencode "external_customer_id=$ORG_UUID" \
+    --data-urlencode 'event_name=ai.usage' --data-urlencode 'limit=50' 2>/dev/null)
+  incomplete=$(echo "$ukev" | jq -r '[(.events // .items // [])[] | select(((.properties.missing_fields // "") | length) > 0)
+    | "\(.properties.harness // .metadata.harness // "no-harness"): \(.properties.missing_fields)"] | unique | join(" | ")' 2>/dev/null)
+  [ -z "$incomplete" ] && ok "ai.usage events carry the full identity set" \
+    || bad "unattributable spend — $incomplete"
+  priced=$(echo "$ukev" | jq -r '[(.events // .items // [])[] | select(((.properties.rate_match // "") == "Missing" or (.properties.rate_match // "") == "ZeroSpend")) | "\(.properties.model): \(.properties.rate_match)"] | unique | join(" | ")' 2>/dev/null)
+  [ -z "$priced" ] && ok "every ai.usage event was priced by the cost map or the card" \
+    || man "unpriced / zero-spend models on this window — $priced (add a credit-rates.yaml row or a gateway cost-map entry)"
 else
   man "set ORG_UUID=<uuid> to verify Flexprice events / bare UUID / group_by rows"
 fi
@@ -79,7 +94,7 @@ else
 fi
 
 echo "=== 9. limits: LiteLLM native budget + Flexprice alert config ==="
-man "set key max_budget=0.001 -> next call 429 (LiteLLM native); Flexprice alert config fires natively"
+man "set key max_budget=0.001 (credits) -> next call 429 (LiteLLM native); Flexprice alert config fires natively"
 
 echo "=== 10. spoofed identity headers stripped by nginx snippet ==="
 snip=$(kubectl -n fleet-system get ingress fleet-app -o jsonpath='{.metadata.annotations.nginx\.ingress\.kubernetes\.io/configuration-snippet}' 2>/dev/null)

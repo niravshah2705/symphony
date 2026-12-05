@@ -43,8 +43,8 @@ gate nobody trusts.
 | Rule | Gate | Deliberate break → the test that goes red |
 |---|---|---|
 | A number that becomes a wallet credit is `tokenCredits`; a number that is a payment or a tax is `paise` | `packages/shared-core/src/billing/token-credit-naming.test.js` | Rename `gst.js`'s `subtotalPaise` → `subtotalTokenCredits` (the *rupee-side* half fails); or reintroduce `costPaise` in any file under `packages/services/public/scripts/deploy/e2e/e2e-live` (the credit-side half fails). The scan also fails on a credit-side name in an e2e fixture, which is how a stale contract claim gets caught. |
-| FlexPrice is the only readable balance | `services/billing/src/balance-authority.test.js` | Read `account.balanceTokenCredits` in a new file, or move credits outside the allowed credit sites (`flexprice-client.js`, `recharge-settle.js`, `platform-charge-job.js` + four scripts). The reverse direction is held too: every file that *carries* an exemption is asserted to be inside the scan, so an exemption cannot outlive the scan that grants it. |
-| Provenance fields are audit payload, not money | same file, the name scan | Sum `record.inrCost` or `providerCost` on any read path. The names may appear only in the files that compute, persist, stamp or audit the tuple (`pricing.js`, `usage.js`, `store.js`, `billing-outbox.js`, `flexprice-usage-verify.js`), plus one exempted production reader: `reconcile-gateway-spend.js`, whose exemption is recorded as *one field only* — `fxRateToInr`, to compare a past window at the rate it carried. Name `inr_cost` there and you are outside what the exemption says. |
+| FlexPrice is the only readable balance | `services/billing/src/balance-authority.test.js` | Read `account.balanceTokenCredits` in a new file, or move credits outside the allowed money sites (`flexprice-client.js`, `recharge-settle.js`, `platform-charge-job.js`, `usage-debit-job.js` + four scripts). Two debit authorities are allowlisted deliberately — a monthly **statement** keyed on the billing period and a metered **window** keyed on `start--end` — and they are mutually exclusive by price, not by this list; a third debiter is what the gate stops. The reverse direction is held too: every file that *carries* an exemption is asserted to be inside the scan, so an exemption cannot outlive the scan that grants it. |
+| Provenance fields are audit payload, not money | same file, the name scan | Sum `record.inrCost` or `providerCost` on any read path. The names may appear only in the files that compute, persist, stamp or audit the tuple (`pricing.js`, `usage.js`, `store.js`, `billing-outbox.js`, `flexprice-usage-verify.js`). There is no exempted production reader: `reconcile-gateway-spend.js` used to be one, for `fxRateToInr` alone, to compare a past window at the rate it carried — markup pricing made both sides of that join credits, so the exemption went with the conversion and re-adding it means putting a currency step back into a money read path. |
 | No provenance property becomes a group-by dimension | `services/billing/src/flexprice-reads.test.js` | Add `inr_cost` to the `DIMENSIONS` allow-list in `flexprice-reads.js`. |
 | A credit surface declares one currency formatter | `balance-authority.test.js` (`RUPEE_VIEWS`) | Import `inr()` into a credits-only view, or add a second `style: 'currency'` formatter. |
 | A read envelope carries no rupee field | `flexprice-reads.test.js` | Put `currency: 'INR'` or any `…paise` key on a `/overview`-shaped answer. |
@@ -263,19 +263,36 @@ defect — that is the FlexPrice leg of the reconciler, §3.7).
 npm run billing:reconcile
 ```
 
-The report now has to answer in the units the runs were priced in. Expect
-`fx: {asOf, ageDays, toleranceBps, stale}` and `coverage: {withRate, without}`, and:
+The report answers in the unit both sides now hold — token credits, with the gateway's own
+`spend` accrued in credits by `cost_margin_config`. Expect
+`band: {toleranceBps, aheadToleranceBps, source}` and `platform_says: {requests, spendCredits, tokenCredits}`, and:
 
-- a window whose events all carry `fx_rate_to_inr` → the band does **not** apply to them, so a
-  real pricing error cannot hide inside tolerance; the tolerance applies only to the
-  `coverage.without` share (pre-Stage-4 history and providers that never reported a cost);
-- past `stale_after_days` → `fx_stale`, not "who is ahead" — the honest answer when the rate
-  row is out of date;
-- a `flexprice_delta` of even **1 token credit** → a failure, not a warning.
+- a gateway total within `band.toleranceBps` **below** `we_recorded.comparableTokenCredits`, or
+  within `band.aheadToleranceBps` **above** it → `match`. The band is asymmetric because the two
+  halves answer different questions: `toleranceBps` is the card's own `reconcile.base_tolerance_bps`
+  and `aheadToleranceBps` adds `reconcile.gateway_margin_bps`, the published price gap between this
+  card (₹ per US dollar of cost) and a gateway that sells at cost × 100. Billing more than the
+  gateway served is customer-facing harm, so that side gets no margin excuse. Widening either is an
+  explicit card edit, and `max_tolerance_bps` caps the sum — a loader refusal, not a silent band;
+- a `flexprice_delta` of even **1 token credit** → a failure, not a warning;
+- a window that opens before `cost_margin_config` was deployed → the gateway accrued USD there,
+  so the delta is the multiplier and not a finding. Check the window against the rollout date
+  before acting on the line.
 
-A band breach on the platform leg now means a rate-card error (a model row missing so it
-priced from `defaults`, transposed input/output, a stale price). Remediation is to edit
-`deploy/billing/credit-rates.yaml` and redeploy — never to rotate FX.
+The margin costs sensitivity to buy the silence: gateway-served traffic that nothing metered must
+clear `band.aheadToleranceBps` (~23% of a window on the shipped card) before this leg notices it.
+And read the leg with its known offset: these card rows are the list prices from when the table was
+written, while the served cost map has moved (claude $3/$15 then, $2/$10 now), so measured dispersion
+of the gateway figure against our records runs roughly −91% to +283% depending on which family
+dominated the window. **A platform-leg breach today is that stale-price gap, not a defect** — the
+card's `reconcile` block states the two ways to close it (re-base the rows, or debit the cloud from
+the gateway's marked-up number), and both are money decisions. The FlexPrice leg is the half with
+signal until one of them lands.
+
+A breach after that is a rate-card question: a model row missing so it priced from `defaults`,
+transposed input/output, a card that has drifted from the gateway's cost map by more than the
+published margin, or enough requests the gateway served that nothing ever metered. Remediation is to
+edit `deploy/billing/credit-rates.yaml` and redeploy — there is no currency row left to rotate.
 
 ### 3.8 Metrics and the alert
 

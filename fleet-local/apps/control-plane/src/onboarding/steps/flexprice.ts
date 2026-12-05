@@ -21,7 +21,7 @@ export const flexpriceStep: StepExecutor = async (ctx) => {
   const wallet = wallets.find((w) => (w.currency ?? '').toLowerCase() === 'inr') ?? (await flexprice.createWallet(customer.id));
 
   try {
-    const topup = await flexprice.topupWallet(wallet.id, config.defaultOrgBudgetUsd, `${ctx.orgId}:flexprice:topup`);
+    const topup = await flexprice.topupWallet(wallet.id, config.defaultOrgTopupCredits, `${ctx.orgId}:flexprice:topup`);
     if (topup.invoice_id) await flexprice.payInvoice(topup.invoice_id);
   } catch (err) {
     if (!isConflict(err)) throw err;

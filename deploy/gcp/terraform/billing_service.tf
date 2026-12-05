@@ -85,10 +85,14 @@ locals {
   billing_flexprice_env = {
     # Both halves must be true: the feature switch AND the operator's cutover
     # decision. See the variable for why they are not one variable.
-    FLEXPRICE_ENABLED                 = tostring(var.flexprice_enabled && var.flexprice_billing_cutover_enabled)
-    FLEXPRICE_BASE_URL                = var.flexprice_base_url
-    FLEXPRICE_ENVIRONMENT_ID          = var.flexprice_environment_id
-    FLEXPRICE_SUPPLIER_STATE_CODE     = var.flexprice_supplier_state_code
+    FLEXPRICE_ENABLED             = tostring(var.flexprice_enabled && var.flexprice_billing_cutover_enabled)
+    FLEXPRICE_BASE_URL            = var.flexprice_base_url
+    FLEXPRICE_ENVIRONMENT_ID      = var.flexprice_environment_id
+    FLEXPRICE_SUPPLIER_STATE_CODE = var.flexprice_supplier_state_code
+    # The invoice's other tax identity: who is charging it. Public data, and the
+    # service refuses to boot when its state prefix disagrees with the state code.
+    FLEXPRICE_SUPPLIER_GSTIN          = var.flexprice_supplier_gstin
+    FLEXPRICE_SUPPLIER_NAME           = var.flexprice_supplier_name
     FLEXPRICE_DEPLOYMENT_MODE         = "production"
     FLEXPRICE_ALLOW_INSECURE_DEFAULTS = "false"
     BILLING_GATE_POLICY               = "enforced"
@@ -147,6 +151,9 @@ resource "google_cloud_run_v2_service" "billing" {
           BILLING_SWEEP_ENABLED = "true"
           CASHFREE_ENV          = var.cashfree_env
           CASHFREE_BASE_URL     = var.cashfree_base_url
+          # The settle clears the credit-exhaustion flag on the org row, and the gate reads
+          # it back; both are S2S calls to the org service.
+          ORG_URL = local.org_url
         })
         content {
           name  = env.key
@@ -183,6 +190,23 @@ resource "google_cloud_run_v2_service" "billing" {
           secret_key_ref {
             secret  = google_secret_manager_secret.cashfree_secret_key.secret_id
             version = "latest"
+          }
+        }
+      }
+
+      # Count-gated exactly as the Jobs gate it: no token => no env => the org S2S fails
+      # closed rather than sending an unauthenticated write. `billing_invokes_org` and
+      # `billing_internal_token` are grants on this service account already (billing_job.tf),
+      # so the settle and the gate read work with no new IAM.
+      dynamic "env" {
+        for_each = toset(google_secret_manager_secret.internal_api_token[*].secret_id)
+        content {
+          name = "INTERNAL_API_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
           }
         }
       }

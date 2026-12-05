@@ -18,7 +18,7 @@
 import { randomUUID } from 'node:crypto';
 import { HITL_EXTENSION_URI } from '@fleet-local/shared';
 import { config } from '../config.ts';
-import { identityHeaders, type FacadeContext } from '../a2a/facade.ts';
+import { harnessFor, identityHeaders, type FacadeContext } from '../a2a/facade.ts';
 import { claimExpiredApprovals, rearmApprovalDeadline, settleTurn, type SessionRow } from '../db/sessions.ts';
 import { getUser } from '../db/users.ts';
 import { A2ARequestError } from '../a2a/contract.ts';
@@ -138,7 +138,12 @@ export async function expireApproval(session: SessionRow): Promise<string> {
     // sendTurn reads any such reply as a fresh pause. An expiry that re-armed its own deadline would
     // leave the row awaiting a human who has already been answered for, which is the opposite of the
     // one thing this leg exists to guarantee.
-    const rpc = await rpcEnvelope(session.agent_namespace, session.agent_name, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message: denialResume(taskId, ids) }, 120_000);
+    // The harness the resumed turn runs on, from the session's own model row: the LLM
+    // calls this denial unblocks are metered against the header carried here, and naming
+    // no harness would bill a claude/opencode turn to the kagent default. selectCatalog
+    // only filters rows, so the full catalog answers with the same runtime openTurn used.
+    const harness = harnessFor(config.modelCatalog, session.model ?? undefined);
+    const rpc = await rpcEnvelope(session.agent_namespace, session.agent_name, identityHeaders(ctx, session.kagent_session_id ?? session.id, harness), 'SendMessage', { message: denialResume(taskId, ids) }, 120_000);
     const delivery = deliverySettlement(rpc.status);
     if (delivery === 'retry') {
       // Undelivered is not answered: the pause is still real, so the deadline stays real.

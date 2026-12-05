@@ -151,6 +151,23 @@ function createFlexpriceClient({ config = FLEXPRICE, fetchImpl = globalThis.fetc
         (client, policy) => client.customers.getCustomerByExternalId(id, policy),
       );
     },
+    /**
+     * Update the org's customer row by its external id.
+     *
+     * It exists for the fields a customer's record has to agree on after the first settle:
+     * `gstin_registered` is a declaration about the org, and an org that answers the GST
+     * question a month late would otherwise have it live only in one invoice's metadata.
+     * Convergent, not authoritative — the row is written FROM `paymentInfo`, never read back
+     * into a price. The generated `updateCustomer` takes `externalCustomerId`, so the external
+     * id is the addressable key and no lookup is needed first.
+     */
+    updateCustomer: (externalId, customer = {}) => {
+      const id = scopedId('PUT customers/external/:external_id', 'externalId', externalId);
+      return money.invoke(
+        { method: 'PUT', pattern: 'customers/external/{external_id}', params: { external_id: id } },
+        (client, policy) => client.customers.updateCustomer(customer, undefined, id, policy),
+      );
+    },
     // There is no `meters` resource in the published spec at all.
     createMeter: (meter) => money.raw({ method: 'POST', pattern: 'meters', body: meter }),
     listMeters: () => money.raw({ method: 'GET', pattern: 'meters' }),
@@ -198,12 +215,13 @@ function createFlexpriceClient({ config = FLEXPRICE, fetchImpl = globalThis.fetc
      * PURCHASED_CREDIT_BONUS row which poisons `credits_available_breakdown`
      * while still returning HTTP 200.
      */
-    grantPromo: (walletId, { credits, expiresAt = null, priority = 0, idempotencyKey, description } = {}) => {
+    grantPromo: (walletId, { credits, expiresAt = null, priority = 0, idempotencyKey, description, metadata } = {}) => {
       if (!idempotencyKey) throw new TypeError('flexprice-client: grantPromo requires an idempotencyKey');
       return topUp(walletId, {
         transactionReason: 'FREE_CREDIT_GRANT',
         creditsToAdd: String(credits),
         priority,
+        ...(metadata ? { metadata } : {}),
         ...(expiresAt ? { expiryDateUtc: expiresAt } : {}),
         ...(description ? { description } : {}),
       }, idempotencyKey);

@@ -2,6 +2,10 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { LangfuseTrace, Org, Project, ReconciledCosts } from '../types';
 
+// The ledger unit is the token credit (100 = ₹1), so the Flexprice columns are counts and
+// never currency-formatted: a `$` in front of a credit figure is how the retired ₹83-per-USD
+// passthrough line gets re-derived by the next reader. `usd` remains for Langfuse, whose
+// trace cost genuinely is dollars.
 const usd = (n: number) => `$${n.toFixed(4)}`;
 const num = (n: number) => n.toLocaleString();
 const LANGFUSE_UI = 'http://localhost:3000';
@@ -52,8 +56,8 @@ export function Costs({ org }: { org: Org }) {
       {t ? (
         <div className="cards">
           <div className="card stat">
-            <div className="stat-value">{usd(t.usd)}</div>
-            <div className="muted small">LLM spend (Flexprice)</div>
+            <div className="stat-value">{num(t.credits)}</div>
+            <div className="muted small">LLM spend — token credits (100 = ₹1)</div>
           </div>
           <div className="card stat">
             <div className="stat-value">{num(t.totalTokens)}</div>
@@ -88,8 +92,7 @@ export function Costs({ org }: { org: Org }) {
                 <th>Input</th>
                 <th>Output</th>
                 <th>Total</th>
-                <th>USD (Flexprice)</th>
-                <th>USD (LiteLLM)</th>
+                <th>Credits (Flexprice)</th>
                 <th>Actor s</th>
               </tr>
             </thead>
@@ -100,14 +103,13 @@ export function Costs({ org }: { org: Org }) {
                   <td>{num(r.inputTokens)}</td>
                   <td>{num(r.outputTokens)}</td>
                   <td>{num(r.totalTokens)}</td>
-                  <td>{usd(r.usd)}</td>
-                  <td>{r.projectId ? usd(costs.litellm.teamSpend[r.projectId] ?? 0) : '—'}</td>
+                  <td>{num(r.credits)}</td>
                   <td>{num(Math.round(r.actorSeconds))}</td>
                 </tr>
               ))}
               {costs.flexprice.rows.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="muted">
+                  <td colSpan={6} className="muted">
                     No usage in this window.
                   </td>
                 </tr>
@@ -121,15 +123,17 @@ export function Costs({ org }: { org: Org }) {
               <tr>
                 <th>User</th>
                 <th>Total tokens</th>
-                <th>USD</th>
+                <th>Credits</th>
               </tr>
             </thead>
             <tbody>
               {Object.entries(costs.flexprice.byUser).map(([user, b]) => (
                 <tr key={user}>
-                  <td>{user}</td>
+                  {/* The member UUID, which is what the billing event attributes with. A login
+                      is not a stable key, so it is no longer the row identity. */}
+                  <td title={user}>{user.slice(0, 8)}…</td>
                   <td>{num(b.totalTokens)}</td>
-                  <td>{usd(b.usd)}</td>
+                  <td>{num(b.credits)}</td>
                 </tr>
               ))}
               {Object.keys(costs.flexprice.byUser).length === 0 ? (

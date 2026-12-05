@@ -526,6 +526,61 @@ test('create-order persists the quote as an intent, and verify-order settles it 
   }
 });
 
+test('a defunct org sees its flag on the summary and can still buy credits', async () => {
+  // The refusal is meant to stop spending, never the cure. `create-order` reaches the
+  // gateway without consulting the gate at all, so a top-up is possible while the org is
+  // marked defunct — and `/summary` has to say WHICH of the two authorities blocked it,
+  // or the customer reads "balance 0" on a wallet that has since been refilled.
+  const FLAG_ORG = 'org-defunct-flag';
+  const flagAdmin = { 'x-ai-fleet-billing-org-id': FLAG_ORG, 'x-ai-fleet-billing-org-role': 'ORG_ADMIN' };
+  const prevAppId = process.env.CASHFREE_APP_ID;
+  const prevKey = process.env.CASHFREE_SECRET_KEY;
+  delete process.env.CASHFREE_APP_ID;
+  delete process.env.CASHFREE_SECRET_KEY;
+  process.env.BILLING_ALLOW_MOCK_PAYMENTS = 'true';
+  const gate = require('@software-factory/shared-core/billing/gate');
+  const original = gate.ensureFundStatus;
+  gate.ensureFundStatus = async () => ({
+    orgId: FLAG_ORG,
+    gatePolicy: 'enforced',
+    balanceTokenCredits: 0,
+    walletId: 'wallet_flag',
+    state: 'exhausted',
+    stale: false,
+    isCachedFallback: false,
+    sandboxCreationDisabled: true,
+    scheduledCallsDisabled: true,
+    fundsAvailable: false,
+    fundStatus: 'unavailable',
+    code: 'org_defunct',
+    orgBillingStatus: 'defunct',
+    reason: 'This organization is out of credits. Add credits to resume runs; existing work and the billing page stay available.',
+  });
+  const server = await listen(createApp());
+  try {
+    const summary = await (await fetch(`${server.url}/api/billing/summary`, { headers: flagAdmin })).json();
+    assert.equal(summary.billingStatus, 'defunct', 'the org row flag must reach the page');
+    assert.equal(summary.blockCode, 'org_defunct', 'the page must be able to tell the flag from the balance');
+    assert.equal(summary.fundsAvailable, false);
+
+    const created = await fetch(`${server.url}/api/billing/cashfree/create-order`, {
+      method: 'POST',
+      headers: { ...flagAdmin, 'content-type': 'application/json' },
+      body: JSON.stringify({ packageId: PACKAGE_ID }),
+    });
+    assert.equal(created.status, 200, 'refill must never be gated on the balance it is correcting');
+    const { orderId } = await created.json();
+    assert.match(orderId, new RegExp(`^order_${FLAG_ORG}_`));
+    assert.equal(store.getRechargeIntent(orderId).status, 'QUOTED');
+  } finally {
+    gate.ensureFundStatus = original;
+    await server.close();
+    delete process.env.BILLING_ALLOW_MOCK_PAYMENTS;
+    if (prevAppId !== undefined) process.env.CASHFREE_APP_ID = prevAppId;
+    if (prevKey !== undefined) process.env.CASHFREE_SECRET_KEY = prevKey;
+  }
+});
+
 test('the Razorpay path picks its gateway, proves its signature, and settles nothing without it', async () => {
   const RZP_ORG = 'org-razorpay-flow';
   const rzpAdmin = { 'x-ai-fleet-billing-org-id': RZP_ORG, 'x-ai-fleet-billing-org-role': 'ORG_ADMIN' };
@@ -771,6 +826,78 @@ test('a saved GSTIN is validated on the way in and decides the tax split on the 
     assert.equal(assumed.quote.placeOfSupply.assumed, true, 'a cleared GSTIN goes back to an assumed intrastate split, visibly');
   } finally {
     await server.close();
+  }
+});
+
+// "Not registered" and "never asked" are different statements on a tax document, and both
+// arrived as an empty `taxId`. `gstRegistered` is what makes the first one storable without
+// pretending the second one is an answer.
+test('the GST registration declaration is tri-state, and "registered" refuses to arrive without a number', async () => {
+  const DECL_ORG = 'org-gst-declaration';
+  const admin = { 'x-ai-fleet-billing-org-id': DECL_ORG, 'x-ai-fleet-billing-org-role': 'ORG_ADMIN' };
+  const server = await listen(createApp());
+  const prevFlag = process.env.BILLING_ALLOW_MOCK_PAYMENTS;
+  // Only create-order needs it: the quote route writes nothing, so it answers with
+  // no gateway configured. An intent is what has to carry the declaration.
+  process.env.BILLING_ALLOW_MOCK_PAYMENTS = 'true';
+  const putConfig = (body) => fetch(`${server.url}/api/billing/config`, {
+    method: 'PUT', headers: { ...admin, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const recharge = () => fetch(`${server.url}/api/billing/recharge`, {
+    method: 'POST', headers: { ...admin, 'content-type': 'application/json' }, body: JSON.stringify({ packageId: PACKAGE_ID }),
+  });
+  const createOrder = () => fetch(`${server.url}/api/billing/recharge/create-order`, {
+    method: 'POST', headers: { ...admin, 'content-type': 'application/json' }, body: JSON.stringify({ packageId: PACKAGE_ID }),
+  });
+  const savedInfo = () => store.getBillingAccount(DECL_ORG).paymentInfo;
+  try {
+    const declared = await putConfig({ paymentInfo: { billingName: 'Unregistered Co', gstRegistered: false } });
+    assert.equal(declared.status, 200);
+    assert.equal(savedInfo().gstRegistered, false, 'a B2C declaration is stored as a declaration');
+
+    // The frozen intent, not just the account: an org can answer after quoting, and the
+    // invoice must state the basis that priced THIS order.
+    const order = await (await createOrder()).json();
+    assert.equal(store.getRechargeIntent(order.orderId).gstRegistered, false);
+    const quote = await (await recharge()).json();
+    assert.equal(quote.quote.placeOfSupply.basis, 'supplier-state-default',
+      'an unregistered customer is priced off the supplier state, and says which basis it used');
+    assert.equal(quote.quote.placeOfSupply.assumed, true);
+
+    const claim = await putConfig({ paymentInfo: { gstRegistered: true } });
+    assert.equal(claim.status, 400, 'registered without the GSTIN is a claim, not a fact');
+    assert.equal((await claim.json()).code, 'gstin_required');
+    assert.equal(savedInfo().gstRegistered, false, 'the refusal left the prior declaration alone');
+
+    const withNumber = await putConfig({ paymentInfo: { taxId: '27AAAAA0000A1Z5', gstRegistered: true } });
+    assert.equal(withNumber.status, 200);
+    assert.equal(savedInfo().gstRegistered, true);
+    assert.equal(savedInfo().taxId, '27AAAAA0000A1Z5');
+    const interstateOrder = await (await createOrder()).json();
+    assert.equal(store.getRechargeIntent(interstateOrder.orderId).gstRegistered, true);
+    assert.equal(interstateOrder.quote.placeOfSupply.basis, 'customer-gstin');
+    assert.deepEqual(interstateOrder.quote.components.map((c) => c.name), ['IGST'],
+      'a 27 GSTIN against the 24 supplier state is interstate — the number answers, not the declaration');
+    assert.equal(store.getRechargeIntent(interstateOrder.orderId).customerStateCode, '27',
+      'the state that decided the split is frozen onto the order, so it cannot be re-derived after payment');
+
+    // Clearing the number cannot leave "registered: true" standing, and a bare removal must
+    // not 400 — "take my GSTIN off the record" is a legitimate request.
+    const cleared = await putConfig({ paymentInfo: { taxId: '' } });
+    assert.equal(cleared.status, 200);
+    assert.equal(savedInfo().taxId, '');
+    assert.equal(savedInfo().gstRegistered, null, 'no number means no answer, which is `null` — not `false`');
+
+    const silent = await putConfig({ paymentInfo: { billingName: 'Same Co' } });
+    assert.equal(silent.status, 200);
+    assert.equal(savedInfo().gstRegistered, null, 'a patch that never mentions the declaration keeps it as it was');
+
+    const reset = await putConfig({ paymentInfo: { gstRegistered: 'yes' } });
+    assert.equal(reset.status, 200);
+    assert.equal(savedInfo().gstRegistered, null, 'anything that is not exactly true or false is unknown, never coerced');
+  } finally {
+    await server.close();
+    if (prevFlag !== undefined) process.env.BILLING_ALLOW_MOCK_PAYMENTS = prevFlag; else delete process.env.BILLING_ALLOW_MOCK_PAYMENTS;
   }
 });
 

@@ -22,6 +22,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
 from app.api.deps import page_params
 from app.auth.dependencies import get_current_user, get_principal
+from app.authz.guards import require_solvent_org
 from app.authz.principal import Principal
 from app.core.config import get_settings
 from app.core.database import Uow, get_session
@@ -170,6 +171,7 @@ async def get_my_environment(
 async def retry_my_environment(
     body: EnvironmentRetryRequest,
     principal: Principal = Depends(get_principal),
+    _: Principal = Depends(require_solvent_org),
     session: Uow = Depends(get_session),
 ):
     """Re-run one initialization step, or every unfinished one when `step` is
@@ -228,6 +230,7 @@ async def list_my_projects(
 async def create_my_project(
     body: ProjectCreate,
     principal: Principal = Depends(get_principal),
+    _: Principal = Depends(require_solvent_org),
     session: Uow = Depends(get_session),
 ):
     return await personal_project_service.create_personal_project(session, principal, body)

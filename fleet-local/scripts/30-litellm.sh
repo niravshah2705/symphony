@@ -7,10 +7,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 NS=litellm
 
+# Same file list as scripts/setup/s03-litellm.sh — one ConfigMap, two writers. If a file
+# is added there and not here, a run of this script takes the callback back to the older
+# set (and the proxy comes up pricing from nothing).
 kubectl -n "$NS" create configmap litellm-callback \
   --from-file=flexprice_callback.py=deploy/litellm/flexprice_callback.py \
   --from-file=fleet_metadata.py=deploy/litellm/fleet_metadata.py \
   --from-file=fleet_identity.py=deploy/litellm/fleet_identity.py \
+  --from-file=credit_rates.py=deploy/litellm/credit_rates.py \
+  --from-file=credit-rates.yaml=../deploy/billing/credit-rates.yaml \
   --dry-run=client -o yaml | kubectl apply -f -
 
 LFSK=$(kubectl -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)

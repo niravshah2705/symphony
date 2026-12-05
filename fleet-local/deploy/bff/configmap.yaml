@@ -19,8 +19,13 @@ data:
   # PLACEHOLDER — scripts/seed-flexprice.sh patches the real plan ID after the
   # seed (each fresh Flexprice DB mints a new one) and restarts the BFF.
   FLEXPRICE_PLAN_ID: plan_01M7T6D75Z1STVQ8JXMY5SP3Z0
-  DEFAULT_ORG_BUDGET_USD: "50"
-  DEFAULT_PROJECT_BUDGET_USD: "20"
+  # Both are CREDITS (1 credit = ₹1), not dollars — see config.ts. The vars were
+  # `*_BUDGET_USD` while the gateway accrued USD spend; with cost_margin_config the
+  # gateway accrues credits, so the old `$20` cap is `2000` credits here. A cluster that
+  # still sets the old names silently gets these defaults, and the project cap that
+  # loosens 100x: rename the vars in the same apply that ships this.
+  DEFAULT_ORG_TOPUP_CREDITS: "50"
+  DEFAULT_PROJECT_BUDGET_CREDITS: "2000"
   DEFAULT_BUDGET_DURATION: 30d
   SWEEPER_INTERVAL_SECONDS: "60"
   # How long an approval prompt stays somebody's decision before it becomes the

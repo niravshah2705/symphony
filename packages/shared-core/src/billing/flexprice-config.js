@@ -34,6 +34,14 @@ const COMPOSE_ENV_FILE = path.join(__dirname, '..', '..', '..', '..', 'deploy', 
 // and `gst.resolvePlaceOfSupply` compares against it as a 2-char string.
 const STATE_CODE_RE = /^([0-9]{2})$/;
 
+// The supplier's own GSTIN, which the recharge invoice states (Shape A,
+// docs/BILLING_FLEXPRICE.md §4). Same grammar as the customer's, and the same
+// `gst.js` rule is deliberately NOT re-implemented here beyond the shape: the two
+// first digits ARE the supplier state code, so this value and
+// FLEXPRICE_SUPPLIER_STATE_CODE are one fact stated twice, and a disagreement
+// between them inverts every intrastate/interstate decision the invoice makes.
+const GSTIN_RE = /^(\d{2})[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
 const read = (name, fallback = '') => String(process.env[name] === undefined ? fallback : process.env[name]).trim();
 const flag = (name) => read(name).toLowerCase() === 'true';
 const positiveInt = (name, fallback) => {
@@ -58,6 +66,11 @@ const FLEXPRICE = Object.freeze({
   }),
   timeoutMs: positiveInt('FLEXPRICE_TIMEOUT_MS', DEFAULT_TIMEOUT_MS),
   supplierStateCode: read('FLEXPRICE_SUPPLIER_STATE_CODE'),
+  // Public data (it is in the site's own structured-data block,
+  // public/index.html:106), and the invoice cannot state a tax split honestly
+  // without naming who is charging it.
+  supplierGstin: read('FLEXPRICE_SUPPLIER_GSTIN').toUpperCase(),
+  supplierName: read('FLEXPRICE_SUPPLIER_NAME'),
   temporalAddr: read('FLEXPRICE_TEMPORAL_ADDR', DEFAULT_TEMPORAL_ADDR) || DEFAULT_TEMPORAL_ADDR,
   // The upstream compose ships this as true, which bypasses FlexPrice's own boot
   // checks — including the one that rejects the public development key. Ours is a
@@ -134,6 +147,17 @@ function validateForBoot(snapshot = FLEXPRICE, forbiddenKeys = configMapKeyValue
     // tax split is a filing error, so this fails closed.
     problems.push('FLEXPRICE_SUPPLIER_STATE_CODE must be a 2-digit GST state code (01-37); without it place of supply defaults wrong');
   }
+  const gstin = GSTIN_RE.exec(snapshot.supplierGstin || '');
+  if (!gstin) {
+    problems.push(`FLEXPRICE_SUPPLIER_GSTIN is required and must be a 15-character GSTIN; without it the recharge invoice names no supplier to charge the tax against (got ${JSON.stringify(snapshot.supplierGstin || '')})`);
+  } else if (state && gstin[1] !== state[1]) {
+    // One fact, two variables. The first two digits of a GSTIN *are* its registered
+    // state, so an operator who sets state 24 beside a 27 GSTIN has not configured a
+    // supplier — they have configured an invoice whose place of supply contradicts the
+    // GSTIN printed under it, and nothing downstream can tell which one the customer was
+    // actually billed under.
+    problems.push(`FLEXPRICE_SUPPLIER_GSTIN (${snapshot.supplierGstin}) is registered in state ${gstin[1]}, but FLEXPRICE_SUPPLIER_STATE_CODE says ${state[1]}; place of supply would be computed from one and stated as the other`);
+  }
   if (snapshot.allowInsecureDefaults && !isLocalDev(snapshot)) {
     problems.push('FLEXPRICE_ALLOW_INSECURE_DEFAULTS=true is refused outside a local deployment');
   }
@@ -161,6 +185,9 @@ function describe(snapshot = FLEXPRICE) {
     `key[money]=${has(snapshot.keys.money)}`,
     `timeoutMs=${snapshot.timeoutMs}`,
     `supplierState=${snapshot.supplierStateCode || 'MISSING'}`,
+    // Not masked behind has(): a GSTIN is public, and the pair the boot line shows
+    // is exactly the one a wrong state code would mis-file.
+    `supplierGstin=${snapshot.supplierGstin || 'MISSING'}`,
     `deploymentMode=${snapshot.deploymentMode}`,
   ].join(' ');
 }

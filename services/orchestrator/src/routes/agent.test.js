@@ -467,7 +467,9 @@ test('enqueue is role-gated, validates projectId, and queues exactly one project
       fundStatus: 'negative',
       state: 'negative',
       balanceTokenCredits: -50000,
-      reason: 'Organization credit balance is negative — a platform debit exceeded it. Add credits to resume runner activity.',
+      code: 'org_defunct',
+      orgBillingStatus: 'defunct',
+      reason: 'This organization is out of credits. Add credits to resume runs; existing work and the billing page stay available.',
     }
     : { orgId, fundsAvailable: true, fundStatus: 'available', state: 'available', balanceTokenCredits: 50000 });
   t.after(() => { gate.getOrgFundStatus = originalFundStatus; });
@@ -480,7 +482,24 @@ test('enqueue is role-gated, validates projectId, and queues exactly one project
   assert.equal(blocked.body.code, 'funds_unavailable');
   assert.equal(blocked.body.fundsAvailable, false);
   assert.equal(blocked.body.fundStatus, 'negative', 'the negative state survives the route');
+  // Which authority refused: a caller that can offer a fix needs to know whether the
+  // wallet read zero (top up) or the org row carries the flag (a settle clears it).
+  assert.equal(blocked.body.gateCode, 'org_defunct');
   assert.equal(enqueued.length, 1, 'a blocked org never reaches the queue');
+
+  // The substrate run path shares the gate rather than being a second door around it:
+  // an ephemeral actor is model spend the moment it starts.
+  const substrate = await callRoute(router, 'post', '/substrate/run', {
+    headers: { 'x-ai-fleet-organization-id': 'org_broke' },
+    body: { prompt: 'book a clinic slot' },
+  });
+  assert.equal(substrate.status, 402, 'POST /substrate/run must consult the same gate');
+  assert.equal(substrate.body.code, 'funds_unavailable');
+  const solvent = await callRoute(router, 'post', '/substrate/run', {
+    headers: { 'x-ai-fleet-organization-id': 'org_fine' },
+    body: { prompt: 'book a clinic slot' },
+  });
+  assert.notEqual(solvent.status, 402, 'an org with credit is not refused by the money gate');
 });
 
 test('planner job and status routes honor the exact selected organization and project', async (t) => {

@@ -33,23 +33,41 @@
  * So `we_recorded.comparableTokenCredits` = managed cost + customer notional, and a
  * nonzero delta is expected noise unless it trends in one direction.
  *
- * Currency: the gateway reports USD and the ledger is integer token credits, and the two
- * are joined at the rate EACH EVENT CARRIED (`fxRateToInr`, Stage 4) — not at today's card
- * row. Converting a past window at a present rate invents a discrepancy the size of the
- * rate move, so the rate states our side in the gateway's unit and never sets a charge.
- * A rate applied to money the platform never spent is a comparison, not a charge — which
- * is why the notional series is presented in USD in the product: a rupee symbol on money
- * nobody paid invites a dispute the number cannot settle.
+ * Units: both sides count credits, which is what makes this join a comparison instead of a
+ * conversion. `cost_margin_config` turns the gateway's USD cost map into credit-priced spend
+ * before anything is logged, and LiteLLM accrues its own ledger from that SAME post-margin
+ * number (`spend=kwargs.get("response_cost")`,
+ * proxy/spend_tracking/spend_tracking_utils.py:851), so `/global/spend/logs` answers credits
+ * (100 = ₹1) — the unit `token_credits` holds, times the multiplier constant. No FX row is
+ * consulted, and none may be added back: a `spend` accrued before the margin config is still
+ * USD, so a window that straddles that deploy compares two units and reports a delta of
+ * exactly the multiplier.
+ *
+ * Same unit is not the same PRICE, in two ways. Structurally: the gateway sells at cost × ~100
+ * (the margin, which is where the fee lives) while this card's rows are stated at the
+ * `fx.usd_to_inr` basis, so identical tokens price ~15-21% apart before anything is broken. That
+ * is why the platform leg's band is asymmetric — see `bandFor`. A symmetric band tight enough to
+ * catch card drift would report every org as `platform_ahead` for as long as the margin is
+ * configured.
+ *
+ * And historically: these card rows are the list prices from when the table was written, and the
+ * gateway's cost map has moved since (claude $3/$15 then, $2/$10 as served; luna $0.20/$1.20).
+ * That gap is larger than the structural one and runs BOTH ways, so real dispersion is roughly
+ * -91% to +283% depending on which family dominated the window. Until the rows are re-based to the
+ * map or the cloud debits from the gateway's own number — the two options the card's `reconcile`
+ * block states, both of which are money decisions — treat a platform-leg breach as this known
+ * offset rather than a finding, and the FlexPrice leg as the only half with signal.
  *
  * THREE ALARMS, deliberately not one, each catching what the others cannot:
  *   - the outbox read-back catches DELIVERY LOSS — an event that never arrived;
  *   - this job's FlexPrice leg carries a ZERO band: meter SUM over `token_credits` against
  *     summed `costTokenCredits` is our number against our number, so any delta is a defect;
  *   - this job's platform leg catches PRICING ERROR — a missing model row priced from
- *     `defaults`, transposed input/output, a stale price. Remediation is to edit
- *     `deploy/billing/credit-rates.yaml` and redeploy, never to rotate FX;
- *   - and `fx_stale` catches OPERATOR DRIFT: the rate row is past `stale_after_days`, so
- *     "who is ahead" has no honest answer and the report says so instead of guessing.
+ *     `defaults`, transposed input/output, a rate card that has drifted from the gateway's
+ *     cost map by more than the published margin, or enough un-metered requests that the
+ *     gateway's figure clears `base + gateway_margin_bps` above ours. Remediation is to
+ *     edit `deploy/billing/credit-rates.yaml` and redeploy; there is no currency row left to
+ *     rotate, and a breach of this band is never one.
  *
  * Keys come from the org's own vault entry (the per-org LiteLLM virtual key),
  * NEVER the gateway master key: a per-org report assembled from master-key
@@ -64,8 +82,10 @@ const { CONFIG } = require('@software-factory/shared-core/config');
 const log = require('@software-factory/shared-core/logger');
 const store = require('@software-factory/shared-core/store');
 const creditRates = require('@software-factory/shared-core/billing/credit-rates');
-const { METERS } = require('@software-factory/shared-core/billing/billing-outbox');
-const { decimalToScaled, formatScaled, roundDiv } = require('@software-factory/shared-core/billing/money-wire');
+const { AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
+const {
+  TOKEN_CREDITS_PER_CREDIT, decimalToScaled, formatScaled, roundDiv,
+} = require('@software-factory/shared-core/billing/money-wire');
 const { fetchS2sSecrets } = require('@software-factory/shared-core/secrets/s2s-resolver');
 const { createFlexpriceClient, rowsOf } = require('@software-factory/shared-core/billing/flexprice-client');
 
@@ -74,12 +94,11 @@ const DEFAULT_WINDOW_DAYS = 1;
 // The floor under any band: a |delta| of one token credit is a rounding difference, not a
 // discrepancy. It is a FLOOR and not a tolerance — the FlexPrice leg opts out of it.
 const FLOOR_TOKEN_CREDITS = 1;
-// The gateway answers USD as a float and the card states FX to 4 dp, so a window is held
-// at 8 dp of USD and 4 dp of rate, in scaled BigInts, rounded once at each division.
-// Float division here would put the report's own verdict within a few credits of a
-// rounding accident on a large window (money-wire.js is the argument).
-const USD_DP = 8;
-const FX_DP = 4;
+// The gateway answers a per-request `spend` as a float of credits. A window is held at 6 dp
+// of credits — the precision the credit boundary itself rounds at, in scaled BigInts, with
+// one rounding per window. Float addition here would put the report's own verdict within a
+// few credits of a rounding accident on a large window (money-wire.js is the argument).
+const CREDITS_DP = 6;
 
 function isoWindow(days, now = new Date()) {
   const until = now.toISOString();
@@ -98,39 +117,16 @@ function windowRecords(storeApi, { orgId, since, until }) {
 }
 
 /**
- * The rate an event was priced at, if it carries one. A row written before Stage 4
- * stamped nothing, and a row whose stamp is not a positive decimal is treated as though
- * it stamped nothing too — guessing at a corrupt rate would widen or narrow the band for
- * that row by accident, which is the opposite of what the band is for.
- */
-function stampedRate(value) {
-  const text = String(value ?? '').trim();
-  return /^\d+(\.\d{1,8})?$/.test(text) && Number(text) > 0 ? text : null;
-}
-
-/** Token credits to USD at `rate`, as a scaled integer: `tc / (100 x rate)`. */
-function usdScaled(tokenCredits, rate) {
-  const fx = decimalToScaled(rate, FX_DP);
-  if (fx <= 0n) throw new TypeError(`reconcile: not a positive USD->INR rate: ${JSON.stringify(rate)}`);
-  return roundDiv(BigInt(tokenCredits) * 10n ** BigInt(USD_DP + FX_DP), 100n * fx);
-}
-
-/**
  * What we recorded, split so the gateway's definition can be matched to it.
  * `gatewayModes` is the reason a delta needs a third dimension: a `litellm` run
  * has a gateway-side number, a `direct` run can never have one, and summing both
  * against one gateway total guarantees a false alarm.
  *
- * `expectedUsd` is the same money in the gateway's unit, converted at the rate each row
- * carries (`fxUsdToInr` is used only for the rows that carry none, and
- * `coverage.tokenCreditsWithout` says how much of the window that was). So a rate change
- * between the run and this report moves both sides together and stops fabricating a
- * delta — which is the whole point of stamping the rate in the first place. Rows are pooled
- * per rate before the division: one rounding per rate rather than one per row, so a window
- * of ten thousand small runs cannot accumulate a rounding drift in the figure the verdict
- * rests on.
+ * Every figure here is already in token credits — the ledger's own integer unit — so this
+ * function states our side and converts nothing. The FX row it used to read is gone: a rate
+ * moves a USD figure, and there is no USD figure on either side of this join any more.
  */
-function recordedTotals(records, fxUsdToInr) {
+function recordedTotals(records) {
   const out = {
     records: records.length,
     managedTokenCredits: 0,
@@ -139,10 +135,7 @@ function recordedTotals(records, fxUsdToInr) {
     notionalCostTokenCredits: 0,
     gatewayModes: {},
     comparableTokenCredits: 0,
-    expectedUsd: formatScaled(0n, USD_DP),
-    coverage: { withRate: 0, without: 0, tokenCreditsWithout: 0 },
   };
-  const byRate = new Map();
   for (const record of records) {
     const cost = Number(record.costTokenCredits) || 0;
     const notional = Number(record.notionalCostTokenCredits) || 0;
@@ -153,115 +146,94 @@ function recordedTotals(records, fxUsdToInr) {
     else out.managedTokenCredits += cost;
     // Comparable = what the gateway could also have seen: the managed charge, or what a
     // BYOK run really cost the customer's key.
-    const comparable = isCustomer ? notional : cost;
-    out.comparableTokenCredits += comparable;
+    out.comparableTokenCredits += isCustomer ? notional : cost;
     const mode = String(record.gatewayMode || 'direct');
     out.gatewayModes[mode] = (out.gatewayModes[mode] || 0) + 1;
-
-    const rate = stampedRate(record.fxRateToInr);
-    if (rate) out.coverage.withRate += 1;
-    else {
-      out.coverage.without += 1;
-      out.coverage.tokenCreditsWithout += comparable;
-    }
-    const key = rate || fxUsdToInr;
-    byRate.set(key, (byRate.get(key) || 0) + comparable);
   }
-  let expectedScaled = 0n;
-  for (const [rate, tokenCredits] of byRate) expectedScaled += usdScaled(tokenCredits, rate);
-  out.expectedUsd = formatScaled(expectedScaled, USD_DP);
   return out;
 }
 
 /**
- * Sum one gateway spend-log response. LiteLLM returns a JSON array of
- * per-request rows with `spend` in USD; `{results: […]}` is accepted because a
- * paginated response wraps the same rows. Anything else is reported as
- * unshapeled — an empty list here would read as "the gateway served nothing",
- * which is the exact false negative this job exists to catch.
+ * Sum one gateway spend-log response. LiteLLM returns a JSON array of per-request rows whose
+ * `spend` is the marked-up amount it accrued (credits, 100 = ₹1, on a `cost_margin_config`
+ * gateway — see the header); `{results: […]}` is accepted because a paginated response wraps
+ * the same rows. Anything else is reported as unshapeled — an empty list here would read as
+ * "the gateway served nothing", which is the exact false negative this job exists to catch.
  */
 function summarizeSpendLogs(payload) {
   let rows = null;
   if (Array.isArray(payload)) rows = payload;
   else if (payload && typeof payload === 'object' && Array.isArray(payload.results)) rows = payload.results;
   if (rows === null) return { available: false, reason: 'gateway_response_unshapeled' };
-  let spendUsd = 0;
   let requests = 0;
+  let scaled = 0n;
   for (const row of rows) {
     const spend = Number(row && row.spend);
     if (!Number.isFinite(spend)) continue;
-    spendUsd += spend;
+    // Per row through its decimal string, then pooled: `decimalToScaled` refuses a
+    // non-integer number, and float addition over ten thousand small runs drifts by more
+    // than the one-credit floor this report compares against.
+    scaled += decimalToScaled(spend.toFixed(CREDITS_DP), CREDITS_DP);
     requests += 1;
   }
-  // Stated in USD and left there. Turning it into credits needs a rate, and the only
-  // honest rate for a past window is the mix its own events carried — which is a property
-  // of the records, not of this response, so `platformTokenCredits` does it once per org.
-  return { available: true, requests, spendUsd };
+  // Credits in, token credits out, with only the multiplier constant between them: 52.2
+  // credits of accrued spend is the 5220 `token_credits` the event carries for the same run.
+  return {
+    available: true,
+    requests,
+    spendCredits: formatScaled(scaled, CREDITS_DP),
+    tokenCredits: Number(roundDiv(scaled * BigInt(TOKEN_CREDITS_PER_CREDIT), 10n ** BigInt(CREDITS_DP))),
+  };
 }
 
 /**
- * The gateway's USD total expressed in token credits, at the rate mix this window's own
- * events carried: `spendUsd / expectedUsd x comparableTokenCredits`. A rate move therefore
- * cancels out of the ratio instead of becoming a delta nobody caused.
- *
- * A window with no comparable money has no mix to divide by. It falls back to the card row
- * — which is the answer that makes the finding this job exists for legible: the gateway
- * served spend for an org this platform recorded as nothing.
+ * How far the two pricing authorities may sit apart before the gap is worth an operator's
+ * time. Both figures come from the card's own `reconcile` block: `base_tolerance_bps` is
+ * measurement drift, and `gateway_margin_bps` is the PRICE gap the gateway's
+ * `cost_margin_config` puts between its marked-up spend and this card's rows — ~14.9% on a
+ * direct route, ~21.3% on openrouter. The two sides are the same unit and different prices,
+ * so the band is asymmetric: headroom of `base + margin` above our records (the gateway may
+ * legitimately bill the fee) and `base` below them (recording MORE than the gateway served is
+ * customer-facing harm and earns no margin excuse). A missing block answers zeros, which is the
+ * fail-closed direction: every delta becomes a finding. The block is a parameter only so that
+ * half is testable without editing the published card.
  */
-function platformTokenCredits({ spendUsd, recorded, fxUsdToInr }) {
-  const usd = Number(spendUsd);
-  if (!Number.isFinite(usd)) return NaN;
-  const actual = decimalToScaled(usd.toFixed(USD_DP), USD_DP);
-  const expected = decimalToScaled(recorded.expectedUsd, USD_DP);
-  if (expected <= 0n) return creditRates.tokenCreditsFromUsd(usd, fxUsdToInr);
-  return Number(roundDiv(actual * BigInt(recorded.comparableTokenCredits), expected));
-}
-
-/**
- * `base + age x drift`, capped: how far the UNSTAMPED share of the window may sit from the
- * platform total before the difference is worth an operator's time. Rows that carry their
- * own rate need no band at all, which is why the caller passes `bandBase` as that share and
- * not the window.
- */
-function toleranceBpsFor(reconcile, fx) {
+function bandFor(reconcile = creditRates.rateCard().reconcile) {
   const base = Number(reconcile && reconcile.baseToleranceBps);
-  const max = Number(reconcile && reconcile.maxToleranceBps);
-  const drift = Number(fx.driftBpsPerDay);
-  if (![base, max, drift].every(Number.isFinite)) return 0;
-  return Math.min(max, base + Math.max(0, Number(fx.ageDays) || 0) * drift);
-}
-
-/** The card's FX row, plus the band the card itself authorises for rows it never stamped. */
-function fxRow() {
-  const fx = creditRates.fxRate();
-  return { ...fx, toleranceBps: toleranceBpsFor(creditRates.rateCard().reconcile, fx) };
+  if (!Number.isFinite(base)) return { toleranceBps: 0, aheadToleranceBps: 0 };
+  const margin = Number(reconcile && reconcile.gatewayMarginBps);
+  return {
+    toleranceBps: base,
+    aheadToleranceBps: base + (Number.isFinite(margin) ? margin : 0),
+  };
 }
 
 /**
  * The verdict for one leg, in token credits.
  *
- * `toleranceBps` is applied to `bandBase` (default: the figure being checked) and
- * `floorTokenCredits` is the least any band may be, so a zero window still forgives a
- * rounding step. Pass `{ toleranceBps: 0, floorTokenCredits: 0 }` for a leg where any delta
- * is a defect. Past `stale_after_days` a non-match becomes `fx_stale` rather than naming a
- * side: with a rate nobody has confirmed, "the platform is ahead" would be an accusation
- * this job has no standing to make.
+ * `toleranceBps` is the band BELOW the expected figure and `aheadToleranceBps` the band ABOVE
+ * it (defaults to the same value, so a leg with no structural price gap stays symmetric);
+ * `floorTokenCredits` is the least either band may be, so a zero window still forgives a
+ * rounding step. Pass `{ toleranceBps: 0, floorTokenCredits: 0 }` for a leg where any delta is
+ * a defect.
  */
 function compare(actual, expected, {
   toleranceBps = 0,
-  bandBase = expected,
+  aheadToleranceBps = toleranceBps,
   floorTokenCredits = FLOOR_TOKEN_CREDITS,
-  stale = false,
   unavailable = 'unavailable',
 } = {}) {
   if (!Number.isFinite(actual)) return { tokenCredits: null, verdict: unavailable };
   const tokenCredits = Math.round(actual - expected);
-  const bandTokenCredits = Math.max(floorTokenCredits, Math.ceil((bandBase * toleranceBps) / 10000));
-  if (Math.abs(tokenCredits) <= bandTokenCredits) return { tokenCredits, bandTokenCredits, verdict: 'match' };
-  if (stale) return { tokenCredits, bandTokenCredits, verdict: 'fx_stale' };
+  const below = Math.max(floorTokenCredits, Math.ceil((expected * toleranceBps) / 10000));
+  const above = Math.max(floorTokenCredits, Math.ceil((expected * aheadToleranceBps) / 10000));
+  if (tokenCredits >= -below && tokenCredits <= above) {
+    return { tokenCredits, bandTokenCredits: below, bandAheadTokenCredits: above, verdict: 'match' };
+  }
   return {
     tokenCredits,
-    bandTokenCredits,
+    bandTokenCredits: below,
+    bandAheadTokenCredits: above,
     verdict: tokenCredits > 0 ? 'platform_ahead' : 'we_are_ahead',
   };
 }
@@ -269,11 +241,14 @@ function compare(actual, expected, {
 async function resolveLlmCostMeter(client) {
   if (!client) return { available: false, reason: 'flexprice_unconfigured' };
   try {
-    // The outbox's own table, not a literal: a FlexPrice meter binds to one aggregation
-    // property at creation, so the pre-rename `llm-cost` meter answers a real zero for
-    // every post-cutover window — which this job would then report as `we_are_ahead`.
+    // The outbox module's own table, not a literal: a FlexPrice meter binds to one
+    // aggregation property at creation, so the retired `llm-token-credits` meter answers a
+    // real zero for every post-cutover window — which this job would then report as
+    // `we_are_ahead` forever. The gateway's `ai.usage` feed is the number to reconcile
+    // against, and this resolves by NAME, so a stack where the meter was never created
+    // reports `flexprice_meter_unavailable` rather than a false agreement.
     const matches = rowsOf(await client.listMeters())
-      .filter((meter) => meter && meter.name === METERS.llmTokenCredits.meter);
+      .filter((meter) => meter && meter.name === AI_USAGE.meter);
     if (matches.length !== 1 || !matches[0].id) {
       return { available: false, reason: matches.length ? 'flexprice_meter_ambiguous' : 'flexprice_meter_unavailable' };
     }
@@ -341,33 +316,22 @@ async function fetchGatewaySpend({ orgId, since, until, baseUrl, key, fetchImpl,
  * The one line an operator reads. Named for the two sides so a reviewer cannot
  * mistake `delta.tokenCredits` for an amount owed.
  */
-function buildReport({ orgId, window, platform, flexprice, recorded, fx }) {
+function buildReport({ orgId, window, platform, flexprice, recorded, band }) {
   const report = {
     orgId,
     window,
-    // The row the verdict was reached with and how old it is: without these, a `match` on
-    // a rate nobody has confirmed in months reads like a clean window.
-    fx: {
-      usdToInr: fx.usdToInr,
-      asOf: fx.asOf,
-      ageDays: fx.ageDays,
-      stale: fx.stale,
-      toleranceBps: fx.toleranceBps,
-    },
-    // How much of the window the band was even allowed to excuse.
-    coverage: recorded.coverage,
+    // The band the verdict was reached with and the card block that authorised it: a `match`
+    // earned by a wide band is a different window from a `match` at zero, and the reader
+    // cannot tell without this. `aheadToleranceBps` is the wider, upward side — see `bandFor`.
+    band: { ...band, source: 'credit-rates.reconcile' },
     platform_says: platform,
     we_recorded: recorded,
     delta: compare(
-      platform.available
-        ? platformTokenCredits({ spendUsd: platform.spendUsd, recorded, fxUsdToInr: fx.usdToInr })
-        : NaN,
+      platform.available ? Number(platform.tokenCredits) : NaN,
       recorded.comparableTokenCredits,
       {
-        toleranceBps: fx.toleranceBps,
-        // Only the rows that carry no rate of their own may be excused by age.
-        bandBase: recorded.coverage.tokenCreditsWithout,
-        stale: fx.stale,
+        toleranceBps: band.toleranceBps,
+        aheadToleranceBps: band.aheadToleranceBps,
         unavailable: 'platform_unavailable',
       },
     ),
@@ -375,7 +339,7 @@ function buildReport({ orgId, window, platform, flexprice, recorded, fx }) {
   if (flexprice) {
     report.flexprice_says = flexprice;
     // The meter sums the same integers this list holds, so any delta is a dropped or
-    // duplicated event: no band, no floor, no age excuse.
+    // duplicated event: no band and no rounding floor.
     report.flexprice_delta = compare(
       flexprice.available ? flexprice.spendTokenCredits : NaN,
       recorded.costTokenCredits,
@@ -403,10 +367,7 @@ function selectOrgs(storeApi, env) {
 
 async function reconcileOrg(orgId, options) {
   const { deps, window } = options;
-  const recorded = recordedTotals(
-    windowRecords(deps.storeApi, { orgId, ...window }),
-    deps.fx.usdToInr,
-  );
+  const recorded = recordedTotals(windowRecords(deps.storeApi, { orgId, ...window }));
   const gatewayPromise = (async () => {
     if (!deps.baseUrl) return deps.fetchGatewaySpend({ orgId, ...window, baseUrl: '' });
     try {
@@ -431,7 +392,7 @@ async function reconcileOrg(orgId, options) {
     ...window,
   });
   const [platform, flexprice] = await Promise.all([gatewayPromise, flexpricePromise]);
-  return buildReport({ orgId, window, platform, flexprice, recorded, fx: deps.fx });
+  return buildReport({ orgId, window, platform, flexprice, recorded, band: deps.band });
 }
 
 async function main({
@@ -452,9 +413,9 @@ async function main({
     fetchS2sSecrets: deps.fetchS2sSecrets || fetchS2sSecrets,
     fetchGatewaySpend: deps.fetchGatewaySpend || fetchGatewaySpend,
     fetchFlexpriceSpend: deps.fetchFlexpriceSpend || fetchFlexpriceSpend,
-    // One rate row for the whole sweep. Re-reading the card per org would let a single run
-    // answer two different questions, and every verdict has to be reachable from one figure.
-    fx: deps.fx || fxRow(),
+    // One band for the whole sweep. Re-reading the card per org would let a single run answer
+    // two different questions, and every verdict has to be reachable from one figure.
+    band: deps.band ?? bandFor(),
     flexpriceClient,
     fetchImpl: deps.fetchImpl,
     baseUrl: deps.baseUrl ?? (CONFIG.LITELLM.url || String(env.LITELLM_URL || '').trim()),
@@ -498,15 +459,10 @@ async function main({
     flexpriceUnavailable,
     window,
     days,
-    // The row the whole sweep answered with, on the summary line too: a scheduled job that
-    // prints only counts is unreadable once `fx_stale` is one of them.
-    fx: {
-      usdToInr: resolved.fx.usdToInr,
-      asOf: resolved.fx.asOf,
-      ageDays: resolved.fx.ageDays,
-      stale: resolved.fx.stale,
-      toleranceBps: resolved.fx.toleranceBps,
-    },
+    // The band the whole sweep answered with, on the summary line too: a scheduled job that
+    // prints only counts is unreadable once a match was earned by 100 bps rather than by an
+    // exact agreement.
+    band: { ...resolved.band, source: 'credit-rates.reconcile' },
   };
 }
 
@@ -526,11 +482,7 @@ module.exports = {
   windowRecords,
   recordedTotals,
   summarizeSpendLogs,
-  stampedRate,
-  usdScaled,
-  platformTokenCredits,
-  toleranceBpsFor,
-  fxRow,
+  bandFor,
   compare,
   resolveLlmCostMeter,
   fetchFlexpriceSpend,

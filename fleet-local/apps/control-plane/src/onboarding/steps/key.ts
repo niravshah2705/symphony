@@ -38,7 +38,7 @@ export const keyStep: StepExecutor = async (ctx) => {
       team_id: projectId,
       models: litellmModelList(config.modelCatalog),
       metadata: { fleet_org: ctx.orgId, fleet_project: projectId },
-      max_budget: config.defaultProjectBudgetUsd,
+      max_budget: config.defaultProjectBudgetCredits,
       budget_duration: config.budgetDuration,
     });
     // No namespace is created here: the preceding namespace step either provisioned it
