@@ -30,6 +30,7 @@ import { EventType, type Event as AgUiEvent, type Interrupt, type RunFinishedOut
 import {
   INTERRUPT_AUTH_REQUIRED,
   INTERRUPT_INPUT_REQUIRED,
+  A2UI_CUSTOM_EVENT,
   FILE_CUSTOM_EVENT,
   SOURCES_CUSTOM_EVENT,
   UI_CUSTOM_EVENT,
@@ -73,6 +74,47 @@ export interface TurnEncoder {
 }
 
 const FAILURE_STATES = new Set(['failed', 'cancelled', 'rejected']);
+
+// One A2UI v1.0 message must name exactly one envelope operation; a payload of
+// arbitrary JSON objects is not a surface and must not reach the renderer.
+const A2UI_MESSAGE_KEYS = ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface'];
+const A2UI_MAX_MESSAGES = 64;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// The a2ui-tools MCP result carries `_meta.a2ui = {version, catalogId, messages}`.
+// Which envelope the harness keeps it on is not guaranteed: kagent may hang the
+// block on the A2A part data (surfaced as activity.meta) or leave it inside the
+// function_response payload (a record or its JSON string). Every candidate is
+// read; the first well-formed v1.0 block wins.
+function a2uiMessagesFor(activity: { meta?: unknown; response?: unknown }): Record<string, unknown>[] | undefined {
+  const blocks: unknown[] = [];
+  if (isPlainRecord(activity.meta) && 'a2ui' in activity.meta) blocks.push(activity.meta.a2ui);
+  if (isPlainRecord(activity.response)) {
+    const fromResponse = activity.response._meta;
+    if (isPlainRecord(fromResponse) && 'a2ui' in fromResponse) blocks.push(fromResponse.a2ui);
+    if ('a2ui' in activity.response) blocks.push(activity.response.a2ui);
+  } else if (typeof activity.response === 'string' && activity.response.includes('a2ui')) {
+    try {
+      const parsed: unknown = JSON.parse(activity.response);
+      if (isPlainRecord(parsed)) {
+        const fromResponse = parsed._meta;
+        if (isPlainRecord(fromResponse) && 'a2ui' in fromResponse) blocks.push(fromResponse.a2ui);
+      }
+    } catch {
+      // Not JSON: simply no surface here.
+    }
+  }
+  for (const block of blocks) {
+    if (!isPlainRecord(block) || block.version !== '1.0') continue;
+    const messages = block.messages;
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > A2UI_MAX_MESSAGES) continue;
+    if (!messages.every((message) => isPlainRecord(message) && A2UI_MESSAGE_KEYS.some((key) => key in message))) continue;
+    return messages as Record<string, unknown>[];
+  }
+  return undefined;
+}
 
 export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   const messageId = `${identity.runId}-answer`;
@@ -203,6 +245,12 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
     return typeof value === 'string' ? value : JSON.stringify(value);
   };
 
+  const a2uiSurfaceFor = (activity: NonNullable<WireFrame['toolCalls']>[number]): AgUiEvent[] => {
+    const messages = a2uiMessagesFor(activity);
+    if (!messages) return [];
+    return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: activity.name, messages } }];
+  };
+
   // One function_call / function_response part as the AG-UI sequence. A result
   // whose call was never seen (a stripped or out-of-order artifact) still gets a
   // synthetic start so the verifier sees a closed call before its result.
@@ -231,6 +279,9 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       content: resultContent(activity.response),
       role: 'tool',
     });
+    // The A2UI surface rides after its result: the tool part shows the text
+    // summary, the custom part mounts the live surface beside it.
+    out.push(...a2uiSurfaceFor(activity));
     return out;
   };
 

@@ -42,13 +42,17 @@ export const TOOL_CALL_PART_KIND = 'function_call';
 export const TOOL_RESULT_PART_KIND = 'function_response';
 
 // One harness tool invocation as it rides the A2A wire. `args`/`response` are
-// whatever JSON the harness produced; the UI renders them verbatim.
+// whatever JSON the harness produced; the UI renders them verbatim. `meta` is
+// the MCP result's `_meta` block when the harness forwards it (A2UI surfaces
+// ride in it); nothing may assume it arrives, so every reader treats it as
+// optional.
 export interface ToolActivity {
   kind: typeof TOOL_CALL_PART_KIND | typeof TOOL_RESULT_PART_KIND;
   id: string;
   name: string;
   args?: unknown;
   response?: unknown;
+  meta?: Record<string, unknown>;
 }
 
 // The public HITL payloads (go/api/a2a/hitl.go), mirrored so the SPA's approval
@@ -145,6 +149,9 @@ export function parseToolActivityPart(part: unknown): ToolActivity | undefined {
   const activity: ToolActivity = { kind, id, name };
   if (kind === TOOL_CALL_PART_KIND && record.args !== undefined) activity.args = record.args;
   if (kind === TOOL_RESULT_PART_KIND && record.response !== undefined) activity.response = record.response;
+  if (kind === TOOL_RESULT_PART_KIND && typeof record._meta === 'object' && record._meta !== null && !Array.isArray(record._meta)) {
+    activity.meta = record._meta as Record<string, unknown>;
+  }
   return activity;
 }
 

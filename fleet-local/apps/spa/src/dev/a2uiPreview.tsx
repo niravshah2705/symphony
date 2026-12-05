@@ -6,6 +6,7 @@
 import { createRoot } from 'react-dom/client';
 import { A2uiHitl } from '../assistant-ui/a2ui/A2uiHitl';
 import { buildAskUserMessages, buildToolApprovalMessages } from '../assistant-ui/a2ui/hitlSurface';
+import { CHOICES_FIXTURE, CONFIRM_FIXTURE } from './a2uiToolFixtures';
 import '../assistant-ui/ui/aui-theme.css';
 import '../styles.css';
 
@@ -49,6 +50,12 @@ function Preview() {
         )}
         onEvent={log('tool_approval')}
       />
+      {/* The a2ui-tools MCP server's own payloads (payloads.py fixtures, embedded
+          verbatim): what A2uiToolSurface mounts from a fleet.dev/a2ui event. */}
+      <h2>Tool surface — render_choices</h2>
+      <A2uiHitl messages={CHOICES_FIXTURE} onEvent={log('render_choices')} />
+      <h2>Tool surface — render_confirmation</h2>
+      <A2uiHitl messages={CONFIRM_FIXTURE} onEvent={log('render_confirmation')} />
     </main>
   );
 }

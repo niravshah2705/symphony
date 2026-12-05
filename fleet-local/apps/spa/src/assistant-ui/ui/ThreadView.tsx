@@ -16,6 +16,7 @@ import { MarkdownText } from './Markdown';
 import { AddAttachment, AgentFile, ComposerAttachments, FILE_CUSTOM_EVENT, UserFile, UserImage } from './Attachments';
 import { HitlCard } from './HitlCard';
 import { UI_CUSTOM_EVENT, GenerativeUI } from './GenerativeUI';
+import { A2UI_CUSTOM_EVENT, A2uiToolSurface } from '../a2ui/A2uiToolSurface';
 import { Suggestions } from './Suggestions';
 import { SOURCES_CUSTOM_EVENT, Sources } from './Sources';
 import { AutoReadToggle, DictationPreview, MicButton, ReadAloud } from './Voice';
@@ -168,6 +169,7 @@ const AssistantMessage: FC<RunFacts> = ({ closeReason, transportError }) => {
                 [FILE_CUSTOM_EVENT]: AgentFile,
                 [SOURCES_CUSTOM_EVENT]: Sources,
                 [UI_CUSTOM_EVENT]: GenerativeUI,
+                [A2UI_CUSTOM_EVENT]: A2uiToolSurface,
               },
             },
           }}
