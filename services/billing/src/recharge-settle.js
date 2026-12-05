@@ -21,7 +21,10 @@
  *   6. the wallet is credited `tokenCreditsToCredits(subtotalPaise)` — the *subtotal*,
  *      so the ₹360 GST never becomes spendable — plus the package's bonus as a
  *      separate expiring promotional row unless its window has already closed, and
- *      the read-back agrees.
+ *      the read-back agrees;
+ *   7. the collected gross is stated once as a Shape A invoice (`docs/BILLING_FLEXPRICE.md`
+ *      §4) so FlexPrice's invoices/analytics name the package, the price and the supplier.
+ *      Best-effort, after the credit: a document can fail, the org's cure cannot.
  *
  * Nothing here reads `deploy/billing/credit-rates.yaml`. The card is what a customer
  * is SHOWN; the intent is what they AGREED to. Consulting the card at settlement
@@ -134,8 +137,29 @@ function customerBody(orgId, paymentInfo = {}) {
     addressState: String(address.state || 'Not provided').slice(0, 60),
     addressPostalCode: String(address.postalCode || '').slice(0, 20),
     addressCountry: String(address.country || 'IN').slice(0, 10),
-    metadata: { fleet_org_id: orgId, gstin: String(paymentInfo.taxId || '') },
+    metadata: {
+      fleet_org_id: orgId,
+      gstin: String(paymentInfo.taxId || ''),
+      // The customer row has to carry the declaration, not just the number: an empty
+      // `gstin` cannot distinguish "we asked and they are not registered" from "nobody
+      // asked", and their own tax associations read this record.
+      gstin_registered: gstRegistered({
+        customerGstin: paymentInfo.taxId,
+        gstRegistered: paymentInfo.gstRegistered,
+      }),
+    },
   };
+  return body;
+}
+
+/**
+ * The update projection of `customerBody`: the same fields, less the create-only
+ * identity. Derived rather than restated, so a row cannot say one thing after a create
+ * and another after an update.
+ */
+function customerUpdateBody(orgId, paymentInfo = {}) {
+  const body = customerBody(orgId, paymentInfo);
+  delete body.externalId;
   return body;
 }
 
@@ -145,7 +169,8 @@ function customerBody(orgId, paymentInfo = {}) {
  * assumed: probe A measured that `credits_to_add` is denominated in credits, so a
  * rate other than 1 would silently change what those credits are *worth*.
  */
-async function ensureWallet({ client, orgId, account, storeImpl, now }) {
+async function ensureWallet({ client, orgId, account, storeImpl, now, logImpl = log }) {
+  const paymentInfo = (account && account.paymentInfo) || {};
   const cached = (account && account.flexprice) || {};
   const found = await (async () => {
     let customer = null;
@@ -160,9 +185,26 @@ async function ensureWallet({ client, orgId, account, storeImpl, now }) {
       // `|| {}` and not the default parameter: an org that has never opened the
       // billing page has no account document at all, and `account && account.paymentInfo`
       // is then `null` — which a `= {}` default does not replace.
-      customer = await client.createCustomer(customerBody(orgId, (account && account.paymentInfo) || {}));
+      customer = await client.createCustomer(customerBody(orgId, paymentInfo));
       if (!customer || !customer.id) {
         throw new SettleError(502, 'flexprice_customer_uncreated', 'FlexPrice accepted no customer for this org.');
+      }
+    } else if (customer.metadata && typeof customer.metadata === 'object') {
+      // The customer row is what their tax associations and any later document read, so a
+      // declaration made after the first settle has to reach it. Written FROM paymentInfo,
+      // never the reverse — and only when the row actually disagrees, so a settle does not
+      // PUT a customer on every recharge. Best-effort: this is the money path, and a stale
+      // description on the customer row must not refuse the credit that pays for it.
+      const want = customerBody(orgId, paymentInfo).metadata;
+      const stale = Object.keys(want).filter((k) => String(customer.metadata[k] ?? '') !== want[k]);
+      if (stale.length) {
+        try {
+          await client.updateCustomer(orgId, customerUpdateBody(orgId, paymentInfo));
+        } catch (err) {
+          logImpl.warn('flexprice_customer_not_converged', {
+            orgId, stale: stale.join(','), error: String(err && err.message ? err.message : err).slice(0, 200),
+          });
+        }
       }
     }
     const listed = await client.listWalletsByCustomer(customer.id);
@@ -205,6 +247,170 @@ async function ensureWallet({ client, orgId, account, storeImpl, now }) {
 }
 
 /**
+ * The three-state answer to "is this customer registered for GST", as one rule.
+ *
+ * A saved GSTIN is the proof (it was shape-validated when it was written), an explicit
+ * `false` is the org's own declaration that it is not registered, and anything else is
+ * "nobody asked" — which on a tax document is NOT the same statement as "not
+ * registered". Today the two collapse into `metadata.gstin = ''` on the customer row, so
+ * an invoice cannot say which of the three it assumed.
+ */
+function gstRegistered(intent) {
+  if (intent.customerGstin) return 'true';
+  return intent.gstRegistered === false ? 'false' : 'unknown';
+}
+
+/**
+ * The Shape A recharge invoice: one number stated four ways
+ * (`docs/BILLING_FLEXPRICE.md` §4, measured by probe C).
+ *
+ * `subtotal == total == amountDue == gross`, and the gross also equals the sum of the
+ * line amounts — FlexPrice validates that against itself and 400s otherwise. The header
+ * carries the GROSS because `total` is copied from the sent `subtotal` and their tax
+ * engine adds nothing: sending the taxable ₹2,000 there would issue a ₹2,000 invoice for
+ * ₹2,360 collected. So the GST travels as ordinary line items from `gst.quote.components`
+ * (never their tax associations, never a hardcoded CGST+SGST pair — an interstate order is
+ * ONE IGST line), and `invoice.total_tax` is always 0 on our documents and must never be
+ * read as the tax figure.
+ *
+ * `auto_completed: "true"` is the only supported route to `payment_status: SUCCEEDED`.
+ * `wallet_transaction_id` is absent on purpose: FlexPrice credits a wallet carrying it
+ * (`invoice.go:2749-2766`), and the credit already came from `topUpWallet` — that pair is
+ * the double-credit loop. The package is named by `fleet_price_lookup_key`, not a resolved
+ * `priceId`, because probe C measured priced and labelled lines as byte-identical documents
+ * and `settle()` must not read the stack to learn what a customer bought.
+ *
+ * Every metadata value is a string, and an unknown is omitted rather than written `null`:
+ * `CreateInvoiceRequest$outboundSchema` types metadata as `record<string,string>`, so a null
+ * is refused locally and the whole document fails.
+ */
+function rechargeInvoiceBody({ key, intent, quote, customerId, supplier = {} } = {}) {
+  const gross = moneyWire.decimalFromPaise(intent.totalPaise);
+  const pos = quote.placeOfSupply || {};
+  const packageId = intent.packageId || null;
+
+  const metadata = {
+    auto_completed: 'true',
+    fleet_order_id: key,
+    fleet_org_id: intent.orgId,
+    // Same three paise figures the credit rows carry, so a wallet row and its document
+    // reconcile without a second arithmetic path.
+    subtotal_paise: String(intent.subtotalPaise),
+    gst_paise: String(intent.gstPaise),
+    collected_paise: String(intent.totalPaise),
+    fleet_customer_gst_registered: gstRegistered(intent),
+    fleet_supplier_state_code: supplier.stateCode || '',
+  };
+  if (intent.provider) metadata.fleet_provider = String(intent.provider);
+  if (packageId) {
+    metadata.fleet_package_id = packageId;
+    metadata.fleet_price_lookup_key = `package-${packageId}`;
+  }
+  if (supplier.name) metadata.fleet_supplier_name = supplier.name;
+  if (supplier.gstin) metadata.fleet_supplier_gstin = supplier.gstin;
+  if (intent.customerGstin) metadata.fleet_customer_gstin = String(intent.customerGstin);
+  if (pos.stateCode) metadata.fleet_place_of_supply = String(pos.stateCode);
+  if (pos.basis) metadata.fleet_gst_basis = String(pos.basis);
+  if (pos.assumed != null) metadata.fleet_gst_assumed = String(Boolean(pos.assumed));
+  // An empty string here would be a lie by omission: the header states a split whose
+  // reason is not in the document.
+  if (pos.type) metadata.fleet_gst_type = String(pos.type);
+
+  const baseLine = {
+    displayName: packageId ? `Credits package ${packageId}` : 'Software Factory wallet credits',
+    quantity: '1',
+    amount: moneyWire.decimalFromPaise(intent.subtotalPaise),
+    metadata: { fleet_gst: 'false' },
+  };
+  if (packageId) {
+    baseLine.metadata.fleet_package_id = packageId;
+    baseLine.metadata.fleet_price_lookup_key = `package-${packageId}`;
+  }
+  // `rateBps / 100` is the percent: 900 → 9, 1800 → 18. The catalog rows this key points
+  // at are named the same way, and they are a rate card (what the rate was the day the
+  // invoice issued), not arithmetic — changing them changes nothing already issued.
+  const taxLines = (quote.components || []).map((c) => ({
+    displayName: `${c.name} @ ${c.rateBps / 100}%`,
+    quantity: '1',
+    amount: moneyWire.decimalFromPaise(c.paise),
+    metadata: {
+      fleet_gst: 'true',
+      fleet_gst_rate_bps: String(c.rateBps),
+      fleet_price_lookup_key: `gst-${String(c.name).toLowerCase()}-${c.rateBps / 100}`,
+    },
+  }));
+
+  const description = [
+    supplier.name,
+    supplier.gstin ? `GSTIN ${supplier.gstin}` : null,
+    packageId ? `Credits package ${packageId}` : 'Wallet credits',
+  ].filter(Boolean).join(' · ');
+
+  const body = {
+    customerId,
+    invoiceType: 'ONE_OFF',
+    billingReason: 'MANUAL',
+    // FINALIZED at creation: the draft-finalization cron (`auto_finalize` defaults true)
+    // otherwise finalizes it AND attempts a payment.
+    invoiceStatus: 'FINALIZED',
+    currency: CURRENCY,
+    subtotal: gross,
+    total: gross,
+    amountDue: gross,
+    lineItems: [baseLine, ...taxLines],
+    metadata,
+  };
+  if (description) body.description = description;
+  return body;
+}
+
+/** The document's own idempotency key — distinct from the credit's `recharge:<key>`. */
+function rechargeInvoiceKey(key) {
+  return `recharge:${key}:invoice`;
+}
+
+async function findRechargeInvoice(client, idemKey) {
+  const out = await client.searchInvoices({
+    filters: [{
+      field: 'idempotency_key',
+      operator: 'eq',
+      dataType: 'string',
+      value: { string: idemKey },
+    }],
+    limit: 2,
+  });
+  const rows = (out && out.items) || [];
+  if (rows.length > 1) throw new Error(`multiple invoices found for idempotency key ${idemKey}`);
+  return rows[0] || null;
+}
+
+/**
+ * Write the recharge invoice once, and return its identity.
+ *
+ * Search-then-create, then recover the id by search when the create answers
+ * `{ alreadyExists: true }` with no body (`flexprice-sdk.js:265-266`) — the same shape
+ * `platform-charge-job.js:60-78` proves against the live stack. Throws on anything else;
+ * the CALLER decides that a missing document must not undo a settled payment.
+ */
+async function ensureRechargeInvoice({ client, key, body }) {
+  const idemKey = rechargeInvoiceKey(key);
+  const existing = await findRechargeInvoice(client, idemKey);
+  if (existing) {
+    return { invoiceId: existing.id || null, invoiceNumber: existing.invoiceNumber || null, created: false };
+  }
+  const created = await client.createInvoice(body, { idempotencyKey: idemKey });
+  if (created && created.id) {
+    return { invoiceId: created.id, invoiceNumber: created.invoiceNumber || null, created: true };
+  }
+  if (!created || !created.alreadyExists) {
+    throw new Error('FlexPrice accepted no recharge invoice id');
+  }
+  const raced = await findRechargeInvoice(client, idemKey);
+  if (!raced || !raced.id) throw new Error('recharge invoice replay could not recover its invoice id');
+  return { invoiceId: raced.id, invoiceNumber: raced.invoiceNumber || null, created: false };
+}
+
+/**
  * Settle one recharge intent.
  *
  * @param {object} args
@@ -226,6 +432,7 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
   const now = deps.now || (() => new Date().toISOString());
   const logImpl = deps.log || log;
   const gateImpl = deps.gate || require('@software-factory/shared-core/billing/gate');
+  const orgStatusImpl = deps.orgStatus || require('@software-factory/shared-core/billing/org-status');
 
   const key = String(orderId || '').trim();
   if (!key) throw new SettleError(400, 'missing_order_id', 'orderId is required.');
@@ -357,7 +564,7 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
   // 6: credit the wallet, then read it back.
   const client = deps.flexpriceClient || createFlexpriceClient({ config: flexpriceConfig });
   const account = storeImpl.getBillingAccount(orgId);
-  const { customerId, walletId } = await ensureWallet({ client, orgId, account, storeImpl, now });
+  const { customerId, walletId } = await ensureWallet({ client, orgId, account, storeImpl, now, logImpl });
 
   const before = await readCredits(client, walletId);
   const topUp = await client.topUpWallet(walletId, {
@@ -369,10 +576,23 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
     // snake_case spelling the reads and the reconciler look for.
     metadata: {
       fleet_order_id: key,
+      // The card id, not a description: this row is what FlexPrice analytics has to group
+      // a recharge by, and the price row published under `package-<id>` is the same string.
+      // Settle reads the intent, never the stack, so an absent catalog row cannot break it.
+      // This row is the prepaid half only — the bonus stamps its own number below, and the
+      // advertised total lives on the catalog row rather than being restated here.
+      fleet_package_id: intent.packageId || null,
+      fleet_package_base_credits: intent.creditCount == null ? null : String(intent.creditCount),
       subtotal_paise: String(intent.subtotalPaise),
       gst_paise: String(intent.gstPaise),
       collected_paise: String(intent.totalPaise),
       provider: adapter.name,
+      // Why the split is what it is, on the row itself: a credit row is what an operator
+      // reads when the document is disputed, and "unregistered" vs "never asked" changes
+      // whether CGST+SGST was correct.
+      fleet_customer_gst_registered: gstRegistered(intent),
+      fleet_place_of_supply: quote.placeOfSupply ? String(quote.placeOfSupply.stateCode) : null,
+      fleet_gst_basis: quote.placeOfSupply ? String(quote.placeOfSupply.basis) : null,
     },
   }, { idempotencyKey: `recharge:${key}` });
   const replayTopUp = Boolean(topUp && topUp.alreadyExists);
@@ -395,6 +615,16 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
       expiresAt: intent.promoExpiresAt || null,
       idempotencyKey: `recharge:${key}:promo`,
       description: `Recharge bonus ${key}`,
+      // The bonus row is the half of the package that expires, so it is the row an
+      // operator needs to tie back to the offer it came from.
+      metadata: {
+        fleet_order_id: key,
+        fleet_package_id: intent.packageId || null,
+        fleet_package_bonus_credits: String(promoCredits),
+        fleet_customer_gst_registered: gstRegistered(intent),
+        fleet_place_of_supply: quote.placeOfSupply ? String(quote.placeOfSupply.stateCode) : null,
+        fleet_gst_basis: quote.placeOfSupply ? String(quote.placeOfSupply.basis) : null,
+      },
     });
   }
 
@@ -405,6 +635,46 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
     throw new SettleError(502, 'flexprice_credit_readback_mismatch',
       `FlexPrice credited ${delta} credits for an order worth ${expectedDelta}. Nothing was marked settled — reconcile wallet ${walletId}.`,
       { orderId: key, walletId, delta, expectedDelta, before: before.credits, after: after.credits });
+  }
+
+  // 6b: the tax document for the money that just moved. Best-effort, and the ordering is
+  // the reason: the wallet is credited and read back FIRST, so a FlexPrice that refuses
+  // the invoice cannot cost an org its cure — it costs them a document, which is
+  // reconcilable. A settle that reached here but not the invoice leaves `invoiceError`
+  // recorded, because re-running `settle()` returns early on a SETTLED order (`:248`) and
+  // would otherwise never try again. Nothing about the credit depends on the outcome.
+  // A ₹0 order has no document to write: `gst.quote` gives it no components and there is
+  // no rupee collected to state.
+  let invoice = null;
+  if (intent.totalPaise > 0) {
+    try {
+      invoice = await ensureRechargeInvoice({
+        client,
+        key,
+        body: rechargeInvoiceBody({
+          key,
+          intent,
+          quote,
+          customerId,
+          supplier: {
+            name: flexpriceConfig.supplierName,
+            gstin: flexpriceConfig.supplierGstin,
+            stateCode: quote.placeOfSupply ? quote.placeOfSupply.supplierStateCode : flexpriceConfig.supplierStateCode,
+          },
+        }),
+      });
+    } catch (err) {
+      const reason = String(err && err.message ? err.message : err).slice(0, 300);
+      logImpl.error('recharge_invoice_failed', {
+        orderId: key,
+        orgId,
+        walletId,
+        collectedPaise: intent.totalPaise,
+        error: reason,
+        actor,
+      });
+      invoice = { invoiceId: null, invoiceNumber: null, created: false, invoiceError: reason };
+    }
   }
 
   const settled = storeImpl.updateRechargeIntent(key, {
@@ -421,6 +691,12 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
       replayTopUp,
       balanceBeforeCredits: before.credits,
       balanceAfterCredits: after.credits,
+      invoiceId: invoice ? invoice.invoiceId || null : null,
+      invoiceNumber: invoice ? invoice.invoiceNumber || null : null,
+      // Present only when the document actually failed. A key holding `null` would read as
+      // "an error occurred and its message was lost", which is not the same as "there was
+      // nothing to write" — the ₹0 case lands here with both fields absent.
+      ...(invoice && invoice.invoiceError ? { invoiceError: invoice.invoiceError } : {}),
     },
   });
   if (!settled || settled.status !== 'SETTLED') {
@@ -435,6 +711,30 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
   // now wrong in the direction that matters: an org blocked at zero is not.
   gateImpl.invalidate(orgId);
 
+  // And the persisted flag is cleared on the org row, not just in this cache. This is
+  // the half that keeps `defunct` honest: the cure is buyable, so a state that refuses
+  // runs must be lifted by the money arriving. It is best-effort in one direction only —
+  // if the write is refused, the wallet now reads positive, and a fresh solvent balance
+  // outranks a stale flag at admission, so the worst outcome is a flag an operator has to
+  // clear by hand rather than a paying org locked out of its own refill.
+  try {
+    const cleared = await orgStatusImpl.setBillingStatus(orgId, orgStatusImpl.BILLING_STATUS.active);
+    logImpl.info('org_billing_status_cleared', {
+      orderId: key,
+      orgId,
+      // `null` means there is no org row behind this id (the shared pseudo-org, a legacy
+      // non-UUID account) — not that a clear was refused.
+      changed: cleared ? Boolean(cleared.changed) : null,
+      billingStatusAt: (cleared && cleared.billing_status_at) || null,
+    });
+  } catch (err) {
+    logImpl.error('org_billing_status_clear_failed', {
+      orderId: key,
+      orgId,
+      error: String(err && err.message ? err.message : err).slice(0, 200),
+    });
+  }
+
   logImpl.info('recharge_settled', {
     orderId: key,
     orgId,
@@ -447,6 +747,8 @@ async function settle({ orderId, orgId: callerOrgId, actor = 'unknown' } = {}, d
     promoCredits,
     bonusSkipped,
     balanceCredits: after.credits,
+    // The document's identity beside the money's, so a reconciliation starts from either.
+    invoiceId: invoice ? invoice.invoiceId || null : null,
     mock: Boolean(verification.mock),
     actor,
   });
@@ -477,5 +779,10 @@ module.exports = {
   allowsMockPayments,
   SettleError,
   // exported for tests — these are the steps, not API surface
-  _internals: { requote, ensureWallet, customerBody, readCredits },
+  _internals: {
+    requote, ensureWallet, customerBody, customerUpdateBody, readCredits,
+    // The invoice is a step too: exported so the backfill and the tests build the document
+    // through the same door a settle does, rather than restating its shape.
+    gstRegistered, rechargeInvoiceKey, rechargeInvoiceBody, findRechargeInvoice, ensureRechargeInvoice,
+  },
 };

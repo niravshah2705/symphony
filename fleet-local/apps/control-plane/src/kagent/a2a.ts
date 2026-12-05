@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { BAGGAGE_KEYS, FLEET_HEADERS, encodeBaggage } from '@fleet-local/shared';
+import { fleetIdentityHeaders } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { fetchJson } from '../clients/http.ts';
 
@@ -10,8 +10,13 @@ import { fetchJson } from '../clients/http.ts';
 export interface FleetIdentity {
   orgId: string;
   projectId: string;
+  /** The member UUID — the billing `user_id`. */
+  userId?: string;
+  /** The login. Kept beside the UUID because a billing event needs a stable key. */
   userEmail: string;
   conversationId?: string;
+  /** Which harness ran the call (a ModelCatalogEntry.runtime). */
+  harnessId?: string;
 }
 
 // The A2A Part in the spelling the controller's Go SDK decodes (a2a-go v2):
@@ -51,19 +56,22 @@ export function userMessage(parts: A2APart[], contextId?: string, taskId?: strin
 
 // Stamp the canonical UUIDs into both baggage (survives into the actor when
 // OTEL_PROPAGATORS=tracecontext,baggage) and x-fleet-* headers (static fallback).
+// The identity part is fleetIdentityHeaders, so this hop and every other producer of a
+// billable run stamp the same fields the billing event is validated against.
 export function a2aHeaders(id: FleetIdentity, bearer: string, traceparent?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'A2A-Version': '1.0',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${bearer}`,
-    [FLEET_HEADERS.orgId]: id.orgId,
-    [FLEET_HEADERS.projectId]: id.projectId,
-    [FLEET_HEADERS.userId]: id.userEmail,
-    baggage: encodeBaggage({
-      [BAGGAGE_KEYS.orgId]: id.orgId,
-      [BAGGAGE_KEYS.projectId]: id.projectId,
-      [BAGGAGE_KEYS.userId]: id.userEmail,
-      [BAGGAGE_KEYS.conversationId]: id.conversationId,
+    ...fleetIdentityHeaders({
+      orgId: id.orgId,
+      projectId: id.projectId,
+      userId: id.userId,
+      userEmail: id.userEmail,
+      harnessId: id.harnessId,
+      // contextId IS the session on this protocol (see the note above), so the A2A
+      // conversation id is what the billing event reports as session_id.
+      sessionId: id.conversationId,
     }),
   };
   if (traceparent) headers.traceparent = traceparent;

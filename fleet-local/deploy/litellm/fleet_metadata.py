@@ -34,6 +34,7 @@ def _stamp(kwargs: dict) -> None:
         return
     ident = identity_from_slp(slp)
     org, project, user, session = ident["org"], ident["project"], ident["user"], ident["session"]
+    harness, email = ident["harness"], ident["user_email"]
     if not (org or project or user or session):
         return
     meta = slp.get("metadata")
@@ -51,6 +52,10 @@ def _stamp(kwargs: dict) -> None:
     if user:
         meta["fleet_user_id"] = user
         slp["user"] = user
+    if harness:
+        meta["fleet_harness_id"] = harness
+    if email:
+        meta["fleet_user_email"] = email
     # Langfuse reads sessionId from litellm_params["metadata"] (langfuse.py:483),
     # a different dict than slp.metadata, so stamp it there too.
     lp = kwargs.get("litellm_params")
@@ -65,6 +70,8 @@ def _stamp(kwargs: dict) -> None:
             lp_meta["fleet_org_id"] = org
         if project:
             lp_meta["fleet_project_id"] = project
+        if harness:
+            lp_meta["fleet_harness_id"] = harness
 
 
 class FleetMetadataHook(CustomLogger):

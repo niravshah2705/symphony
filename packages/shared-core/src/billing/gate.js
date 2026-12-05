@@ -6,6 +6,7 @@ const { CONFIG } = require('../config');
 const { resolveOrgId, SHARED_ORG_ID } = require('./org-context');
 const { tokenCreditsFromCredits } = require('./money-wire');
 const { createFlexpriceClient, rowsOf } = require('./flexprice-client');
+const orgStatus = require('./org-status');
 const {
   assertWalletOwnership, rememberOwnership, forgetOwnership, customerIdOf, WalletScopeError,
 } = require('./wallet-scope');
@@ -295,8 +296,42 @@ function shape(orgId, view, { policy, named }) {
     fundsAvailable: true,
     fundStatus: STATE.available,
     reason: null,
+    code: null,
+    // Read here so every branch reports it, and only when the gate is enforced: `off`
+    // must cost nothing — not a customer lookup, not a balance read, not an org read.
+    orgBillingStatus: policy === 'off' ? null : orgStatus.billingStatusOf(orgId),
   };
   if (policy === 'off') return base;
+  // The persisted flag, consulted BEFORE the balance branch — including before the
+  // unknown-view return below, which is the whole reason it exists. `defunct` is what
+  // the debit job wrote when the wallet refused a debit it owed; a FlexPrice outage then
+  // makes the balance unreadable, and an org already marked must not get a free run from
+  // the outage that hid its balance. The one case that does NOT refuse is a FRESH read
+  // that contradicts the flag: the cure is buyable, so a settle that failed to clear the
+  // flag must not lock a solvent org out of its own work. That conflict is a log line for
+  // an operator, not a refusal.
+  if (orgStatus.isDefunct(orgId)) {
+    if (!(view && view.state === STATE.available && !view.stale)) {
+      return {
+        ...base,
+        fundsAvailable: false,
+        fundStatus: 'unavailable',
+        sandboxCreationDisabled: true,
+        scheduledCallsDisabled: true,
+        code: 'org_defunct',
+        reason: 'This organization is out of credits. Add credits to resume runs; '
+          + 'existing work and the billing page stay available.',
+      };
+    }
+    if (!reportedUnknown.has(`${orgId}:flag`)) {
+      reportedUnknown.add(`${orgId}:flag`);
+      log.warn('billing_org_status_flag_conflict', {
+        orgId,
+        note: 'org row says defunct but the wallet reads positive — the settle that should '
+          + 'clear the flag did not; runs continue on the balance, which is the authority today',
+      });
+    }
+  }
   if (!view || view.state === STATE.unknown) {
     if (view && view.reason === 'wallet_unverified' && !reportedUnknown.has(`${orgId}:scope`)) {
       reportedUnknown.add(`${orgId}:scope`);
@@ -337,6 +372,7 @@ function shape(orgId, view, { policy, named }) {
     reason: negative
       ? 'Organization credit balance is negative — a platform debit exceeded it. Add credits to resume runner activity.'
       : 'Organization credit balance is exhausted — add credits to resume runner activity.',
+    code: negative ? 'balance_negative' : 'balance_exhausted',
   };
 }
 
@@ -399,7 +435,14 @@ async function ensureFundStatus(orgId = null, deps = {}) {
   if (!resolvedOrgId || policy === 'off' || resolvedOrgId === SHARED_ORG_ID) {
     return getOrgFundStatus(resolvedOrgId, deps);
   }
-  const view = await refresh(resolvedOrgId, deps);
+  // Both authorities are read before the answer is shaped: the wallet, and the org
+  // row's flag. Awaiting the flag here — rather than serving whatever a background
+  // tick last cached — is what makes the settle and the billing page correct: they
+  // are the paths that must not render a stale money verdict.
+  const [view] = await Promise.all([
+    refresh(resolvedOrgId, deps),
+    orgStatus.refresh(resolvedOrgId, deps),
+  ]);
   return shape(resolvedOrgId, view, { policy, named });
 }
 
@@ -422,6 +465,12 @@ function billingStatus(context = {}, deps = {}) {
     stale: fundInfo.stale,
     sandboxCreationDisabled: fundInfo.sandboxCreationDisabled,
     scheduledCallsDisabled: fundInfo.scheduledCallsDisabled,
+    // `code` is the machine-readable half of the verdict — `org_defunct` says the
+    // refusal came from the persisted flag rather than today's balance, which is the
+    // difference between "top it up" and "the top-up has not landed yet". `reason`
+    // stays the human sentence the 402 body renders.
+    code: fundInfo.code,
+    orgBillingStatus: fundInfo.orgBillingStatus,
     reason: blocked ? fundInfo.reason : null,
   };
 }
@@ -436,6 +485,10 @@ function isBillingBlocked(context = {}, deps = {}) {
  * by the cache's rules and indefensible to the customer.
  */
 function invalidate(orgId = null) {
+  // The flag is the other half of the answer, and a settle clears it: dropping only the
+  // balance would serve a cached `defunct` for a TTL after the money arrived, which is
+  // the lockout the flag's own invariant forbids.
+  orgStatus.invalidate(orgId);
   if (orgId === null) {
     views.clear();
     // A read in flight would repopulate what was just dropped, so an all-orgs
@@ -458,6 +511,10 @@ function invalidate(orgId = null) {
 module.exports = {
   STATE,
   DEFAULT_TTL_MS,
+  // Re-exported so an admission site that only needs the flag does not import two
+  // modules, and so the two spellings of the pair (here and in
+  // services/org/app/models/organization.py) are compared by the same test.
+  BILLING_STATUS: orgStatus.BILLING_STATUS,
   billingStatus,
   isBillingBlocked,
   getOrgFundStatus,

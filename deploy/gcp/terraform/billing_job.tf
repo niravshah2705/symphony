@@ -43,7 +43,12 @@ locals {
       script   = "services/billing/src/usage-debit-job.js"
       schedule = var.billing_usage_debit_schedule
       cashfree = false
-      internal = false
+      # internal = true because a refused debit is now a WRITE on the org row: the job
+      # marks the org `defunct` over PATCH /internal/orgs/{id}/billing_status. Without the
+      # token the conclusion lives only in the wallet, which the gate reads fail-open during
+      # the outage that follows. IAM to invoke org from this SA is already granted (it is
+      # per billing service account, not per job).
+      internal = true
       env = {
         # Shadow by default: it logs the debit it WOULD make. Enabling it and retiring the
         # ₹83 LLM Passthrough Cost price are ONE decision (docs/BILLING_FLEXPRICE.md), so
@@ -51,6 +56,7 @@ locals {
         USAGE_DEBIT_ENABLED       = tostring(var.usage_debit_enabled)
         USAGE_DEBIT_LAG_MS        = tostring(var.usage_debit_lag_ms)
         USAGE_DEBIT_MAX_WINDOW_MS = tostring(var.usage_debit_max_window_ms)
+        ORG_URL                   = local.org_url
       }
     }
     reconcile = {

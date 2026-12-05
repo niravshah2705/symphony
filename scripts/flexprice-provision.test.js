@@ -131,7 +131,7 @@ function startStub(state) {
 }
 
 /** One provisioning run, against the stub and a throwaway .env. */
-async function provision(stub, args) {
+async function provision(stub, args, extraEnv = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flexprice-provision-'));
   const envFile = path.join(dir, '.env');
   // Both plane keys present: the run then reads the catalog with the same credentials the
@@ -142,6 +142,7 @@ async function provision(stub, args) {
       cwd: ROOT,
       env: {
         ...process.env,
+        ...extraEnv,
         FLEXPRICE_ENV_FILE: envFile,
         FLEXPRICE_BASE_URL: stub.baseUrl,
         FLEXPRICE_API_KEY: 'admin-stub',
@@ -279,5 +280,86 @@ test('a second run reports the rows as already retired', async () => {
       'the zeroed price was PUT again — the amount comparison is not on token credits');
   } finally {
     await stub.close();
+  }
+});
+
+// The package mirror. Its whole purpose is that a FlexPrice line or analytics group can
+// say `credits-3500`, so the assertions are about the NAME and the money it states — and
+// about the two ways that mirror could rot: an amount that stops matching the card, and a
+// metadata write that replaces rather than merges (the same failure the meter lines had).
+//
+// What it must NOT be is the author. Nothing here makes the provisioner read a price to
+// decide what to charge; the card is read, and only written out.
+test('every rate-card package is mirrored as a price on the catalog plan', async () => {
+  const rates = require('../packages/shared-core/src/billing/credit-rates');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flexprice-packages-'));
+  const cardFile = path.join(dir, 'credit-rates.yaml');
+  // The shipped card plus one RETIRED offer: `enabled: false` is the card's own word for
+  // "we sell this no longer", and a stack that was quoted at it can still settle.
+  fs.writeFileSync(cardFile, `${fs.readFileSync(rates.DEFAULT_CARD_PATH, 'utf8')
+}  - id: credits-offer-retired
+    price_inr: "500"
+    credits: 600
+    bonus_valid_days: 15
+    enabled: false
+`);
+  const state = stubState();
+  // Already on the stack, at a rupee that no longer matches the card and with a key this
+  // script never writes. Both must survive the run: the amount converges, the key stays.
+  state.prices['package-credits-3500'] = {
+    id: 'price_pkg_3500',
+    lookup_key: 'package-credits-3500',
+    amount: '1999.00',
+    metadata: { fleet_legacy: 'keep-me' },
+  };
+  const stub = await startStub(state);
+  try {
+    const out = await provision(stub, [], { CREDIT_RATES_FILE: cardFile });
+    const created = stub.log.filter((r) => r.method === 'POST' && r.path === '/v1/prices');
+    const byKey = Object.fromEntries(created.map((r) => [r.body.lookup_key, r.body]));
+
+    for (const pkg of rates.loadCard({ file: cardFile }).packages) {
+      // The pre-existing row is a PUT rather than a create; its shape is asserted below.
+      const body = pkg.id === 'credits-3500' ? null : byKey[`package-${pkg.id}`];
+      if (!body) {
+        assert.ok(byKey[`package-${pkg.id}`] === undefined, 'the row the stack already had was created a second time');
+        continue;
+      }
+      // Stated from the card's own `price_inr`, not through the paise helper the
+      // provisioner uses: a mirror compared against its own arithmetic proves nothing.
+      assert.equal(body.amount, `${pkg.priceInr}.00`, `package ${pkg.id} states a rupee the card does not`);
+      assert.equal(body.type, 'FIXED');
+      assert.equal(body.entity_type, 'PLAN');
+      assert.equal(body.entity_id, PLAN_ID, 'the package line hangs off the catalog plan, like every other catalog row');
+      assert.equal(body.currency, 'INR');
+      assert.equal(body.invoice_cadence, 'ADVANCE', 'a prepaid recharge is not arrears');
+      assert.equal(body.metadata.fleet_package_id, pkg.id);
+      assert.equal(body.metadata.fleet_package_credits, String(pkg.credits));
+      assert.equal(body.metadata.fleet_package_base_credits, String(pkg.prepaidCredits));
+      assert.equal(body.metadata.fleet_package_bonus_credits, String(pkg.bonusCredits));
+      assert.equal(body.metadata.fleet_bonus_valid_days, String(pkg.bonusValidDays));
+      assert.equal(body.metadata.fleet_rate_card, 'deploy/billing/credit-rates.yaml');
+      assert.equal(body.metadata.fleet_retired, pkg.enabled ? undefined : 'true',
+        pkg.enabled ? 'an offer the card sells is marked retired' : 'a package retired in the card still looks live in FlexPrice');
+    }
+
+    // The card's rupee shape is what the line states: `credits-3500` prices at ₹2,000 and
+    // Cashfree collects ₹2,360, so a mirror that baked GST in would disagree with both the
+    // `gst-*` rows and the invoice we render.
+    assert.equal(byKey['package-credits-10000'].amount, '4000.00');
+    assert.equal(byKey['package-credits-offer-retired'].metadata.fleet_retired, 'true',
+      'a package retired in the card still looks live in FlexPrice');
+
+    const put = stub.log.find((r) => r.method === 'PUT' && r.path === '/v1/prices/price_pkg_3500');
+    assert.ok(put, 'the drifted package amount was not converged');
+    assert.equal(put.body.amount, '2000.00');
+    assert.equal(put.body.metadata.fleet_legacy, 'keep-me', 'the PUT replaced the row instead of merging');
+    assert.equal(put.body.metadata.fleet_package_id, 'credits-3500');
+
+    assert.equal(rowFor(out, 'price', 'package-credits-3500').outcome, 'updated');
+    assert.deepEqual(stub.log.filter((r) => r.method === 'DELETE'), [], 'a catalog row was deleted');
+  } finally {
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

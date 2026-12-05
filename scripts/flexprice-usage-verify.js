@@ -47,6 +47,9 @@ const ROOT = path.resolve(__dirname, '..');
 const ENV_FILE = path.join(ROOT, 'deploy', 'flexprice', '.env');
 const SEED_ENVIRONMENT_ID = '00000000-0000-0000-0000-000000000001';
 const SUPPLIER_STATE = '24';
+// Must be 24-prefixed: the boot check treats the state code and the GSTIN as one fact
+// stated twice. A stack fixture, not the shipped supplier (27).
+const SUPPLIER_GSTIN = '24AAMCM4148E1ZB';
 
 // Funding is one of the card's offers, because that is the only thing a customer can
 // buy: ₹2,000 collects ₹2,360 and credits 3,500 spendable credits (2,000 prepaid +
@@ -219,6 +222,7 @@ async function main() {
   process.env.FLEXPRICE_API_KEY_INGEST = ingestKey;
   process.env.FLEXPRICE_API_KEY_MONEY = moneyKey;
   process.env.FLEXPRICE_SUPPLIER_STATE_CODE = SUPPLIER_STATE;
+  process.env.FLEXPRICE_SUPPLIER_GSTIN = SUPPLIER_GSTIN;
   process.env.BILLING_ALLOW_MOCK_PAYMENTS = 'true';
   process.env.LOG_FORMAT = 'json';
   for (const name of ['CASHFREE_APP_ID', 'CASHFREE_SECRET_KEY', 'CASHFREE_ENV',
@@ -541,6 +545,21 @@ async function main() {
       && String(m.id) !== String(creditMeterId);
     const otherAiUsageMeters = new Set(meters.filter(sameEvent).map((m) => String(m.id)));
     const otherCarriers = live.filter((price) => otherAiUsageMeters.has(priceMeter(price)) && billable(price));
+
+    // One money carrier, and it is the credit line. `gateway_spend_credits` is the audit copy of
+    // what the gateway accrued for the same run (credits, at 1/100 the unit of `token_credits`)
+    // and `reported_cost` was the USD figure before markup pricing: a meter over either one is a
+    // second charge for tokens the credit meter already priced.
+    const aggField = (m) => String((m.aggregation && (m.aggregation.field || m.aggregation.Field)) || '');
+    const meterLabel = (m) => `${m.name || m.displayName || '(unnamed)'}#${m.id}`;
+    const creditCarriers = meters.filter((m) => (m.eventName || m.event_name) === outbox.AI_USAGE.eventName
+      && aggField(m) === outbox.AI_USAGE.field);
+    check('exactly one meter sums the billable field',
+      creditCarriers.length === 1 && String(creditCarriers[0].id) === String(creditMeterId),
+      `${creditCarriers.map(meterLabel).join(',') || 'none'} sum ${outbox.AI_USAGE.field} on ${outbox.AI_USAGE.eventName}`);
+    const auditCarriers = meters.filter((m) => ['gateway_spend_credits', 'reported_cost'].includes(aggField(m)));
+    check('no meter prices an audit field', auditCarriers.length === 0,
+      auditCarriers.map((m) => `${meterLabel(m)} → ${aggField(m)}`).join(',') || 'none');
 
     const passthrough = live.filter((price) => /passthrough/i.test(priceName(price)) && billable(price));
     const creditLine = onCreditMeter.filter(billable);

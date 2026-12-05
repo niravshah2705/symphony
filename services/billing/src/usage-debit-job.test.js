@@ -69,13 +69,23 @@ function fakeStore(accts = [account()]) {
 
 function run(options = {}) {
   const invalidations = [];
+  const marks = [];
   const logs = [];
   const storeApi = options.storeApi || fakeStore();
   const client = options.client || fakeClient();
+  const orgStatusApi = options.orgStatusApi || {
+    BILLING_STATUS: { active: 'active', defunct: 'defunct' },
+    setBillingStatus: async (orgId, status) => {
+      marks.push({ orgId, status });
+      if (options.markFails) throw new Error('org service is down');
+      return { org_id: orgId, billing_status: status, billing_status_at: '2026-12-04T12:00:00Z', changed: true };
+    },
+  };
   const deps = {
     client,
     storeApi,
     gateApi: { invalidate: (orgId) => invalidations.push(orgId) },
+    orgStatusApi,
     logImpl: {
       warn: (event, fields) => logs.push({ level: 'warn', event, ...fields }),
       error: (event, fields) => logs.push({ level: 'error', event, ...fields }),
@@ -88,7 +98,7 @@ function run(options = {}) {
     lagMs: options.lagMs ?? job.DEFAULT_LAG_MS,
     maxWindowMs: options.maxWindowMs ?? job.DEFAULT_MAX_WINDOW_MS,
   };
-  return { deps, invalidations, logs, storeApi, client };
+  return { deps, invalidations, marks, logs, storeApi, client };
 }
 
 test('windowFor reads (cursor, now - lag] and never a future or empty window', () => {
@@ -181,7 +191,7 @@ test('an unreadable meter skips the tick without advancing the cursor', async ()
 test('a 409 keeps the whole window owing and still closes it', async () => {
   const insufficient = Object.assign(new Error('flexprice POST wallets/{id}/debit -> 409 insufficient_balance'),
     { status: 409, code: 'insufficient_balance' });
-  const { deps, logs, storeApi, invalidations } = run({ client: fakeClient({ fail: { stage: 'debit', error: () => insufficient } }) });
+  const { deps, logs, storeApi, invalidations, marks } = run({ client: fakeClient({ fail: { stage: 'debit', error: () => insufficient } }) });
   const result = await job.debitAccount(account(), deps);
   assert.equal(result.status, 'overdrawn');
   assert.equal(result.carryOutTokenCredits, 5220, 'the debit was refused, so all of it is still owed');
@@ -189,6 +199,45 @@ test('a 409 keeps the whole window owing and still closes it', async () => {
   assert.equal(storeApi.patches[0].patch.flexprice.usageDebitCarryTokenCredits, 5220);
   assert.equal(storeApi.patches[0].patch.flexprice.usageDebitCursor, result.window.end);
   assert.deepEqual(invalidations, [], 'nothing moved, so the gate has nothing to re-read');
+  // The FlexPrice hook the org row is marked by: a refused debit is the conclusion that
+  // has to outlive the outage, not just a line in this job's stdout.
+  assert.equal(result.billingStatusMarked, true);
+  assert.deepEqual(marks, [{ orgId: ORG, status: 'defunct' }]);
+  const marked = logs.find((l) => l.event === 'org_billing_status_marked');
+  assert.equal(marked.changed, true, 'the transition the org service reports, not a local clock');
+  assert.ok(marked.billingStatusAt);
+});
+
+test('a mark that cannot be written fails the tick for nothing, and says so loudly', async () => {
+  // The wallet already holds the truth (the debit was refused) and the cursor already
+  // advanced, so the tick still reports `overdrawn`. What is lost is the state that
+  // survives an outage, and that is an error line rather than a warn.
+  const insufficient = Object.assign(new Error('insufficient_balance'), { status: 409 });
+  const { deps, logs, marks } = run({
+    markFails: true,
+    client: fakeClient({ fail: { stage: 'debit', error: () => insufficient } }),
+  });
+  const result = await job.debitAccount(account(), deps);
+  assert.equal(result.status, 'overdrawn');
+  assert.equal(result.billingStatusMarked, false);
+  assert.equal(marks.length, 1, 'one attempt, then the finding is logged');
+  assert.equal(logs.filter((l) => l.event === 'org_billing_status_mark_failed' && l.level === 'error').length, 1);
+});
+
+test('nothing marks a defunct org but a refused debit', async () => {
+  // The three other endings must not write the flag: a shadow tick has moved no money, a
+  // dry run writes nothing at all, and a successful debit that leaves a positive balance
+  // is the opposite of the conclusion.
+  for (const options of [{ enabled: false }, { dryRun: true }]) {
+    const { deps, marks } = run(options);
+    await job.debitAccount(account(), deps);
+    assert.deepEqual(marks, [], `${JSON.stringify(options)} must not touch the org row`);
+  }
+  const paid = run({});
+  const ok = await job.debitAccount(account(), paid.deps);
+  assert.equal(ok.status, 'debited');
+  assert.deepEqual(paid.marks, [], 'a debit that landed is not credit exhaustion');
+  assert.deepEqual(paid.invalidations, [ORG], 'but the balance moved, so the gate must re-read');
 });
 
 test('a non-409 debit failure throws so the cursor stays put', async () => {

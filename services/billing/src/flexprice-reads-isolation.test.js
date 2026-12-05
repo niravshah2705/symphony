@@ -363,7 +363,7 @@ test('a browser-named filter can narrow the read, never select a customer', asyn
   });
 
   const parsed = parseFilters({ project: 'x'.repeat(200), user: 'ok-1', nope: 'ignored' });
-  assert.deepEqual(parsed, { filters: { raw_user: ['ok-1'] }, rejected: ['project'] });
+  assert.deepEqual(parsed, { filters: { user_id: ['ok-1'] }, rejected: ['project'] });
 });
 
 test('a cold router answers the same degraded shape as a warm one', async () => {

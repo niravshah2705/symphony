@@ -85,6 +85,33 @@ test('an absent output price is a refusal, because an absent key is not a zero',
   );
 });
 
+test('the reconciler reads the declared margin, and silence from the author means zero', () => {
+  // VALID declares no `gateway_margin_bps`: the narrow reading is what a pre-markup card
+  // said, so the loader must not invent headroom it was never given.
+  assert.deepEqual(load(VALID).reconcile, { baseToleranceBps: 100, maxToleranceBps: 1000, gatewayMarginBps: 0 });
+  assert.deepEqual(
+    load(mutate('reconcile: { base_tolerance_bps: 100, max_tolerance_bps: 1000 }',
+      'reconcile: { base_tolerance_bps: 100, gateway_margin_bps: 900, max_tolerance_bps: 1000 }')).reconcile,
+    { baseToleranceBps: 100, maxToleranceBps: 1000, gatewayMarginBps: 900 },
+    'base + margin exactly at the cap is the widest band an operator may claim',
+  );
+});
+
+test('a margin that pushes the platform leg past the cap is refused', () => {
+  // max_tolerance_bps caps base + margin, not base alone: an operator who widened the
+  // margin without widening the cap would be buying silence, and the refusal is the only
+  // place that says so.
+  assert.throws(
+    () => load(mutate('reconcile: { base_tolerance_bps: 100, max_tolerance_bps: 1000 }',
+      'reconcile: { base_tolerance_bps: 100, gateway_margin_bps: 950, max_tolerance_bps: 1000 }')),
+    /base_tolerance_bps 100 \+ gateway_margin_bps 950 exceeds max_tolerance_bps 1000/,
+  );
+  assert.throws(
+    () => load(mutate('base_tolerance_bps: 100,', 'base_tolerance_bps: 100, gateway_margin_bps: -1, ')),
+    /reconcile\.gateway_margin_bps is -1, outside 0\./,
+  );
+});
+
 test('a zero FX rate is refused with the reason it matters', () => {
   assert.throws(
     () => load(mutate('usd_to_inr: "87.00"', 'usd_to_inr: "0.00"')),

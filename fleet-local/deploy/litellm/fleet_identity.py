@@ -22,6 +22,8 @@ _BAGGAGE_KEYS = {
     "fleet_org_id": "org",
     "fleet_project_id": "project",
     "fleet_user_id": "user",
+    "fleet_user_email": "user_email",
+    "fleet_harness_id": "harness",
     "gen_ai.conversation.id": "session",
 }
 
@@ -60,7 +62,16 @@ def identity_from_headers(headers: dict) -> dict:
         "org": bag.get("org") or headers.get("x-fleet-org-id") or "",
         "project": bag.get("project") or headers.get("x-fleet-project-id") or "",
         "user": bag.get("user") or headers.get("x-fleet-user-id") or "",
-        "session": bag.get("session") or "",
+        "user_email": bag.get("user_email") or headers.get("x-fleet-user-email") or "",
+        "harness": bag.get("harness") or headers.get("x-fleet-harness-id") or "",
+        # The bare `headers.get("session")` this used to read has no producer anywhere in
+        # the repo — it was dead. `x-session-id` is kagent's own spelling
+        # (internal/channel/models.go), which is the only session a kagent-routed run has;
+        # `x-fleet-session-id` is ours.
+        "session": (
+            bag.get("session") or headers.get("x-session-id")
+            or headers.get("x-fleet-session-id") or ""
+        ),
     }
 
 
@@ -118,4 +129,19 @@ def identity_from_slp(slp: dict) -> dict:
         slp_user = end_user or slp.get("user") or ""
         user = "" if slp_user == "default_user_id" else slp_user
     session = ident["session"] or slp.get("session_id") or meta.get("session_id") or ""
-    return {"org": str(org), "project": str(project), "user": str(user), "session": str(session)}
+    # The email is a separate field now that `user` is the member UUID. LiteLLM's own
+    # `user_api_key_user_email` is a declared StandardLoggingMetadata slot
+    # (types/utils.py:2992), so a key created with an email still reports one.
+    user_email = ident["user_email"] or str(meta.get("user_api_key_user_email") or "")
+    # Key metadata outranks the headers for the same reason it outranks them for org and
+    # project: it is per-tenant by construction, and a harness-pinned key then bills with
+    # its harness even when the caller stamps nothing.
+    harness = kmeta.get("fleet_harness") or ident["harness"] or meta.get("fleet_harness_id") or ""
+    return {
+        "org": str(org),
+        "project": str(project),
+        "user": str(user),
+        "user_email": str(user_email),
+        "harness": str(harness),
+        "session": str(session),
+    }

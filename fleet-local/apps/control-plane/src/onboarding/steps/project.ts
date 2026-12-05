@@ -11,7 +11,7 @@ export const DEFAULT_PROJECT_SLUG = 'default';
 export const projectStep: StepExecutor = async (ctx) => {
   const project = await ensureProject(ctx.orgId, DEFAULT_PROJECT_SLUG, 'Default project');
   const models = litellmModelList(config.modelCatalog);
-  const budget = { max_budget: config.defaultProjectBudgetUsd, budget_duration: config.budgetDuration };
+  const budget = { max_budget: config.defaultProjectBudgetCredits, budget_duration: config.budgetDuration };
   if (!(await litellm.teamInfo(project.id))) {
     try {
       await litellm.newTeam(project.id, models, budget);

@@ -158,11 +158,24 @@ function readReconcile(problems, block) {
   }
   const base = checkInt(problems, 'reconcile.base_tolerance_bps', block.base_tolerance_bps, { min: 0 });
   const max = checkInt(problems, 'reconcile.max_tolerance_bps', block.max_tolerance_bps, { min: 0 });
+  // Optional: a card that declares no margin is a card claiming the gateway prices exactly
+  // like it, which was true before `cost_margin_config` and is not now. Absent therefore
+  // means 0 rather than a default — the narrow reading of an author who said nothing.
+  const margin = block.gateway_margin_bps === undefined
+    ? 0
+    : checkInt(problems, 'reconcile.gateway_margin_bps', block.gateway_margin_bps, { min: 0 });
   if (base !== null && max !== null && base > max) {
     bad(problems, `reconcile.base_tolerance_bps ${base} exceeds max_tolerance_bps ${max}`);
     return null;
   }
-  return base === null || max === null ? null : Object.freeze({ baseToleranceBps: base, maxToleranceBps: max });
+  if (base !== null && margin !== null && max !== null && base + margin > max) {
+    bad(problems, `reconcile.base_tolerance_bps ${base} + gateway_margin_bps ${margin} exceeds max_tolerance_bps ${max}`
+      + ' — max caps the total headroom the platform leg forgives, so a wider margin needs a wider cap');
+    return null;
+  }
+  return base === null || max === null || margin === null
+    ? null
+    : Object.freeze({ baseToleranceBps: base, maxToleranceBps: max, gatewayMarginBps: margin });
 }
 
 function readLimits(problems, block) {

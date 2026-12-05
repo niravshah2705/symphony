@@ -37,6 +37,7 @@ const { CONFIG } = require('@software-factory/shared-core/config');
 const log = require('@software-factory/shared-core/logger');
 const store = require('@software-factory/shared-core/store');
 const gate = require('@software-factory/shared-core/billing/gate');
+const orgStatus = require('@software-factory/shared-core/billing/org-status');
 const { AI_USAGE } = require('@software-factory/shared-core/billing/billing-outbox');
 const { createFlexpriceClient, rowsOf } = require('@software-factory/shared-core/billing/flexprice-client');
 // The meter parser is imported, not restated: an unreadable SUM must stay `null`
@@ -118,7 +119,7 @@ function selectAccounts(storeApi) {
  * and a skipped tick leaves the cursor where it was so the same window is read again.
  */
 async function debitAccount(account, options) {
-  const { client, meterId, nowMs, enabled, dryRun, gateApi, logImpl, lagMs, maxWindowMs } = options;
+  const { client, meterId, nowMs, enabled, dryRun, gateApi, orgStatusApi, logImpl, lagMs, maxWindowMs } = options;
   const orgId = account.id;
   const flexprice = account.flexprice || {};
   if (!flexprice.walletId) return { orgId, status: 'wallet_unresolved' };
@@ -261,9 +262,55 @@ async function debitAccount(account, options) {
       logImpl.warn('usage_debit_overdrawn', {
         orgId, credits, carryOutTokenCredits: totalTokenCredits, error: err.message,
       });
-      return { orgId, status: 'overdrawn', window, credits, carryOutTokenCredits: totalTokenCredits };
+      // The wallet refused a debit it owed, so this org is out of credit — and that
+      // conclusion is written on the org row, not just inferred from the number that
+      // refused. The gate's balance read fails OPEN during the outage that follows, and the
+      // org service needs the flag natively to refuse a new workspace; both read this row.
+      const marked = await markDefunct(orgId, { orgStatusApi, logImpl });
+      return {
+        orgId,
+        status: 'overdrawn',
+        window,
+        credits,
+        carryOutTokenCredits: totalTokenCredits,
+        billingStatusMarked: marked,
+      };
     }
     throw err;
+  }
+}
+
+/**
+ * Persist credit exhaustion on the org. Returns true only when the write landed.
+ *
+ * A failure does NOT fail the tick: the wallet already holds the truth (the debit was
+ * refused), the cursor already advanced, and the next tick re-derives the same conclusion.
+ * What is lost is the state that survives a FlexPrice outage, so it is an error line, not
+ * a warn — an org whose flag never lands is enforced by the live balance alone.
+ */
+async function markDefunct(orgId, { orgStatusApi, logImpl }) {
+  try {
+    const res = await orgStatusApi.setBillingStatus(orgId, orgStatusApi.BILLING_STATUS.defunct);
+    if (!res) {
+      // An id with no org row behind it (the shared pseudo-org, a legacy non-UUID
+      // account): nothing was refused, there is simply nowhere to mark, and its runs are
+      // governed by the live balance alone.
+      logImpl.warn('org_billing_status_mark_skipped', { orgId, because: 'no_org_row' });
+      return false;
+    }
+    logImpl.warn('org_billing_status_marked', {
+      orgId,
+      billingStatus: orgStatusApi.BILLING_STATUS.defunct,
+      changed: Boolean(res && res.changed),
+      billingStatusAt: (res && res.billing_status_at) || null,
+    });
+    return true;
+  } catch (err) {
+    logImpl.error('org_billing_status_mark_failed', {
+      orgId,
+      error: String(err && err.message ? err.message : err).slice(0, 200),
+    });
+    return false;
   }
 }
 
@@ -301,6 +348,7 @@ async function main({
   const client = deps.client || (flexpriceConfig.enabled ? createFlexpriceClient({ config: flexpriceConfig }) : null);
   const storeApi = deps.storeApi || store;
   const gateApi = deps.gateApi || gate;
+  const orgStatusApi = deps.orgStatusApi || orgStatus;
   if (!client) {
     const summary = { enabled: false, dryRun, reason: 'flexprice_disabled', accounts: 0, failed: 0, debited: 0, validated: 0, shadowed: 0, overdrawn: 0, skipped: 0, debitCredits: 0, results: [] };
     write(JSON.stringify(summary));
@@ -321,6 +369,7 @@ async function main({
         enabled,
         dryRun,
         gateApi,
+        orgStatusApi,
         storeApi,
         logImpl,
         lagMs: Number(env.USAGE_DEBIT_LAG_MS || DEFAULT_LAG_MS),
@@ -344,6 +393,10 @@ async function main({
     validated: results.filter((r) => r.status === 'validated').length,
     shadowed: results.filter((r) => r.status === 'shadowed').length,
     overdrawn: results.filter((r) => r.status === 'overdrawn').length,
+    // Of the orgs that ran out, how many have the flag on their row. `overdrawn` minus
+    // `marked` is the number whose refusal rests on the live balance alone, so it is the
+    // count an operator reads as "the outage-proof half did not land".
+    marked: results.filter((r) => r.billingStatusMarked === true).length,
     skipped: results.filter((r) => !['debited', 'already_debited', 'shadowed', 'overdrawn', 'validated', 'failed'].includes(r.status)).length,
     debitCredits: results.reduce((sum, r) => sum + (r.status === 'debited' ? Number(r.credits) || 0 : 0), 0),
     results,

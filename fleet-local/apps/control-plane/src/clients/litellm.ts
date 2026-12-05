@@ -27,6 +27,9 @@ async function infoOrUndefined<T>(path: string): Promise<T | undefined> {
   }
 }
 
+// LiteLLM's own field names, unchanged on the wire. Its units are ours now: the proxy
+// accrues `spend` AFTER `litellm_settings.cost_margin_config` and compares it to
+// `max_budget` numerically, so both are credits (1 credit = ₹1) — see config.ts.
 export interface Budget {
   max_budget?: number;
   budget_duration?: string;

@@ -81,6 +81,47 @@ test('PoC privacy default: message bodies are redacted, agent timeouts stay long
     'GCS log sinks are Enterprise-license gated and unavailable here');
 });
 
+test('the gateway marks its cost map up to credits on every route it serves', () => {
+  // `cost_margin_config` is what makes the number LiteLLM logs a CREDIT figure rather than
+  // dollars: values are FRACTIONS (cost_calculator.py: final = base + base*value), so 99.0
+  // means x100 and `token_credits = round(response_cost * 100)` is the wallet debit. An
+  // absent block is the worst failure here because nothing errors — every run is simply
+  // billed 100x too small, and the reconciler's own band now forgives a 2200 bps gap.
+  //
+  // Both gateway configs are gated: fleet-local is the stack that actually runs, and the
+  // platform config is the one a cloud org is debited from.
+  const localProxy = YAML.parse(read('fleet-local', 'deploy', 'litellm', 'values-base.yaml')).proxy_config;
+  const configs = [
+    ['deploy/litellm/config.yaml', litellmConfig.litellm_settings, litellmConfig.model_list,
+      read('deploy', 'litellm', 'config.yaml')],
+    ['fleet-local/deploy/litellm/values-base.yaml', localProxy.litellm_settings, localProxy.model_list,
+      read('fleet-local', 'deploy', 'litellm', 'values-base.yaml')],
+  ];
+  for (const [file, settings, modelList, source] of configs) {
+    const margin = settings.cost_margin_config;
+    assert.ok(margin, `${file}: no cost_margin_config means the logged spend is still USD`);
+    assert.equal(margin.global, 99.0, `${file}: x100 is the step from list-price USD to credits`);
+    assert.ok(
+      (margin.openrouter ?? 0) > margin.global,
+      `${file}: openrouter pays its 5.5% credit fee inside the margin, not in a separate charge`,
+    );
+    // A provider key REPLACES `global` rather than composing on it (cost_calculator.py is an
+    // if/elif), so a route with no row silently inherits the global x100. That is right for a
+    // pass-through and wrong for anything that costs more than list — hence an explicit row.
+    const routed = [...new Set(modelList.map((entry) => String(entry.litellm_params.model).split('/')[0]))];
+    const unmarked = routed.filter((provider) => !(provider in margin));
+    assert.deepEqual(unmarked, [], `${file}: routed providers with no margin row inherit \`global\` — ${unmarked.join(', ')}`);
+    // Rows for providers this file does not route to yet are deliberate, and the asymmetry is
+    // why this gate only runs one way: a dead margin row does nothing, whereas the missing row
+    // for a route added next week bills openrouter at pass-through and eats its fee ourselves.
+    // Unpriced names must log and be visible, not 4xx. The callback records `rate_match`
+    // for exactly this case; refusing the call would turn a rate-card gap into an outage.
+    // Asserted against the text because the key is honoured at more than one nesting level.
+    assert.ok(!source.includes('block_requests_for_models_without_pricing'),
+      `${file}: unpriced models stay serviceable and are counted, not refused`);
+  }
+});
+
 test('/litellm is an env-pinned target route, never a static upstream', () => {
   const route = EGRESS_ROUTES.litellm;
   // resolveUpstream returns route.upstream RAW, bypassing normalizeTrustedUpstream

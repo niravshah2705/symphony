@@ -47,6 +47,16 @@ const PKG_10K = Object.freeze({
   prepaidCredits: 4000, bonusCredits: 6000, totalCredits: 10000, bonusValidDays: 45,
 });
 
+// The supplier block a deployed billing service reads (`FLEXPRICE_SUPPLIER_*`). 24 matches
+// the GUJARAT state code these intents quote against, exactly as the boot check requires:
+// a GSTIN's first two digits ARE the registered state.
+const SUPPLIER_CFG = Object.freeze({
+  enabled: true,
+  supplierStateCode: GUJARAT,
+  supplierGstin: '24AAMCM4148E1ZB',
+  supplierName: 'Archagentix Private Limited',
+});
+
 // `settleWith` fixes the clock at 10:00 on 2026-11-12, so an order quoted at 09:00 the
 // same morning has a bonus window that is comfortably open — and one whose expiry an
 // expiry test can push before or after that minute deliberately.
@@ -87,7 +97,9 @@ function makeIntent(overrides = {}) {
     // when there was one, and a customer state only when the place of supply was a fact
     // rather than the supplier-state default. `requote` reads both back.
     ...(overrides.customerGstin ? { customerGstin: overrides.customerGstin } : {}),
-    ...(!quote.placeOfSupply.assumed ? { customerStateCode: quote.placeOfSupply.stateCode } : {}),
+    // A ₹0 quote has no place of supply at all (gst.js:159-165), so the state is only
+    // recorded when there is a split to have derived it from.
+    ...(quote.placeOfSupply && !quote.placeOfSupply.assumed ? { customerStateCode: quote.placeOfSupply.stateCode } : {}),
     placeOfSupply: quote.placeOfSupply,
     ...overrides.record,
   });
@@ -121,17 +133,43 @@ function fakeAdapter({ configured = true, status = 'PAID', amountDecimal = PKG.a
 /**
  * A stand-in for the measured wallet: integer credits, a real-time balance read,
  * and idempotency-key replay returning `already_exists` the way FlexPrice does.
+ *
+ * The invoice plane is part of the stand-in because `settle()` writes a document after the
+ * credit, and an invoice that throws must not undo it. `invoices` holds what the stack
+ * would answer a search with, so a test can pre-seed a document the first attempt already
+ * wrote; `invoiceError`/`invoiceAlreadyExists` reproduce the two failures the recovery
+ * path exists for.
+ *
+ * `customerMetadata` is the row an org that was provisioned before the GST declaration
+ * existed would already have, and `customerUpdateError` the PUT that fails on it.
  */
-function fakeFlexprice({ opening = 1000, conversionRate = '1', creditOnTopUp = true, customerMissing = false } = {}) {
+function fakeFlexprice({
+  opening = 1000, conversionRate = '1', creditOnTopUp = true, customerMissing = false,
+  customerMetadata = null, customerUpdateError = null,
+  invoices = [], invoiceError = null, invoiceAlreadyExists = false,
+} = {}) {
   const seen = new Set();
-  const state = { balance: opening, topUps: [], grants: [], creates: { customers: 0, wallets: 0 } };
+  const state = {
+    balance: opening, topUps: [], grants: [], creates: { customers: 0, wallets: 0 },
+    invoices: invoices.slice(), invoiceCalls: { create: 0, search: 0 }, customerUpdates: [],
+  };
+  const byKey = (key) => state.invoices.filter((i) => i.idempotencyKey === key);
   return {
     state,
     getCustomerByExternalId: async (externalId) => {
       if (customerMissing) { const err = new Error('not found'); err.status = 404; throw err; }
-      return { id: 'cust_1', externalId: externalId };
+      return {
+        id: 'cust_1',
+        externalId: externalId,
+        ...(customerMetadata ? { metadata: { ...customerMetadata } } : {}),
+      };
     },
     createCustomer: async (body) => { state.creates.customers += 1; state.customerBody = body; return { id: 'cust_1', ...body }; },
+    updateCustomer: async (externalId, body) => {
+      if (customerUpdateError) throw customerUpdateError;
+      state.customerUpdates.push({ externalId, body });
+      return { id: 'cust_1', externalId, ...body };
+    },
     listWalletsByCustomer: async () => ({
       // `currency` is reported lower-case by the live route, so the match that
       // decides "this org already has a wallet" has to be case-insensitive.
@@ -153,17 +191,53 @@ function fakeFlexprice({ opening = 1000, conversionRate = '1', creditOnTopUp = t
       if (creditOnTopUp) state.balance += Number(opts.credits);
       return { id: 'wtxn_2' };
     },
+    searchInvoices: async (query = {}) => {
+      state.invoiceCalls.search += 1;
+      const filter = (query.filters || [])[0] || {};
+      return { items: byKey(filter.value ? filter.value.string : null).map(({ idempotencyKey, ...row }) => row) };
+    },
+    createInvoice: async (body, opts = {}) => {
+      state.invoiceCalls.create += 1;
+      if (invoiceError) throw invoiceError;
+      const n = state.invoices.length + 1;
+      const row = {
+        id: `inv_${n}`,
+        invoiceNumber: `FLEET-${String(n).padStart(4, '0')}`,
+        idempotencyKey: opts.idempotencyKey,
+        ...body,
+      };
+      const raced = byKey(opts.idempotencyKey).length > 0;
+      if (!raced) state.invoices.push(row);
+      // The measured replay answer: 409 with no body, so the id is unrecoverable from the
+      // reply itself. The stack still holds the document, which is why a search can name it.
+      if (raced || invoiceAlreadyExists) return { alreadyExists: true };
+      return { id: row.id, invoiceNumber: row.invoiceNumber, ...body };
+    },
   };
 }
 
-function settleWith(intent, { adapter, client, config, env, callerOrgId = ORG, actor = 'test' } = {}) {
+function fakeOrgStatus({ fails = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    BILLING_STATUS: { active: 'active', defunct: 'defunct' },
+    setBillingStatus: async (orgId, status) => {
+      calls.push({ orgId, status });
+      if (fails) throw new Error('org service is down');
+      return { org_id: orgId, billing_status: status, billing_status_at: '2026-11-12T10:00:00Z', changed: true };
+    },
+  };
+}
+
+function settleWith(intent, { adapter, client, config, env, callerOrgId = ORG, actor = 'test', orgStatus, log: logImpl } = {}) {
   return settle({ orderId: intent.orderId, orgId: callerOrgId, actor }, {
     store,
     providers: fakeProviders(adapter || fakeAdapter({ amountDecimal: moneyWire.decimalFromPaise(intent.totalPaise) })),
     flexpriceClient: client || fakeFlexprice(),
-    flexpriceConfig: config || { enabled: true, supplierStateCode: GUJARAT },
+    flexpriceConfig: config || SUPPLIER_CFG,
     env: env || {},
-    log: QUIET,
+    log: logImpl || QUIET,
+    orgStatus: orgStatus || fakeOrgStatus(),
     now: () => '2026-11-12T10:00:00.000Z',
   });
 }
@@ -234,6 +308,20 @@ test('a ₹2,000 package collects ₹2,360 incl. GST and credits 3,500 spendable
   assert.equal(client.state.topUps[0].idempotencyKey, `recharge:${intent.orderId}`);
   assert.equal(client.state.topUps[0].body.transactionReason, 'PURCHASED_CREDIT_DIRECT');
   assert.equal(client.state.topUps[0].body.metadata.gst_paise, '36000', 'the tax rides along with the credit for the audit trail');
+  // The card id on both credit rows, so FlexPrice's own analytics can group a recharge by
+  // the package it sold rather than by an unlabelled 3,500-credit purchase. It comes from
+  // the intent: settle never asks the stack what the package was worth.
+  assert.equal(client.state.topUps[0].body.metadata.fleet_package_id, PKG.id);
+  // Each row states only the credit it actually granted. The advertised 3,500 is the sum of
+  // the two — restating it here would give one row a number the stack never moved.
+  assert.equal(client.state.topUps[0].body.metadata.fleet_package_base_credits, String(PKG.prepaidCredits));
+  assert.equal(client.state.topUps[0].body.metadata.fleet_package_credits, undefined,
+    'the purchased row carried the package total, double-counting the bonus on a row that excludes it');
+  assert.equal(client.state.grants[0].metadata.fleet_package_id, PKG.id, 'the expiring bonus row lost its package');
+  assert.equal(client.state.grants[0].metadata.fleet_package_bonus_credits, String(PKG.bonusCredits));
+  assert.equal(Number(client.state.topUps[0].body.metadata.fleet_package_base_credits)
+    + Number(client.state.grants[0].metadata.fleet_package_bonus_credits), PKG.totalCredits,
+    'the two rows are the advertised total');
 
   const settled = store.getRechargeIntent(intent.orderId);
   assert.equal(settled.status, 'SETTLED');
@@ -242,6 +330,41 @@ test('a ₹2,000 package collects ₹2,360 incl. GST and credits 3,500 spendable
   assert.equal(settled.flexprice_settlement.balanceAfterCredits, 4500);
   assert.equal(settled.flexprice_settlement.promoCredits, PKG.bonusCredits);
   assert.equal(store.getBillingAccount(ORG).flexprice.walletId, 'wallet_1', 'the wallet ids are cached for the next settle and for the Phase 3 gate');
+});
+
+test('a settle clears the credit-exhaustion flag on the org row', async () => {
+  // The cure must stay buyable: `defunct` is written by the debit job when a wallet
+  // refuses a debit it owed, and the only thing that lifts it is money arriving. A settle
+  // that moved credits but left the flag on would be a lockout with a paid balance.
+  const intent = makeIntent({ customerStateCode: GUJARAT });
+  const client = fakeFlexprice({ opening: 0 });
+  const orgStatus = fakeOrgStatus();
+  const result = await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client, orgStatus });
+  assert.equal(result.status, 'settled');
+  assert.deepEqual(orgStatus.calls, [{ orgId: ORG, status: 'active' }]);
+  assert.ok(client.state.topUps.length, 'the flag is cleared because the wallet actually moved');
+});
+
+test('a flag that cannot be cleared does not un-settle the order', async () => {
+  // The money is the fact; the flag is the record of it. If the write is refused, the
+  // order stays settled (retrying blindly would double-credit) and the finding is logged.
+  // Admission survives the stale flag because a fresh solvent balance outranks it — see
+  // packages/shared-core/src/billing/org-status.test.js.
+  const intent = makeIntent({ customerStateCode: GUJARAT });
+  const logs = [];
+  const result = await settleWith(intent, {
+    adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }),
+    client: fakeFlexprice({ opening: 0 }),
+    orgStatus: fakeOrgStatus({ fails: true }),
+    log: {
+      info: (event, fields) => logs.push({ level: 'info', event, ...fields }),
+      warn: (event, fields) => logs.push({ level: 'warn', event, ...fields }),
+      error: (event, fields) => logs.push({ level: 'error', event, ...fields }),
+    },
+  });
+  assert.equal(result.status, 'settled');
+  assert.equal(logs.filter((l) => l.event === 'org_billing_status_clear_failed' && l.level === 'error').length, 1);
+  assert.equal(store.getRechargeIntent(intent.orderId).status, 'SETTLED');
 });
 
 test('the ₹4,000 package needs the 150% bonus the pre-package GST cap refused', async () => {
@@ -292,6 +415,71 @@ test('the org is provisioned in FlexPrice on first settle, with the flat address
   assert.equal(body.externalId, ORG);
   assert.equal(body.metadata.gstin, '24AAAAA0000A1Z5', 'the GSTIN reaches FlexPrice, which is where Zoho reads it from');
   assert.equal(body.billing_address, undefined);
+});
+
+// --- the GST registration declaration on the customer row ---
+
+// An empty `gstin` is one value asked to carry three statements — registered, not
+// registered, never asked — and FlexPrice's own tax associations read this row.
+test('the declaration reaches the customer row as three states, not as an empty gstin', () => {
+  const { customerBody, customerUpdateBody, gstRegistered } = require('./recharge-settle')._internals;
+
+  assert.equal(gstRegistered({ customerGstin: '24AAAAA0000A1Z5' }), 'true', 'a number on the order is registration, whatever was declared');
+  assert.equal(gstRegistered({ customerGstin: '', gstRegistered: false }), 'false', 'a refusal is stored as a refusal');
+  assert.equal(gstRegistered({ customerGstin: '', gstRegistered: null }), 'unknown', 'nobody asked is a third answer');
+  assert.equal(gstRegistered({}), 'unknown');
+
+  const body = customerBody(ORG, { billingName: 'Acme', taxId: '24AAAAA0000A1Z5', gstRegistered: true });
+  assert.deepEqual(body.metadata, { fleet_org_id: ORG, gstin: '24AAAAA0000A1Z5', gstin_registered: 'true' });
+  assert.deepEqual(
+    Object.keys(customerUpdateBody(ORG, { taxId: '', gstRegistered: false })).sort(),
+    Object.keys(body).filter((k) => k !== 'externalId').sort(),
+    'the update is the same projection of the same paymentInfo, less the create-only identity',
+  );
+  assert.equal(customerUpdateBody(ORG, { taxId: '', gstRegistered: false }).externalId, undefined);
+  assert.deepEqual(customerUpdateBody(ORG, { taxId: '', gstRegistered: false }).metadata,
+    { fleet_org_id: ORG, gstin: '', gstin_registered: 'false' });
+});
+
+test('a customer row that predates the declaration is converged at settle', async () => {
+  store.upsertBillingAccount(ORG, {
+    paymentInfo: { billingName: 'Late Replier Co', taxId: '27AAAAA0000A1Z5', gstRegistered: true },
+  });
+  const client = fakeFlexprice({ customerMetadata: { fleet_org_id: ORG, gstin: '', gstin_registered: 'unknown' } });
+
+  const result = await settleWith(makeIntent({ customerGstin: '27AAAAA0000A1Z5', customerStateCode: KARNATAKA }), { client });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.creates.customers, 0, 'converge the existing row; never create a second customer');
+  assert.equal(client.state.customerUpdates.length, 1);
+  const [update] = client.state.customerUpdates;
+  assert.equal(update.externalId, ORG, 'the PUT addresses the row by the external id it was found by');
+  assert.equal(update.body.externalId, undefined, 'and does not restate it as a field');
+  assert.deepEqual(update.body.metadata, { fleet_org_id: ORG, gstin: '27AAAAA0000A1Z5', gstin_registered: 'true' });
+});
+
+test('a row that already agrees is not rewritten, and a failed convergence is a warn', async () => {
+  store.upsertBillingAccount(ORG, {
+    paymentInfo: { billingName: 'Agreeing Co', taxId: '24AAAAA0000A1Z5', gstRegistered: true },
+  });
+  const inSync = fakeFlexprice({ customerMetadata: { fleet_org_id: ORG, gstin: '24AAAAA0000A1Z5', gstin_registered: 'true' } });
+  assert.equal((await settleWith(makeIntent({ customerGstin: '24AAAAA0000A1Z5' }), { client: inSync })).status, 'settled');
+  assert.equal(inSync.state.customerUpdates.length, 0, 'convergence means no write when there is nothing to converge');
+
+  const logged = [];
+  const stale = fakeFlexprice({
+    customerMetadata: { fleet_org_id: ORG, gstin: '', gstin_registered: 'unknown' },
+    customerUpdateError: new Error('503 from /v1/customers/external/org-a'),
+  });
+  const result = await settleWith(makeIntent({ customerGstin: '24AAAAA0000A1Z5' }), {
+    client: stale,
+    log: { info: (e, f) => logged.push([e, f]), warn: (e, f) => logged.push([e, f]), error: (e, f) => logged.push([e, f]) },
+  });
+
+  assert.equal(result.status, 'settled', 'an org that already paid is never held hostage by a metadata write');
+  assert.equal(stale.state.topUps.length, 1);
+  assert.ok(logged.some(([e, f]) => e === 'flexprice_customer_not_converged'
+    && String(f.stale).includes('gstin_registered')), 'the fields that disagreed are named in the warn');
 });
 
 test('a second recharge for the same org reuses its wallet rather than creating one', async () => {
@@ -698,4 +886,299 @@ test('an interstate customer is IGST at the same total, and settles identically'
   assert.equal(result.creditCount, PKG.prepaidCredits);
   assert.equal(result.promoCredits, PKG.bonusCredits);
   assert.equal(client.state.balance, 4500);
+});
+
+// --- the Shape A invoice (docs/BILLING_FLEXPRICE.md §4) -----------------------
+
+const lastInvoice = (client) => client.state.invoices[client.state.invoices.length - 1];
+const linePaise = (items) => items.reduce((sum, l) => sum + Math.round(Number(l.amount) * 100), 0);
+
+/**
+ * `CreateInvoiceRequest$outboundSchema` types metadata as `record<string,string>`, so a
+ * `null` is refused locally and the whole document fails. One assertion, applied to the
+ * header map and every line map, because the failure is silent per-field: the call simply
+ * never reaches FlexPrice.
+ */
+function assertMetadataIsStrings(map, where) {
+  for (const [key, value] of Object.entries(map || {})) {
+    assert.equal(typeof value, 'string', `${where}.${key} is ${typeof value}, not a string: ${JSON.stringify(value)}`);
+    assert.ok(value !== 'null' && value !== 'undefined', `${where}.${key} states "${value}" instead of being omitted`);
+  }
+}
+
+test('a settle writes one Shape A invoice for the gross it collected', async () => {
+  const intent = makeIntent({ customerGstin: `${GUJARAT}AAAAA0000A1Z5` });
+  const client = fakeFlexprice({ opening: 1000 });
+  const result = await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.invoiceCalls.create, 1, 'exactly one document per settle');
+  const inv = lastInvoice(client);
+  assert.equal(inv.idempotencyKey, `recharge:${intent.orderId}:invoice`,
+    'the invoice key is its own: the credit already owns `recharge:<order>`');
+  assert.equal(inv.invoiceType, 'ONE_OFF', 'nothing may cancel or downgrade a recharge');
+  assert.equal(inv.billingReason, 'MANUAL');
+  assert.equal(inv.invoiceStatus, 'FINALIZED',
+    'a DRAFT is finalized AND paid by their auto_finalize cron, which is the double-credit route');
+  assert.equal(inv.currency, 'INR');
+  assert.equal(inv.customerId, 'cust_1');
+
+  // One number stated three ways, because `total` is COPIED from the sent subtotal (probe C).
+  // Sending the taxable ₹2,000 here would issue a ₹2,000 invoice for ₹2,360 collected.
+  assert.deepEqual([inv.subtotal, inv.total, inv.amountDue], ['2360.00', '2360.00', '2360.00']);
+  assert.equal(linePaise(inv.lineItems), intent.totalPaise,
+    'POST /v1/invoices 400s a document whose lines do not sum to amount_due');
+  assert.deepEqual(inv.lineItems.map((l) => [l.displayName, l.quantity, l.amount]), [
+    ['Credits package credits-3500', '1', '2000.00'],
+    ['CGST @ 9%', '1', '180.00'],
+    ['SGST @ 9%', '1', '180.00'],
+  ]);
+
+  // The only supported route to payment_status SUCCEEDED, and the one field that must never
+  // appear: FlexPrice credits a wallet carrying it (invoice.go:2749-2766).
+  assert.equal(inv.metadata.auto_completed, 'true');
+  assert.equal(inv.metadata.wallet_transaction_id, undefined,
+    'a wallet_transaction_id makes FlexPrice a second creditor for money the wallet API already moved');
+  assert.deepEqual({
+    order: inv.metadata.fleet_order_id,
+    org: inv.metadata.fleet_org_id,
+    pkg: inv.metadata.fleet_package_id,
+    lookup: inv.metadata.fleet_price_lookup_key,
+    paise: [inv.metadata.subtotal_paise, inv.metadata.gst_paise, inv.metadata.collected_paise],
+    supplier: [inv.metadata.fleet_supplier_name, inv.metadata.fleet_supplier_gstin, inv.metadata.fleet_supplier_state_code],
+    registered: inv.metadata.fleet_customer_gst_registered,
+    customer: inv.metadata.fleet_customer_gstin,
+    split: [inv.metadata.fleet_place_of_supply, inv.metadata.fleet_gst_basis, inv.metadata.fleet_gst_assumed],
+  }, {
+    order: intent.orderId,
+    org: ORG,
+    pkg: PKG.id,
+    lookup: `package-${PKG.id}`,
+    paise: ['200000', '36000', '236000'],
+    supplier: [SUPPLIER_CFG.supplierName, SUPPLIER_CFG.supplierGstin, GUJARAT],
+    registered: 'true',
+    customer: `${GUJARAT}AAAAA0000A1Z5`,
+    split: [GUJARAT, 'customer-gstin', 'false'],
+  });
+  assert.equal(inv.description,
+    `${SUPPLIER_CFG.supplierName} · GSTIN ${SUPPLIER_CFG.supplierGstin} · Credits package ${PKG.id}`,
+    'the document names who is charging, for what, without anyone opening our metadata');
+  // The catalog link travels as a lookup key, never a resolved price id: settle does not ask
+  // the stack what the package was worth (`settle() never consults the rate card`), and probe
+  // C measured priced and labelled lines as byte-identical documents.
+  assert.equal(inv.lineItems[0].priceId, undefined, 'a priceId would be a stack read inside the settlement path');
+  assert.equal(inv.lineItems[0].metadata.fleet_price_lookup_key, `package-${PKG.id}`);
+  assert.equal(inv.lineItems[0].metadata.fleet_gst, 'false');
+  assert.equal(inv.lineItems[1].metadata.fleet_price_lookup_key, 'gst-cgst-9',
+    'the GST lines point at the rate-card rows that record the rate on the day it issued');
+  assert.equal(inv.lineItems[1].metadata.fleet_gst_rate_bps, '900');
+  assert.equal(inv.lineItems[2].metadata.fleet_price_lookup_key, 'gst-sgst-9');
+
+  for (const map of [inv.metadata, ...inv.lineItems.map((l) => l.metadata)]) {
+    assertMetadataIsStrings(map, map === inv.metadata ? 'invoice.metadata' : 'line.metadata');
+  }
+
+  // The document's identity rides the existing settlement record: updateRechargeIntent
+  // wholesale-replaces that key, so a second patch would drop the wallet fields.
+  const settled = store.getRechargeIntent(intent.orderId);
+  assert.equal(settled.flexprice_settlement.invoiceId, inv.id);
+  assert.equal(settled.flexprice_settlement.invoiceNumber, inv.invoiceNumber);
+  assert.equal(settled.flexprice_settlement.invoiceError, undefined);
+});
+
+test('an interstate order is ONE IGST line, because the tax lines come from the quote', async () => {
+  // Hardcoding CGST+SGST would still sum to the gross and still misstate the tax: the
+  // document has to be derived from `gst.quote.components`, not from a shape.
+  const intent = makeIntent({ customerGstin: `${KARNATAKA}AAAAA0000A1Z5` });
+  const client = fakeFlexprice({ opening: 1000 });
+  await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+
+  const inv = lastInvoice(client);
+  assert.deepEqual(inv.lineItems.map((l) => [l.displayName, l.amount]), [
+    ['Credits package credits-3500', '2000.00'],
+    ['IGST @ 18%', '360.00'],
+  ]);
+  assert.equal(linePaise(inv.lineItems), intent.totalPaise);
+  assert.deepEqual([inv.metadata.fleet_place_of_supply, inv.metadata.fleet_gst_basis], [KARNATAKA, 'customer-gstin']);
+  assert.equal(inv.metadata.fleet_gst_assumed, 'false');
+});
+
+test('a declared-unregistered order says so, and says the split was assumed', async () => {
+  // "Not registered" and "never asked" both arrive as an absent GSTIN. On an invoice they are
+  // different statements — one is a B2C basis the customer asserted, the other is our default.
+  const intent = makeIntent({ record: { gstRegistered: false } });
+  const client = fakeFlexprice({ opening: 1000 });
+  await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+
+  const inv = lastInvoice(client);
+  assert.equal(inv.metadata.fleet_customer_gst_registered, 'false');
+  assert.equal(inv.metadata.fleet_customer_gstin, undefined, 'an absent GSTIN is omitted, never written as null or ""');
+  assert.deepEqual([inv.metadata.fleet_place_of_supply, inv.metadata.fleet_gst_basis, inv.metadata.fleet_gst_assumed],
+    [GUJARAT, 'supplier-state-default', 'true'],
+    'the place of supply is the supplier state because there was nothing else to use');
+  assert.deepEqual(inv.lineItems.map((l) => l.displayName), [
+    'Credits package credits-3500', 'CGST @ 9%', 'SGST @ 9%',
+  ]);
+  // The same declaration on both credit rows, since either can be the only object an
+  // operator reads when the split is disputed.
+  assert.equal(client.state.topUps[0].body.metadata.fleet_customer_gst_registered, 'false');
+  assert.equal(client.state.topUps[0].body.metadata.fleet_place_of_supply, GUJARAT);
+  assert.equal(client.state.grants[0].metadata.fleet_gst_basis, 'supplier-state-default');
+});
+
+test('an order nobody asked about GST is recorded as unknown, not as unregistered', async () => {
+  const intent = makeIntent();
+  const client = fakeFlexprice({ opening: 1000 });
+  await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+  assert.equal(lastInvoice(client).metadata.fleet_customer_gst_registered, 'unknown');
+});
+
+test('an invoice FlexPrice already holds for the order is reused, not rewritten', async () => {
+  // The crash window: the document landed, the credit landed, the intent never reached
+  // SETTLED. A re-settle must not produce a second ₹2,360 invoice for ₹2,360 collected.
+  const intent = makeIntent({ customerGstin: `${GUJARAT}AAAAA0000A1Z5` });
+  const key = `recharge:${intent.orderId}:invoice`;
+  const client = fakeFlexprice({
+    opening: 1000,
+    invoices: [{ id: 'inv_earlier', invoiceNumber: 'FLEET-0001', idempotencyKey: key, amountDue: '2360.00' }],
+  });
+  const result = await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.invoiceCalls.create, 0, 'the search answered first, so nothing is created twice');
+  assert.equal(client.state.invoices.length, 1);
+  const settled = store.getRechargeIntent(intent.orderId);
+  assert.equal(settled.flexprice_settlement.invoiceId, 'inv_earlier', 'and the receipt names the document that exists');
+  assert.equal(settled.flexprice_settlement.invoiceNumber, 'FLEET-0001');
+});
+
+test('a create that answers already_exists still recovers its invoice id', async () => {
+  // `alreadyExists` replies carry no body (flexprice-sdk.js:265-266), so the id has to come
+  // from a search — otherwise the settlement records a document nobody can point to.
+  const intent = makeIntent({ customerGstin: `${GUJARAT}AAAAA0000A1Z5` });
+  const client = fakeFlexprice({ opening: 1000, invoiceAlreadyExists: true });
+  const result = await settleWith(intent, { adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }), client });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.invoices.length, 1);
+  const settled = store.getRechargeIntent(intent.orderId);
+  assert.equal(settled.flexprice_settlement.invoiceId, lastInvoice(client).id);
+  assert.equal(settled.flexprice_settlement.invoiceError, undefined);
+});
+
+test('an invoice that cannot be written leaves the settle settled, the credits intact, and the failure recorded', async () => {
+  // The ordering is the point: the money moved and the org's cure — workspace creation is
+  // refused while a wallet is exhausted — cannot depend on a document. Silent success would
+  // be worse than a loud failure, so the reason is recorded on the intent for the backfill.
+  const intent = makeIntent({ customerGstin: `${GUJARAT}AAAAA0000A1Z5` });
+  const client = fakeFlexprice({ opening: 1000, invoiceError: new Error('503 from /v1/invoices') });
+  const logged = [];
+  const result = await settleWith(intent, {
+    adapter: fakeAdapter({ amountDecimal: PKG.amountDecimal }),
+    client,
+    log: { info: (e, f) => logged.push([e, f]), warn: (e, f) => logged.push([e, f]), error: (e, f) => logged.push([e, f]) },
+  });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(result.creditCount, PKG.prepaidCredits);
+  assert.equal(client.state.topUps.length, 1, 'the credit attempt is not rolled back or retried');
+  assert.equal(client.state.balance, 1000 + PKG.totalCredits);
+  const settled = store.getRechargeIntent(intent.orderId);
+  assert.equal(settled.status, 'SETTLED');
+  assert.equal(settled.flexprice_settlement.invoiceId, null);
+  assert.match(settled.flexprice_settlement.invoiceError, /503 from \/v1\/invoices/);
+  assert.equal(settled.flexprice_settlement.walletId, 'wallet_1', 'the wallet fields survived the invoice failure');
+  assert.ok(logged.some(([e]) => e === 'recharge_invoice_failed'), 'a refused document is logged with the order it belongs to');
+});
+
+test('an expired bonus changes the credit rows, never the document', async () => {
+  // The invoice states money collected. A bonus that lapsed between quote and payment does
+  // not change what was charged, so restating it on the document would misrepresent a
+  // payment Cashfree already took.
+  const intent = makeIntent({ record: { promoExpiresAt: '2026-11-01T00:00:00.000Z' } });
+  const client = fakeFlexprice({ opening: 1000 });
+  const result = await settle({ orderId: intent.orderId, orgId: ORG }, {
+    store,
+    providers: fakeProviders(fakeAdapter({ amountDecimal: PKG.amountDecimal })),
+    flexpriceClient: client,
+    flexpriceConfig: SUPPLIER_CFG,
+    env: {},
+    log: QUIET,
+    now: () => '2026-11-12T10:00:00.000Z',
+  });
+  assert.equal(result.promoCredits, 0);
+  assert.equal(result.bonusSkipped, 'expired');
+  assert.equal(client.state.grants.length, 0);
+  const inv = lastInvoice(client);
+  assert.deepEqual([inv.subtotal, inv.total, inv.amountDue], ['2360.00', '2360.00', '2360.00']);
+  assert.equal(linePaise(inv.lineItems), PKG.totalPaise);
+  assert.equal(inv.metadata.collected_paise, '236000');
+});
+
+test('a legacy intent with no package still gets its document, with no nulls', async () => {
+  // Orders quoted before packages existed have no card id, no coupon and no expiry. They
+  // were paid for, so they are invoiceable; the naming degrades, the document does not.
+  const quoted = makeIntent({ couponBps: 0, record: { packageId: null, bonusValidDays: null, promoExpiresAt: null } });
+  assert.equal(quoted.couponBps, 0);
+  const client = fakeFlexprice({ opening: 1000 });
+  const result = await settleWith(quoted, {
+    adapter: fakeAdapter({ amountDecimal: moneyWire.decimalFromPaise(quoted.totalPaise) }),
+    client,
+  });
+  assert.equal(result.status, 'settled');
+  const inv = lastInvoice(client);
+  assert.deepEqual(inv.lineItems.map((l) => [l.displayName, l.amount]), [
+    ['Software Factory wallet credits', '2000.00'],
+    ['CGST @ 9%', '180.00'],
+    ['SGST @ 9%', '180.00'],
+  ]);
+  assert.equal(inv.metadata.fleet_package_id, undefined, 'no package means the key is absent, not null');
+  assert.equal(inv.metadata.fleet_price_lookup_key, undefined);
+  assert.equal(inv.description, `${SUPPLIER_CFG.supplierName} · GSTIN ${SUPPLIER_CFG.supplierGstin} · Wallet credits`);
+  for (const map of [inv.metadata, ...inv.lineItems.map((l) => l.metadata)]) {
+    assertMetadataIsStrings(map, map === inv.metadata ? 'invoice.metadata' : 'line.metadata');
+  }
+});
+
+test('a zero-rupee order writes no document', async () => {
+  // `gst.quote` gives it no components and no place of supply, so an invoice would be a
+  // ₹0.00 header with one line and a tax basis invented from nothing.
+  const intent = makeIntent({ subtotalPaise: 0 });
+  assert.equal(intent.totalPaise, 0);
+  const client = fakeFlexprice({ opening: 1000 });
+  const result = await settleWith(intent, { client });
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.invoiceCalls.create, 0);
+  assert.equal(client.state.invoiceCalls.search, 0, 'not even a lookup: there is nothing to find');
+  const settled = store.getRechargeIntent(intent.orderId);
+  assert.equal(settled.flexprice_settlement.invoiceId, null);
+  assert.equal(settled.flexprice_settlement.invoiceError, undefined,
+    'a skipped document is not a failed one');
+});
+
+test('the invoice body is built from the intent and the quote alone', async () => {
+  // The purity is the contract: `settle()` must not read the stack to learn what to charge,
+  // so the builder takes (intent, quote, supplier config) and nothing else. A body that
+  // needed a live read could not be rebuilt by the backfill or by a test.
+  const { rechargeInvoiceBody } = require('./recharge-settle')._internals;
+  const intent = makeIntent({ pkg: PKG_10K, customerGstin: `${KARNATAKA}AAAAA0000A1Z5` });
+  const quote = gst.quote({
+    subtotalPaise: intent.subtotalPaise,
+    couponBps: intent.couponBps,
+    supplierStateCode: GUJARAT,
+    customerGstin: intent.customerGstin,
+  });
+  const body = rechargeInvoiceBody({
+    key: intent.orderId, intent, quote, customerId: 'cust_x',
+    supplier: { name: SUPPLIER_CFG.supplierName, gstin: SUPPLIER_CFG.supplierGstin, stateCode: GUJARAT },
+  });
+  assert.deepEqual([body.subtotal, body.total, body.amountDue], ['4720.00', '4720.00', '4720.00']);
+  assert.deepEqual(body.lineItems.map((l) => [l.displayName, l.amount]), [
+    ['Credits package credits-10000', '4000.00'],
+    ['IGST @ 18%', '720.00'],
+  ]);
+  assert.equal(body.customerId, 'cust_x');
+  assert.equal(Object.keys(body).sort().join(','),
+    'amountDue,billingReason,currency,customerId,description,invoiceStatus,invoiceType,lineItems,metadata,subtotal,total',
+    'the body is camelCase, with no snake_case twin and no date fields (withDates converts the header only)');
 });

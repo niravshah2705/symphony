@@ -168,12 +168,31 @@ function defaultEntry(catalog: readonly ModelCatalogEntry[] = config.modelCatalo
   return entry;
 }
 
-export function identityHeaders(ctx: FacadeContext, conversationId?: string): Record<string, string> {
+export function identityHeaders(
+  ctx: FacadeContext,
+  conversationId?: string,
+  harnessId?: string,
+): Record<string, string> {
   return a2aHeaders(
-    { orgId: ctx.orgId, projectId: ctx.projectId, userEmail: ctx.email, conversationId },
+    {
+      orgId: ctx.orgId,
+      projectId: ctx.projectId,
+      userId: ctx.userId,
+      userEmail: ctx.email,
+      conversationId,
+      harnessId,
+    },
     ctx.bearer,
     makeTraceparent(),
   );
+}
+
+// The billing event's `harness`: which agent runtime ran the call, from the model's
+// catalog entry. A model id with no row (retired, or a session older than the catalog)
+// is the original kagent compile path, which is what `ModelCatalogEntry.runtime`
+// defaults to.
+export function harnessFor(catalog: readonly ModelCatalogEntry[], modelId?: string): string {
+  return catalog.find((m) => m.id === modelId)?.runtime ?? 'kagent';
 }
 
 // The agent card is the client's discovery step, and the controller's card
@@ -193,7 +212,7 @@ export async function facadeAgentCard(ctx: FacadeContext): Promise<Record<string
 export async function openTurn(
   ctx: FacadeContext,
   turn: RestTurn,
-): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent }> {
+): Promise<{ session: SessionRow; message: A2AMessage; agent: ProjectAgent; harness: string }> {
   if (turn.pushConfigRequested) {
     throw new A2ARequestError(501, 'this agent does not deliver updates by webhook — stream the response instead', {
       reason: 'push_notifications_unsupported',
@@ -280,7 +299,10 @@ export async function openTurn(
   if (turn.message.metadata) message.metadata = turn.message.metadata;
   if (turn.message.extensions) message.extensions = turn.message.extensions;
 
-  return { session, message, agent };
+  // An EXISTING conversation reports the harness its own session row was created with,
+  // for the same reason it dials the agent it started with: the checkpointed actor
+  // belongs to that runtime, and naming a different one would misrecord what ran.
+  return { session, message, agent, harness: harnessFor(catalog, found?.model ?? entry?.id) };
 }
 
 export interface Pump {
@@ -470,12 +492,12 @@ export async function facadeStream(
   body: unknown,
 ): Promise<void> {
   const startedAt = Date.now();
-  const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
+  const { session, message, agent, harness } = await openTurn(ctx, turnFromRestBody(body));
   const watch = watchAbort(request, reply);
   // An abort that lands before the response headers throws instead of returning:
   // the row was created by openTurn, so it must settle here or it is exactly the
   // wedged 'running' row the signal exists to prevent.
-  const upstream = await streamMessage(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), message, watch.signal).catch(
+  const upstream = await streamMessage(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id, harness), message, watch.signal).catch(
     async (err: Error) => {
       if (!watch.aborted()) throw err;
       await settleTurn(session.id, (Date.now() - startedAt) / 1000, 'client_abort', 'the browser disconnected before the turn finished').catch(
@@ -498,7 +520,7 @@ export async function facadeStream(
 
   sseHead(reply);
   const aborted = watch.aborted;
-  const headers = identityHeaders(ctx, session.kagent_session_id ?? session.id);
+  const headers = identityHeaders(ctx, session.kagent_session_id ?? session.id, harness);
   try {
     await pumpTurn({
       upstream,
@@ -519,9 +541,9 @@ export async function facadeStream(
 // POST …/message:send — the blocking variant. Rare for a chat, but a standard
 // A2A client must get a real Task back, and the turn still has to settle.
 export async function facadeSend(ctx: FacadeContext, body: unknown): Promise<RpcResult> {
-  const { session, message, agent } = await openTurn(ctx, turnFromRestBody(body));
+  const { session, message, agent, harness } = await openTurn(ctx, turnFromRestBody(body));
   const startedAt = Date.now();
-  const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id), 'SendMessage', { message }, 120_000);
+  const rpc = await rpcEnvelope(agent.namespace, agent.agent, identityHeaders(ctx, session.kagent_session_id ?? session.id, harness), 'SendMessage', { message }, 120_000);
   const frame = inspectFrame(JSON.stringify(rpc.body));
   const seconds = (Date.now() - startedAt) / 1000;
   const settlement = classifyStreamEnd({

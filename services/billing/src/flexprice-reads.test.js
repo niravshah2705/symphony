@@ -190,7 +190,7 @@ test('overview buckets live credit rows by transaction reason', async () => {
       creditRow('g2', 'SUBSCRIPTION_CREDIT_GRANT', { amount: '2000.00', remaining: '2000.00', expiresAt: '2026-12-01T00:00:00.000Z' }),
       // An add-on purchase, and a fully consumed one: dropping spent rows would
       // report the plan as smaller every time an org finishes it.
-      creditRow('p1', 'PURCHASED_CREDIT_DIRECT', { amount: '2200.00', remaining: '791.00', meta: { fleet_order_id: 'order_org_1', provider: 'cashfree' } }),
+      creditRow('p1', 'PURCHASED_CREDIT_DIRECT', { amount: '2200.00', remaining: '791.00', meta: { fleet_order_id: 'order_org_1', fleet_package_id: 'credits-3500', provider: 'cashfree' } }),
       creditRow('p2', 'PURCHASED_CREDIT_DIRECT', { amount: '0.50', remaining: '0' }),
       creditRow('p3', 'PURCHASED_CREDIT_DIRECT', { amount: '1000.00', remaining: '1000.00' }),
       creditRow('x1', 'REFUND', { amount: '10.00', remaining: '10.00' }),
@@ -637,7 +637,7 @@ test('an event provenance property is never a group-by dimension', () => {
   const provenance = EVENT_PROPERTIES.map(([, property]) => property);
   assert.deepEqual(provenance, ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
     'provider_cost', 'provider_currency', 'fx_rate_to_inr', 'inr_cost']);
-  assert.deepEqual(Object.values(DIMENSIONS), ['project_id', 'raw_user', 'agent_id', 'tier'],
+  assert.deepEqual(Object.values(DIMENSIONS), ['project_id', 'user_id', 'agent_id', 'tier'],
     'the filterable set is the id-shaped four, spelled as the gateway event emits them');
   assert.deepEqual(Object.values(DIMENSIONS).filter((p) => provenance.includes(p)), []);
 });

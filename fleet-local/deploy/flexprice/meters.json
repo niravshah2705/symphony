@@ -14,13 +14,6 @@
     "reset_usage": "BILLING_PERIOD"
   },
   {
-    "name": "LLM Passthrough Cost (untagged)",
-    "event_name": "ai.usage",
-    "aggregation": { "type": "SUM", "field": "reported_cost" },
-    "filters": [{ "key": "tagged", "values": ["false"] }],
-    "reset_usage": "BILLING_PERIOD"
-  },
-  {
     "name": "Planning Input Tokens",
     "event_name": "ai.usage",
     "aggregation": { "type": "SUM", "field": "input_tokens" },

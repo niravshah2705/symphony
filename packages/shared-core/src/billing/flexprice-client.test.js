@@ -255,6 +255,16 @@ test('grantPromo stamps FREE_CREDIT_GRANT and never asks for a bonus', async () 
 
   await c.grantPromo('wal_1', { credits: '50', idempotencyKey: 'promo:org-a:diwali-2' });
   assert.equal('expiry_date_utc' in rec.calls[1].body, false, 'a promo with no expiry omits the field rather than sending null');
+  assert.equal(rec.calls[1].body.metadata, undefined, 'no metadata means no key on the wire, not an empty map');
+
+  // The bonus row of a recharge is the half that expires, so it needs the same
+  // `fleet_package_id` stamp the purchased row carries — otherwise the two halves of one
+  // package are groupable only by the order id.
+  await c.grantPromo('wal_1', {
+    credits: '50', idempotencyKey: 'promo:org-a:diwali-3',
+    metadata: { fleet_package_id: 'credits-3500' },
+  });
+  assert.equal(rec.calls[2].body.metadata.fleet_package_id, 'credits-3500');
 
   // Both credit-writing methods refuse a missing key before any request leaves,
   // so this is a synchronous throw, not a rejected promise.

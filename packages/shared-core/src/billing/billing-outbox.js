@@ -93,8 +93,14 @@ const AI_USAGE = Object.freeze({
  * future "sum the inr_cost" convenience from appearing quietly in a read path.
  *
  * A property is omitted, not zeroed, when the runtime did not report it: absent means
- * "no provider figure exists", zero would mean "the provider says it was free", and
- * the reconciler counts the difference.
+ * "no provider figure exists", zero would mean "the provider says it was free", and a reader
+ * of the event cannot otherwise tell a free run from an unreported one.
+ *
+ * `fx_rate_to_inr` and `inr_cost` have had no production reader since the gateway started
+ * pricing from `cost_margin_config`: the reconciler used to join a past window at the rate the
+ * event carried, and now both sides of that join are credits. They stay one release longer so
+ * an event from a USD-accruing window is still auditable on its own terms, and they leave
+ * together with the window they describe.
  */
 const EVENT_PROPERTIES = Object.freeze([
   ['inputTokens', 'input_tokens'],

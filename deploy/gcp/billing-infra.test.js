@@ -129,7 +129,8 @@ test('FlexPrice env uses the names the code reads, and production posture', () =
   const locals = block(serviceTf, 'locals {');
   const cfg = read('packages', 'shared-core', 'src', 'billing', 'flexprice-config.js');
   for (const name of ['FLEXPRICE_ENABLED', 'FLEXPRICE_BASE_URL', 'FLEXPRICE_ENVIRONMENT_ID',
-    'FLEXPRICE_SUPPLIER_STATE_CODE', 'FLEXPRICE_DEPLOYMENT_MODE', 'FLEXPRICE_ALLOW_INSECURE_DEFAULTS',
+    'FLEXPRICE_SUPPLIER_STATE_CODE', 'FLEXPRICE_SUPPLIER_GSTIN', 'FLEXPRICE_SUPPLIER_NAME',
+    'FLEXPRICE_DEPLOYMENT_MODE', 'FLEXPRICE_ALLOW_INSECURE_DEFAULTS',
     'FLEXPRICE_API_KEY_INGEST', 'FLEXPRICE_API_KEY_MONEY']) {
     assert.match(locals, new RegExp(`\\b${name}\\b`));
     assert.match(cfg, new RegExp(`\\b${name}\\b`), `code does not read ${name}`);
@@ -140,17 +141,69 @@ test('FlexPrice env uses the names the code reads, and production posture', () =
   assert.doesNotMatch(locals, /FLEXPRICE_TEMPORAL_ADDR/);
 });
 
-test('Cashfree secrets go to the recharge Job only; internal token to recharge and reconcile', () => {
+// The two supplier variables are one fact stated twice — a GSTIN's first two digits ARE
+// its registered state — so passing one without the other is the config that produces an
+// invoice whose place of supply contradicts the supplier printed under it. Terraform
+// cannot see the pairing (it is a runtime check), so this asserts the plumbing that lets
+// the runtime check run at all: both names render, and both come from CI.
+test('the supplier GST identity is plumbed end to end', () => {
+  const locals = block(serviceTf, 'locals {');
+  assert.match(locals, /FLEXPRICE_SUPPLIER_GSTIN\s*=\s*var\.flexprice_supplier_gstin/);
+  assert.match(locals, /FLEXPRICE_SUPPLIER_NAME\s*=\s*var\.flexprice_supplier_name/);
+  for (const name of ['flexprice_supplier_gstin', 'flexprice_supplier_name']) {
+    assert.match(block(variablesTf, `variable "${name}"`), /default\s*=\s*""/,
+      `${name} must default empty so an apply with no repo variables converges`);
+    // Empty is only legitimate while the gate is closed: flexprice-config.js refuses it
+    // the moment FLEXPRICE_ENABLED is true, which is the cutover conjunction.
+    assert.match(workflow, new RegExp(`-var="${name}=\\$\\{\\{ vars\\.${name.toUpperCase()} \\}\\}`),
+      `${name} has no CI path, so the deployed service can never state a supplier`);
+  }
+  const gstin = validationRegex('flexprice_supplier_gstin');
+  for (const ok of ['27ABGCA7851D1ZN', '24AAMCM4148E1ZB', '09ABCDE1234F1Z5']) {
+    assert.ok(gstin.test(ok), ok);
+  }
+  // The shape the runtime check refuses, each for a different reason: wrong length,
+  // a digit where the check letter belongs, lowercase (the code uppercases the env value,
+  // Terraform does not, and a mixed-case pair would pass one gate and fail the other).
+  for (const bad of ['27ABGCA7851D1Z', '27ABGCA7851D1NE', 'ABGCA7851D1ZMN27', '27abgca7851d1zn', '']) {
+    assert.ok(!gstin.test(bad), bad);
+  }
+});
+
+// validateForBoot() is the door every money-path assertion lives behind, and the header
+// of flexprice-config.js claims the billing service walks through it at startup. A guard
+// nothing calls is documentation, not a guard.
+test('the billing entrypoint runs the FlexPrice boot assertions', () => {
+  const entry = read('services', 'billing', 'src', 'index.js');
+  assert.match(entry, /flexpriceConfig\.validateForBoot\(/,
+    'index.js never validates the config, so a misconfigured money path boots and charges anyway');
+  assert.match(entry, /flexpriceConfig\.describe\(/, 'the boot log must state the mode, never the keys');
+  assert.match(entry, /require\('@software-factory\/shared-core\/billing\/flexprice-config'\)/);
+});
+
+test('Cashfree secrets go to the recharge Job only; internal token to recharge, reconcile, usage-debit', () => {
   assert.match(jobEntry('recharge'), /cashfree\s*=\s*true/);
   for (const key of ['platform-charge', 'credit-expiry', 'usage-debit', 'reconcile']) {
     assert.match(jobEntry(key), /cashfree\s*=\s*false/, `${key} must not get Cashfree secrets`);
   }
-  for (const key of ['recharge', 'reconcile']) assert.match(jobEntry(key), /internal\s*=\s*true/);
-  for (const key of ['platform-charge', 'credit-expiry', 'usage-debit']) assert.match(jobEntry(key), /internal\s*=\s*false/);
+  // usage-debit joined the internal-token list because a refused debit now writes the
+  // org row: the credit-exhaustion flag has to be persisted where the balance read cannot
+  // reach it. The grant is per billing service account, so no new IAM rides on this.
+  for (const key of ['recharge', 'reconcile', 'usage-debit']) assert.match(jobEntry(key), /internal\s*=\s*true/);
+  for (const key of ['platform-charge', 'credit-expiry']) assert.match(jobEntry(key), /internal\s*=\s*false/);
   const job = block(jobTf, 'resource "google_cloud_run_v2_job" "billing"');
   assert.match(job, /each\.value\.cashfree \? local\.billing_job_cashfree_secrets : \{\}/);
   assert.match(jobEntry('reconcile'), /SETTINGS_URL\s*=\s*local\.settings_url/);
   assert.match(jobEntry('reconcile'), /LITELLM_URL\s*=\s*local\.litellm_url/);
+  for (const key of ['recharge', 'usage-debit']) {
+    assert.match(jobEntry(key), /ORG_URL\s*=\s*local\.org_url/, `${key} marks or reads the org row and needs the org service address`);
+  }
+  // The billing SERVICE is the other writer: a settle that credited the wallet must clear
+  // the flag, or the org stays refused after paying. Same count-gated shape as the Jobs.
+  const service = block(serviceTf, 'resource "google_cloud_run_v2_service" "billing"');
+  assert.match(service, /ORG_URL\s*=\s*local\.org_url/);
+  assert.match(service, /for_each = toset\(google_secret_manager_secret\.internal_api_token\[\*\]\.secret_id\)/);
+  assert.match(service, /name = "INTERNAL_API_TOKEN"/);
 });
 
 // The usage debit moves money off a metered window instead of an invoice, so the two

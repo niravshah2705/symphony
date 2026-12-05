@@ -43,6 +43,7 @@ from fleet_identity import identity_from_slp  # noqa: E402
 
 ORG = "482f3225-0000-4000-8000-000000000000"
 PROJECT = "013a1d80-0000-4000-8000-000000000000"
+USER = "77777777-0000-4000-8000-000000000000"
 
 
 def asyncio_run(scenario):
@@ -77,7 +78,10 @@ def make_slp(**over):
         "prompt_tokens": 100000,
         "completion_tokens": 20000,
         "total_tokens": 120000,
-        "response_cost": 0.0,
+        # `None` is the shape of a deployment with no `cost_margin_config` (or a provider the
+        # cost map has no entry for), which is the branch that makes the rate card the price
+        # author. The gateway-priced branch overrides this with the marked-up number.
+        "response_cost": None,
         "end_time": "2026-12-04T04:00:14Z",
         "request_tags": ["User-Agent:python-httpx/0.28.1"],
         "error_information": None,
@@ -140,9 +144,40 @@ class IdentityTest(unittest.TestCase):
 
 class CreditsTest(unittest.TestCase):
     def test_token_credits_match_the_rate_card_figure(self):
+        # The no-margin shape: the gateway reported no cost, so the card is the price author.
         props = fc._to_event(make_slp())["properties"]
         self.assertEqual(props["token_credits"], "5220")
         self.assertEqual(props["rate_match"], "Card")
+
+    def test_gateway_markup_is_the_price_when_the_cost_map_priced_the_run(self):
+        # cost_margin_config turns the $0.522 base into 52.2 CREDITS on slp["response_cost"],
+        # so the gateway number is what gets debited: round(52.2 * 100) == 5220, which is the
+        # figure the card row also gives for these counts. The two agreeing is the point.
+        props = fc._to_event(make_slp(response_cost=52.2))["properties"]
+        self.assertEqual(props["token_credits"], "5220")
+        self.assertEqual(props["rate_match"], "Gateway")
+        self.assertEqual(props["gateway_spend_credits"], "52.2")
+
+    def test_a_gateway_zero_the_card_disagrees_with_is_billed_from_the_card(self):
+        # A model that drops out of LiteLLM's cost map answers 0.0 while the card still prices
+        # it. Debiting the zero would silently hand out free inference, so the card number is
+        # billed and the disagreement is marked and logged.
+        with self.assertLogs("flexprice_callback", level="WARNING") as caught:
+            props = fc._to_event(make_slp(response_cost=0.0))["properties"]
+        self.assertEqual(props["rate_match"], "ZeroSpend")
+        self.assertEqual(props["token_credits"], "5220")
+        self.assertTrue(any("flexprice_zero_spend" in line for line in caught.output),
+                        caught.output)
+
+    def test_a_model_the_card_lists_as_free_bills_zero_quietly(self):
+        # mock-gpt and `*/:free` carry EXPLICIT zeros on the card, which is the difference
+        # between "free on purpose" and "nothing priced it": a gateway zero agrees with the
+        # card here, so there is no divergence to report.
+        props = fc._to_event(make_slp(model_group="mock-gpt", custom_llm_provider="openai",
+                                      response_cost=0.0))["properties"]
+        self.assertEqual(props["token_credits"], "0")
+        self.assertEqual(props["rate_match"], "Card")
+        self.assertEqual(props["gateway_spend_credits"], "0.0")
 
     def test_unpriced_model_reports_the_fallback_instead_of_hiding_it(self):
         props = fc._to_event(make_slp(model_group="openrouter/nvidia/whatever:free",
@@ -182,6 +217,59 @@ class CreditsTest(unittest.TestCase):
             credit_rates.DEFAULT_CARD_PATHS = ("/callbacks/credit-rates.yaml",
                                                os.path.join(HERE, "credit-rates.yaml"))
             credit_rates.reset_card()
+
+
+class CompletenessTest(unittest.TestCase):
+    """Phase 3: every event names who spent, on what, and under which session.
+
+    A gap is reported, never used to drop the row — an unbilled run the tenant did consume
+    is worse than an unattributable one, which is why REQUIRE_COMPLETE stays off in a pod.
+    """
+
+    def _complete(self, **over):
+        meta = {"requester_metadata": {"headers": {
+            "x-fleet-user-id": USER,
+            "x-fleet-harness-id": "claude",
+            "x-fleet-session-id": "sess-1",
+            "x-fleet-user-email": "nirav@example.com",
+        }}}
+        return make_slp(metadata=meta, **over)
+
+    def test_a_fully_stamped_request_has_no_missing_fields(self):
+        props = fc._to_event(self._complete())["properties"]
+        self.assertEqual(props["missing_fields"], "")
+        for field in fc.REQUIRED_FIELDS:
+            self.assertNotEqual(props[field], "", f"{field} arrived empty")
+
+    def test_the_unattributable_fields_are_named_when_nothing_stamps(self):
+        # The bare request has an org/project from the virtual key and a model from the
+        # deployment, but no user, harness or session: exactly the three fields that have no
+        # key-side fallback, which is what the property is for.
+        props = fc._to_event(make_slp())["properties"]
+        self.assertEqual(props["missing_fields"], "user_id,session_id,harness")
+
+    def test_an_incomplete_event_is_still_posted(self):
+        event = fc._to_event(make_slp())
+        self.assertIsNotNone(event)
+        self.assertEqual(event["event_name"], "ai.usage")
+        self.assertEqual(event["properties"]["token_credits"], "5220")
+
+    def test_require_complete_is_opt_in(self):
+        saved = fc.REQUIRE_COMPLETE
+        fc.REQUIRE_COMPLETE = True
+        self.addCleanup(setattr, fc, "REQUIRE_COMPLETE", saved)
+        with self.assertRaises(ValueError):
+            fc._to_event(make_slp())
+        self.assertEqual(fc._to_event(self._complete())["properties"]["missing_fields"], "")
+
+    def test_the_email_is_no_longer_the_user_id(self):
+        # x-fleet-user-id used to carry the login; it is the member UUID now, and the login
+        # travels beside it in user_email.
+        props = fc._to_event(self._complete())["properties"]
+        self.assertEqual(props["user_id"], USER)
+        self.assertEqual(props["user_email"], "nirav@example.com")
+        self.assertEqual(props["harness"], "claude")
+        self.assertEqual(props["session_id"], "sess-1")
 
 
 class StatusTest(unittest.TestCase):
