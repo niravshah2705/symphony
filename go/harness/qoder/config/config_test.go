@@ -44,6 +44,71 @@ func TestParseRejectsUnknownField(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsAskTools(t *testing.T) {
+	cfg, err := Parse([]byte(strings.Replace(strictDocument, `"model": "mock-gpt",`,
+		`"model": "mock-gpt", "ask_tools": ["Bash", "Write", "mcp__kagent__*"],`, 1)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.Asking() {
+		t.Fatal("ask_tools present but the config says it is unattended")
+	}
+}
+
+func TestAskToolsRejectsWhatWouldSilentlyNotGate(t *testing.T) {
+	cases := []struct {
+		name     string
+		askTools []string
+		want     string
+	}{
+		{"empty rule", []string{""}, "tool rules"},
+		{"padded rule", []string{" Bash "}, "tool rules"},
+		{"rule with a space", []string{"Bash: echo hi"}, "tool rules"},
+		{"duplicate rule", []string{"Bash", "Bash"}, "twice"},
+		{"too many rules", repeat("Bash", maxAskTools+1), "at most"},
+	}
+	for _, tc := range cases {
+		cfg := Production("mock-gpt", "instruction")
+		cfg.AskTools = tc.askTools
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: Validate = %v, want it to mention %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func repeat(value string, count int) []string {
+	out := make([]string, count)
+	for i := range out {
+		out[i] = value + string(rune('a'+i%26)) + string(rune('A'+i%26))
+	}
+	return out
+}
+
+func TestAskToolsRejectsAFlagItAlsoSets(t *testing.T) {
+	// A second --permission-mode in argv wins by order, so an operator would believe a tool is
+	// gated when the later flag bypassed it.
+	for _, arg := range []string{"--permission-mode", "--settings", "--permission-prompt-tool", "--input-format"} {
+		cfg := Production("mock-gpt", "instruction")
+		cfg.AskTools = []string{"Bash"}
+		cfg.ExtraArgs = []string{arg, "bypass_permissions"}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "extra_args") {
+			t.Fatalf("%s: Validate = %v, want the conflict named", arg, err)
+		}
+	}
+}
+
+func TestUnattendedByDefault(t *testing.T) {
+	// A BYO ADK bundle carries no ask list, so it runs the turn unattended exactly as before the
+	// attended path existed.
+	cfg, err := FromADK([]byte(adkDocument))
+	if err != nil {
+		t.Fatalf("FromADK: %v", err)
+	}
+	if cfg.Asking() {
+		t.Fatal("an ADK bundle asked for tools it never named")
+	}
+}
+
 func TestIsADKDocument(t *testing.T) {
 	if IsADKDocument([]byte(strictDocument)) {
 		t.Fatal("a strict document must not be classified as ADK")

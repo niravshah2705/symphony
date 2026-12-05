@@ -453,6 +453,59 @@ func TestANewExecutorRestoresThePauseItFindsOnDisk(t *testing.T) {
 	}
 }
 
+// liveRunner is the Runner surface of the live ask tier: it parks a turn inside its own process and
+// implements no restorer, because there is nothing to restore from.
+type liveRunner struct {
+	handle *pendingTurn
+	runs   int
+}
+
+func (r *liveRunner) Run(context.Context, runtime.Turn, runtime.EventSink) (runtime.Outcome, error) {
+	r.runs++
+	return runtime.Outcome{Pending: r.handle}, nil
+}
+
+// The durable and live tiers differ exactly here: after an Actor restart mid-park, a durable runtime
+// hands the same card back and a live one has lost the turn. The live resume must be refused rather
+// than answered by a new turn, because re-running the model would execute arguments the human never
+// saw and bill them to the approval they were deciding on.
+func TestALiveOnlyRuntimeRefusesAResumeAfterItsActorDies(t *testing.T) {
+	handle := &pendingTurn{request: approvalRequest()}
+	runner := &liveRunner{handle: handle}
+	actor := executorWith(t, runner)
+
+	_, _, errs := run(t, actor, pauseRequest(t, "task-1", "ctx-1",
+		approvalPayload(apia2a.HITLTool{ID: "toolu_fetch", CallID: "call_fetch", Name: "mcp__webfetch__fetch"}),
+		approvalResponse(apia2a.ToolApproval{ID: "toolu_fetch", Approved: true}),
+	))
+	if len(errs) == 0 || !strings.Contains(errs[len(errs)-1].Error(), "no parked turn") {
+		t.Fatalf("a resume of a live-only park was accepted: %v", errs)
+	}
+	if runner.runs != 0 {
+		t.Fatalf("the refused resume ran %d native turns, want none", runner.runs)
+	}
+	if resumes, cancels := handle.counts(); resumes != 0 || cancels != 0 {
+		t.Errorf("the refusal reached a handle it cannot have (resumes %d, cancels %d)", resumes, cancels)
+	}
+	// A live runtime is never reserved across a restart, so no poll can be told to wait for a card
+	// that will never be answered.
+	if id, err := actor.ReservedTaskID(); err != nil || id != "" {
+		t.Errorf("ReservedTaskID after a restart = %q (%v), want nothing restorable", id, err)
+	}
+
+	// The refusal must not wedge the Actor: state left behind would reject every later request.
+	states, _, errs := run(t, actor, request(a2atype.NewTextPart("start over")))
+	for _, err := range errs {
+		t.Fatalf("a fresh turn after the refusal failed: %v", err)
+	}
+	if last := states[len(states)-1]; last != a2atype.TaskStateInputRequired {
+		t.Errorf("the fresh turn ended %q, want a new park", last)
+	}
+	if runner.runs != 1 {
+		t.Errorf("the fresh turn ran %d native turns, want one", runner.runs)
+	}
+}
+
 // Only the parked task may be continued. A resume that names a different task would drive the
 // held native session with someone else's answer, so it is refused and the park is left alone.
 func TestResumeOfAnUnrelatedTaskIsRefused(t *testing.T) {

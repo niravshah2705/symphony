@@ -41,6 +41,17 @@ type Config struct {
 	Model            string   `json:"model,omitempty"`
 	SystemPrompt     string   `json:"system_prompt,omitempty"`
 	ExtraArgs        []string `json:"extra_args,omitempty"`
+	// AskTools switches the turn from unattended to attended, and names what a person is asked
+	// about: tool rules in the CLI's own permission-rule shape, such as "Bash", "Write" or
+	// "mcp__kagent__*". Empty — the default — keeps today's behaviour, where the CLI is started
+	// with every permission bypassed because a headless run has no one to answer.
+	//
+	// A non-empty list is an ask rule, not a mode: the qodercli gate was measured on the wire at
+	// 1.1.97, and --permission-mode default on its own asks for nothing (its own safety checks
+	// decide), so the asking has to be a rule. Everything outside this list still runs
+	// unattended, which is the product decision: only the critical calls a model reaches for are
+	// put in front of a human.
+	AskTools []string `json:"ask_tools,omitempty"`
 	// RuntimeTelemetry carries the compiler-owned span identity and content
 	// capture policy. It is absent for standalone runs.
 	RuntimeTelemetry     tracing.RuntimeTelemetry `json:"runtime_telemetry,omitzero"`
@@ -184,7 +195,48 @@ func (c Config) Validate() error {
 	if c.MaxEventBytes <= 0 || c.MaxStderrBytes <= 0 || c.InterruptGraceMillis <= 0 {
 		return fmt.Errorf("event, stderr, and interrupt grace limits must be positive")
 	}
+	if err := c.validateAsk(); err != nil {
+		return err
+	}
 	return c.RuntimeTelemetry.Validate()
+}
+
+// Asking says whether a turn parks for a person. It is a configuration decision, not a runtime
+// one: an unattended harness never stops to ask.
+func (c Config) Asking() bool { return len(c.AskTools) > 0 }
+
+// askFlags are the CLI flags ask mode renders itself. One of them arriving a second time through
+// extra_args would silently win by argument order, so an operator would believe a tool is gated
+// when it is bypassed.
+var askFlags = []string{"--permission-mode", "--permission-prompt-tool", "--settings", "--input-format"}
+
+const maxAskTools = 32
+
+func (c Config) validateAsk() error {
+	if !c.Asking() {
+		return nil
+	}
+	if len(c.AskTools) > maxAskTools {
+		return fmt.Errorf("ask_tools has %d entries (at most %d)", len(c.AskTools), maxAskTools)
+	}
+	seen := make(map[string]struct{}, len(c.AskTools))
+	for _, tool := range c.AskTools {
+		if tool == "" || tool != strings.TrimSpace(tool) || strings.ContainsAny(tool, " \t") {
+			return fmt.Errorf("ask_tools entries are tool rules such as Bash or mcp__kagent__*, not %q", tool)
+		}
+		if _, dup := seen[tool]; dup {
+			return fmt.Errorf("ask_tools lists %q twice", tool)
+		}
+		seen[tool] = struct{}{}
+	}
+	for _, arg := range c.ExtraArgs {
+		for _, flag := range askFlags {
+			if arg == flag || strings.HasPrefix(arg, flag+"=") {
+				return fmt.Errorf("ask_tools cannot be combined with extra_args %q, which ask mode sets itself", arg)
+			}
+		}
+	}
+	return nil
 }
 
 func (c Config) InterruptGrace() time.Duration {
