@@ -802,13 +802,35 @@ jobs:
             -var="litellm_redis_image_tag=${{ steps.tags.outputs.litellm }}"
           ) || true
 
-          # Idempotently import pre-existing Firestore composite indexes if missing from state
+          # Idempotently import pre-existing Firestore composite indexes if missing from state.
+          #
+          # `terraform import` exits 1 with "Error: Resource already managed by
+          # Terraform" when a previous run already imported the address. That is the
+          # normal case on a live deployer — the state lives in the bucket, not in this
+          # checkout — but it printed to the job log looking like the apply had blown up.
+          # So: treat that one error as the success it is, and raise every other as an
+          # explicit warning instead of killing the run (an index left un-imported makes
+          # the plan try to create a duplicate, which is a visible, recoverable failure).
+          import_index() {
+            local addr="$1" id="$2" out
+            if out="$(terraform import -input=false "${apply_args[@]}" "$addr" "$id" 2>&1)"; then
+              echo "Imported $addr ($id) into Terraform state."
+              return 0
+            fi
+            if printf '%s' "$out" | grep -q 'already managed by Terraform'; then
+              echo "Terraform already manages $addr — nothing to import."
+              return 0
+            fi
+            echo "::warning::terraform import of $addr failed; the plan may try to recreate it: $(printf '%s' "$out" | tail -n 3)"
+            return 0
+          }
+
           chunks_idx_addr="google_firestore_index.attachment_chunks_by_conversation_and_embedding"
           if ! terraform state list 2>/dev/null | grep -qxF "$chunks_idx_addr"; then
             existing_chunks_idx="$(gcloud firestore indexes composite list --project="${{ vars.GCP_PROJECT_ID }}" --format=json 2>/dev/null | jq -r '.[] | select((.queryScope=="COLLECTION_GROUP" or .queryScope==null) and ((.name | contains("/collectionGroups/chunks/indexes/")) or (.fields[0].fieldPath=="conversationId" and .fields[1].fieldPath=="embedding"))) | .name' 2>/dev/null | head -n 1 || true)"
             if [ -n "$existing_chunks_idx" ]; then
               echo "Importing existing Firestore attachment chunks vector index ($existing_chunks_idx) into Terraform state..."
-              terraform import -input=false "${apply_args[@]}" "$chunks_idx_addr" "$existing_chunks_idx" || true
+              import_index "$chunks_idx_addr" "$existing_chunks_idx"
             fi
           fi
 
@@ -817,7 +839,7 @@ jobs:
             existing_users_idx="$(gcloud firestore indexes composite list --project="${{ vars.GCP_PROJECT_ID }}" --format=json 2>/dev/null | jq -r '.[] | select((.name | contains("/collectionGroups/users/indexes/")) or (.fields[0].fieldPath=="org_id" and .fields[1].fieldPath=="created_at")) | .name' 2>/dev/null | head -n 1 || true)"
             if [ -n "$existing_users_idx" ]; then
               echo "Importing existing Firestore org users index ($existing_users_idx) into Terraform state..."
-              terraform import -input=false "${apply_args[@]}" "$users_idx_addr" "$existing_users_idx" || true
+              import_index "$users_idx_addr" "$existing_users_idx"
             fi
           fi
 

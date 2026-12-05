@@ -27,6 +27,12 @@ locals {
   # override convention as the skills bucket above.
   attachments_bucket_name = var.attachments_bucket_name != "" ? var.attachments_bucket_name : "${var.project_id}-aifleet-attachments"
 
+  # Laya checkpoint registry (laya_models.tf) — same derived-default-with-override
+  # convention. The bucket outlived the laya-inference service, so the name has to
+  # stay derivable: re-asserting a different name would plan a create-plus-delete of
+  # a bucket full of model weights.
+  laya_models_bucket_name = var.laya_models_bucket_name != "" ? var.laya_models_bucket_name : "${var.project_id}-aifleet-laya-models"
+
   # Agent memory Cloud SQL instance (memory.tf) — same derived-default-with-
   # override convention. Instance names must be lowercase alphanumeric/hyphen
   # and unique within the project.

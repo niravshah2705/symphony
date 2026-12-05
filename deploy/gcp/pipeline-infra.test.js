@@ -197,6 +197,40 @@ test('deploy workflow does not query disabled optional Cloud Run services', () =
   }
 });
 
+// #405 retired the laya/clm inference deployments, and its apply failed: the same
+// commit also deleted laya_models.tf while the bucket it owns was still in state with
+// multi-GB of published checkpoints in it. Terraform planned a destroy, GCS refuses to
+// delete a non-empty bucket with force_destroy = false, and the one error blocked every
+// later infra apply. So the removal is intentionally asymmetric: services gone, archive
+// retained. A future sweep that deletes the bucket must do it as its own step, with the
+// contents explicitly given up.
+test('laya inference is gone but its model archive stays Terraform-managed', () => {
+  const terraformDir = path.join(ROOT, 'deploy/gcp/terraform');
+  const sources = new Map(fs.readdirSync(terraformDir)
+    .filter((file) => file.endsWith('.tf'))
+    .map((file) => [file, read('deploy/gcp/terraform', file)]));
+
+  for (const [file, source] of sources) {
+    assert.equal(
+      /resource\s+"google_cloud_run_v2_service"\s+"(laya|clm)"/.test(source),
+      false,
+      `${file} reintroduces a retired inference Cloud Run service`,
+    );
+    assert.equal(
+      /google_service_account\.laya_inference/.test(source),
+      false,
+      `${file} grants to the laya_inference service account that #405 deleted`,
+    );
+  }
+
+  const bucket = resourceBlock(sources.get('laya_models.tf') ?? '', 'google_storage_bucket', 'laya_models');
+  assert.match(bucket, /force_destroy\s*=\s*var\.laya_models_bucket_force_destroy/);
+  const variables = read('deploy/gcp/terraform/variables.tf');
+  assert.match(variableBlock(variables, 'laya_models_enabled'), /default\s*=\s*true/);
+  assert.match(variableBlock(variables, 'laya_models_bucket_force_destroy'), /default\s*=\s*false/,
+    'deleting the checkpoint archive must stay an explicit operator choice');
+});
+
 test('identity verification is deployed as an internal Firestore-backed gateway dependency', () => {
   const cloudRun = read('deploy/gcp/terraform/cloud_run.tf');
   const identity = read('deploy/gcp/terraform/identity_service.tf');
