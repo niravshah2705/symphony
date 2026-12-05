@@ -9,14 +9,14 @@ const CSV = [
   'runtime,dockerfile,image,version,amd64_sha256,arm64_sha256,current',
   'claude,go/harness/claude/Dockerfile,ghcr.io/x/claude-runtime,2.1.326,,,true',
   'claude,go/harness/claude/Dockerfile,ghcr.io/x/claude-runtime,2.1.325,,,false',
-  'goose,go/harness/goose/Dockerfile,ghcr.io/x/goose-runtime,1.60.1,,,true',
+  'deepagent,go/harness/deepagent/Dockerfile,ghcr.io/x/deepagent-runtime,0.2.9,,,true',
   '',
 ].join('\n');
 
 test('only the current row per runtime survives the CSV parse', () => {
   const rows = parseRuntimeCsv(CSV);
   assert.equal(rows.length, 3);
-  assert.deepEqual(rows.filter((row) => row.current).map((row) => row.runtime), ['claude', 'goose']);
+  assert.deepEqual(rows.filter((row) => row.current).map((row) => row.runtime), ['claude', 'deepagent']);
 });
 
 test('a missing runtime CSV degrades to an empty list, not a crash', () => {
@@ -46,7 +46,7 @@ test('the catalog serves the model-family registry to the designer', () => {
 
 test('the shipped catalogs carry AgentCard tags through', () => {
   const catalog = globalCatalog();
-  assert.ok(catalog.harnesses.length >= 10);
+  assert.ok(catalog.harnesses.length >= 7, 'one current row per published runtime');
   const ecc = catalog.plugins.find((row) => row.id === 'ecc');
   assert.ok(ecc && ecc.tags.includes('coding'));
   const audit = catalog.skills.find((row) => row.id === 'security-audit');

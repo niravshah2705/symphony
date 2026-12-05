@@ -112,21 +112,17 @@ func Pump(ctx context.Context, r io.Reader, in Input, sink runtime.EventSink) (r
 // Parse reads one stream in the dialect Input.Dialect names. The Claude Code vocabulary is the
 // default and covers the CLIs derived from it; every other entry point is a CLI that grew its own
 // event names, listed with the pinned version its shipped code was read from: gemini (0.68.0),
-// pi (1.5.2), opencode (1.19.6) and its kilo fork (7.8.27), deepseek (0.2.2-rc.4), goose (1.60.1).
+// opencode (1.19.6), deepseek (0.2.2-rc.4).
 func Parse(ctx context.Context, r io.Reader, in Input, emit func(Event) error) error {
 	switch in.Dialect {
 	case "", "claude", "qoder":
 		return ParseClaude(ctx, r, in, emit)
 	case "gemini":
 		return ParseGemini(ctx, r, in, emit)
-	case "pi":
-		return ParsePi(ctx, r, in, emit)
-	case "kilo", "opencode":
+	case "opencode":
 		return ParseOpencode(ctx, r, in, emit)
 	case "deepseek":
 		return ParseDeepseek(ctx, r, in, emit)
-	case "goose":
-		return ParseGoose(ctx, r, in, emit)
 	default:
 		return fmt.Errorf("unknown agent stream dialect %q", in.Dialect)
 	}

@@ -157,8 +157,8 @@ billing blind spot). Four PRs, one seam:
     `TEXT_MESSAGE_*` / `REASONING_*` events server-side, so both bridge files are
     gone and the library renders the parts. The thought half was contract +
     plumbing only: nothing in the harness emitted a thought part until the Go
-    runtime event model grew `ReasoningDelta` (2026-12), which `opencode`, `kilo`,
-    `deepseek` and `goose` now feed.
+    runtime event model grew `ReasoningDelta` (2026-12), which `opencode` and
+    `deepseek` now feed.
   Cost of the switch: the SPA bundle went 240 kB → 698 kB (211 kB gzip) and now
   trips Vite's 500 kB chunk warning; the AG-UI leg costs more again — `@ag-ui/client`
   brings rxjs, and `@assistant-ui/react-ag-ui` peers on zod v4 — for
@@ -214,9 +214,9 @@ billing blind spot). Four PRs, one seam:
   sweeps an `awaiting_input` row past `sessions.awaiting_until` and posts a
   **denial** — never an approval — so an unanswered request cannot park a task
   forever, and the wait is not billed. Thought-part emission, which used to head
-  this list, landed with `runtime.EventSink.ReasoningDelta`: `opencode`, `kilo`,
-  `deepseek` and `goose` mark their thinking blocks with `kagent.dev/a2a/thought`,
-  and `claude`/`qoder`/`pi`/`codex` still carry only the reasoning token count.
+  this list, landed with `runtime.EventSink.ReasoningDelta`: `opencode` and
+  `deepseek` mark their thinking blocks with `kagent.dev/a2a/thought`,
+  `claude`/`qoder`/`codex` still carry only the reasoning token count, and `gemini` reports neither.
   What is still missing is a *source* for the ask list on the `byo` door: nothing
   compiles `ask_tools` into a bundle, and no `byo` harness materializes
   `agent.http_tools` into its CLI's MCP config, so there is no server for a
@@ -290,7 +290,7 @@ the upstream heals them all, whereas renaming would have moved `FLEET_MODELS`,
   **Every** driver now declares `SupportsAttachments()` and runs its turn through
   `attachments.Prepare`, so no harness silently degrades to `attachments.Describe()` (which stays
   as the fallback for a future driver that truly has no filesystem). No CLI attachment flag is
-  passed: `codex exec -i`, `opencode run -f` and pi's `@files` exist on a laptop's current build but
+  passed: `codex exec -i` and `opencode run -f` exist on a laptop's current build but
   drift from the pinned image, and an unknown option ends the turn. `internal/attachmentstest`
   proves the wiring per driver — declaring support without calling `Prepare` is the silent failure,
   because the executor stops describing the file the moment support is declared. The A2A executor

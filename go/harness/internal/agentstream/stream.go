@@ -3,6 +3,7 @@ package agentstream
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"time"
@@ -85,6 +86,27 @@ func eachLine(r io.Reader, max int, dialect string, decode func([]byte, time.Tim
 		if item.err != nil {
 			return fmt.Errorf("read %s event: %w", dialect, item.err)
 		}
+	}
+	return nil
+}
+
+// decode unmarshals one stream line, naming the dialect that produced it.
+func decode[T any](line []byte, dialect string) (T, error) {
+	var value T
+	if err := json.Unmarshal(line, &value); err != nil {
+		return value, fmt.Errorf("decode %s event: %w", dialect, err)
+	}
+	return value, nil
+}
+
+// asArguments keeps a tool's captured input, which a CLI reports as an object but may report as
+// text for a call whose arguments never parsed.
+func asArguments(value any) map[string]any {
+	if args, ok := value.(map[string]any); ok {
+		return args
+	}
+	if text, ok := value.(string); ok && text != "" {
+		return map[string]any{"input": text}
 	}
 	return nil
 }

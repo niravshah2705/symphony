@@ -14,7 +14,7 @@ const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
 // browser: registry/model-families.json is the source of truth, served to the
 // designer through the global catalog and read here on the write path.
 const { modelFamilies, normalizeModelFamily } = require('../agent/model-families.js');
-const HARNESS_OPTIONS = Object.freeze(['claude-code', 'codex', 'deepagent', 'opencode', 'gemini-cli', 'pi', 'qoder', 'kilo', 'goose', 'openspec', 'github-actions', 'otel']);
+const HARNESS_OPTIONS = Object.freeze(['claude-code', 'codex', 'deepagent', 'opencode', 'gemini-cli', 'qoder', 'openspec', 'github-actions', 'otel']);
 const GATE_CARD_MAX = 6;
 const GATE_ITEM_MAX = 3;
 const CONNECTOR_MAX = 20;

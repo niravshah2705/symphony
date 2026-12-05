@@ -16,7 +16,7 @@
 
 # The runtimes that reach the cluster as a kagent `byo` Harness on a fleet-published image:
 # BYO_RUNTIMES in packages/shared/src/index.ts. Override only to match a code change.
-BYO_RUNTIMES=${BYO_RUNTIMES:-'["qoder","deepagent","deepseek","opencode","gemini","pi","kilo","goose"]'}
+BYO_RUNTIMES=${BYO_RUNTIMES:-'["qoder","deepagent","deepseek","opencode","gemini"]'}
 
 # The BYO runtimes that do NOT dial the tenant LiteLLM. Every one of them does except qoder,
 # which reaches its own vendor endpoint with a minted job token — so this is the mirror of

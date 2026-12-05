@@ -8,10 +8,7 @@ import {
   DEEPSEEK_CATALOG_ENTRY,
   DIGEST_PIN,
   GEMINI_CATALOG_ENTRY,
-  GOOSE_CATALOG_ENTRY,
-  KILO_CATALOG_ENTRY,
   OPENCODE_CATALOG_ENTRY,
-  PI_CATALOG_ENTRY,
   CLAUDE_HITL_CATALOG_ENTRY,
   HITL_MODES,
   HITL_CAPABLE_RUNTIMES,
@@ -41,24 +38,21 @@ test('parseModelCatalog accepts the byo runtimes and keeps experimental', () => 
       { id: 'deepseek', label: 'DeepSeek', model: 'openrouter/deepseek/deepseek-chat', runtime: 'deepseek' },
       { id: 'opencode', label: 'OpenCode', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'opencode' },
       { id: 'gemini', label: 'Gemini', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'gemini' },
-      { id: 'pi', label: 'Pi', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'pi' },
-      { id: 'kilo', label: 'Kilo', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'kilo' },
-      { id: 'goose', label: 'Goose', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', runtime: 'goose' },
     ]),
   );
   assert.equal(catalog[1]?.runtime, 'qoder');
   assert.equal(catalog[1]?.experimental, true);
   assert.equal(catalog[2]?.runtime, 'deepagent');
   assert.equal(catalog[3]?.runtime, 'deepseek');
-  for (const [index, runtime] of (['opencode', 'gemini', 'pi', 'kilo', 'goose'] as const).entries()) {
+  for (const [index, runtime] of (['opencode', 'gemini'] as const).entries()) {
     assert.equal(catalog[4 + index]?.runtime, runtime);
   }
 });
 
-test('parseModelCatalog rejects an unknown runtime, naming all eleven', () => {
+test('parseModelCatalog rejects an unknown runtime, naming every one', () => {
   assert.throws(
     () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'not-a-runtime' }])),
-    /runtime must be kagent\|claude\|codex\|qoder\|deepagent\|deepseek\|opencode\|gemini\|pi\|kilo\|goose/,
+    /runtime must be kagent\|claude\|codex\|qoder\|deepagent\|deepseek\|opencode\|gemini/,
   );
 });
 
@@ -158,9 +152,6 @@ test('only proven rows are offered in the picker', () => {
   const gated = {
     deepseek: DEEPSEEK_CATALOG_ENTRY,
     gemini: GEMINI_CATALOG_ENTRY,
-    pi: PI_CATALOG_ENTRY,
-    kilo: KILO_CATALOG_ENTRY,
-    goose: GOOSE_CATALOG_ENTRY,
   };
   for (const [runtime, entry] of Object.entries(proven)) {
     assert.equal(entry.runtime, runtime);
@@ -193,7 +184,6 @@ test('withByoCatalog appends only the runtimes with an image', () => {
   withAll.at(-1)!.label = 'mutated';
   assert.notEqual(DEEPAGENT_CATALOG_ENTRY.label, 'mutated');
   assert.notEqual(QODER_CATALOG_ENTRY.label, 'mutated');
-  assert.notEqual(GOOSE_CATALOG_ENTRY.label, 'mutated');
 });
 
 // The append order is the byte-identical-values contract: two deployments with the
@@ -223,7 +213,7 @@ const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
 
 test('every harness but qoder offers a Nemotron row', () => {
   const catalog = withByoCatalog([...DEFAULT_MODEL_CATALOG], allImages);
-  for (const runtime of ['kagent', 'claude', 'codex', 'deepagent', 'deepseek', 'opencode', 'gemini', 'pi', 'kilo', 'goose'] as const) {
+  for (const runtime of ['kagent', 'claude', 'codex', 'deepagent', 'deepseek', 'opencode', 'gemini'] as const) {
     assert.ok(
       catalog.some((m) => (m.runtime ?? 'kagent') === runtime && m.model === NEMOTRON),
       `no ${NEMOTRON} row for the ${runtime} harness`,

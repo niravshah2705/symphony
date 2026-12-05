@@ -169,8 +169,8 @@ gateway substitute the value. `src/config.ts` names the env; `_helpers.tpl` reje
 carries a real `jt-`/`jrt-`/`pt-` token.
 
 **Every other BYO runtime mounts on the same `byo` door and reaches LiteLLM instead of a vendor.**
-`BYO_RUNTIMES` in `packages/shared` is the list — `qoder, deepagent, deepseek, opencode, gemini, pi,
-kilo, goose` — and `byoDialsTenantLitellm(runtime)` is the one predicate saying which of them dial the
+`BYO_RUNTIMES` in `packages/shared` is the list — `qoder, deepagent, deepseek, opencode, gemini` —
+and `byoDialsTenantLitellm(runtime)` is the one predicate saying which of them dial the
 tenant LiteLLM (all but `qoder`). Set `<RUNTIME>_RUNTIME_IMAGE` (empty by default, **must** be
 `@sha256`-pinned) and `src/config.ts` appends the catalog entry and derives the rest of that runtime's
 spec — `command` from `<RUNTIME>_ADAPTER_COMMAND` (default `/usr/local/bin/<runtime>-runtime`, the image
@@ -196,8 +196,12 @@ What then differs per runtime is whether its image can read the bundle, and that
 - `opencode` settled a turn through exactly this path: its digest is the `rebuild: all` dispatch of the
   branch that added the ADK reader (`go/harness/internal/adkconfig` + `config.Load`), and a tenant's
   `message:stream` came back `COMPLETED` with the model's own answer for the row's Nemotron id.
-- `gemini`, `pi`, `kilo`, `goose` have no ADK loader in their `config` package at all, so the image pin is what
-  makes them visible in the create-org list and the code half is still to write.
+- `gemini` reads the bundle and dials the tenant LiteLLM's **GenAI** route (`/v1beta/models/<name>`), which
+  only matches a model group with a single name segment. The row's `openrouter/nvidia/…:free` id has three,
+  so the request lands on an admin route: `experimental` until the tenant has a single-segment alias.
+- `pi`, `kilo` and `goose` were removed on 2026-12-05 — each had a measured provider fix (recorded in
+  [`docs/RUNTIME_IMAGES.md`](../../docs/RUNTIME_IMAGES.md)), and the Harness/ModelConfig/Agent triplet each
+  row added per tenant cost more setup time than the coverage was worth.
 
 Two keys live in the tenant Secret and only one of them is long-lived. The operator seeds
 **`QODER_PAT`** (`scripts/fixes/t32-qoder-harness.sh`, Secret → stdin, never argv). The control plane —
@@ -240,8 +244,8 @@ error rather than a silent skip. It seeds `QODER_PAT` from `QODER_TOKEN` and ask
 ## Per-org agent selection
 
 The create dialog lists the catalog as **checkboxes** (`apps/spa/src/agentChoices.ts`: `qoder`,
-`claude`, `nemotron-codex`, `nemotron-claude`, `nemotron`, `deepagent`, `deepseek`, `opencode`,
-`gemini`, `pi`, `kilo`, `goose`, `mock`), all
+`claude`, `claude-hitl`, `nemotron-codex`, `nemotron-claude`, `nemotron`, `deepagent`, `deepseek`,
+`opencode`, `gemini`, `mock`), all
 ticked, and the answer is stored once on the org row:
 `orgs.agent_ids text[] NOT NULL DEFAULT '{}'`. **It is a restriction, not a snapshot** — `{}` means
 "the whole catalog", so an all-ticked create stores nothing and a model added to `FLEET_MODELS` later

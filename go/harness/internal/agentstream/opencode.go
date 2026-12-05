@@ -11,9 +11,9 @@ import (
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
 )
 
-// The OpenCode CLI's --format json writes one event per line, and the OpenCode-derived Kilo CLI
-// writes the same vocabulary: the envelope is always {type, timestamp, sessionID} plus a part (or an
-// error), verified against a live run of each pinned binary that executed a tool.
+// The OpenCode CLI's --format json writes one event per line: the envelope is always
+// {type, timestamp, sessionID} plus a part (or an error), verified against a live run of the
+// pinned binary that executed a tool.
 //
 //	type step_start | text | reasoning | tool_use | step_finish | patch | permission_updated | error
 //
@@ -88,7 +88,7 @@ type opencodeParser struct {
 	terminal     bool
 }
 
-// ParseOpencode reads an OpenCode or Kilo --format json transcript and emits the normalized events as
+// ParseOpencode reads an OpenCode --format json transcript and emits the normalized events as
 // they become known.
 //
 // Because the stream has no terminal event, the end of the stream settles the run: an error event
@@ -225,7 +225,7 @@ func (p *opencodeParser) tool(part *opencodePart, emit func(Event) error) error 
 }
 
 // stepFinish reports the model call the step was. Its usage is the provider's own, and its timing is
-// the arrival of the step's two events, since only Kilo's part carries a time block.
+// the arrival of the step's two events: the pinned CLI's step_finish part carries no time block.
 func (p *opencodeParser) stepFinish(part *opencodePart, arrived time.Time, emit func(Event) error) error {
 	if part == nil || part.Tokens == nil {
 		p.step = time.Time{}

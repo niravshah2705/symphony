@@ -84,93 +84,6 @@ func TestPumpGeminiRequiresAResultEvent(t *testing.T) {
 	}
 }
 
-func TestPumpPiMapsDeltasCallsAndPerMessageUsage(t *testing.T) {
-	stream := streamLines(
-		`{"type":"session","id":"pi-1"}`,
-		`{"type":"turn_start"}`,
-		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"thinking aloud"},"usage":{"input":5,"output":2}}`,
-		`{"type":"message_end","message":{"role":"assistant","model":"dsv3","provider":"deepseek","usage":{"input":10,"output":4,"cacheRead":2,"cacheWrite":1,"reasoning":3,"totalTokens":20},"stopReason":"toolUse","timestamp":1796000000000,"durationMs":1200}}`,
-		`{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"ls"}}`,
-		`{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","result":{"content":[{"type":"text","text":"a file"}]},"isError":false}`,
-		`{"type":"message_end","message":{"role":"toolResult","toolCallId":"call-1","content":[{"type":"text","text":"a file"}]}}`,
-		`{"type":"turn_end"}`,
-		`{"type":"agent_end","messages":[],"willRetry":false}`,
-	)
-	outcome, got, err := pumpDialect(t, "pi", stream)
-	if err != nil {
-		t.Fatalf("Pump: %v", err)
-	}
-	if outcome.Failure != nil {
-		t.Fatalf("outcome = %+v, want success", outcome.Failure)
-	}
-	if got.session != "pi-1" || got.text.String() != "thinking aloud" {
-		t.Fatalf("session = %q, text = %q", got.session, got.text.String())
-	}
-	if len(got.calls) != 1 || got.calls[0].ID != "call-1" || got.calls[0].Arguments["command"] != "ls" {
-		t.Fatalf("tool calls = %+v", got.calls)
-	}
-	if len(got.results) != 1 || got.results[0].IsError {
-		t.Fatalf("tool results = %+v", got.results)
-	}
-	// Only the assistant message is a model call; the toolResult message_end belongs to the call before it.
-	if len(got.models) != 1 {
-		t.Fatalf("model calls = %d, want 1", len(got.models))
-	}
-	call := got.models[0]
-	if call.Provider != "deepseek" || call.ResponseModel != "dsv3" || call.UsageOnly {
-		t.Fatalf("model call = %+v", call)
-	}
-	// pi reports input apart from the cache buckets, which the shared convention counts inside input.
-	if call.InputTokens != 13 || call.OutputTokens != 4 || call.CacheReadTokens != 2 || call.CacheWriteTokens != 1 || call.ReasoningOutputTokens != 3 {
-		t.Fatalf("usage = %+v", call)
-	}
-	if call.StopReason != tracing.FinishReasonToolCall || call.Retries != 0 || !call.End.After(call.Start) {
-		t.Fatalf("call shape = %+v", call)
-	}
-}
-
-func TestPumpPiSettlesOnRetryFreeEnd(t *testing.T) {
-	// A provider rejection leaves pi's exit code at 0, so only the committed stop reason fails the run.
-	stream := streamLines(
-		`{"type":"session","id":"pi-1"}`,
-		`{"type":"auto_retry_start","attempt":1,"delayMs":100,"errorMessage":"429"}`,
-		`{"type":"message_end","message":{"role":"assistant","model":"dsv3","stopReason":"error","errorMessage":"429 too many requests"}}`,
-		`{"type":"agent_end","messages":[],"willRetry":false}`,
-	)
-	outcome, got, err := pumpDialect(t, "pi", stream)
-	if err != nil {
-		t.Fatalf("Pump: %v", err)
-	}
-	if outcome.Failure == nil || outcome.Failure.Message != "429 too many requests" {
-		t.Fatalf("outcome = %+v, want the provider error", outcome.Failure)
-	}
-	if len(got.models) != 1 || got.models[0].Retries != 1 || got.models[0].StopReason != tracing.FinishReasonError {
-		t.Fatalf("model calls = %+v, want one retried error call", got.models)
-	}
-}
-
-func TestPumpPiIgnoresEventsAfterTheRunSettled(t *testing.T) {
-	stream := streamLines(
-		`{"type":"session","id":"pi-1"}`,
-		`{"type":"agent_end","messages":[],"willRetry":false}`,
-		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"next prompt"}}`,
-	)
-	outcome, got, err := pumpDialect(t, "pi", stream)
-	if err != nil || outcome.Failure != nil {
-		t.Fatalf("Pump = %+v, %v", outcome, err)
-	}
-	if got.text.String() != "" {
-		t.Fatalf("text = %q, want nothing after agent_end", got.text.String())
-	}
-}
-
-func TestPumpPiRequiresAnEnd(t *testing.T) {
-	if _, _, err := pumpDialect(t, "pi", `{"type":"session","id":"pi-1"}`+"\n"); err == nil ||
-		!strings.Contains(err.Error(), "without a terminal agent_end event") {
-		t.Fatalf("Pump error = %v", err)
-	}
-}
-
 func TestPumpOpencodeMapsTerminalToolPartsAndStepUsage(t *testing.T) {
 	// Fixture lines are the captured stdout of a pinned opencode run whose model called the bash tool.
 	stream := streamLines(
@@ -276,7 +189,7 @@ func TestPumpOpencodeKeepsRunningPastARetryableError(t *testing.T) {
 
 func TestPumpOpencodeFailsAnEmptyStream(t *testing.T) {
 	// A CLI that cannot start its server exits without writing events, which is not an empty answer.
-	if _, _, err := pumpDialect(t, "kilo", "\n"); err == nil || !strings.Contains(err.Error(), "wrote no events") {
+	if _, _, err := pumpDialect(t, "opencode", "\n"); err == nil || !strings.Contains(err.Error(), "wrote no events") {
 		t.Fatalf("Pump error = %v", err)
 	}
 }
@@ -351,71 +264,6 @@ func TestPumpDeepseekUsesAnErrorLineWhenTheStreamStops(t *testing.T) {
 func TestPumpDeepseekRequiresAFinalEvent(t *testing.T) {
 	if _, _, err := pumpDialect(t, "deepseek", `{"type":"session","sessionId":"session-1","cwd":"/w"}`+"\n"); err == nil ||
 		!strings.Contains(err.Error(), "without a terminal final event") {
-		t.Fatalf("Pump error = %v", err)
-	}
-}
-
-func TestPumpGooseMapsBlocksAndRunTotals(t *testing.T) {
-	// Captured lines of a pinned goose 1.60.1 run against a mock provider, whose model called a tool.
-	stream := streamLines(
-		`{"type":"message","message":{"id":"m-1","role":"assistant","created":"2026-11-30T10:00:01Z","content":[{"type":"toolRequest","id":"t-1","toolCall":{"status":"completed","value":{"name":"bash","arguments":{"command":"echo GOOSETOOL"}}}}],"metadata":{"userVisible":true,"agentVisible":true,"inference":{"provider":"mock","requestedModel":"mock-model"}}}}`,
-		`{"type":"message","message":{"id":"m-2","role":"user","created":"2026-11-30T10:00:02Z","content":[{"type":"toolResponse","id":"t-1","toolResult":{"status":"completed","value":{"resultType":"text","content":[{"type":"text","text":"GOOSETOOL"}],"structuredContent":null,"isError":false}}}],"metadata":{"userVisible":false,"agentVisible":true}}}`,
-		`{"type":"message","message":{"id":"m-3","role":"assistant","created":"2026-11-30T10:00:03Z","content":[{"type":"thinking","thinking":"done"},{"type":"text","text":"GOOSE_ANSWER"}],"metadata":{"userVisible":true,"agentVisible":true,"inference":{"provider":"mock","requestedModel":"mock-model"}}}}`,
-		`{"type":"complete","model":"mock-model","total_tokens":40,"input_tokens":30,"output_tokens":10,"cache_read_input_tokens":5,"cache_write_input_tokens":2,"cost_usd":0.0001}`,
-	)
-	outcome, got, err := pumpDialect(t, "goose", stream)
-	if err != nil {
-		t.Fatalf("Pump: %v", err)
-	}
-	if outcome.Failure != nil {
-		t.Fatalf("outcome = %+v, want success", outcome.Failure)
-	}
-	if got.text.String() != "GOOSE_ANSWER" {
-		t.Fatalf("text = %q, want the answer text alone", got.text.String())
-	}
-	// The thinking block of the captured run is reported, and it is reported apart
-	// from the answer the model finally gave.
-	if got.thought.String() != "done" {
-		t.Fatalf("thought = %q, want the thinking block", got.thought.String())
-	}
-	if len(got.calls) != 1 || got.calls[0].Name != "bash" || got.calls[0].Arguments["command"] != "echo GOOSETOOL" {
-		t.Fatalf("tool calls = %+v", got.calls)
-	}
-	if len(got.results) != 1 || got.results[0].Name != "bash" || got.results[0].Result != "GOOSETOOL" || got.results[0].IsError {
-		t.Fatalf("tool results = %+v", got.results)
-	}
-	// Goose reports usage once for the run, so the tokens are usage rather than a per-request chat span.
-	if len(got.models) != 1 || !got.models[0].UsageOnly {
-		t.Fatalf("model calls = %+v, want one usage-only call", got.models)
-	}
-	call := got.models[0]
-	if call.RequestModel != "mock-model" || call.Provider != "mock" || call.InputTokens != 30 ||
-		call.OutputTokens != 10 || call.CacheReadTokens != 5 || call.CacheWriteTokens != 2 {
-		t.Fatalf("usage = %+v", call)
-	}
-}
-
-func TestPumpGooseReportsAnErrorEvent(t *testing.T) {
-	outcome, _, err := pumpDialect(t, "goose", `{"type":"error","error":"Missing API key for mock provider"}`+"\n")
-	if err != nil {
-		t.Fatalf("Pump: %v", err)
-	}
-	if outcome.Failure == nil || outcome.Failure.Message != "Missing API key for mock provider" {
-		t.Fatalf("outcome = %+v", outcome.Failure)
-	}
-}
-
-func TestPumpGooseRejectsAnOrphanToolResult(t *testing.T) {
-	stream := streamLines(`{"type":"message","message":{"id":"m-1","role":"user","content":[{"type":"toolResponse","id":"t-9","toolResult":{"status":"completed","value":{"resultType":"text","content":[]}}}],"metadata":{}}}`)
-	if _, _, err := pumpDialect(t, "goose", stream); err == nil || !strings.Contains(err.Error(), `toolResponse "t-9" has no tool request`) {
-		t.Fatalf("Pump error = %v", err)
-	}
-}
-
-func TestPumpGooseRequiresACompleteEvent(t *testing.T) {
-	stream := streamLines(`{"type":"message","message":{"id":"m-1","role":"assistant","content":[{"type":"text","text":"partial"}],"metadata":{}}}`)
-	if _, _, err := pumpDialect(t, "goose", stream); err == nil ||
-		!strings.Contains(err.Error(), "without a terminal complete event") {
 		t.Fatalf("Pump error = %v", err)
 	}
 }

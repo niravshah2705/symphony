@@ -68,25 +68,7 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   {
     id: 'gemini',
     label: 'Nemotron 550B (Gemini CLI runtime)',
-    note: 'The Gemini CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet, so it cannot boot from the bundle the controller hands it.',
-    experimental: true,
-  },
-  {
-    id: 'pi',
-    label: 'Nemotron 550B (Pi runtime)',
-    note: 'The Pi coding agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
-    experimental: true,
-  },
-  {
-    id: 'kilo',
-    label: 'Nemotron 550B (Kilo runtime)',
-    note: 'The Kilo Code CLI on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
-    experimental: true,
-  },
-  {
-    id: 'goose',
-    label: 'Nemotron 550B (Goose runtime)',
-    note: 'The Goose agent on the tenant LiteLLM. Rendered, not waited on: its image has no ADK config loader yet.',
+    note: 'The Gemini CLI on the tenant LiteLLM. Rendered, not waited on: the CLI dials the GenAI route, which only the tenant model groups with a single name segment can match.',
     experimental: true,
   },
   {

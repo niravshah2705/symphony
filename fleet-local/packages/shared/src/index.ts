@@ -54,17 +54,14 @@ export type HarnessRuntime =
   | 'deepagent'
   | 'deepseek'
   | 'opencode'
-  | 'gemini'
-  | 'pi'
-  | 'kilo'
-  | 'goose';
+  | 'gemini';
 
 // The runtimes that have no kagent CRD key, so they reach the cluster as a `byo`
 // Harness running a fleet-published image. Each one needs its own image to be
 // configured before its catalog entry is offered.
 export type ByoRuntime = Extract<
   HarnessRuntime,
-  'qoder' | 'deepagent' | 'deepseek' | 'opencode' | 'gemini' | 'pi' | 'kilo' | 'goose'
+  'qoder' | 'deepagent' | 'deepseek' | 'opencode' | 'gemini'
 >;
 
 export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
@@ -76,9 +73,6 @@ export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
   'deepseek',
   'opencode',
   'gemini',
-  'pi',
-  'kilo',
-  'goose',
 ];
 
 // How a runtime asks a human, and therefore what the answer is allowed to promise.
@@ -112,7 +106,7 @@ export interface ModelCatalogEntry {
   // the OpenAI wire + headers. 'qoder' compiles a kagent `byo` Harness running
   // the published qoder-runtime image, dialing Qoder directly with the org's own
   // token (Secret key QODER_API_KEY) substituted per call by an EgressPolicy.
-  // 'deepagent', 'deepseek', 'opencode', 'gemini', 'pi', 'kilo' and 'goose' are
+  // 'deepagent', 'deepseek', 'opencode' and 'gemini' are
   // also `byo` Harnesses on their published images, but they are OpenAI-compatible
   // CLIs: like 'kagent' they dial the tenant's LiteLLM, with the virtual key
   // substituted per call by an EgressPolicy instead of compiled by a controller
@@ -230,7 +224,7 @@ export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
   experimental: true,
 };
 
-// The four that follow are the remaining published runtime images. They are BYO in
+// The two that follow are the remaining published runtime images. They are BYO in
 // the same shape as deepagent/deepseek — an OpenAI-compatible CLI dialing the
 // tenant's LiteLLM with an inert key the EgressPolicy replaces — and opencode is the
 // third to settle a turn: its Go config decodes the ADK bundle
@@ -238,9 +232,8 @@ export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
 // is the rebuild that carries it. A tenant's `message:stream` turn came back COMPLETED
 // with this row's own Nemotron id answering, which was the whole gate.
 //
-// gemini, pi, kilo and goose boot with `decode config: json: unknown field "runtime"`
-// because their loader has not been written. So each of those carries `experimental` —
-// rendered, never waited on, absent from the chat picker — until a turn returns.
+// gemini carries `experimental` — rendered, never waited on, absent from the chat
+// picker — until a turn returns through it.
 export const OPENCODE_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'opencode',
   label: 'Nemotron 550B (OpenCode runtime)',
@@ -256,39 +249,12 @@ export const GEMINI_CATALOG_ENTRY: ModelCatalogEntry = {
   experimental: true,
 };
 
-export const PI_CATALOG_ENTRY: ModelCatalogEntry = {
-  id: 'pi',
-  label: 'Nemotron 550B (Pi runtime)',
-  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
-  runtime: 'pi',
-  experimental: true,
-};
-
-export const KILO_CATALOG_ENTRY: ModelCatalogEntry = {
-  id: 'kilo',
-  label: 'Nemotron 550B (Kilo runtime)',
-  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
-  runtime: 'kilo',
-  experimental: true,
-};
-
-export const GOOSE_CATALOG_ENTRY: ModelCatalogEntry = {
-  id: 'goose',
-  label: 'Nemotron 550B (Goose runtime)',
-  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
-  runtime: 'goose',
-  experimental: true,
-};
-
 export const BYO_CATALOG_ENTRIES: Readonly<Record<ByoRuntime, ModelCatalogEntry>> = {
   qoder: QODER_CATALOG_ENTRY,
   deepagent: DEEPAGENT_CATALOG_ENTRY,
   deepseek: DEEPSEEK_CATALOG_ENTRY,
   opencode: OPENCODE_CATALOG_ENTRY,
   gemini: GEMINI_CATALOG_ENTRY,
-  pi: PI_CATALOG_ENTRY,
-  kilo: KILO_CATALOG_ENTRY,
-  goose: GOOSE_CATALOG_ENTRY,
 };
 
 // Append order is stable so two deployments rendering the same images produce
@@ -299,9 +265,6 @@ export const BYO_RUNTIMES: readonly ByoRuntime[] = [
   'deepseek',
   'opencode',
   'gemini',
-  'pi',
-  'kilo',
-  'goose',
 ];
 
 // Whether a BYO runtime dials the tenant's LiteLLM. Every one of them does except
