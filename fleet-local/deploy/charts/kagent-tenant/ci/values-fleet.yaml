@@ -170,7 +170,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: gemini
     type: byo
-    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:a344b2d5b52833380e95e66120bcd9a71d88c552882bc08a1310062554e14a82
+    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:5e03f208d863a82d917e3f8a47a6617484bf4fa2db3490b68cc958f12fe5ea5a
     command:
       - /usr/local/bin/gemini-runtime
     env:
@@ -180,7 +180,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: pi
     type: byo
-    image: ghcr.io/niravshah2705/symphony/pi-runtime@sha256:28cf8fde6d4d30e79f77eeba8cceeec6896cc8738d790ede81af7797bc0a4e5f
+    image: ghcr.io/niravshah2705/symphony/pi-runtime@sha256:7f437695e85ce9622a2778946d0b19e41daf81874aecd60efd33716e0dca3024
     command:
       - /usr/local/bin/pi-runtime
     env:
@@ -190,7 +190,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: kilo
     type: byo
-    image: ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:4923d720af3dd7131592db73073c73404924325e0a370bdad88d9a38237ef834
+    image: ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:377e1c3ede41c73af43150013492b8456433019e81bb0cb098ed8e1f67aaf5c6
     command:
       - /usr/local/bin/kilo-runtime
     env:

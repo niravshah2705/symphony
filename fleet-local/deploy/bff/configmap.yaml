@@ -169,9 +169,9 @@ data:
   #     loader yet, so they boot with `decode config: json: unknown field "runtime"`. The image
   #     pin is what makes them visible in the create-org list; the code half is still to write.
   OPENCODE_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:482e449c4742ee99e5d5f073f00febacfdd17697669a786fbcf23343ff1d7af1"
-  GEMINI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:a344b2d5b52833380e95e66120bcd9a71d88c552882bc08a1310062554e14a82"
-  PI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/pi-runtime@sha256:28cf8fde6d4d30e79f77eeba8cceeec6896cc8738d790ede81af7797bc0a4e5f"
-  KILO_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:4923d720af3dd7131592db73073c73404924325e0a370bdad88d9a38237ef834"
+  GEMINI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:5e03f208d863a82d917e3f8a47a6617484bf4fa2db3490b68cc958f12fe5ea5a"
+  PI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/pi-runtime@sha256:7f437695e85ce9622a2778946d0b19e41daf81874aecd60efd33716e0dca3024"
+  KILO_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/kilo-runtime@sha256:377e1c3ede41c73af43150013492b8456433019e81bb0cb098ed8e1f67aaf5c6"
   GOOSE_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/goose-runtime@sha256:68b7021508c4a98f9309da26e424edb34aefc002cf30306cfc15d9989f3b9297"
   # The image ENTRYPOINT, and the Secret key the tenant's Qoder token lives under.
   # The latter is an env name WE author (it is the EgressPolicy's secretRef key and
