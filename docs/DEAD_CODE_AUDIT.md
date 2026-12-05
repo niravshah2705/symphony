@@ -38,6 +38,7 @@ Everything here had **zero** references outside its own file (and its own test).
 | `SWAGGER_INDEX.md`, `SWAGGER_QUICK_REFERENCE.md`, `SWAGGER_DEPLOYMENT_CHECKLIST.md` (root) | 892 lines that only cross-linked each other; no inbound link from `README.md`, `AGENTS.md`/`CLAUDE.md` or `docs/`. The canonical Swagger docs live in `docs/SWAGGER_*.md`. |
 | `dreamy-launching-emerson.md`, `deep-agent-llm.png` (root) | Zero references; generated plan scratch and an orphan image. |
 | `integrations/openswe/__pycache__/*.pyc` | Committed build artifact. `.gitignore` now has `__pycache__/` + `*.pyc` so it cannot return. |
+| CLM + Laya **deployments** (2026-12): `services/clm-inference` Cloud Run + SA (`clm_inference.tf`), `laya-inference` Cloud Run + SA (`laya_inference.tf`), the laya-models GCS bucket (`laya_models.tf`), both `Dockerfile.*-inference`, their `deploy.sh`/`deploy.yml` build+tag wiring, and `publish-laya-models.yml` | `LAYA_INFERENCE_URL`/`CLM_INFERENCE_URL` were never set in any container env, so every skill-router call failed open to passthrough — the deployed services had zero inbound traffic. Code side (`skill-router/*-client.js`, `coverage-service` annotation, `services/clm-inference/`) intentionally kept; it reports `not_configured`. |
 
 Total: ~2,300 lines of application code and ~1.9 MB of files.
 
@@ -80,11 +81,13 @@ Tracked in Linear (see the linked follow-up issue), in rough order of value:
    `packages/shared/src/agent/openswe.js` is unreachable — yet `cloud_run.tf`,
    `deploy/gcp/deploy.sh` and `cloudbuild.yaml` still deploy OpenSWE. Decide which
    side is wrong before deleting either.
-2. **The CLM inference backend.** `SKILL_ROUTER_BACKEND` defaults to `laya`
-   (`packages/shared-core/src/config.js`) and `CLM_INFERENCE_URL` is never set in
-   `cloud_run.tf`, so `routeWithClm` would dial `localhost:8089`. Candidate:
-   `services/clm-inference/` + `skill-router/clm-client.js` +
-   `terraform/clm_inference.tf` (~390 lines). Needs an ops confirmation first.
+2. **The CLM/Laya skill-router *code*.** The deployments are gone (see
+   *Removed*); the client code (`skill-router/clm-client.js`,
+   `laya-client.js`, `langchain-adapter.js` — a rename wrapper over the two) and
+   the `coverage-service` laya annotation remain as dead-but-harmless
+   fail-open paths. Candidate: ~600 lines incl. tests and the
+   `layaApplied`/`layaReason` UI note, once the router default backend is
+   settled on passthrough/local.
 3. **~250 lines of never-imported exports** in live modules — e.g.
    `probeRepositoryAvailability` / `isRepositoryAvailabilityError`
    (`packages/shared/src/agent/availability.js`), `resolveEffectiveSettings`

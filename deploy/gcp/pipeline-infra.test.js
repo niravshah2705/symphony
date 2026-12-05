@@ -39,8 +39,6 @@ test('all Cloud Run services use the gen2 execution environment', () => {
     ['pipeline.tf', ['orchestrator']],
     ['provisioner.tf', ['provisioner']],
     ['stream_token_service.tf', ['stream_token_broker']],
-    ['laya_inference.tf', ['laya']],
-    ['clm_inference.tf', ['clm']],
     // Three containers, one service: LiteLLM + its Postgres/Redis sidecars share a
     // network namespace and must scale as a unit (see litellm.tf's header).
     ['litellm.tf', ['litellm']],
@@ -48,7 +46,7 @@ test('all Cloud Run services use the gen2 execution environment', () => {
   const expectedInventory = [...servicesByFile]
     .flatMap(([file, services]) => services.map((service) => [file, service]))
     .sort(([fileA, serviceA], [fileB, serviceB]) => `${fileA}:${serviceA}`.localeCompare(`${fileB}:${serviceB}`));
-  assert.equal(expectedInventory.length, 12);
+  assert.equal(expectedInventory.length, 10);
 
   const terraformDir = path.join(ROOT, 'deploy/gcp/terraform');
   const actualInventory = fs.readdirSync(terraformDir)
@@ -194,8 +192,6 @@ test('deploy workflow does not query disabled optional Cloud Run services', () =
     ['email', 'email-service'],
     ['identity', 'identity-verification'],
     ['billing', 'billing'],
-    ['laya', 'laya-inference'],
-    ['clm', 'clm-inference'],
   ]) {
     assert.match(workflow, new RegExp(`write_tag ${id} resolve ${id} ${service}`));
   }
