@@ -14,6 +14,7 @@ import {
   PI_CATALOG_ENTRY,
   CLAUDE_HITL_CATALOG_ENTRY,
   HITL_MODES,
+  HITL_CAPABLE_RUNTIMES,
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
   parseModelCatalog,
@@ -75,13 +76,43 @@ test('parseModelCatalog rejects a hitl mode the client cannot render', () => {
   assert.deepEqual([...HITL_MODES], ['durable', 'live']);
   for (const mode of ['always', 'DURABLE', 'true', '']) {
     assert.throws(
-      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: mode }])),
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'claude', hitl: mode }])),
       /hitl must be durable\|live/,
       `${JSON.stringify(mode)} is not a hitl mode`,
     );
   }
   for (const mode of HITL_MODES) {
-    assert.equal(parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: mode }]))[0]?.hitl, mode);
+    assert.equal(
+      parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'claude', hitl: mode }]))[0]?.hitl,
+      mode,
+    );
+  }
+});
+
+// The other half of "a pause nobody can honour": a row may only claim `hitl` on a runtime whose
+// harness reads the approval list. A `byo` row runs its CLI with --auto/yolo and nothing compiles
+// an ask list into its bundle, so the claim there is a picker label with no gate behind it.
+test('parseModelCatalog refuses hitl on a runtime that cannot pause', () => {
+  assert.deepEqual([...HITL_CAPABLE_RUNTIMES], ['claude', 'codex']);
+  for (const runtime of [...BYO_RUNTIMES, 'kagent']) {
+    assert.throws(
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime, hitl: 'durable' }])),
+      /cannot pause/,
+      `${runtime} must not advertise an approval it never asks for`,
+    );
+  }
+  // Absent `runtime` is the kagent default, so it is refused the same way.
+  assert.throws(
+    () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: 'live' }])),
+    /cannot pause/,
+    'an unmarked row defaults to kagent',
+  );
+  for (const runtime of HITL_CAPABLE_RUNTIMES) {
+    assert.equal(
+      parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime, hitl: 'live' }]))[0]?.hitl,
+      'live',
+      `${runtime} can pause, so its row keeps the claim`,
+    );
   }
 });
 

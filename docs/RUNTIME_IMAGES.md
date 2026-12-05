@@ -199,11 +199,14 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   Without one of these, every tool the agent reaches for is declined rather than
   executed. The claude harness makes the same choice with
   `--dangerously-skip-permissions`.
-- **`qoder` is the one runtime that can be attended.** `ask_tools` in its bootstrap document
+- **`qoder` is the one runtime that can be attended, and none is.** `ask_tools` in its bootstrap document
   switches the turn from bypass mode to `--permission-prompt-tool stdio`, and the driver answers the
   CLI's `control_request` from the A2A client's approval or `AskUserQuestion` answer. The pause lives
   in the CLI process, so it is not a `runtime.PendingTurn` park and a mid-ask Actor restart loses the
-  turn. No upstream compiler emits `ask_tools`, so every deployed `qoder` run is still unattended.
+  turn. No upstream compiler emits `ask_tools`, and `parseModelCatalog` refuses a `hitl` claim on any
+  `byo` row (`HITL_CAPABLE_RUNTIMES` is `claude` and `codex`), so every deployed `byo` run is
+  unattended **by design**: approvals ship on the two rows whose harness reads the protected-server
+  list out of its own binding.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

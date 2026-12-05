@@ -92,6 +92,14 @@ export type HitlMode = 'durable' | 'live';
 
 export const HITL_MODES: readonly HitlMode[] = ['durable', 'live'];
 
+// Which harnesses can honor a pause. `claude` and `codex` read the protected-server list
+// out of their own MCP binding (adapter.approvalServerNames), so a marked row there is a
+// gate. On the `byo` door nothing compiles an ask list into the bundle — no `ask_tools`
+// producer, and no `http_tools` materialization into the CLI's MCP config — so a marked
+// row there runs `--auto`/`yolo` while the picker promises it asks. Shipping that promise
+// is a config error, not a degraded mode: reject it where the row is written.
+export const HITL_CAPABLE_RUNTIMES: readonly HarnessRuntime[] = ['claude', 'codex'];
+
 export interface ModelCatalogEntry {
   id: string;
   label: string;
@@ -164,6 +172,12 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     }
     if (m.hitl !== undefined && !HITL_MODES.includes(m.hitl)) {
       throw new Error(`FLEET_MODELS entry hitl must be ${HITL_MODES.join('|')}: ${JSON.stringify(m)}`);
+    }
+    if (m.hitl !== undefined && !HITL_CAPABLE_RUNTIMES.includes(m.runtime ?? 'kagent')) {
+      throw new Error(
+        `FLEET_MODELS entry declares hitl on runtime ${JSON.stringify(m.runtime ?? 'kagent')}, which cannot pause: ` +
+          `only ${HITL_CAPABLE_RUNTIMES.join(' and ')} read the approval list. Drop "hitl" or move the row. ${JSON.stringify(m)}`,
+      );
     }
     // A harness is a Kubernetes object name, and the chart's referential check is what
     // catches a wrong one — after onboarding has already mutated the tenant. Same shape

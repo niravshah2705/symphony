@@ -51,7 +51,7 @@ and the CLI's contract for it is unconfirmed.
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ | ✅ | ✅ (no model name) | ◑ (once per run) |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the process, so it is not a `PendingTurn` park; nothing compiles `ask_tools` yet, so deployed runs stay unattended) | ⛔ | ⛔ |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the process, so it is not a `PendingTurn` park; nothing compiles `ask_tools`, and no `byo` row may claim `hitl`, so deployed runs are unattended by design) | ⛔ | ⛔ |
 | Session / continuation resume | ✅ | ✅ | ✅ (CLI thread) | ✅ (CLI session) | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ | ⛔ |
 | Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
 | Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
@@ -87,8 +87,10 @@ Notes:
   clean and the reasoning is invisible to a reader; gemini maps neither. A `⛔` here is not a
   missing feature in the CLI — these tools do emit thinking blocks — it is what our parser carries
   out of the stream today.
-- `⛔` on HITL is structural, not missing polish: these drivers start a fresh process per turn and
-  never hand a tool call back for approval — the CLI runs it unattended inside the sandbox instead.
+- `⛔` on HITL is structural, and it is also the shipped decision: these drivers start a fresh
+  process per turn and never hand a tool call back for approval — the CLI runs it unattended inside
+  the sandbox. A risk-only gate needs a list of tools to ask about, and the `byo` door has no source
+  for one, so an ask port there would be armed by nothing (see the two-shapes note below).
 - `⛔` on resume means the same fresh process, and that alone does not decide the cell: what decides
   it is whether the CLI keeps its own session state on disk and will re-open it from an id. DeepAgent
   and DeepSeek are `✅` for exactly that reason — each binds the continuation **from the CLI's own id**
@@ -161,7 +163,10 @@ Notes:
   positional, since `--permission-prompt-tool stdio` conflicts with `--input-format stream-json`.
   Nothing upstream compiles `ask_tools`, and no `byo` harness materializes `agent.http_tools` into
   its CLI's MCP config, so the risk-only boundary `claude` draws at protected MCP servers has no
-  counterpart on the `byo` door yet: there is no server there for a gate to gate.
+  counterpart on the `byo` door yet: there is no server there for a gate to gate. That is the shipped
+  choice rather than a backlog item — the `byo` runtimes stay unattended, and a `hitl` claim on such
+  a row is refused by `parseModelCatalog` (`HITL_CAPABLE_RUNTIMES`) so the picker cannot promise a
+  pause the harness will never raise.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
