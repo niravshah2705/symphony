@@ -40,6 +40,22 @@ const wildcardModels = [
   'openai/mock-gpt',
 ];
 
+// The ONLY names that are allowed to cost nothing. A row outside this list that reads "0" is
+// an unbilled route: the run appears on the cost page with zero spend and nothing ever warns,
+// which is the mirror image of the free-mock-priced-at-claude bug below. Adding a name here is
+// a statement that we pay nothing upstream for it.
+//
+// What this CANNOT check is the other direction — that a non-zero row still matches what the
+// gateway is charging us. LiteLLM's cost map lives inside the pinned base image, not in this
+// repo, so that comparison is `fleet-local/scripts/verify-e2e.sh` against `/model/info` on a
+// running pod. The claude rows here are $3/$15-era list prices and the served map is now
+// $2/$10, so a card row being non-zero is a floor on correctness, not a proof of it.
+const freeRoutes = [
+  'mock-gpt',
+  'openai/mock-gpt',
+  'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+];
+
 test('the shipped card loads from the default path the loader computes', () => {
   assert.equal(rates.DEFAULT_CARD_PATH, CARD_PATH,
     'the Dockerfile COPY target, CREDIT_RATES_FILE and this default are one path');

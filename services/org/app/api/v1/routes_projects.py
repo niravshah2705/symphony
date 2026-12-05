@@ -13,6 +13,7 @@ from app.authz.guards import (
     require_org_admin,
     require_org_member,
     require_project,
+    require_solvent_org,
 )
 from app.authz.policy import (
     can_manage_project_tags,
@@ -48,8 +49,10 @@ async def list_projects(
 async def create_project(
     body: ProjectCreate,
     principal: Principal = Depends(require_org_admin),
+    _: Principal = Depends(require_solvent_org),
     session: Uow = Depends(get_session),
 ):
+    """A new workspace is new billable work, so an org out of credit cannot make one."""
     return await project_service.create_project(session, principal, body)
 
 

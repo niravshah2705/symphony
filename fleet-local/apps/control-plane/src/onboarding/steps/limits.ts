@@ -8,13 +8,15 @@ import type { StepExecutor } from '../machine.ts';
 // Diagram 9: default limits are CONFIGURATION, not new enforcement code. LiteLLM
 // native max_budget/budget_duration on org/team/key (429 at limit) + Flexprice
 // spend-alert toggle. The virtual key is read back from its Secret to update it.
+// `max_budget` is in credits here, not dollars: the margin config in the gateway's own
+// config makes the `spend` it compares against a credit figure (see config.ts).
 export const limitsStep: StepExecutor = async (ctx) => {
   const projectId = ctx.results.project?.projectId as string | undefined;
   const secretName = ctx.results.key?.secretName as string | undefined;
   const ns = ctx.results.key?.namespace as string | undefined;
   if (!projectId || !secretName || !ns) throw new Error('limits step: project/key results missing');
 
-  const projectBudget = { max_budget: config.defaultProjectBudgetUsd, budget_duration: config.budgetDuration };
+  const projectBudget = { max_budget: config.defaultProjectBudgetCredits, budget_duration: config.budgetDuration };
 
   // Org-level control is the Flexprice wallet (LiteLLM orgs are Enterprise-only);
   // native LiteLLM enforcement is the team (project) + key budget below.

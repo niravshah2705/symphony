@@ -347,6 +347,13 @@ router.get('/summary', asyncHandler(async (req, res) => {
     fundState: fund.state,
     gatePolicy: fund.gatePolicy,
     balanceStale: Boolean(fund.stale),
+    // The org row's own flag, which is where the defunct decision is stored. It is
+    // spelled separately from `fundState` because the two can disagree: a wallet that
+    // has since been refilled reads `available` while the flag is still `defunct`, and
+    // a balance that cannot be reads `unknown` with the flag already set. The UI shows
+    // the flag; the gate shows the money.
+    billingStatus: fund.orgBillingStatus || null,
+    blockCode: fund.code || null,
     sandboxCreationDisabled: fund.sandboxCreationDisabled,
     scheduledCallsDisabled: fund.scheduledCallsDisabled,
     // The credit value of the free-tier opening grant, i.e. what the provisioner
@@ -380,6 +387,10 @@ router.get('/summary', asyncHandler(async (req, res) => {
       billingEmail: '',
       billingPhone: '',
       taxId: '',
+      // `null` is "nobody has asked", which the recharge panel turns into the question and
+      // an invoice records as `unknown`. The UI cannot ask a question whose answer it has no
+      // field for, so the default shape carries it.
+      gstRegistered: null,
       address: null,
       updatedAt: null,
     },
@@ -629,11 +640,37 @@ router.put('/config', asyncHandler(async (req, res) => {
         });
       }
     }
+    // "Registered" is a claim about a number, so it cannot be stored without one. Three
+    // states are kept because the honest alternatives differ: `false` is the org telling us
+    // it is unregistered (B2C, and the invoice says so), `null` is that nobody has asked.
+    // Collapsing them — which is what an empty `taxId` did — makes a guess look like an
+    // answer on a tax document.
+    let gstRegistered = existingInfo.gstRegistered === true || existingInfo.gstRegistered === false
+      ? existingInfo.gstRegistered
+      : null;
+    if (body.paymentInfo.gstRegistered !== undefined) {
+      gstRegistered = body.paymentInfo.gstRegistered === true
+        ? true
+        : (body.paymentInfo.gstRegistered === false ? false : null);
+    } else if (!incomingTaxId && gstRegistered === true) {
+      // The GSTIN was cleared and no new declaration arrived with the patch. Downgrade to
+      // unknown rather than refuse: "remove my number" is a legitimate request, and a 400
+      // there would be a dead end for an org that is now unregistered.
+      gstRegistered = null;
+    }
+    if (gstRegistered === true && !incomingTaxId) {
+      const state = supplierStateCode();
+      return res.status(400).json({
+        error: `Saying you are registered for GST needs the GSTIN itself — its first two digits ARE the state the supply is placed in. Without it the place of supply falls back to${state ? ` our own state ${state}` : ' the supplier state, which is not configured on this server'} and the invoice would state a split it cannot name a supplier for. Send taxId with gstRegistered, or declare gstRegistered: false for B2C billing.`,
+        code: 'gstin_required',
+      });
+    }
     patch.paymentInfo = {
       billingName: String(body.paymentInfo.billingName || existingInfo.billingName || '').slice(0, 100),
       billingEmail: String(body.paymentInfo.billingEmail || existingInfo.billingEmail || '').slice(0, 100),
       billingPhone: String(body.paymentInfo.billingPhone || existingInfo.billingPhone || '').slice(0, 20),
       taxId: incomingTaxId,
+      gstRegistered,
       provider: providers.normalizeProvider(body.paymentInfo.provider)
         || providers.normalizeProvider(existingInfo.provider)
         || 'cashfree',
@@ -809,6 +846,12 @@ async function createRechargeOrder(req, res, { provider: providerOverride } = {}
     creditCount: moneyWire.tokenCreditsToCredits(quote.subtotalPaise),
     supplierStateCode: state,
     ...(customerGstin ? { customerGstin } : {}),
+    // The declaration, frozen with the money. An org can answer the GST question after
+    // quoting and before paying, and the invoice has to state the basis that priced THIS
+    // order — not whatever the account says today. Only written when it is a real answer.
+    ...(paymentInfo.gstRegistered === true || paymentInfo.gstRegistered === false
+      ? { gstRegistered: paymentInfo.gstRegistered }
+      : {}),
     // The customer state that decided CGST/SGST versus IGST, but only when it was a
     // fact rather than the supplier-state default. `requote` feeds this back into
     // `gst.quote`, and freezing it closes a hole `quote_drift` cannot see: an

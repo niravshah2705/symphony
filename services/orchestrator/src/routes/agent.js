@@ -744,6 +744,10 @@ router.post(
     const { settings, organizationId, projectId } = substrateContext(req);
     const prompt = String((req.body && req.body.prompt) || '').trim();
     if (!prompt) return res.status(400).json({ error: 'prompt is required.' });
+    // An ephemeral actor is model spend the moment it starts, so this route answers the
+    // same money question as enqueue/run-now. It was the ungated one: an org blocked at
+    // zero could still plan on a fresh actor.
+    if (refuseUnfunded(res, organizationId, 'Organization funds unavailable — substrate runs disabled.')) return;
     if (!(settings.agentPattern === 'substrate' || settings.substrateUrl)) {
       return res.status(409).json({ error: 'Substrate is not the active agent pattern and is not configured.' });
     }
@@ -957,6 +961,31 @@ router.delete('/jobs/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+/**
+ * The money gate for a route that STARTS work: answers 402 and returns true when this
+ * org may not, returns false when it may.
+ *
+ * One helper because three routes ask the same question, and a fourth copy is how one of
+ * them ends up with a different rule. `code` stays the wire contract
+ * (`funds_unavailable`) while `gateCode` says which authority refused — `org_defunct` is
+ * the persisted flag (top up, and the settle clears it) where `balance_exhausted` is
+ * today's wallet reading. An org the caller cannot resolve is not a billing decision,
+ * which is the gate's own rule for an unresolvable org.
+ */
+function refuseUnfunded(res, orgId, note) {
+  if (!orgId) return false;
+  const fundInfo = billingGate.getOrgFundStatus(orgId);
+  if (!fundInfo || fundInfo.fundsAvailable !== false) return false;
+  res.status(402).json({
+    error: fundInfo.reason || note,
+    code: 'funds_unavailable',
+    gateCode: fundInfo.code || null,
+    fundStatus: fundInfo.fundStatus || 'unavailable',
+    fundsAvailable: false,
+  });
+  return true;
+}
+
 // POST /api/agent/enqueue — queue ONE project for the planner, then kick a
 // non-overlapping tick so it starts without waiting for the cadence. Role-gated
 // (the same server-side gate as run-now); projectId is bounded and only ever
@@ -971,17 +1000,7 @@ router.post(
     const projectName = typeof body.projectName === 'string' ? body.projectName.slice(0, 200) : projectId;
     const context = requestWorkspaceContext(req);
     const orgId = context.organizationId || null;
-    if (orgId) {
-      const fundInfo = billingGate.getOrgFundStatus(orgId);
-      if (fundInfo && fundInfo.fundsAvailable === false) {
-        return res.status(402).json({
-          error: fundInfo.reason || 'Organization funds unavailable — scheduled calls and enqueue disabled.',
-          code: 'funds_unavailable',
-          fundStatus: fundInfo.fundStatus || 'unavailable',
-          fundsAvailable: false,
-        });
-      }
-    }
+    if (refuseUnfunded(res, orgId, 'Organization funds unavailable — scheduled calls and enqueue disabled.')) return;
     const job = scheduler.enqueue({
       projectId,
       projectName,
@@ -1002,17 +1021,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const context = requestWorkspaceContext(req);
     const orgId = context.organizationId || null;
-    if (orgId) {
-      const fundInfo = billingGate.getOrgFundStatus(orgId);
-      if (fundInfo && fundInfo.fundsAvailable === false) {
-        return res.status(402).json({
-          error: fundInfo.reason || 'Organization funds unavailable — scheduled calls disabled.',
-          code: 'funds_unavailable',
-          fundStatus: fundInfo.fundStatus || 'unavailable',
-          fundsAvailable: false,
-        });
-      }
-    }
+    if (refuseUnfunded(res, orgId, 'Organization funds unavailable — scheduled calls disabled.')) return;
     const result = await scheduler.processPending();
     res.json({ result, status: schedulerStatusForContext(context) });
   })

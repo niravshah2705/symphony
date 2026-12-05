@@ -33,6 +33,9 @@ const VALID = {
   FLEXPRICE_API_KEY_INGEST: 'fp_ingest_key_aaaaaaaaaaaaaaaa',
   FLEXPRICE_API_KEY_MONEY: 'fp_money_key_bbbbbbbbbbbbbbbb',
   FLEXPRICE_SUPPLIER_STATE_CODE: '27',
+  // The shipped supplier (public/index.html:106): state 27, Maharashtra.
+  FLEXPRICE_SUPPLIER_GSTIN: '27ABGCA7851D1ZN',
+  FLEXPRICE_SUPPLIER_NAME: 'Archagentix Private Limited',
 };
 
 test('disabled config validates to mode=off with nothing set at all', () => {
@@ -47,7 +50,7 @@ test('enabled-but-empty config is refused and names every missing field at once'
   const m = loadWith({ FLEXPRICE_ENABLED: 'true' });
   assert.throws(() => m.validateForBoot(), (err) => {
     const text = String(err.message);
-    for (const needle of ['FLEXPRICE_ENVIRONMENT_ID', 'FLEXPRICE_API_KEY_INGEST', 'FLEXPRICE_API_KEY_MONEY', 'FLEXPRICE_SUPPLIER_STATE_CODE']) {
+    for (const needle of ['FLEXPRICE_ENVIRONMENT_ID', 'FLEXPRICE_API_KEY_INGEST', 'FLEXPRICE_API_KEY_MONEY', 'FLEXPRICE_SUPPLIER_STATE_CODE', 'FLEXPRICE_SUPPLIER_GSTIN']) {
       assert.ok(text.includes(needle), `message should name ${needle}: ${text}`);
     }
     return true;
@@ -78,8 +81,41 @@ test('a supplier state code outside 01-37 is refused rather than defaulting to I
     const m = loadWith({ ...VALID, FLEXPRICE_SUPPLIER_STATE_CODE: bad });
     assert.throws(() => m.validateForBoot(m.FLEXPRICE, new Set()), /SUPPLIER_STATE_CODE/, `expected rejection for ${JSON.stringify(bad)}`);
   }
-  const ok = loadWith({ ...VALID, FLEXPRICE_SUPPLIER_STATE_CODE: '01' });
+  const ok = loadWith({
+    ...VALID,
+    FLEXPRICE_SUPPLIER_STATE_CODE: '01',
+    FLEXPRICE_SUPPLIER_GSTIN: '01ABCDE1234F1Z5',
+  });
   assert.deepEqual(ok.validateForBoot(ok.FLEXPRICE, new Set()), { mode: 'enforced' });
+});
+
+// The supplier GSTIN is the other half of the tax identity on the recharge invoice
+// (docs/BILLING_FLEXPRICE.md §4, Shape A): an invoice that computes a split it cannot
+// name a supplier for is not a tax document.
+test('a missing or malformed supplier GSTIN is refused when FlexPrice is on', () => {
+  for (const bad of ['', '27ABGCA7851D1Z', '27ABGCA7851D1NE', 'ABGCA7851D1ZMN27', '27abgca7851d1zn'.repeat(2)]) {
+    const m = loadWith({ ...VALID, FLEXPRICE_SUPPLIER_GSTIN: bad });
+    assert.throws(
+      () => m.validateForBoot(m.FLEXPRICE, new Set()),
+      /FLEXPRICE_SUPPLIER_GSTIN/,
+      `expected rejection for ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+// One fact, two variables: the GSTIN's first two digits ARE the registered state. An
+// operator who sets 24 beside a 27 GSTIN gets an invoice whose place of supply
+// contradicts the GSTIN printed under it, and no later read can tell which was meant.
+test('a supplier GSTIN registered in a different state than the state code is refused', () => {
+  const m = loadWith({ ...VALID, FLEXPRICE_SUPPLIER_STATE_CODE: '24', FLEXPRICE_SUPPLIER_GSTIN: '27ABGCA7851D1ZN' });
+  assert.throws(
+    () => m.validateForBoot(m.FLEXPRICE, new Set()),
+    /registered in state 27.*SUPPLIER_STATE_CODE says 24/s,
+  );
+  // The shape is still checked before the pairing, so a typo cannot pass by matching
+  // a state code that was itself typed to match it.
+  const unpaired = loadWith({ ...VALID, FLEXPRICE_SUPPLIER_STATE_CODE: '', FLEXPRICE_SUPPLIER_GSTIN: '27ABGCA7851D1ZN' });
+  assert.throws(() => unpaired.validateForBoot(unpaired.FLEXPRICE, new Set()), /SUPPLIER_STATE_CODE/);
 });
 
 test('insecure defaults are refused outside a local deployment', () => {

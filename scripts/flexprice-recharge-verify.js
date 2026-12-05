@@ -41,6 +41,12 @@ const ENV_FILE = path.join(ROOT, 'deploy', 'flexprice', '.env');
 // because the catalog this recharge reads was created in it.
 const SEED_ENVIRONMENT_ID = '00000000-0000-0000-0000-000000000001';
 const SUPPLIER_STATE = '24';
+// The other half of the same fact: the state code is the GSTIN's first two digits, so
+// a verify run that states 24 must carry a 24-prefixed GSTIN — boot refuses the pair
+// otherwise, and the invoice it would have written is one whose place of supply
+// contradicts the supplier identity printed under it. A 24-prefixed fixture, i.e. the
+// stack's sample tenant — the shipped supplier is 27 (see `flexprice_supplier_gstin`).
+const SUPPLIER_GSTIN = '24AAMCM4148E1ZB';
 
 /**
  * The card's two offers, with every number this run must see on the wire.
@@ -148,6 +154,7 @@ async function main() {
   process.env.FLEXPRICE_API_KEY_INGEST = ingestKey;
   process.env.FLEXPRICE_API_KEY_MONEY = moneyKey;
   process.env.FLEXPRICE_SUPPLIER_STATE_CODE = SUPPLIER_STATE;
+  process.env.FLEXPRICE_SUPPLIER_GSTIN = SUPPLIER_GSTIN;
   process.env.BILLING_ALLOW_MOCK_PAYMENTS = 'true';
   // This run verifies the spine with the local mock (D1), so a gateway key in the
   // operator's shell would silently change which path is under test — and send a
@@ -365,6 +372,69 @@ async function main() {
         && String(r.description || '').includes(orderId)).length === 1,
       `rows=${rows.map((r) => `${r.transactionReason}:${r.creditsAvailable}`).join(' ')}`);
 
+    // 4b. The Shape A document the settle wrote for the money it already collected. This is
+    //     also the FIRST live probe of `auto_completed` on a gross, multi-line invoice: the
+    //     zero-tax single-line statement is proven (docs/FLEXPRICE_FINDINGS.md item 14) and
+    //     probe C recorded payment_status without ever asserting it.
+    section(`4b. the Shape A recharge invoice for ${orderId}`);
+    const invoiceKey = `recharge:${orderId}:invoice`;
+    const invoiceSearch = await client.searchInvoices({
+      filters: [{ field: 'idempotency_key', operator: 'eq', dataType: 'string', value: { string: invoiceKey } }],
+      limit: 5,
+    }).catch((err) => ({ error: err.message }));
+    const invoiceRows = (invoiceSearch && invoiceSearch.items) || [];
+    const inv = invoiceRows[0] || {};
+    let invoiceUnpaid = null;
+    check('exactly one document carries the order’s invoice key', invoiceRows.length === 1,
+      `found=${invoiceRows.length}${invoiceSearch.error ? ` error=${invoiceSearch.error}` : ''}`);
+    check('the settle recorded that invoice id on the intent, with no invoiceError',
+      Boolean(settledIntent.flexprice_settlement.invoiceId) && !settledIntent.flexprice_settlement.invoiceError,
+      `invoiceId=${settledIntent.flexprice_settlement.invoiceId || '(none)'} error=${settledIntent.flexprice_settlement.invoiceError || '(none)'}`);
+    const gross = Number(money(PKG.totalPaise));
+    check(`the header states the collected gross three ways (${PKG.totalInr}) — FlexPrice copies total from subtotal and adds no tax`,
+      Number(inv.amountDue) === gross && Number(inv.subtotal) === gross && Number(inv.total) === gross,
+      `amount_due=${inv.amountDue} subtotal=${inv.subtotal} total=${inv.total}`);
+    check('ONE_OFF · MANUAL · FINALIZED, as §4 specifies',
+      inv.invoiceType === 'ONE_OFF' && inv.billingReason === 'MANUAL' && inv.invoiceStatus === 'FINALIZED',
+      `${inv.invoiceType} / ${inv.billingReason} / ${inv.invoiceStatus}`);
+    const lines = inv.lineItems || [];
+    const linePaise = lines.reduce((s, li) => s + Math.round(Number(li.amount) * 100), 0);
+    check(`sum(line amounts) == amount_due (${PKG.totalPaise}p) — the bind-time check a POST /v1/invoices must pass`,
+      linePaise === PKG.totalPaise, `line_sum=${linePaise} lines=${lines.map((li) => `${li.amount}`).join('+')}`);
+    check(`invoice.total_tax is 0: the ₹${PKG.gstPaise / 100} lives in the lines, never in their tax engine`,
+      Number(inv.totalTax ?? 0) === 0, `total_tax=${inv.totalTax}`);
+    const expectedTax = settledIntent.placeOfSupply?.type === 'interstate' ? ['IGST'] : ['CGST', 'SGST'];
+    const taxLines = lines.filter((li) => String(li.metadata?.fleet_gst) === 'true');
+    check(`${expectedTax.join('+')} as ${expectedTax.length} line(s) totalling ${PKG.gstPaise}p, from the quote`,
+      taxLines.length === expectedTax.length
+      && taxLines.reduce((s, li) => s + Math.round(Number(li.amount) * 100), 0) === PKG.gstPaise
+      && expectedTax.every((name, i) => String(taxLines[i]?.description || '').startsWith(name)),
+      `lines=${lines.map((li) => `${li.description}=${li.amount}`).join(' | ')}`);
+    check('the lines name the catalog by lookup key, and no line resolved a price id',
+      lines.length === expectedTax.length + 1
+      && lines.every((li) => /^(package-|gst-)/.test(String(li.metadata?.fleet_price_lookup_key || '')))
+      && lines.every((li) => !li.priceId),
+      lines.map((li) => `${li.metadata?.fleet_price_lookup_key}${li.priceId ? '=HAS_PRICE_ID' : ''}`).join(','));
+    check('the document names its supplier, its customer, and the basis that split the tax',
+      inv.metadata?.fleet_supplier_gstin === SUPPLIER_GSTIN
+      && String(inv.metadata?.fleet_customer_gst_registered) === (settledIntent.customerGstin ? 'true' : 'unknown')
+      && String(inv.metadata?.fleet_place_of_supply) === String(settledIntent.placeOfSupply?.stateCode || '')
+      && String(inv.metadata?.fleet_gst_basis) === String(settledIntent.placeOfSupply?.basis || ''),
+      `supplier=${inv.metadata?.fleet_supplier_gstin} registered=${inv.metadata?.fleet_customer_gst_registered} pos=${inv.metadata?.fleet_place_of_supply} basis=${inv.metadata?.fleet_gst_basis}`);
+    const payStatus = String(inv.paymentStatus || '');
+    const paid = payStatus === 'SUCCEEDED';
+    check('auto_completed reached payment_status SUCCEEDED',
+      paid || payStatus === 'PENDING',
+      paid ? `payment_status=${payStatus} amount_paid=${inv.amountPaid}`
+        : `payment_status=${payStatus} — recorded as invoiceUnpaid and left unpaid. Never call PUT /v1/invoices/:id/payment to fix it: that route also credits the wallet inside FlexPrice (rule 3).`);
+    if (!paid) invoiceUnpaid = payStatus || 'absent';
+    check(paid ? `amount_paid equals amount_due (${PKG.totalInr}): money already collected is not still owing` : 'an unpaid document shows nothing collected',
+      paid ? Number(inv.amountPaid) === Number(inv.amountDue) : Number(inv.amountPaid ?? 0) === 0,
+      `amount_paid=${inv.amountPaid} amount_due=${inv.amountDue}`);
+    check('the invoice carries no wallet_transaction_id, and wrote no credit row',
+      !inv.walletTransactionId && (await readCreditRows(walletId)).length === rows.length,
+      `wallet_transaction_id=${inv.walletTransactionId ?? '(none)'} rows=${rows.length}→${(await readCreditRows(walletId)).length}`);
+
     // 5. Identity assertions, live.
     section('5. ownership and provenance refusals');
     const crossOrg = await as('org-recharge-verify-intruder', '/cashfree/verify-order', { orderId });
@@ -491,6 +561,10 @@ async function main() {
     const failed = results.filter((r) => !r.ok).length;
     console.log(`  ${results.length - failed}/${results.length} checks passed`);
     console.log(`  org ${orgId} · wallet ${walletId || '(none)'}`);
+    console.log(`  invoice ${inv.id || '(none)'}${inv.invoiceNumber ? ` (${inv.invoiceNumber})` : ''} · payment_status ${inv.paymentStatus || '(none)'}`);
+    if (invoiceUnpaid) {
+      console.log(`  invoiceUnpaid=${invoiceUnpaid} — the document is honest but unpaid. The fix is NOT PUT /v1/invoices/:id/payment (it credits the wallet a second time); the recharge already landed through the wallet API.`);
+    }
     process.exitCode = failed ? 1 : 0;
   } finally {
     await new Promise((resolve) => server.close(resolve));

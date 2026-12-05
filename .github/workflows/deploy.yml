@@ -512,10 +512,12 @@ jobs:
             -var="flexprice_base_url=${{ vars.FLEXPRICE_BASE_URL }}"
             -var="flexprice_environment_id=${{ vars.FLEXPRICE_ENVIRONMENT_ID }}"
             -var="flexprice_supplier_state_code=${{ vars.FLEXPRICE_SUPPLIER_STATE_CODE }}"
+            -var="flexprice_supplier_gstin=${{ vars.FLEXPRICE_SUPPLIER_GSTIN }}"
+            -var="flexprice_supplier_name=${{ vars.FLEXPRICE_SUPPLIER_NAME }}"
           )
           # Read-only, and targeted. Read-only because a merge must never mutate
           # production: applying here is how one bad commit reaches Firestore.
-          # Targeted because the var set above is a six-variable subset of the ~45
+          # Targeted because the var set above is an eight-variable subset of the ~45
           # the apply step passes, so an UN-targeted plan here evaluates the whole
           # stack against defaults — firestore_location=nam5 (replaces the real
           # database), google_one_tap_client_id="" (deletes the OAuth client-id
@@ -716,16 +718,21 @@ jobs:
             -var="email_public_app_url=${{ vars.EMAIL_PUBLIC_APP_URL }}"
             -var="cashfree_env=${{ vars.CASHFREE_ENV || 'sandbox' }}"
             -var="cashfree_base_url=${{ vars.CASHFREE_BASE_URL || 'https://sandbox.cashfree.com' }}"
-            # All four below are optional: an unset repo variable arrives as "" (or
+            # All six below are optional: an unset repo variable arrives as "" (or
             # "false") and Terraform accepts it, because the three endpoint
             # variables now default empty and FLEXPRICE_ENABLED is the conjunction
             # of the feature switch and the cutover gate. Those three used to be
             # mandatory with unconditional https/UUID/state-code validations, which
             # aborted every apply whose repo variables had never been created; a
-            # value is still format-checked when it IS supplied.
+            # value is still format-checked when it IS supplied. The supplier GSTIN
+            # is passed because an empty one is what an invoice with no supplier
+            # identity is made of: the service refuses to boot with FlexPrice on and
+            # no GSTIN, and this is the only path that can supply it.
             -var="flexprice_base_url=${{ vars.FLEXPRICE_BASE_URL }}"
             -var="flexprice_environment_id=${{ vars.FLEXPRICE_ENVIRONMENT_ID }}"
             -var="flexprice_supplier_state_code=${{ vars.FLEXPRICE_SUPPLIER_STATE_CODE }}"
+            -var="flexprice_supplier_gstin=${{ vars.FLEXPRICE_SUPPLIER_GSTIN }}"
+            -var="flexprice_supplier_name=${{ vars.FLEXPRICE_SUPPLIER_NAME }}"
             -var="flexprice_billing_cutover_enabled=${{ vars.FLEXPRICE_BILLING_CUTOVER_ENABLED || 'false' }}"
             # Dark by default: GATEWAY_VPC_EGRESS_ENABLED unset => false => the
             # gateway's vpc_access block is not rendered at all, so this is a

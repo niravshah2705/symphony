@@ -78,9 +78,11 @@ const CREDIT_METER = LLM.meter;
 /** The filterable event properties, keyed by the query name the page uses. */
 const DIMENSIONS = Object.freeze({
   project: 'project_id',
-  // `raw_user` is what the gateway callback emits; the old `user_id` spelling matched no
-  // property on `ai.usage`, so a user filter would have answered an empty series.
-  user: 'raw_user',
+  // `user_id` is the member UUID the gateway callback stamps (fleet-local
+  // flexprice_callback.py). It used to be `raw_user`, which carried an EMAIL — and an email
+  // is not a filterable identity: a user who renames their login splits their own spend
+  // across two values, and the billing event validates `user_id`.
+  user: 'user_id',
   agent: 'agent_id',
   tier: 'tier',
 });
@@ -470,6 +472,7 @@ function bucketCreditRows(rows) {
         total: creditView(total),
         expiresAt: rowExpiry(row),
         orderId: (row.metadata && row.metadata.fleet_order_id) || row.idempotencyKey || null,
+        packageId: (row.metadata && row.metadata.fleet_package_id) || null,
       });
     }
     // A package is a credit that expires: that is the only thing FlexPrice can
@@ -478,7 +481,12 @@ function bucketCreditRows(rows) {
     if (expiresAt && remaining > 0) {
       packages.push({
         id: row.id || null,
-        name: (row.metadata && row.metadata.description) || row.description || reasonLabel(reason),
+        // The card id first: it is the name the offer has in the rate card and in the
+        // `package-<id>` price this stack publishes, so the pack on this page and the row
+        // in FlexPrice's catalog are the same string. The description is the fallback for
+        // credit granted before either existed.
+        name: (row.metadata && row.metadata.fleet_package_id)
+          || (row.metadata && row.metadata.description) || row.description || reasonLabel(reason),
         reason: reason || null,
         remaining: creditView(remaining),
         total: creditView(total),
@@ -1011,6 +1019,10 @@ function createFlexpriceReadsRouter({ resolveCallerOrg, deps = {} } = {}) {
           balanceAfter: creditView(rowAmountTokenCredits(row, 'creditBalanceAfter')),
           expiresAt: rowExpiry(row),
           orderId: (row.metadata && row.metadata.fleet_order_id) || row.idempotencyKey || null,
+          // The card id the money was paid for, when the row came from a recharge. Nothing
+          // here re-prices anything: it is the label that lets the log and FlexPrice's own
+          // analytics say "credits-3500" instead of "a purchase of 3,500".
+          packageId: (row.metadata && row.metadata.fleet_package_id) || null,
           provider: (row.metadata && row.metadata.provider) || null,
           description: (row.metadata && row.metadata.description) || row.description || null,
         };

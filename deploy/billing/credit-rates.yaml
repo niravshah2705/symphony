@@ -18,24 +18,54 @@
 
 schema_version: 1
 
-# FX is NOT on the cost path. It stamps events (`fx_rate_to_inr`, `inr_cost`) and
-# converts LiteLLM's USD spend for the reconciler, and that is all: a debit comes
-# from the `models` rows below, so no run's charge can change because a currency
-# rate moved overnight. Keep `as_of` honest — the reconciler widens its tolerance
-# band by `drift_bps_per_day` for age and reports `fx_stale` past `stale_after_days`.
+# FX is NOT on the cost path. It stamps events (`fx_rate_to_inr`, `inr_cost`) and nothing
+# else: a debit comes from the `models` rows below, and since the gateway began pricing from
+# `cost_margin_config` the reconciler joins credits to credits, so it reads no rate at all.
+# `as_of`/`stale_after_days` exist to date that stamp — a `stale` rate means the rupee audit
+# fields on new events were taken from an old row, which is an accounting question, never a
+# charge. `drift_bps_per_day` is now read by nothing (it fed the age-widened band above); it
+# stays only because the card validator requires the key, and goes with this block.
+# When the two stamps are retired, this whole block retires with them.
 fx:
   usd_to_inr: "87.00"
   as_of: "2026-11-01"
   stale_after_days: 45
   drift_bps_per_day: 15
 
-# How far the reconciler may drift before it is a finding. `base` is what a fresh
-# window is held to; `max` caps the band however old the window is. The band applies
-# ONLY to rows with no per-event rate (history) or no provider-reported cost: our
-# number against FlexPrice's own number is held to zero.
+# How far the card and the gateway's cost map may price the same tokens apart before the
+# reconciler calls it a finding. Both sides are token credits, so a breach is a rate-card
+# question and never a currency one.
+#
+# `gateway_margin_bps` is NOT a tolerance: it is the price gap this card is KNOWN to carry, the
+# one that exists by construction rather than by error. The gateway sells a model at its cost map
+# x 100 (a credit is $0.01 of list price); these rows are stated in rupees at `fx.usd_to_inr`, so
+# the same tokens price 100/87 = ~15% apart, plus openrouter's 5.5% credit fee = ~21%. A band that
+# ignored that would report every org as `platform_ahead` forever. The platform leg therefore
+# forgives `base + margin` ABOVE our records and only `base` BELOW them: billing more than the
+# gateway served is customer-facing harm and gets no margin excuse.
+#
+# READ THIS BEFORE TRUSTING A VERDICT ON THIS LEG. The 21% above is the STRUCTURAL gap; the card
+# also carries a STALE-PRICE gap on top of it, because these rows are the $3/$15 claude and
+# $2.5/$10 gpt list prices while the served map (pod `/model/info`, 2026-12) is claude $2/$10,
+# haiku $1/$5, gpt-5.5 $5/$30, gpt-5.6-sol $5/$30, luna $0.20/$1.20. Net dispersion of the gateway
+# figure against these rows is therefore roughly -91% (luna, sonnet, haiku, mini) to +283% (fable,
+# opus, sol) — far outside `base + margin` in both directions. So a `match` here means the window
+# happened to be dominated by a model whose row is near the map, and a breach means nothing yet.
+# Two ways to make this leg say something; both are money decisions, not config:
+#   (a) re-base these rows to the served map (what fleet-local's callback effectively bills, since
+#       it prices from `response_cost`), which makes the band tight again on both sides, or
+#   (b) move the CLOUD debit to the gateway's own marked-up number, leaving this card as the
+#       free-route allowlist and the fallback for runs the gateway did not price.
+# Until one lands, the FlexPrice leg below is the only half of this report with signal.
+#
+# `max_tolerance_bps` caps the total headroom a deployment may claim (base + margin), so an
+# operator cannot widen the band to 90% instead of fixing the basis; the validator refuses it.
+# The FlexPrice leg of the same report is held to ZERO: our number against our number is a
+# dropped or duplicated event, not drift.
 reconcile:
   base_tolerance_bps: 100
-  max_tolerance_bps: 1000
+  gateway_margin_bps: 2200
+  max_tolerance_bps: 2500
 
 limits:
   max_package_price_inr: 1000000
@@ -50,6 +80,9 @@ limits:
 # cannot linger here as a stale price. Rates are the provider list price in USD/1M
 # multiplied by this card's FX (claude 3/15, gpt 2.5/10), i.e. the numbers the old
 # provider-level table produced, so moving to the card changes no existing charge.
+# Those list prices are the ones we bought at when the table was written; the gateway's
+# own cost map has since moved (see the `reconcile` block above for the measured spread),
+# so a row here is an accurate record of OUR price and a stale record of OUR cost.
 models:
   claude-opus-4-8:
     input_inr_per_mtok: "261"

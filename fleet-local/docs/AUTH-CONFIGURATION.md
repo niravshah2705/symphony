@@ -124,11 +124,14 @@ wizard; adopted, never re-minted, on re-runs):
 |---|---|---|
 | BFF → controller | user ID token + `traceparent` + `baggage: fleet_org_id,fleet_project_id,fleet_user_id` | kagent proxy |
 | actor → LiteLLM | `baggage` survives (`OTEL_PROPAGATORS=tracecontext,baggage` in Harness env) + `x-fleet-org-id` / `x-fleet-project-id`, **where the harness can add a header** — claude/codex ModelConfigs reject `defaultHeaders` (T-28), so those runs carry no fleet header at all | the tenant virtual key identifies the org; headers are the fallback, not the source |
-| LiteLLM → billing | vendored `flexprice_callback` prices each call from `deploy/billing/credit-rates.yaml` and posts `ai.usage` with `external_customer_id = <org uuid>` (bare, no prefix); org order is key `metadata.fleet_org` → `user_api_key_org_id` → header/baggage → `unknown` | `fleet_metadata.fleet_hook` is for Langfuse userId=session attribution ONLY: a pre-call mutation of `data["metadata"]`/`data["user"]` never reaches the logging payload, which LiteLLM snapshots before hooks run |
+| LiteLLM → billing | vendored `flexprice_callback` prices each call from the gateway's own marked-up cost (`cost_margin_config` in `deploy/litellm/config.yaml`, which makes the logged spend a CREDIT figure) and posts `ai.usage` with `external_customer_id = <org uuid>` (bare, no prefix); `deploy/billing/credit-rates.yaml` is the fallback for a model or provider the map does not price, and the allowlist of models that are genuinely free. Org order is key `metadata.fleet_org` → `user_api_key_org_id` → header/baggage → `unknown` | `fleet_metadata.fleet_hook` is for Langfuse userId=session attribution ONLY: a pre-call mutation of `data["metadata"]`/`data["user"]` never reaches the logging payload, which LiteLLM snapshots before hooks run |
 
 Budget enforcement is pure configuration: LiteLLM native
 `max_budget`/`budget_duration` on org/team/key (429 at limit) + Flexprice
-wallet/alerts. No custom enforcement code is deployed.
+wallet/alerts. No custom enforcement code is deployed. `max_budget` is in credits,
+because LiteLLM compares it to the post-margin `spend` it already accrues —
+`DEFAULT_PROJECT_BUDGET_CREDITS` (2000) and `DEFAULT_ORG_TOPUP_CREDITS` (50) in
+`deploy/bff/configmap.yaml` carry that unit in their names.
 
 ## 6. Where every credential lives (rotate accordingly)
 

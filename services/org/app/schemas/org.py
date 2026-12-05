@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -18,6 +19,10 @@ class OrgResponse(BaseModel):
     slug: str
     # Never settable: absent from OrgCreate/OrgUpdate, written only by onboarding.
     is_default: bool = False
+    # Read-only here too: the billing service writes it over its internal PATCH, so an
+    # admin sees WHY their runs are refused without being able to lift it themselves.
+    billing_status: str = "active"
+    billing_status_at: datetime | None = None
     tags: list[TagResponse] = []
     created_at: datetime
     updated_at: datetime
@@ -50,7 +55,33 @@ class BillingContextResponse(BaseModel):
     # The free-tier marker, read by the billing side from here rather than from
     # the name: a money decision cannot rest on a field the customer edits.
     is_default: bool = False
+    # The credit-exhaustion flag, on the same read: the job that WRITES it is the one
+    # that must know whether it is already set, so that a repeat overdrawn tick stays a
+    # no-op instead of a stream of identical patches.
+    billing_status: str = "active"
     admins: list[BillingAdmin] = []
+
+
+class BillingStatusWrite(BaseModel):
+    """The billing service's authoritative credit-exhaustion state for one org.
+
+    A closed enum rather than a free string: this value decides whether runs are
+    refused, so a typo arriving over the wire must be a 422 at the door instead of a
+    third state that the gate reads as neither.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    billing_status: Literal["active", "defunct"]
+
+
+class BillingStatusResponse(BaseModel):
+    """Echo of the write, with whether it actually moved the state."""
+
+    org_id: str
+    billing_status: str
+    billing_status_at: datetime | None
+    changed: bool
 
 
 class OrgUpdate(BaseModel):

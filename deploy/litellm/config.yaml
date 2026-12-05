@@ -84,6 +84,37 @@ litellm_settings:
   # Claude and OpenAI accept different optional params; drop rather than 400 on
   # a mismatch (e.g. `reasoning_effort` sent to an Anthropic model).
   drop_params: true
+
+  # Markup pricing: the gateway's own cost map is the price author, and the marked-up
+  # number IS credits. `cost_margin_config` values are FRACTIONS, not percents —
+  # final = base + base*value (cost_calculator.py:1383-1396), so 99.0 means x100.
+  # With 1 credit = 100 token credits and 1 credit = $0.01 of list price, a logged
+  # `spend`/`response_cost` of N is N credits:
+  #   token_credits = round(response_cost * 100) = round(base_USD * 10000)
+  # so $2/$5 per MTok (Sonnet) bills 200/500 credits per MTok. No rupee appears on
+  # this path; INR enters only at package purchase and leaves only at settlement.
+  #
+  # A provider key REPLACES `global`, it does not compose on top of it
+  # (cost_calculator.py:1365-1370 is an if/elif). Each entry below therefore states
+  # the full multiplier for that provider. They are listed even where they equal
+  # `global` so that changing `global` cannot silently re-price a live route.
+  #
+  # Only names that LiteLLM actually resolves as `custom_llm_provider` are listed:
+  # verified against the served model strings, `anthropic/claude-*` -> anthropic,
+  # `openai/gpt-5.*` -> openai, `openrouter/...` -> openrouter, `ollama/...` ->
+  # ollama, `huggingface/...` -> huggingface, `azure/...` -> azure. `lmstudio/` and
+  # `omlx/` are NOT valid prefixes on this build (get_llm_provider raises "LLM
+  # Provider NOT provided"), so a margin key for them would be dead config that
+  # reads like coverage; those local routes fall through to `global`.
+  cost_margin_config:
+    global: 99.0 # x100 -> the logged spend is credits
+    anthropic: 99.0
+    openai: 99.0 # also carries openai/mock-gpt and sarvam-via-api_base; cost 0 x 100 = 0
+    azure: 99.0
+    ollama: 99.0
+    huggingface: 99.0
+    openrouter: 104.5 # x105.5 -> absorbs OpenRouter's 5.5% credit fee
+
   # Keys/models come from this file + Postgres, never from a per-process cache
   # that would go stale when the sidecar restarts.
   set_verbose: false

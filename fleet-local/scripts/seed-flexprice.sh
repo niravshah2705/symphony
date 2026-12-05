@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Idempotent Flexprice seed: 8 ai.usage meters (token totals, passthrough cost, tag
-# splits, and the token-credit meter behind the shadow line) + actor-compute meter + plan
-# + usage prices (backdated; USD + one INR passthrough for the BFF's INR subscriptions)
+# Idempotent Flexprice seed: 7 ai.usage meters (token totals, tag splits, and the
+# token-credit meter that carries the money) + actor-compute meter + plan
+# + usage prices (backdated; USD + the INR credit line the BFF's INR subscriptions need)
 # + tenant spend-alert toggle + FLEXPRICE_PLAN_ID publish to fleet-bff-config.
 # Configuration only.
 set -euo pipefail
@@ -92,40 +92,17 @@ while read -r p; do
   i=$((i+1))
 done < <(jq -c '.prices[]' deploy/flexprice/prices-plan.json)
 
-# INR passthrough price (the old cluster's t06-fix, now part of the seed):
-# the BFF creates the wallet, top-up and subscription in INR, and Flexprice
-# rejects a subscription whose plan has no INR/MONTHLY price
-# ("No prices match the subscription criteria"). USD prices above stay for
-# reporting. Amount = USD passthrough x ~1.10 margin at ~INR 83/USD.
-INR_NAME="LLM Passthrough Cost (INR)"
-inr_pid=$(awk -F'\t' -v n="$INR_NAME" '$2==n{print $1; exit}' "$tmp/prices.tsv")
-if [ -z "$inr_pid" ]; then
-  PASSTHROUGH_MID=$(meter_id 'LLM Passthrough Cost (untagged)')
-  [ -n "$PASSTHROUGH_MID" ] || { echo "meter 'LLM Passthrough Cost (untagged)' not found — cannot price INR passthrough" >&2; exit 1; }
-  inr_pid=$(curlf -X POST "$FP_BASE/v1/prices" -d "{
-    \"display_name\":\"$INR_NAME\",
-    \"type\":\"USAGE\",
-    \"entity_type\":\"PLAN\",
-    \"entity_id\":\"$PLAN_ID\",
-    \"currency\":\"INR\",
-    \"amount\":\"${FP_INR_AMOUNT:-83}\",
-    \"billing_period\":\"MONTHLY\",
-    \"billing_period_count\":1,
-    \"billing_model\":\"FLAT_FEE\",
-    \"billing_cadence\":\"RECURRING\",
-    \"invoice_cadence\":\"ARREAR\",
-    \"meter_id\":\"$PASSTHROUGH_MID\",
-    \"transform_quantity\":{\"divide_by\":1},
-    \"start_date\":\"$PRICE_START\"
-  }" | jq -r '.id')
-  [ "$inr_pid" != "null" ] && [ -n "$inr_pid" ] || { echo "FAILED to create price $INR_NAME" >&2; exit 1; }
-  echo "created price $INR_NAME -> $inr_pid"
-else
-  echo "exists  price $INR_NAME -> $inr_pid"
-fi
+# No separate INR passthrough price any more. The BFF creates the wallet, top-up and
+# subscription in INR, and Flexprice rejects a subscription whose plan has no INR/MONTHLY
+# price ("No prices match the subscription criteria") — that requirement is met by
+# "LLM Token Credits (INR)" in deploy/flexprice/prices-plan.json, which the loop above
+# creates. The old ₹83-per-USD `LLM Passthrough Cost (INR)` line is retired with the
+# `reported_cost` field it summed: under markup pricing the event carries CREDITS, so that
+# row would charge ₹83 per credit. scripts/fixes/t06-flexprice-inr.sh is the repair for a
+# plan that predates this seed; a cluster that still has the passthrough price live must
+# retire it in the same release that enables USAGE_DEBIT_ENABLED, or the tokens are billed
+# twice.
 
-curlf -X PUT "$FP_BASE/v1/settings/subscription_alert_config" \
-  -d '{"value":{"alert_enabled":true}}' > "$tmp/alerts.json"
 echo "alert toggle: $(jq -c '.' "$tmp/alerts.json" | head -c 200)"
 
 # The FLEXPRICE_PLAN_ID literal in deploy/bff/configmap.yaml is a placeholder:

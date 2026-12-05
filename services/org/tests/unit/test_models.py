@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import uuid
 
+from app.models.base import utcnow
 from app.models.enums import (
     InvitationStatus,
     Persona,
@@ -57,6 +58,28 @@ def test_organization_from_doc_defaults_domains_and_parent_when_missing():
     loaded = Organization.from_doc(doc)
     assert loaded.domains == []
     assert loaded.parent_org_id is None
+
+
+def test_organization_billing_status_round_trip():
+    at = utcnow()
+    org = Organization(name="Acme", billing_status="defunct", billing_status_at=at)
+    loaded = Organization.from_doc(org.to_doc())
+    assert loaded.billing_status == "defunct"
+    assert loaded.billing_status_at == at
+
+
+def test_organization_billing_status_defaults_to_active_when_absent_or_unknown():
+    # Two shapes, one direction: an org predating the flag and a document carrying a
+    # value this service does not know must both read as OPEN. The flag only adds a
+    # refusal, so failing open here costs at most the runs the live balance check would
+    # have refused anyway; failing closed would lock every org out of its own work.
+    doc = Organization(name="Acme").to_doc()
+    del doc["billing_status"]
+    del doc["billing_status_at"]
+    assert Organization.from_doc(doc).billing_status == "active"
+    assert Organization.from_doc(doc).billing_status_at is None
+    for junk in ("defunct ", "suspended", "", None, 0):
+        assert Organization.from_doc({**doc, "billing_status": junk}).billing_status == "active"
 
 
 def test_project_round_trip_with_access_mode():

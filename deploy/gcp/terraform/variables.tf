@@ -905,6 +905,27 @@ variable "flexprice_supplier_state_code" {
   }
 }
 
+variable "flexprice_supplier_gstin" {
+  type        = string
+  description = <<-EOT
+    The supplier GSTIN the recharge invoice states, e.g. 27ABGCA7851D1ZN. Its first two
+    digits ARE flexprice_supplier_state_code, so the two must agree; the billing service
+    refuses to boot with a mismatch rather than issuing an invoice whose place of supply
+    contradicts the GSTIN printed under it. Public data, not a secret.
+  EOT
+  default     = ""
+  validation {
+    condition     = var.flexprice_supplier_gstin == "" || can(regex("^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$", var.flexprice_supplier_gstin))
+    error_message = "flexprice_supplier_gstin must be empty or a 15-character GSTIN (uppercase)."
+  }
+}
+
+variable "flexprice_supplier_name" {
+  type        = string
+  description = "Registered supplier name printed on the recharge invoice, e.g. \"Archagentix Private Limited\". Empty is allowed; the invoice then names only the GSTIN."
+  default     = ""
+}
+
 variable "billing_job_dry_run" {
   type        = bool
   description = "Run the auto-recharge Job's selection and validation but charge nothing. The pre-flight switch for a first deploy; flip to false once the summary looks right."

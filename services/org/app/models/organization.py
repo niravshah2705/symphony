@@ -11,6 +11,18 @@ if True:  # type-only use; avoids an import cycle
     from app.models.tag import Tag
 
 
+# The credit-exhaustion states, in ONE place per service: `defunct` is written by the
+# billing debit job over the internal surface and consulted by the run gate; `active` is
+# everything else. The JS side restates the pair as `BILLING_STATUS` in
+# packages/shared-core/src/billing/gate.js (no shared import across the two runtimes), and
+# `tests/unit/test_models.py` plus that module's own suite pin the same two literals.
+BILLING_STATUSES = ("active", "defunct")
+# Named halves of the tuple above, so a call site compares against a word rather than an
+# index. `defunct` is the only value that changes an answer; `active` is the absence of a
+# conclusion, not a state that anything checks for.
+BILLING_STATUS_ACTIVE, BILLING_STATUS_DEFUNCT = BILLING_STATUSES
+
+
 @dataclass
 class Organization:
     name: str = ""
@@ -61,6 +73,20 @@ class Organization:
     # itself and stops being chargeable. Set once, by onboarding; never settable
     # through a request schema.
     is_default: bool = False
+    # Credit-exhaustion flag, written ONLY by the billing service over the internal
+    # surface (`PATCH /internal/orgs/{id}/billing_status`) — never by a tenant, and never
+    # derived from a field the customer edits, for the same reason as `is_default`.
+    # `active` is the ordinary state; `defunct` means the prepaid wallet was consumed and
+    # the platform will not start NEW work for this org. It is deliberately NOT a
+    # restatement of the live wallet balance, which the billing gate already computes:
+    # that read fails OPEN (FlexPrice outage => `unknown` => runs allowed), so a state with
+    # money consequences has to be persisted somewhere that survives the outage. Login and
+    # every read path ignore this field by design — only run/workspace creation consults
+    # it — and buying credits clears it, so the flag can never lock out its own cure.
+    billing_status: str = "active"
+    # When the flag last moved, not when it was first set: an org that oscillates around
+    # zero needs the timestamp of the transition an operator is asking about.
+    billing_status_at: datetime | None = None
 
     @property
     def tags(self) -> list["Tag"]:
@@ -92,6 +118,8 @@ class Organization:
             "domains": self.domains,
             "parent_org_id": uuid_str(self.parent_org_id),
             "is_default": bool(self.is_default),
+            "billing_status": self.billing_status,
+            "billing_status_at": self.billing_status_at,
         }
 
     @classmethod
@@ -114,6 +142,16 @@ class Organization:
             # loses its claim on the opening credit rather than a real org
             # gaining one. Nothing derives the flag from the name or the tag.
             is_default=bool(doc.get("is_default", False)),
+            # A document written before this field existed, or one whose value is not a
+            # state we know, reads as `active`. Availability is the direction this can be
+            # wrong in safely: the flag only ever *adds* a refusal, and the live wallet
+            # balance the billing gate reads is what refuses an exhausted org on an
+            # ordinary day. Inventing a third state from a typo would instead be a way to
+            # lock a paying org out of its own runs.
+            billing_status=doc.get("billing_status")
+            if doc.get("billing_status") in BILLING_STATUSES
+            else "active",
+            billing_status_at=doc.get("billing_status_at"),
             created_at=doc.get("created_at") or utcnow(),
             updated_at=doc.get("updated_at") or utcnow(),
         )

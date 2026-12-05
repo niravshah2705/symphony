@@ -14,10 +14,10 @@ these calls carry NO forwarded user token (the provisioner acts on its own):
 The org id is a route param here (the provisioner knows which org it just built),
 which is safe because there is no user identity to scope against — the token IS
 the authorization. Writes stay confined to the named org — its ``deployments``
-map and the step records of its own environment runs — and the one read here
-(``billing-context``) returns the org's identity plus its administrator
-*emails*, which PII: it must stay IAM-gated and must never be widened to
-passwords, hashes or membership beyond ORG_ADMIN.
+map, the step records of its own environment runs, and its ``billing_status``
+flag — and the one read here (``billing-context``) returns the org's identity plus
+its administrator *emails*, which PII: it must stay IAM-gated and must never be
+widened to passwords, hashes or membership beyond ORG_ADMIN.
 """
 from __future__ import annotations
 
@@ -33,7 +33,12 @@ from app.core.timeutils import utcnow
 from app.models.enums import EnvironmentStepStatus
 from app.repositories.organization_membership_repo import OrganizationMembershipRepository
 from app.repositories.org_repo import OrgRepository
-from app.schemas.org import BillingAdmin, BillingContextResponse
+from app.schemas.org import (
+    BillingAdmin,
+    BillingContextResponse,
+    BillingStatusResponse,
+    BillingStatusWrite,
+)
 from app.services import environment_service
 
 router = APIRouter(prefix="/internal", tags=["internal"])
@@ -93,6 +98,44 @@ async def write_deployments(
 
 
 @router.patch(
+    "/orgs/{org_id}/billing_status",
+    status_code=status.HTTP_200_OK,
+    response_model=BillingStatusResponse,
+)
+async def write_billing_status(
+    org_id: uuid.UUID,
+    body: BillingStatusWrite,
+    _: None = Depends(require_internal_token),
+    session: Uow = Depends(get_session),
+):
+    """Record or clear credit exhaustion on the org (billing's S2S write-back).
+
+    `defunct` is what the debit job says when the wallet refused a debit it owed, and
+    `active` is what a settled top-up says afterwards. Nothing here consults a balance:
+    the caller owns that reading, and this endpoint only persists the conclusion, because
+    the state has to survive the outage that makes the live balance unreadable.
+
+    Idempotent by the timestamp rather than by the value: a repeat write returns
+    `changed: false` so a job that runs every 30 minutes against an org that is still
+    broke cannot make `billing_status_at` mean "never settled" instead of "last moved".
+    """
+    org = await OrgRepository(session).get(org_id)
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="org not found")
+    changed = org.billing_status != body.billing_status
+    if changed:
+        org.billing_status = body.billing_status
+        org.billing_status_at = utcnow()
+        org.updated_at = utcnow()
+    return BillingStatusResponse(
+        org_id=str(org.id),
+        billing_status=org.billing_status,
+        billing_status_at=org.billing_status_at,
+        changed=changed,
+    )
+
+
+@router.patch(
     "/orgs/{org_id}/environment_runs/{run_id}/steps/{step_key}",
     status_code=status.HTTP_200_OK,
 )
@@ -143,6 +186,7 @@ async def billing_context(
         slug=org.slug,
         deployment_slug=org.deployment_slug,
         is_default=org.is_default,
+        billing_status=org.billing_status,
         admins=[
             BillingAdmin(user_id=u.id, email=u.email) for u in admins if u.email.strip()
         ],

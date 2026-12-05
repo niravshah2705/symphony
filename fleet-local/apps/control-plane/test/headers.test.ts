@@ -6,8 +6,10 @@ import { BAGGAGE_KEYS, FLEET_HEADERS, STRIPPED_CLIENT_HEADERS, decodeBaggage } f
 const id: FleetIdentity = {
   orgId: '11111111-1111-4111-8111-111111111111',
   projectId: '22222222-2222-4222-8222-222222222222',
+  userId: '33333333-3333-4333-8333-333333333333',
   userEmail: 'nirav@example.com',
   conversationId: 'sess-abc',
+  harnessId: 'claude',
 };
 
 test('a2aHeaders stamps the A2A contract, identity and baggage', () => {
@@ -17,12 +19,20 @@ test('a2aHeaders stamps the A2A contract, identity and baggage', () => {
   assert.equal(h.Authorization, 'Bearer google-id-token');
   assert.equal(h[FLEET_HEADERS.orgId], id.orgId);
   assert.equal(h[FLEET_HEADERS.projectId], id.projectId);
-  assert.equal(h[FLEET_HEADERS.userId], id.userEmail);
+  // `user_id` is the member UUID and the email moved beside it. An email is not a stable
+  // attribution key, and the billing event validates `user_id`.
+  assert.equal(h[FLEET_HEADERS.userId], id.userId);
+  assert.equal(h[FLEET_HEADERS.userEmail], id.userEmail);
+  assert.equal(h[FLEET_HEADERS.harnessId], id.harnessId);
+  // contextId IS the session on this protocol, so it is what the event reports.
+  assert.equal(h[FLEET_HEADERS.sessionId], 'sess-abc');
   assert.equal(h.traceparent, '00-trace-span-01');
   const bag = decodeBaggage(h.baggage);
   assert.equal(bag[BAGGAGE_KEYS.orgId], id.orgId);
   assert.equal(bag[BAGGAGE_KEYS.projectId], id.projectId);
-  assert.equal(bag[BAGGAGE_KEYS.userId], id.userEmail);
+  assert.equal(bag[BAGGAGE_KEYS.userId], id.userId);
+  assert.equal(bag[BAGGAGE_KEYS.userEmail], id.userEmail);
+  assert.equal(bag[BAGGAGE_KEYS.harnessId], id.harnessId);
   assert.equal(bag[BAGGAGE_KEYS.conversationId], 'sess-abc');
 });
 
@@ -31,6 +41,21 @@ test('a2aHeaders omits traceparent and conversation when absent', () => {
   assert.equal(h.traceparent, undefined);
   const bag = decodeBaggage(h.baggage);
   assert.equal(bag[BAGGAGE_KEYS.conversationId], undefined);
+  assert.equal(bag[BAGGAGE_KEYS.orgId], id.orgId);
+});
+
+// Unknown identity is absent, not blank: an empty header would let a downstream hop's real
+// value be overwritten by nothing on the paths that merge.
+test('a2aHeaders omits an identity field the caller does not know', () => {
+  const h = a2aHeaders(
+    { orgId: id.orgId, projectId: id.projectId, userEmail: id.userEmail },
+    'tok',
+  );
+  assert.equal(h[FLEET_HEADERS.userId], undefined);
+  assert.equal(h[FLEET_HEADERS.harnessId], undefined);
+  assert.equal(h[FLEET_HEADERS.sessionId], undefined);
+  const bag = decodeBaggage(h.baggage);
+  assert.equal(bag[BAGGAGE_KEYS.harnessId], undefined);
   assert.equal(bag[BAGGAGE_KEYS.orgId], id.orgId);
 });
 
@@ -64,9 +89,18 @@ test('edge strip list covers every spoofable identity/fleet header', () => {
     'x-fleet-org-id',
     'x-fleet-project-id',
     'x-fleet-user-id',
+    'x-fleet-user-email',
+    'x-fleet-harness-id',
+    'x-fleet-session-id',
     'x-user-id',
     'x-agent-name',
   ]) {
+    assert.ok(STRIPPED_CLIENT_HEADERS.includes(name as never), `missing strip: ${name}`);
+  }
+  // Derived from the constants rather than only the literal list above: a new stamped
+  // header must not be addable to the identity channel without also being stripped at the
+  // edge, which is what stops a browser forging attribution on the raw-forward paths.
+  for (const name of Object.values(FLEET_HEADERS)) {
     assert.ok(STRIPPED_CLIENT_HEADERS.includes(name as never), `missing strip: ${name}`);
   }
 });

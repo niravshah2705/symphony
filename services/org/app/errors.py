@@ -56,6 +56,19 @@ class NotFoundError(AppError):
     message = "Resource not found"
 
 
+class PaymentRequiredError(AppError):
+    """Credit exhaustion, spelled as money rather than as a permission.
+
+    402 and not 403 on purpose: 403 would tell an admin their role is wrong, when the
+    answer is "buy credits" — the same status the run gate returns over the JS side
+    (`funds_unavailable`), so one condition has one status across the two runtimes.
+    """
+
+    status_code = 402
+    code = "funds_unavailable"
+    message = "This organization is out of credits. Add credits to create new work."
+
+
 class ConflictError(AppError):
     status_code = 409
     code = "conflict"

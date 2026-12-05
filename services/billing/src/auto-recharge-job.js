@@ -47,25 +47,11 @@ function truthy(value) {
   return ['1', 'true', 'yes', 'on'].includes(String(value || '').trim().toLowerCase());
 }
 
-// Cloud Run internal services are IAM-gated, so a bearer OIDC token is required
-// on top of the shared internal token. Minted only in pubsub (cloud) mode and
-// lazily required, so local dev never loads google-auth-library.
-let googleAuth = null;
-const idTokenClients = new Map();
-
-async function idTokenHeader(audience) {
-  if (CONFIG.MESSAGING_MODE !== 'pubsub') return '';
-  if (!googleAuth) {
-    const { GoogleAuth } = require('google-auth-library');
-    googleAuth = new GoogleAuth();
-  }
-  if (!idTokenClients.has(audience)) idTokenClients.set(audience, await googleAuth.getIdTokenClient(audience));
-  const headers = await idTokenClients.get(audience).getRequestHeaders();
-  // google-auth-library v10+ returns a WHATWG Headers object; v9 returned a plain
-  // object. Read via .get() when available so the OIDC token survives.
-  if (typeof headers.get === 'function') return headers.get('authorization') || '';
-  return headers.Authorization || headers.authorization || '';
-}
+// Cloud Run internal services are IAM-gated, so a bearer OIDC token is required on top
+// of the shared internal token. Both halves live in one client
+// (shared-core/billing/org-client.js) rather than per job: two places that know the
+// guards is two places that can drift out of one of them.
+const { orgInternalCall } = require('@software-factory/shared-core/billing/org-client');
 
 /**
  * The org service's internal billing-context read. Returns the parsed body, or
@@ -73,35 +59,13 @@ async function idTokenHeader(audience) {
  * any other failure so the caller skips that org instead of charging blind.
  */
 async function fetchBillingContext(orgId, deps) {
-  const baseUrl = String(deps.baseUrl ?? CONFIG.SERVICES.orgUrl ?? '').trim().replace(/\/+$/, '');
-  const token = String(deps.token ?? process.env.ORG_INTERNAL_API_TOKEN
-    ?? process.env.INTERNAL_API_TOKEN ?? '').trim();
-  if (!baseUrl) throw new Error('org service URL is not configured (ORG_URL)');
-  if (!token) throw new Error('org service internal token is not configured');
-  const doFetch = deps.fetchImpl || globalThis.fetch;
-  if (!doFetch) throw new Error('no fetch transport available');
-
-  let origin;
-  try {
-    origin = new URL(baseUrl).origin;
-  } catch (_) {
-    origin = baseUrl;
-  }
-  const headers = { 'x-internal-token': token, accept: 'application/json' };
-  const bearer = deps.idTokenHeader
-    ? await deps.idTokenHeader(origin)
-    : await idTokenHeader(origin);
-  if (bearer) headers.authorization = bearer;
-
-  const url = `${baseUrl}/api/v1/internal/orgs/${encodeURIComponent(orgId)}/billing-context`;
-  const res = await doFetch(url, {
-    method: 'GET',
-    headers,
-    signal: AbortSignal.timeout(deps.timeoutMs || 10_000),
+  const res = await orgInternalCall({
+    path: `/api/v1/internal/orgs/${encodeURIComponent(orgId)}/billing-context`,
+    deps,
   });
-  if (res.status === 404) return null;
+  if (res.notFound) return null;
   if (!res.ok) throw new Error(`org billing-context → ${res.status}`);
-  return res.json();
+  return res.body;
 }
 
 /**

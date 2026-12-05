@@ -30,6 +30,10 @@ const path = require('node:path');
 const { createFlexpriceClient } = require('../packages/shared-core/src/billing/flexprice-client');
 const { DEFAULT_BASE_URL } = require('../packages/shared-core/src/billing/flexprice-config');
 const { decimalFromPaise, paiseFromDecimal } = require('../packages/shared-core/src/billing/money-wire');
+// The package mirror reads the card that authors the offer. It is generated from the
+// card rather than hand-listed here so a FlexPrice row can never state a deal the
+// product does not sell.
+const creditRates = require('../packages/shared-core/src/billing/credit-rates');
 const CONFIG = require('../packages/shared-core/src/config').CONFIG;
 // Reused rather than re-implemented: this is the org service's internal
 // billing-context read, with its token and IAM-bearer handling already settled,
@@ -388,6 +392,47 @@ async function ensurePrices(client, planId, meterIds) {
     });
   }
 
+  // One price per purchasable package, generated from the rate card.
+  //
+  // This is a RECORD of the offer, never its author. Two measured reasons: the invoice
+  // total is copied from the header we send and `price_id` on a line is decoration
+  // (probe C, §4 of the findings), and `settle()` re-derives every rupee from the frozen
+  // intent rather than from anything the stack holds. So nothing may read a package price
+  // here to decide what a recharge costs. What it buys is NAMING: an invoice line, a
+  // subscription, or an analytics group can point at `package-credits-3500` instead of an
+  // unlabelled quantity of rupees on `recharge-principal`.
+  //
+  // The amount is the TAXABLE subtotal, not the ₹2,360 Cashfree collects: GST is a
+  // separate line by construction, and a price row that baked tax in would disagree with
+  // both the `gst-*` rows and our own invoice renderer.
+  for (const pkg of creditRates.rateCard().packages) {
+    ids[`package:${pkg.id}`] = await ensurePrice(client, planId, {
+      lookupKey: `package-${pkg.id}`,
+      displayName: `Credit package ${pkg.id} for ₹${pkg.priceInr}`,
+      type: 'FIXED',
+      priceUnitType: 'FIAT',
+      billingModel: 'FLAT_FEE',
+      billingPeriod: 'ONETIME',
+      amount: decimalFromPaise(pkg.subtotalPaise),
+      metadata: {
+        fleet_package_id: pkg.id,
+        fleet_package_price_inr: String(pkg.priceInr),
+        fleet_package_credits: String(pkg.credits),
+        fleet_package_base_credits: String(pkg.prepaidCredits),
+        fleet_package_bonus_credits: String(pkg.bonusCredits),
+        fleet_bonus_valid_days: String(pkg.bonusValidDays),
+        fleet_coupon_bps: String(pkg.couponBps),
+        fleet_rate_card: 'deploy/billing/credit-rates.yaml',
+        fleet_quantity: 'one package',
+        fleet_unit: 'rupees of taxable value per package',
+        // A package retired in the card is retired here and KEPT: an order quoted at it
+        // can still settle for days afterwards, and `PUT`, never `DELETE`, is the rule the
+        // rate rows follow for the same reason.
+        ...(pkg.enabled ? {} : { fleet_retired: 'true' }),
+      },
+    });
+  }
+
   // One usage price per meter, so every meter is billable in principle. Per-unit
   // pricing on a SUM meter is PACKAGE + transform_quantity{divide_by:1}: bare
   // FLAT_FEE charges once per window regardless of quantity, and PER_UNIT is not
@@ -448,7 +493,11 @@ async function ensurePrices(client, planId, meterIds) {
 }
 
 // The old published rate card, by the name this script gave it. Nothing else in the
-// catalog matches: flat lines are `recharge-principal`/`gst-*`, meter lines are `meter-*`.
+// catalog matches: flat lines are `recharge-principal`/`gst-*`, package lines are
+// `package-*`, meter lines are `meter-*`. A `package-*` row is converged from the card on
+// every run, and a package DELETED from the card rather than disabled is deliberately left
+// alone: the card is the author, and an id nobody can quote any more is a git question, not
+// a state this script can assert.
 const RATE_ROW = /^rate-[a-z]+-(input|output)$/;
 const PRICE_PAGE = 200;
 // A ceiling on how many prices the scan will read, not a page count: `POST

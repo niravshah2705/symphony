@@ -80,6 +80,18 @@ proxy_config:
     master_key: os.environ/PROXY_MASTER_KEY
   litellm_settings:
     drop_params: true
+    # Must match deploy/litellm/config.yaml: a logged spend/response_cost is CREDITS
+    # (x100 of the base USD cost; values are fractions, not percents) so the local
+    # stack measures the same unit the callback bills in. A provider key REPLACES
+    # `global` rather than composing on it. See the cloud file for the full note.
+    cost_margin_config:
+      global: 99.0
+      anthropic: 99.0
+      openai: 99.0
+      azure: 99.0
+      ollama: 99.0
+      huggingface: 99.0
+      openrouter: 104.5
     callbacks:
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook

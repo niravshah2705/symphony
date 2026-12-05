@@ -7,9 +7,10 @@ Vendored for fleet-local with three contract changes vs flexprice/docs/litellm:
     `user_api_key_team_id` — a LiteLLM team is a fleet PROJECT, and FlexPrice
     customers are keyed by org, so the team id billed 87% of a tenant's spend to a
     uuid no customer row has. See fleet_identity.key_metadata.
-  * every call carries an integer `token_credits` priced from the platform rate card
-    (credit_rates.py), plus `status`/`error_type`, so failures are visible as calls
-    rather than as zero-usage rows.
+  * every call carries an integer `token_credits`, taken from the gateway's own marked-up
+    `response_cost` (cost_margin_config turns the USD cost map into credits) and from the
+    platform rate card when the map has no number for the run, plus `status`/`error_type`,
+    so failures are visible as calls rather than as zero-usage rows.
 
 Deploy alongside the LiteLLM proxy (mounted file, next to config.yaml) and
 register the *instance* in config.yaml:
@@ -23,7 +24,11 @@ Required env vars:
     FLEXPRICE_ENVIRONMENT_ID  optional; send as X-Environment-ID header
     FLEXPRICE_ENTITY_FROM  optional dotted metadata path overriding the billing
                            entity; the default is the resolved org, then "unknown".
-    FLEXPRICE_BILLABLE_TAGS  optional comma list; default "planning,skill,mcp"
+    FLEXPRICE_BILLABLE_TAGS  optional comma list; default
+                           "planning,skill,mcp,tool,plugin"
+    FLEXPRICE_REQUIRE_COMPLETE  optional; when truthy an event missing one of
+                           REQUIRED_FIELDS raises instead of logging. Tests/canaries
+                           only — in a pod it would drop billable usage.
     FLEET_CREDIT_RATES_FILE   optional card path; default /callbacks/credit-rates.yaml
 
 Retries are safe: each event carries event_id = LiteLLM request id and
@@ -40,7 +45,7 @@ import urllib.request
 
 from litellm.integrations.custom_logger import CustomLogger
 
-from credit_rates import price_run
+from credit_rates import TOKEN_CREDITS_PER_CREDIT, price_run, rate_card
 from fleet_identity import headers_dict, identity_from_slp, key_metadata
 
 logger = logging.getLogger("flexprice_callback")
@@ -51,9 +56,34 @@ FLEXPRICE_ENVIRONMENT_ID = os.environ.get("FLEXPRICE_ENVIRONMENT_ID", "")
 ENTITY_FROM = os.environ.get("FLEXPRICE_ENTITY_FROM", "")
 BILLABLE_TAGS = [
     t.strip()
-    for t in os.environ.get("FLEXPRICE_BILLABLE_TAGS", "planning,skill,mcp").split(",")
+    for t in os.environ.get(
+        "FLEXPRICE_BILLABLE_TAGS", "planning,skill,mcp,tool,plugin"
+    ).split(",")
     if t.strip()
 ]
+
+# The gateway's `cost_margin_config.global` is 99.0, i.e. a logged cost of 1.0 IS 1 credit
+# (values are fractions: final = base + base*value, so 99.0 -> x100 of the base USD cost).
+# This is therefore only the credit -> token-credit step:
+#   token_credits = round(response_cost * 100) = round(base_USD * 10000)
+# and a $2/$5 model bills 200/500 credits per MTok. It must stay in step with the two
+# gateway configs (deploy/litellm/config.yaml, fleet-local/deploy/litellm/values-base.yaml);
+# a margin change there silently rescales every invoice from here.
+SPEND_IS_CREDITS = True
+
+# The six fields a billing event must carry to be attributable and countable. A missing
+# one is a data-quality bug in the stamping chain, never a reason to drop the row: a
+# dropped event is unbilled usage the tenant did consume.
+REQUIRED_FIELDS = (
+    "organisation_id",
+    "project_id",
+    "user_id",
+    "session_id",
+    "harness",
+    "model",
+)
+# Test/canary only. In a deployed pod this must stay false — see REQUIRED_FIELDS.
+REQUIRE_COMPLETE = os.environ.get("FLEXPRICE_REQUIRE_COMPLETE", "").lower() in ("1", "true", "yes")
 
 BUFFER_SIZE = int(os.environ.get("FLEXPRICE_BUFFER_SIZE", "200"))
 FLUSH_SECONDS = float(os.environ.get("FLEXPRICE_FLUSH_SECONDS", "10"))
@@ -122,6 +152,70 @@ def _token_counts(meta: dict, slp: dict) -> dict:
     }
 
 
+_warned_missing: set = set()
+
+
+def _missing_fields(props: dict) -> tuple:
+    """The REQUIRED_FIELDS that arrived empty, in declaration order.
+
+    Reported, never enforced by dropping: an incomplete event is still usage the tenant
+    consumed, and a lost row is unbilled money rather than a fixed bug.
+    """
+    return tuple(f for f in REQUIRED_FIELDS if not str(props.get(f) or "").strip())
+
+
+def _card_is_free(model: str) -> bool:
+    """True only when the card prices this model at an EXPLICIT zero — the free list.
+
+    This is the difference between "this route is free on purpose" (mock-gpt, `*/:free`,
+    a local ollama) and "nothing priced it". The first is a real zero and stays silent;
+    the second is an unbilled run that must be countable, which is what `ZeroSpend` is for.
+    """
+    card = rate_card()
+    if not card:
+        return False
+    row = card["models"].get(str(model or "").strip())
+    if not row:
+        return False
+    return all(str(row.get(k) or "0") == "0" for k in ("input", "output", "cacheRead", "cacheWrite"))
+
+
+def _gateway_spend(slp: dict):
+    """The gateway's own marked-up cost for this call, in credits, or None if unpriced.
+
+    `response_cost` already carries `cost_margin_config` (applied inside
+    _response_cost_calculator before the breakdown is stored on the logging object), so no
+    margin arithmetic happens here. `None` means the cost map does not price the model,
+    which is not the same as `0.0`.
+    """
+    raw = slp.get("response_cost")
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _price_success(model: str, provider: str, counts: dict, spend) -> tuple:
+    """(token_credits, rate_match) for a successful call, gateway cost map first.
+
+    `rate_match` names the AUTHORITY that produced the number: `Gateway` when the marked-up
+    cost map priced the run, otherwise the card tier that did (Card / Provider / Default /
+    Missing), since a deployment with no margin configured — or a provider the map has no
+    entry for — still has to bill. `ZeroSpend` is the disagreement between the two: the map
+    answered 0 for a model the card does NOT list as free. That is logged and billed from the
+    card, not debited as a zero, because a cost map that lost a model must not silently
+    become a free inference tier.
+    """
+    if spend:
+        return (round(spend * TOKEN_CREDITS_PER_CREDIT) if SPEND_IS_CREDITS else 0), "Gateway"
+    credits, match = price_run(model=model, provider=provider, counts=counts)
+    if spend is not None and credits and not _card_is_free(model):
+        return credits, "ZeroSpend"
+    return credits, match
+
+
 def _to_event(slp: dict) -> dict | None:
     meta = slp.get("metadata") or {}
     ident = identity_from_slp(slp)
@@ -152,11 +246,25 @@ def _to_event(slp: dict) -> dict | None:
     # would never match.
     model = str(slp.get("model_group") or slp.get("model") or "")
     provider = str(slp.get("custom_llm_provider") or "")
+    # The gateway's marked-up cost, in credits. Kept in the event even when the card
+    # priced the run, because the two numbers disagreeing is the reconciliation signal.
+    spend = _gateway_spend(slp)
     if status == "success":
-        token_credits, rate_match = price_run(model=model, provider=provider, counts=counts)
+        token_credits, rate_match = _price_success(model, provider, counts, spend)
     else:
         # A failed call consumed nothing we pay for, and it must not debit the wallet.
         token_credits, rate_match = 0, "NotBilled"
+    if rate_match == "ZeroSpend":
+        # The one guard for "the gateway said this run was free and the card disagrees".
+        # The card number is what gets debited; the warning is so a model that drops out of
+        # LiteLLM's cost map shows up here instead of as a month of unbilled inference.
+        logger.warning(
+            "flexprice_zero_spend model=%s provider=%s input=%d output=%d cache_read=%d "
+            "cache_write=%d card_credits=%d org=%s request_id=%s",
+            model, provider, counts["inputTokens"], counts["outputTokens"],
+            counts["cacheReadTokens"], counts["cacheWriteTokens"],
+            token_credits, ident["org"] or "", slp.get("id") or "",
+        )
     error_info = slp.get("error_information")
     error_info = error_info if isinstance(error_info, dict) else {}
     props = {
@@ -174,22 +282,51 @@ def _to_event(slp: dict) -> dict | None:
         # A COUNT meter can see calls without re-deriving them from a token sum that is
         # legitimately zero for failures and free models.
         "ai_call_count": "1",
-        "reported_cost": str(slp.get("response_cost") or 0),
+        # Credits, not dollars. The old name was `reported_cost` and it held USD; under
+        # markup pricing the same field holds credits, and a field called "cost" holding
+        # credits is how the retired ₹83-per-USD passthrough gets re-derived as
+        # ₹83-per-credit. Nothing prices this field — `token_credits` is the money carrier.
+        "gateway_spend_credits": "" if spend is None else str(spend),
         "request_id": str(slp.get("id") or ""),
         "status": status,
         # error_class/error_code only: error_message can quote the prompt, and neither a
         # request body nor a provider's raw text belongs in a billing event.
         "error_type": str(error_info.get("error_class") or error_info.get("error_code") or ""),
         "organisation_id": ident["org"],
+        # `project_id` replaces `raw_team`, which was the LiteLLM team id under its vendor
+        # name. A team IS a fleet project here, so the duplicate only gave a second spelling
+        # for one value — and two spellings is how a filter ends up matching one of them.
         "project_id": ident["project"],
-        "raw_team": ident["project"],
-        "raw_user": ident["user"],
+        # `user_id` is the member UUID. It used to be `raw_user` holding an EMAIL, because
+        # the only identity the stamping side had was a login (a2a.ts set
+        # FLEET_HEADERS.userId = id.userEmail). An email is not a stable key for spend
+        # attribution, so the UUID took the name and the email moved to `user_email`.
+        "user_id": ident["user"],
+        "user_email": ident["user_email"],
+        "harness": ident["harness"],
         "session_id": ident["session"],
-        "fidelity": "per_request",
+        # Which of REQUIRED_FIELDS arrived empty. Empty string means the event is complete.
+        # This replaces `fidelity: "per_request"`, the cloud example's coarse stamp: nothing
+        # in this repo read it, and a named gap is worth more than a confidence label.
+        "missing_fields": "",
         "tagged": "true" if tags else "false",
     }
     for tag in BILLABLE_TAGS:
         props[f"tag_{tag}"] = tag if tag in tags else ""
+    missing = _missing_fields(props)
+    props["missing_fields"] = ",".join(missing)
+    if missing:
+        # Rate-limited to one line per distinct gap shape: a kagent upgrade that stops
+        # stamping must show up in the logs without drowning them at request rate.
+        key = ",".join(missing)
+        if key not in _warned_missing:
+            _warned_missing.add(key)
+            logger.warning(
+                "flexprice_event_incomplete missing=%s model=%s org=%s request_id=%s",
+                key, model, ident["org"] or "", slp.get("id") or "",
+            )
+        if REQUIRE_COMPLETE:
+            raise ValueError(f"flexprice event missing required fields: {key}")
     request_id = props["request_id"] or f"litellm-{time.time_ns()}"
     return {
         "event_name": "ai.usage",

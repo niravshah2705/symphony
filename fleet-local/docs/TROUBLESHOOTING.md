@@ -66,10 +66,13 @@ PURCHASED_CREDIT_DIRECT, SUBSCRIPTION_CREDIT_GRANT, CREDIT_NOTE, INVOICE_VOID_RE
 ONETIME,QUARTER,WEEKLY} — bare `"MONTHLY"` accepted; `RECURRING` belongs to
 `billing_cadence`, not `billing_period`. Currency must match the plan's prices.
 **Fix:** `{currency: 'INR', billing_period: 'MONTHLY'}` per user decision (prepaid
-wallet in INR). Also added an INR usage price to the seeded plan (plan only had USD
-prices → "No prices match the subscription criteria"): ₹83 ≈ USD×1.10 at ~₹83/$,
-FLAT_FEE on the passthrough meter, backdated start_date.
-**Script:** `scripts/fixes/t06-flexprice-inr.sh` (creates the INR price if absent).
+wallet in INR). The plan also needs an INR price, so the seed carries one: originally
+₹83 ≈ USD×1.10 at ~₹83/$ as a FLAT_FEE on the passthrough meter, now the
+`LLM Token Credits (INR)` row of `deploy/flexprice/prices-plan.json` (see item 24
+below — the USD meter is retired, and a rupee-per-*USD* rate applied to a
+credit row would charge 8,300× what the tokens cost). Backdated start_date.
+**Script:** `scripts/fixes/t06-flexprice-inr.sh` (repairs a cluster seeded before
+that row existed; it writes the INR line onto `ai-llm-token-credits`).
 
 **Variant (2026-12-03): `404 {"message":"Plan with ID plan_01M7T6… was not found"}`** on
 `POST /v1/subscriptions`, surfacing in the wizard as `Create Agent … Failed attempt 3` on the
@@ -676,11 +679,14 @@ trail of why each line exists.
     BFF creates wallet/top-up/subscription in **INR** (`flexprice.ts`), but a
     fresh seed only attaches USD prices to the plan — Flexprice matches
     subscription currency+billing_period against published plan prices. The old
-    cluster had a manual `scripts/fixes/t06-flexprice-inr.sh` patch; the seed
-    now creates `LLM Passthrough Cost (INR)` (USAGE/FLAT_FEE on the
-    `LLM Passthrough Cost (untagged)` meter — mind the exact name, a wrong
-    meter_id returns `null` id, now fail-fast) so INR/MONTHLY subscriptions
-    validate. Recovery: re-run `scripts/seed-flexprice.sh`.
+    cluster had a manual `scripts/fixes/t06-flexprice-inr.sh` patch that added an
+    INR line on the `LLM Passthrough Cost (untagged)` meter; that meter and price are
+    retired (credits are the ledger unit, so ₹83 per USD re-derived ₹83 per *credit*).
+    The INR/MONTHLY line the subscription needs is now `LLM Token Credits (INR)` in
+    `deploy/flexprice/prices-plan.json`, attached to `ai-llm-token-credits` by index —
+    a row removed from one file must be removed at the same index in the other, and
+    `t06` only exists to repair a cluster that predates it. Recovery:
+    re-run `scripts/seed-flexprice.sh`.
 25. **Chat fails; LiteLLM 500 `OpenAIException - Connection error` /
     `socket.gaierror` for model `mock-gpt`:** `deploy/litellm/llm-mock.yaml`
     shipped only the Deployment — the old cluster's bare pod had a Service
@@ -725,8 +731,11 @@ trail of why each line exists.
     digest (`docker buildx imagetools inspect <image>:<tag>` first line; CRD pattern
     `^[^@]+@sha256:[a-f0-9]{64}$`). (c) claude/codex harnesses **reject a ModelConfig that sets
     `defaultHeaders`/`tls`/`tokenPassthrough`** — the static `x-fleet-*` attribution headers cannot
-    ride on claude turns; cost rows attribute via the tenant key (org/team) + traceparent, and
-    `raw_user` may be empty because the claude runtime doesn't add identity baggage. Chart guards
+    ride on claude turns; cost rows attribute via the tenant key (org/team) + traceparent, and the
+    kagent leg forwards no fleet baggage (it stamps only its own `x-session-id`), so a claude-turn
+    event carries no `user_id`. That is not silent any more: the callback lists what it could not
+    resolve in the event's `missing_fields`, and `scripts/verify-e2e.sh` fails the run when an
+    `ai.usage` event is missing the identity set (see item 31(b)). Chart guards
     (a)+(b) in `_helpers.tpl`; `modelconfig.yaml` renders the `anthropic:` block and drops
     `defaultHeaders` for Anthropic providers; `buildTenantValues()` is runtime-aware and
     `t26-tenant-model-catalog.sh` renders through it in the BFF pod
@@ -772,17 +781,26 @@ trail of why each line exists.
     `_STANDARD_LOGGING_METADATA_KEYS` into `slp["metadata"]`, so an invented key reads back
     empty and looks like a data problem. A key that carries no org stays `unknown` and logs
     `flexprice_unattributed` with the team id and key alias.
-    (b) **No credit measure.** The callback now prices every call from the ONE rate card
-    (`deploy/billing/credit-rates.yaml`, mounted into the pod as `/callbacks/credit-rates.yaml`
-    beside `credit_rates.py`; `deploy/billing/credit-rates-parity.test.js` pins the Python and
-    JS readers together) and emits `token_credits` + `rate_match`
-    (`Card|Provider|Default|NotBilled|Missing`). `seed-flexprice.sh` adds the
-    `ai-llm-token-credits` meter (SUM of `token_credits` on `ai.usage` — the name is
-    load-bearing: `services/billing/src/flexprice-reads.js` resolves the credit meter by
-    name, and `scripts/flexprice-provision.js` publishes the same name on the platform
-    stack) and the `LLM Token Credits (INR)` price at **amount 0** — a shadow line while
-    `LLM Passthrough Cost (INR)` (₹83) remains the rupee charge. Cutover is that amount →
-    `0.01` (100 token credits = ₹1).
+    (b) **No credit measure.** The callback now prices every call from the gateway's own
+    marked-up spend when it has one (`litellm_settings.cost_margin_config` in
+    `deploy/litellm/config.yaml` + `fleet-local/deploy/litellm/values-base.yaml` turns the USD
+    cost map into credits: global/anthropic/openai/azure/ollama/huggingface `99.0` = ×100,
+    openrouter `104.5`; a provider key REPLACES `global`, it does not compose with it) and from
+    the ONE rate card (`deploy/billing/credit-rates.yaml`, mounted into the pod as
+    `/callbacks/credit-rates.yaml` beside `credit_rates.py`;
+    `deploy/billing/credit-rates-parity.test.js` pins the Python and JS readers together)
+    otherwise. It emits `token_credits` + `rate_match`
+    (`Gateway|Card|Provider|Default|ZeroSpend|NotBilled|Missing`) + `gateway_spend_credits` +
+    `missing_fields`. `ZeroSpend` is the disagreement case — the cost map answered 0 for a model
+    the card prices — and it bills the card figure and warns rather than billing a free run.
+    `seed-flexprice.sh` adds the `ai-llm-token-credits` meter (SUM of `token_credits` on
+    `ai.usage` — the name is load-bearing: `services/billing/src/flexprice-reads.js` resolves the
+    credit meter by name, and `scripts/flexprice-provision.js` publishes the same name on the
+    platform stack) and the `LLM Token Credits (INR)` price at **amount 0**, which is the plan's
+    only INR/MONTHLY line: the ₹83-per-USD `LLM Passthrough Cost` meter and price are retired
+    from the seed, because under credits that row charges ₹83 per *credit*. A cluster that still
+    has it published must retire it in the same release that sets `USAGE_DEBIT_ENABLED`, or the
+    tokens are billed twice. Cutover is that amount → `0.01` (100 token credits = ₹1).
     (c) **Failures billed as usage.** `slp["status"]` is now carried as `status` with
     `error_type` from `error_information.error_class`; a failed call emits
     `token_credits=0`, `rate_match=NotBilled`, `ai_call_count=1`. `error_message` is
