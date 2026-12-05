@@ -12,10 +12,13 @@ import {
   KILO_CATALOG_ENTRY,
   OPENCODE_CATALOG_ENTRY,
   PI_CATALOG_ENTRY,
+  CLAUDE_HITL_CATALOG_ENTRY,
+  HITL_MODES,
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
   parseModelCatalog,
   withByoCatalog,
+  withClaudeHitlCatalog,
 } from '../src/index.ts';
 
 const digest = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'3'.repeat(64)}`;
@@ -62,6 +65,40 @@ test('parseModelCatalog rejects a non-boolean experimental flag', () => {
   assert.throws(
     () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', experimental: 'yes' }])),
     /experimental must be a boolean/,
+  );
+});
+
+// `hitl` is the difference between a card that promises the answer survives a reload and
+// one that does not, so an invented mode must fail at config load rather than render a
+// pause nobody can honour.
+test('parseModelCatalog rejects a hitl mode the client cannot render', () => {
+  assert.deepEqual([...HITL_MODES], ['durable', 'live']);
+  for (const mode of ['always', 'DURABLE', 'true', '']) {
+    assert.throws(
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: mode }])),
+      /hitl must be durable\|live/,
+      `${JSON.stringify(mode)} is not a hitl mode`,
+    );
+  }
+  for (const mode of HITL_MODES) {
+    assert.equal(parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: mode }]))[0]?.hitl, mode);
+  }
+});
+
+// The harness name is stamped into an Agent's `spec.harnessRef`, and the chart's
+// referential check is what catches a mismatch — after onboarding already mutated the
+// tenant. Reject the shape here instead.
+test('parseModelCatalog holds harness to a kubernetes object name', () => {
+  for (const bad of ['Custom-Claude', 'custom_claude', '-claude', 'claude-', 'custom claude']) {
+    assert.throws(
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', harness: bad }])),
+      /harness must be a lowercase dashed name/,
+      `${JSON.stringify(bad)} is not a harness name`,
+    );
+  }
+  assert.equal(
+    parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', harness: 'custom-claude' }]))[0]?.harness,
+    'custom-claude',
   );
 });
 
@@ -172,4 +209,33 @@ test('only qoder dials a vendor cloud instead of the tenant LiteLLM', () => {
   for (const runtime of BYO_RUNTIMES.filter((r) => r !== 'qoder')) {
     assert.equal(byoDialsTenantLitellm(runtime), true, `${runtime} must route through the tenant LiteLLM`);
   }
+});
+
+// The row is the only one that asks today. It needs no image gate: `runtime: 'claude'`
+// binds the Harness the renderer emits for the row itself, and that harness is the one the
+// installed kagent runs — it carries the pending-turn journal, and its Claude CLI equals the
+// `expected_claude_version` the controller puts in the bootstrap.
+test('withClaudeHitlCatalog appends the approvals row bound to the release claude harness', () => {
+  const base = [...DEFAULT_MODEL_CATALOG];
+
+  assert.equal(withClaudeHitlCatalog(base).length, base.length + 1);
+  const appended = withClaudeHitlCatalog(base).at(-1)!;
+  assert.equal(appended.id, CLAUDE_HITL_CATALOG_ENTRY.id);
+  assert.equal(appended.hitl, 'durable');
+  assert.equal(appended.runtime, 'claude');
+  // No `harness`: naming `custom-claude` would bind a Harness that only exists when an
+  // operator pins an image whose CLI matches the cluster's kagent — a stricter requirement
+  // than the row has any right to make.
+  assert.equal(appended.harness, undefined);
+  // Idempotent, and non-mutating in both directions — the caller keeps its array and the
+  // shared const keeps its label.
+  const twice = withClaudeHitlCatalog(withClaudeHitlCatalog(base));
+  assert.equal(twice.filter((m) => m.id === CLAUDE_HITL_CATALOG_ENTRY.id).length, 1);
+  assert.equal(base.length, 5);
+  twice.at(-1)!.label = 'mutated';
+  assert.notEqual(CLAUDE_HITL_CATALOG_ENTRY.label, 'mutated');
+  // An explicit FLEET_MODELS row wins, so an operator can relabel it, retire it, or move it
+  // onto custom-claude.
+  const custom = [{ id: 'claude-hitl', label: 'My approvals row', model: 'claude-opus-4', runtime: 'claude' as const }];
+  assert.deepEqual(withClaudeHitlCatalog(custom), custom);
 });
