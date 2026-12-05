@@ -74,8 +74,11 @@ limits:
   # arithmetic stays inside a safe integer at this cap.
   max_bonus_bps: 100000
 
-# One row per `model_name` in deploy/litellm/config.yaml — LiteLLM matches an inbound
-# `model` against `model_name` verbatim, and deploy/billing/credit-rates.test.js fails
+# One row per model the in-cluster LiteLLM serves — the names that were the
+# `model_name` entries of the retired fleet deploy/litellm/config.yaml (removed
+# 2026-12; these rows are now the source of truth for the GKE in-cluster
+# LiteLLM / kagent catalog). LiteLLM matches an inbound `model` against
+# `model_name` verbatim, and deploy/billing/credit-rates.test.js fails
 # in BOTH directions so a new gateway model cannot ship unpriced and a retired model
 # cannot linger here as a stale price. Rates are the provider list price in USD/1M
 # multiplied by this card's FX (claude 3/15, gpt 2.5/10), i.e. the numbers the old
@@ -158,15 +161,6 @@ providers:
   antigravity:
     input_inr_per_mtok: "108.75"
     output_inr_per_mtok: "435"
-  ollama:
-    input_inr_per_mtok: "0"
-    output_inr_per_mtok: "0"
-  lmstudio:
-    input_inr_per_mtok: "0"
-    output_inr_per_mtok: "0"
-  omlx:
-    input_inr_per_mtok: "0"
-    output_inr_per_mtok: "0"
   huggingface:
     input_inr_per_mtok: "0"
     output_inr_per_mtok: "0"

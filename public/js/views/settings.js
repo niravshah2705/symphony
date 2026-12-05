@@ -878,7 +878,7 @@ function providerTiles(ctx, scopeState) {
     const active = roleProvider(ctx.settings, 'execution');
     const tiles = el('div', { class: 'sx-tiles', dataset: { lockKey: 'llmProvider' } });
     for (const opt of PROVIDER_PICKER) {
-      const selected = opt.id === active || (opt.id === 'ollama' && ['ollama', 'lmstudio', 'omlx'].includes(active));
+      const selected = opt.id === active;
       const tile = el('button', { type: 'button', class: `sx-tile${selected ? ' active' : ''}`, 'aria-pressed': selected ? 'true' : 'false' }, [
         brandIcon(opt.icon, { label: opt.label }),
         el('span', { style: 'min-width:0' }, [
@@ -1427,14 +1427,14 @@ function inheritanceCard(scopeState, identity) {
 
 /* ===================== Redesigned settings sections ===================== */
 
-// Provider picker: user-facing label + brand icon + backend provider id. BYoM
-// points at the local default (Ollama); vLLM/LM Studio/oMLX share the group.
+// Provider picker: user-facing label + brand icon + backend provider id. The
+// local/BYoM runtimes (Ollama, LM Studio, oMLX) were removed, so every tile
+// names one surviving provider directly.
 const PROVIDER_PICKER = Object.freeze([
   { id: 'claude', label: 'Claude', icon: 'anthropic' },
   { id: 'codex', label: 'OpenAI', icon: 'openai' },
   { id: 'antigravity', label: 'Gemini', icon: 'gemini' },
   { id: 'huggingface', label: 'Hugging Face', icon: 'huggingface' },
-  { id: 'ollama', label: 'BYoM', icon: 'byom', hint: 'vLLM / Ollama / LM Studio / oMLX' },
 ]);
 
 function providerDisplay(provider) {
@@ -2242,9 +2242,6 @@ function llmSection(ctx) {
 }
 
 const PROVIDER_LABELS = Object.freeze({
-  ollama: 'Ollama',
-  lmstudio: 'LM Studio',
-  omlx: 'oMLX',
   codex: 'OpenAI',
   claude: 'Anthropic',
   huggingface: 'Hugging Face',
@@ -2253,9 +2250,6 @@ const PROVIDER_LABELS = Object.freeze({
 });
 
 const PROVIDER_DEPLOYMENT = Object.freeze({
-  ollama: 'byom',
-  lmstudio: 'byom',
-  omlx: 'byom',
   huggingface: 'byom',
   codex: 'hosted',
   claude: 'hosted',
@@ -2301,23 +2295,20 @@ const ROLE_FIELDS = Object.freeze(Object.fromEntries(
 const ROLE_META = Object.freeze(Object.fromEntries(
   LLM_ROLES.map((entry) => [entry.role, { heading: entry.heading, description: entry.description }])
 ));
-const ALL_PROVIDERS = Object.freeze(['ollama', 'lmstudio', 'omlx', 'codex', 'claude', 'huggingface', 'antigravity', 'qoder']);
+const ALL_PROVIDERS = Object.freeze(['codex', 'claude', 'huggingface', 'antigravity', 'qoder']);
 const ROLE_PROVIDERS = Object.freeze({
   // Legacy provider-class slots, kept for provider-scoped callers. "byom"
-  // (Bring Your Own Model) folds Hugging Face in with the local runtimes.
-  byom: ['ollama', 'lmstudio', 'omlx', 'huggingface'],
+  // (Bring Your Own Model) now names only the Hugging Face hosted router; the
+  // local runtimes (Ollama, LM Studio, oMLX) were removed with the presets'
+  // deployment field still labelling Hugging Face "byom".
+  byom: ['huggingface'],
   hosted: ['codex', 'claude', 'antigravity', 'qoder'],
-  // Task roles accept any provider (BYoM or hosted).
+  // Task roles accept any provider (BYoM router or hosted).
   thinking: ALL_PROVIDERS,
   execution: ALL_PROVIDERS,
   testing: ALL_PROVIDERS,
   deployment: ALL_PROVIDERS,
 });
-
-// Providers that truly run on the operator's own machine. Narrower than the BYoM
-// group (which also includes the Hugging Face hosted router): only these get the
-// "runs privately" hint, the local discovery source, and substring model matching.
-const LOCAL_INFERENCE_PROVIDERS = new Set(['ollama', 'lmstudio', 'omlx']);
 
 const REASONING_META = Object.freeze({
   none: { label: 'Off', description: 'Do not request additional reasoning from this model.' },
@@ -2342,7 +2333,7 @@ function buildLlmSection(ctx, rebuild) {
   });
 
   return section('Task Models', summary, incomplete, [
-    el('p', { class: 'muted settings-section-intro' }, 'Assign a model to each task type. Each role picks any provider — BYoM (Ollama / LM Studio / oMLX / Hugging Face) or hosted (OpenAI / Anthropic) — plus a model and model-supported reasoning level. Model changes save immediately; recommended context, output, and sampling values are applied automatically, and advanced values use an explicit save.'),
+    el('p', { class: 'muted settings-section-intro' }, 'Assign a model to each task type. Each role picks any provider — Hugging Face (BYoM router) or hosted (OpenAI / Anthropic / Gemini) — plus a model and model-supported reasoning level. Model changes save immediately; recommended context, output, and sampling values are applied automatically, and advanced values use an explicit save.'),
     el('div', { class: 'preset-stack' }, LLM_ROLES.map((entry) => presetSlot(ctx, entry.role, rebuild))),
   ]);
 }
@@ -2355,14 +2346,12 @@ function findPreset(ctx, id, deployment) {
 
 function roleProvider(settings, role) {
   const fields = ROLE_FIELDS[role];
-  if (fields) return settings[fields.provider];
-  return role === 'byom' ? settings.byomProvider : settings.llmProvider;
+  return fields ? settings[fields.provider] : settings.llmProvider;
 }
 
 function selectedPresetId(settings, role) {
   const fields = ROLE_FIELDS[role];
-  if (fields) return settings[fields.preset];
-  return role === 'byom' ? settings.byomPresetId : settings.hostedLlmPresetId;
+  return fields ? settings[fields.preset] : settings.hostedLlmPresetId;
 }
 
 function providerConnected(ctx, provider) {
@@ -2498,11 +2487,9 @@ function presetSlot(ctx, role, rebuild) {
 
   const meta = ROLE_META[role] || {};
   const heading = meta.heading || role;
-  const deploymentHint = LOCAL_INFERENCE_PROVIDERS.has(provider)
-    ? ` Runs privately on this machine through ${PROVIDER_LABELS[provider] || provider}.`
-    : provider === 'huggingface'
-      ? ' Runs on the Hugging Face hosted router — your own model, billed to your HF account (BYoM).'
-      : ' Runs on a hosted OAuth provider (OpenAI / Anthropic).';
+  const deploymentHint = provider === 'huggingface'
+    ? ' Runs on the Hugging Face hosted router — your own model, billed to your HF account (BYoM).'
+    : ' Runs on a hosted OAuth provider (OpenAI / Anthropic).';
   const description = `${meta.description || ''}${deploymentHint}`;
   const status = modelDiscoveryStatus(ctx, role, provider, params.model, rebuild);
   const children = [
@@ -2537,9 +2524,6 @@ function presetSlot(ctx, role, rebuild) {
     );
   }
 
-  if (LOCAL_INFERENCE_PROVIDERS.has(provider) && editorPreset) {
-    children.push(localConnectionEditor(ctx, role, editorPreset, params, rebuild));
-  }
   children.push(status);
   if (provider === 'codex' || provider === 'claude') {
     // Full sign-in lives in the Accounts section at the bottom; show only status here.
@@ -2554,42 +2538,25 @@ function presetSlot(ctx, role, rebuild) {
 }
 
 function customEditorPreset(provider, params, settings, deployment) {
-  const isOllama = provider === 'ollama';
-  const isLmstudio = provider === 'lmstudio';
-  const isOmlx = provider === 'omlx';
-  const isOpenAiLocal = isLmstudio || isOmlx;
   const isCodex = provider === 'codex';
   const isHuggingface = provider === 'huggingface';
   let adapter = 'none';
-  if (isOllama && ['ollama-think-effort', 'ollama-think-toggle'].includes(settings.ollamaReasoningAdapter)) {
-    adapter = settings.ollamaReasoningAdapter;
-  } else if (isLmstudio && settings.lmstudioReasoningAdapter === 'openai-compatible') {
-    adapter = 'openai-compatible';
-  } else if (isOmlx && settings.omlxReasoningAdapter === 'omlx-template-effort') {
-    adapter = 'omlx-template-effort';
-  } else if (isCodex && settings.codexReasoningAdapter === 'openai') {
+  if (isCodex && settings.codexReasoningAdapter === 'openai') {
     adapter = 'openai';
   } else if (isHuggingface && settings.huggingfaceReasoningAdapter === 'openai') {
     adapter = 'openai';
-  } else if (!isOpenAiLocal && !isOllama && !isCodex && !isHuggingface &&
+  } else if (!isCodex && !isHuggingface &&
     ['anthropic-adaptive', 'anthropic-effort'].includes(settings.claudeReasoningAdapter)) {
     adapter = settings.claudeReasoningAdapter;
   }
 
   let efforts = ['none'];
-  if (adapter === 'ollama-think-effort' || adapter === 'omlx-template-effort') efforts = ['low', 'medium', 'high'];
-  else if (adapter === 'ollama-think-toggle') efforts = ['none', 'medium'];
-  else if (adapter === 'openai-compatible') efforts = ['none', 'low', 'medium', 'high'];
-  else if (adapter === 'openai') efforts = ['none', 'low', 'medium', 'high', 'xhigh'];
+  if (adapter === 'openai') efforts = ['none', 'low', 'medium', 'high', 'xhigh'];
   else if (adapter === 'anthropic-adaptive' || adapter === 'anthropic-effort') {
     efforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
   }
 
   const parameter = {
-    'ollama-think-effort': 'think',
-    'ollama-think-toggle': 'think',
-    'openai-compatible': 'reasoning_effort',
-    'omlx-template-effort': 'chat_template_kwargs.reasoning_effort',
     openai: 'reasoning.effort',
     'anthropic-adaptive': 'thinking.type=adaptive + output_config.effort',
     'anthropic-effort': 'output_config.effort',
@@ -2600,18 +2567,16 @@ function customEditorPreset(provider, params, settings, deployment) {
     deployment,
     model: params.model,
     limits: {
-      contextWindow: isOllama || isOpenAiLocal ? 262144 : isCodex ? 1050000 : 1000000,
+      contextWindow: isCodex ? 1050000 : 1000000,
       maxOutputTokens: 128000,
     },
-    requestLimits: {
-      maxOutputContextFraction: isOpenAiLocal ? 0.5 : isOllama ? 1 : null,
-    },
+    requestLimits: {},
     capabilities: {
-      temperature: isOllama || isOpenAiLocal || ((isCodex || isHuggingface) && adapter === 'none'),
-      contextWindowConfigurable: isOllama || isOpenAiLocal,
+      temperature: (isCodex || isHuggingface) && adapter === 'none',
+      contextWindowConfigurable: false,
       reasoningAdapter: adapter,
       reasoningEfforts: efforts,
-      streamingConfigurable: !isOllama && !isOpenAiLocal && !isCodex,
+      streamingConfigurable: !isCodex,
     },
     parameters: {
       contextWindow: params.contextWindow,
@@ -2635,12 +2600,9 @@ function normalizedModel(value) {
 function modelMatchesPreset(preset, model) {
   const actual = normalizedModel(model);
   const patterns = [preset.model, ...(preset.modelPatterns || [])].map(normalizedModel).filter(Boolean);
-  // Local-inference runtimes carry noisy, quantized file names, so match by
-  // substring; hosted-inference vendors (Codex, Claude, Hugging Face) use
-  // canonical ids, so match exactly.
-  return LOCAL_INFERENCE_PROVIDERS.has(preset.provider)
-    ? patterns.some((pattern) => actual.includes(pattern))
-    : patterns.includes(actual);
+  // Every surviving provider (Codex, Claude, Hugging Face, Gemini, Qoder) uses
+  // canonical model ids, so match exactly.
+  return patterns.includes(actual);
 }
 
 function findPresetForModel(ctx, provider, model) {
@@ -2819,7 +2781,7 @@ async function discoverProviderModels(ctx, role, provider, refresh, rebuild) {
   try {
     const response = await api.getProviderModels(provider, refresh);
     if (requestId !== state.requestId) return;
-    const source = response.source || (LOCAL_INFERENCE_PROVIDERS.has(provider) ? 'local' : 'provider');
+    const source = response.source || 'provider';
     state.models = (response.models || [])
       .map((model) => discoveredModelEntry(ctx, provider, model, source))
       .filter(Boolean);
@@ -2862,62 +2824,16 @@ function modelDiscoveryStatus(ctx, role, provider, model, rebuild) {
       refresh,
     ]);
   }
-  const exact = state.models.some((entry) => entry.id === model);
   const count = state.models.length;
   const sourceLabel = state.source === 'fallback' || state.source === 'catalog' ? 'the catalog' : state.source || 'the provider';
-  const message = LOCAL_INFERENCE_PROVIDERS.has(provider)
-    ? exact
-      ? provider === 'omlx' ? `Ready · ${model} available` : `Ready · ${model} detected`
-      : `${count} local model${count === 1 ? '' : 's'} available; ${model || 'the selected model'} was not found.`
-    : `${count} ${PROVIDER_LABELS[provider] || provider} model${count === 1 ? '' : 's'} loaded from ${sourceLabel}.`;
-  const healthy = LOCAL_INFERENCE_PROVIDERS.has(provider)
-    ? exact
-    : state.source === 'live';
+  const message = `${count} ${PROVIDER_LABELS[provider] || provider} model${count === 1 ? '' : 's'} loaded from ${sourceLabel}.`;
+  const healthy = state.source === 'live';
   return el('div', { class: `preset-status ${healthy ? 'ok' : 'warn'}`, role: 'status', 'aria-live': 'polite' }, [
     el('span', {}, message), refresh,
   ]);
 }
 
 function currentParameters(settings, provider) {
-  if (provider === 'ollama') return {
-    host: settings.ollamaHost,
-    model: settings.ollamaModel,
-    contextWindow: settings.ollamaContextWindow,
-    maxOutputTokens: settings.ollamaNumTokens,
-    temperature: settings.ollamaTemperature,
-    topP: settings.ollamaTopP,
-    topK: settings.ollamaTopK,
-    repeatPenalty: settings.ollamaRepeatPenalty,
-    reasoningEffort: settings.ollamaReasoningEffort || 'none',
-    jsonMode: settings.ollamaJsonMode || 'json',
-    contextMode: null,
-  };
-  if (provider === 'lmstudio') return {
-    host: settings.lmstudioHost,
-    model: settings.lmstudioModel,
-    contextWindow: settings.lmstudioContextWindow,
-    maxOutputTokens: settings.lmstudioNumTokens,
-    temperature: settings.lmstudioTemperature,
-    topP: settings.lmstudioTopP,
-    topK: settings.lmstudioTopK,
-    repeatPenalty: settings.lmstudioRepeatPenalty,
-    reasoningEffort: settings.lmstudioReasoningEffort || 'none',
-    jsonMode: settings.lmstudioJsonMode || 'text',
-    contextMode: settings.lmstudioContextMode || 'summarize',
-  };
-  if (provider === 'omlx') return {
-    host: settings.omlxHost,
-    model: settings.omlxModel,
-    contextWindow: settings.omlxContextWindow,
-    maxOutputTokens: settings.omlxNumTokens,
-    temperature: settings.omlxTemperature,
-    topP: settings.omlxTopP,
-    topK: settings.omlxTopK,
-    repeatPenalty: settings.omlxRepeatPenalty,
-    reasoningEffort: settings.omlxReasoningEffort || 'none',
-    jsonMode: settings.omlxJsonMode || 'json_schema',
-    contextMode: settings.omlxContextMode || 'summarize',
-  };
   if (provider === 'codex') return {
     model: settings.codexModel || 'gpt-5.5',
     contextWindow: settings.codexContextWindow || 1050000,
@@ -2965,9 +2881,6 @@ function currentParameters(settings, provider) {
 }
 
 function configuredReasoningAdapter(settings, provider) {
-  if (provider === 'ollama') return settings.ollamaReasoningAdapter || 'none';
-  if (provider === 'lmstudio') return settings.lmstudioReasoningAdapter || 'none';
-  if (provider === 'omlx') return settings.omlxReasoningAdapter || 'none';
   if (provider === 'codex') return settings.codexReasoningAdapter || 'none';
   if (provider === 'huggingface') return settings.huggingfaceReasoningAdapter || 'none';
   return settings.claudeReasoningAdapter || 'none';
@@ -3026,137 +2939,6 @@ function costSuffix(cost) {
 
 function optionSelect(options, current) {
   return el('select', {}, options.map(([value, label]) => el('option', { value, selected: value === current }, label)));
-}
-
-function localConnectionEditor(ctx, role, preset, params, rebuild) {
-  const provider = preset.provider;
-  const isOmlx = provider === 'omlx';
-  const meta = {
-    ollama: {
-      placeholder: 'http://127.0.0.1:11434',
-      apiPath: '/api/tags',
-      hint: 'Address of the Ollama server that exposes your installed models.',
-    },
-    lmstudio: {
-      placeholder: 'http://127.0.0.1:1234',
-      apiPath: '/v1/models',
-      hint: 'Address of the LM Studio local server. Start the server before testing.',
-    },
-    omlx: {
-      placeholder: 'http://127.0.0.1:8000',
-      apiPath: '/v1/models',
-      hint: 'Use the oMLX server origin or its /v1 API URL. The saved address is normalized automatically.',
-    },
-  }[provider];
-  if (!meta) return null;
-
-  const hostInput = el('input', {
-    type: 'url',
-    value: params.host || '',
-    placeholder: meta.placeholder,
-    autocomplete: 'url',
-    spellcheck: 'false',
-  });
-  const endpoint = el('code', { class: 'local-endpoint-value', dataset: { i18nSkip: 'true' } });
-  const refreshEndpoint = () => {
-    let base = hostInput.value.trim().replace(/\/$/, '');
-    if (isOmlx) base = base.replace(/\/v1$/i, '');
-    endpoint.textContent = `${base || meta.placeholder}${meta.apiPath}`;
-  };
-  hostInput.addEventListener('input', refreshEndpoint);
-  refreshEndpoint();
-
-  const keyInput = isOmlx
-    ? pwd(ctx.settings.hasOmlxApiKey ? 'Configured — paste to replace' : 'Optional API key')
-    : null;
-  const clearKey = isOmlx && ctx.settings.hasOmlxApiKey
-    ? el('input', { type: 'checkbox', style: 'width:auto' })
-    : null;
-  if (clearKey) {
-    clearKey.addEventListener('change', () => {
-      keyInput.disabled = clearKey.checked;
-      if (clearKey.checked) keyInput.value = '';
-    });
-  }
-
-  const info = el('div', { class: 'muted preset-save-info', role: 'status', 'aria-live': 'polite' });
-  const save = el('button', { class: 'primary', type: 'button' }, 'Save & test');
-  save.addEventListener('click', async () => {
-    if (!hostInput.value.trim() || !hostInput.checkValidity()) {
-      hostInput.reportValidity();
-      return;
-    }
-    save.disabled = true;
-    save.textContent = 'Testing…';
-    info.textContent = 'Saving connection and refreshing models…';
-    const overrides = {
-      model: params.model,
-      contextWindow: params.contextWindow,
-      maxOutputTokens: params.maxOutputTokens,
-      temperature: params.temperature,
-      topP: params.topP,
-      topK: params.topK,
-      repeatPenalty: params.repeatPenalty,
-      reasoningEffort: params.reasoningEffort,
-      jsonMode: params.jsonMode,
-      contextMode: params.contextMode,
-      host: hostInput.value.trim(),
-    };
-    try {
-      if (isOmlx && (keyInput.value.trim() || (clearKey && clearKey.checked))) {
-        const vault = scopedVaultClient(ctx.scopeState);
-        if (!vault) throw new Error('Choose an organization or project scope you can administer.');
-        const saved = await vault.set(
-          { omlxApiKey: clearKey && clearKey.checked ? '' : keyInput.value.trim() },
-          clearKey && clearKey.checked ? undefined : { omlxApiKey: 'customer' }
-        );
-        ctx.settings.hasOmlxApiKey = Boolean(saved.secrets?.omlxApiKey?.set);
-      }
-      const next = await api.applyLlmPreset({
-        role: role === 'byom' ? 'byom' : 'global',
-        presetId: preset.id,
-        provider,
-        overrides,
-      });
-      Object.assign(ctx.settings, next);
-      await discoverProviderModels(ctx, role, provider, true, rebuild);
-      const live = discoveryState(ctx, provider);
-      toast(
-        live.reachable === false
-          ? 'Connection saved, but the model server is not reachable.'
-          : 'Connection saved and models refreshed.',
-        live.reachable === false ? 'err' : 'ok'
-      );
-    } catch (err) {
-      info.textContent = err.message;
-      info.style.color = 'var(--red)';
-      toast(err.message, 'err');
-      save.disabled = false;
-      save.textContent = 'Save & test';
-    }
-  });
-
-  const fields = [
-    field('Server address', hostInput, meta.hint),
-    isOmlx ? field('API key', keyInput, 'Optional. It is stored server-side and is never returned to this page.') : null,
-  ];
-  return el('div', { class: 'local-connection' }, [
-    el('div', { class: 'local-connection-head' }, [
-      el('div', {}, [
-        el('strong', {}, `${PROVIDER_LABELS[provider]} connection`),
-        el('span', { class: 'muted' }, ' Configure the server before tuning model parameters.'),
-      ]),
-      isOmlx ? el('a', {
-        class: 'detail-link', href: 'https://github.com/jundot/omlx', target: '_blank', rel: 'noopener',
-      }, 'oMLX setup ↗') : null,
-    ]),
-    el('div', { class: 'local-connection-grid' }, fields),
-    clearKey ? el('label', { class: 'row local-key-clear' }, [clearKey, el('span', {}, 'Remove saved API key')]) : null,
-    el('div', { class: 'local-endpoint' }, [
-      el('span', {}, 'Model discovery'), endpoint,
-    ]),
-    el('div', { class: 'row local-connection-actions' }, [save, info]),
-  ]);
 }
 
 function parameterEditor(ctx, role, preset, params, rebuild) {

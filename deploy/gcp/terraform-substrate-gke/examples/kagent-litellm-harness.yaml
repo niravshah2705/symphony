@@ -1,5 +1,7 @@
 # Sample: a kagent Harness + Agent running in ONE tenant's atespace on GKE,
-# with the agent's LLM egress routed through the self-hosted LiteLLM gateway.
+# with the agent's model endpoint being the IN-CLUSTER LiteLLM gateway (the
+# `litellm` namespace / `litellm` Helm release of the substrate cluster — the
+# same endpoint every deploy/kagent/* manifest uses).
 #
 # WHAT IS REAL vs ILLUSTRATIVE
 #   - The `Harness`/`Agent` shape mirrors the working Claude example in
@@ -12,21 +14,21 @@
 #     those CRD definitions. `spec.claude` exists upstream; the six new
 #     experimental runtimes do NOT yet have an upstream `spec.<runtime>` key.
 #
-# HOW LITELLM REACHES THE AGENT (per-request flag, not per-deployment)
-#   agent container  ->  EGRESS_PROXY_URL http://127.0.0.1:4030/litellm  (sentinel token only)
-#   egress-proxy sidecar  ->  strips sentinel, resolves the ORG's `litellmApiKey`
-#                             virtual key from the settings vault (S2S) and injects it,
-#                             re-originates TLS to LITELLM_PROXY_UPSTREAM (sidecar-only env).
-#   The provider key NEVER sits in the agent container. See services/proxy/AGENTS.md.
+# HOW LITELLM REACHES THE AGENT (in-cluster, per-deployment)
+#   agent (kagent control plane)  ->  http://litellm.litellm.svc.cluster.local:4000/v1
+#   The credential is a Kubernetes Secret reference the platform injects at the
+#   kagent layer (`apiKeySecret`/`apiKeySecretKey`, the sibling-manifest style),
+#   so it never sits in the agent's env. The fleet `/litellm` egress sidecar
+#   route and its per-request gateway flag were removed (2026-12); this sample
+#   no longer references either.
 #
 # OUT-OF-BAND CONFIG THIS SAMPLE ASSUMES (set by Terraform / operator, not in this file):
-#   - infra:   LITELLM_ENABLED=true                       (deploy.yml -> terraform, litellm.tf)
-#   - gateway + agent services: LITELLM_GATEWAY_ENABLED=true
+#   - infra:   the in-cluster LiteLLM release is installed in namespace
+#              `litellm` (Service port 4000) and serves the model named below.
 #   - gateway: KAGENT_ENABLED=true, KAGENT_API_URL, KAGENT_NAMESPACE, KAGENT_TOKEN_FILE
-#   - org vault doc organizations/<org-id>/secrets/vault: an operator-MINTED, model-scoped
-#              `litellmApiKey` virtual key (there is no seeder; re-mint after a Postgres wipe
-#              or litellm runs fail closed with proxy 502 — see deploy/gcp/terraform/litellm.tf).
-#   - the request that selects this path carries header:  X-AI-Fleet-Llm-Gateway: litellm
+#   - the tenant namespace holds the Secret named by the ModelConfig below — an
+#     operator-MINTED, model-scoped LiteLLM key (`gw.virtualkey`-style, never the
+#     LiteLLM master key). After a Postgres wipe the key must be re-minted.
 
 apiVersion: v1
 kind: Namespace
@@ -51,25 +53,27 @@ spec:
     snapshotPolicy:
       location: s3://ate-snapshots/tenant-acme/
 ---
-# A ModelConfig the LiteLLM proxy serves by its BARE model id (LiteLLM matches
-# model_name verbatim — never the provider-qualified form on the wire).
-# REQUIRES the upstream kagent ModelConfig CRD; the api_base points at the
-# per-org LiteLLM virtual model, which the sidecar fronts via /litellm.
+# A ModelConfig the in-cluster LiteLLM serves by its BARE model id (LiteLLM
+# matches model_name verbatim — never the provider-qualified form on the wire).
+# REQUIRES the upstream kagent ModelConfig CRD; api_base points directly at the
+# in-cluster LiteLLM Service, the endpoint style used by every sibling manifest
+# under deploy/kagent/ (http://litellm.litellm.svc.cluster.local:4000/v1).
 apiVersion: api.kagent.dev/v1alpha3
 kind: ModelConfig
 metadata:
   name: acme-litellm-claude
   namespace: tenant-acme
 spec:
-  # BARE id must equal a model_name entry in deploy/litellm/config.yaml.
-  model: claude-sonnet-4-5
+  # BARE id must equal a model served by the in-cluster LiteLLM (the litellm-era
+  # row names of deploy/billing/credit-rates.yaml, e.g. claude-sonnet-5).
+  model: claude-sonnet-5
   provider: litellm
-  # The agent reaches this through the egress proxy sentinel path, not a raw key:
-  #   http://127.0.0.1:4030/litellm/v1
-  api_base: http://127.0.0.1:4030/litellm/v1
+  # The credential is a Secret NAME the platform injects — never a literal, and
+  # never in the agent's env (sentinel-only invariant).
+  api_base: http://litellm.litellm.svc.cluster.local:4000/v1
 ---
 # The Agent references the Harness and defines behavior inline. renderAgentCrd
-# (packages/shared-core/src/agent/kagent.js) produces this shape; it renders the
+# (packages/shared-core/src/agent/kagent.js) produces this shape: it renders the
 # Agent + a harnessRef reference only — it never emits the Harness CR itself, and
 # it reports (does not silently write) shared-Harness env rows.
 apiVersion: api.kagent.dev/v1alpha3
@@ -82,7 +86,7 @@ spec:
     name: acme-claude
   template:
     inline:
-      description: Acme tenant coding agent, LLM egress via LiteLLM gateway.
+      description: Acme tenant coding agent, LLM egress via the in-cluster LiteLLM gateway.
       modelConfig:
         name: acme-litellm-claude
       systemPrompt: |
@@ -92,8 +96,9 @@ spec:
         - name: LOG_LEVEL
           value: info
         - name: AGENT_MODEL
-          value: claude-sonnet-4-5
-        # NO provider key here: the sentinel is injected via EGRESS_PROXY_URL by
-        # the platform; the real litellmApiKey lives only in the org vault.
+          value: claude-sonnet-5
+        # NO provider key here: the platform injects the gateway credential at
+        # the kagent layer; the tenant's LiteLLM key lives only in a Secret
+        # referenced by the ModelConfig.
       egressPolicyRefs:
         - acme-deny-external          # default-deny + DNS-only egress from tenant_config.tf

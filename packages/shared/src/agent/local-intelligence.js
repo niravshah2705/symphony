@@ -1,20 +1,19 @@
 'use strict';
 
-const { createChatModel, resolveLlm, providerForRole } = require('./llm');
+const { createChatModel } = require('./llm');
 const langfuse = require('./langfuse');
 
 /**
- * Small, local-only intelligence tasks used by interactive UI flows.
+ * Small bounded intelligence tasks used by interactive UI flows.
  *
- * This intentionally does not use the LiteRT demo's unfinished generative path.
- * It borrows the useful parts of that prototype instead: a narrow inference
- * contract, bounded attempts, strict structured output, and deterministic
- * fallbacks. Inference is always routed to the configured local-model role;
- * trace or user content is never silently sent to a hosted provider.
+ * These were built for on-device inference over the local-model role. The
+ * local-inference providers (ollama / lmstudio / omlx) were removed, so there is
+ * no model that can satisfy the privacy promise any more: resolution fails
+ * closed with an explicit not-configured error instead of silently routing user
+ * content to a hosted provider. The structured-output plumbing (bounded
+ * attempts, strict JSON contracts, deterministic fallbacks) stays so callers
+ * degrade honestly.
  */
-
-const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'omlx']);
-const LOCAL_PROVIDER_LABELS = Object.freeze({ ollama: 'Ollama', lmstudio: 'LM Studio', omlx: 'oMLX' });
 
 const LIMITS = Object.freeze({
   inputChars: 8_000,
@@ -262,26 +261,13 @@ function modelMessageText(message) {
   return contentToText(extra.reasoning_content || extra.reasoning || '');
 }
 
-async function resolveLocalLlm(settings) {
-  const provider = providerForRole(settings || {}, 'local');
-  if (!LOCAL_PROVIDERS.has(provider)) {
-    throw new LocalIntelligenceError(
-      'Choose Ollama, LM Studio, or oMLX for Local / XS tasks in Settings before using local intelligence.'
-    );
-  }
-  const llm = await resolveLlm(settings || {}, 'local');
-  if (!llm || !llm.model || !llm.host) {
-    throw new LocalIntelligenceError(
-      `Configure a ${LOCAL_PROVIDER_LABELS[provider] || 'local'} host and model in Settings before using local intelligence.`
-    );
-  }
-  return {
-    ...llm,
-    numTokens: Math.min(
-      LIMITS.modelOutputTokens,
-      Math.max(256, Number(llm.numTokens) || LIMITS.modelOutputTokens)
-    ),
-  };
+async function resolveLocalLlm() {
+  // Fail closed: the local-inference providers were removed, so no settings
+  // configuration can enable on-device inference. Callers surface this as a
+  // not-configured error; content is never silently sent to a hosted provider.
+  throw new LocalIntelligenceError(
+    'Local on-device model inference was removed; local intelligence features are unavailable.'
+  );
 }
 
 async function invokeWithTimeout(model, messages, config) {

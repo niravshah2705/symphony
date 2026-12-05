@@ -2,13 +2,10 @@
 
 const catalog = require('./llm-presets.json');
 
-// "BYoM" (Bring Your Own Model) folds the true local-inference runtimes together
-// with Hugging Face's hosted router: in every case the operator supplies the
-// model. Codex/Claude remain the managed "hosted" OAuth providers.
+// "BYoM" (Bring Your Own Model) is the operator-supplied-model slot; Hugging
+// Face's hosted router is its only provider. Codex/Claude remain the managed
+// "hosted" OAuth providers.
 const PROVIDER_DEPLOYMENT = Object.freeze({
-  ollama: 'byom',
-  lmstudio: 'byom',
-  omlx: 'byom',
   huggingface: 'byom',
   codex: 'hosted',
   claude: 'hosted',
@@ -17,24 +14,17 @@ const PROVIDER_DEPLOYMENT = Object.freeze({
 });
 const ROLE_DEPLOYMENT = Object.freeze({ byom: 'byom', global: 'hosted' });
 
-// Providers that actually run inference on the operator's own machine. This is
-// narrower than the BYoM deployment tier (which also includes Hugging Face's
-// hosted router): only these require an output/context fraction and a JSON mode,
-// and only these use substring model matching for locally-loaded model files.
-const LOCAL_INFERENCE_PROVIDERS = new Set(['ollama', 'lmstudio', 'omlx']);
-const isLocalInference = (provider) => LOCAL_INFERENCE_PROVIDERS.has(provider);
-
 /**
  * Purpose-based model roles ("models as tasks"). Unlike the deployment-scoped
- * `local`/`global` slots (which pin a role to a single deployment), a purpose
- * role may select ANY provider — local or hosted:
+ * `byom`/`global` slots (which pin a role to a single deployment), a purpose
+ * role may select ANY provider:
  *   thinking  — task-planning models (used by the planner),
  *   execution — coder models (used by the code-writer),
  *   testing   — verification models (used by the tester),
  *   deployment — release models (the deploy stage was retired in 2026-11).
- * Each purpose role names one of the four providers and reuses that provider's
- * shared settings block, so two roles pointing at the same provider share that
- * provider's model/params (last write wins).
+ * Each purpose role names one of the supported providers and reuses that
+ * provider's shared settings block, so two roles pointing at the same provider
+ * share that provider's model/params (last write wins).
  */
 const MODEL_ROLES = Object.freeze(['thinking', 'execution', 'testing', 'deployment']);
 const MODEL_ROLE_META = Object.freeze({
@@ -46,21 +36,11 @@ const MODEL_ROLE_META = Object.freeze({
 const isPurposeRole = (role) => MODEL_ROLES.includes(role);
 const REASONING_ADAPTERS = new Set([
   'none',
-  'ollama-think-toggle',
-  'ollama-think-effort',
-  'openai-compatible',
-  'omlx-template-effort',
   'openai',
   'anthropic-adaptive',
   'anthropic-effort',
 ]);
 const REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-const JSON_MODES = Object.freeze({
-  ollama: new Set(['json', 'text']),
-  lmstudio: new Set(['text', 'json_object', 'json_schema']),
-  omlx: new Set(['text', 'json_object', 'json_schema']),
-});
-const CONTEXT_MODES = new Set(['summarize', 'trim', 'none']);
 
 function assert(condition, message) {
   if (!condition) throw new Error(`Invalid LLM preset catalog: ${message}`);
@@ -104,10 +84,10 @@ function validateCatalog(value) {
     assert(limits.maxOutputTokens <= limits.contextWindow, `${preset.id}: output limit exceeds context limit`);
     const outputFraction = requestLimits.maxOutputContextFraction;
     assert(outputFraction === null || (Number.isFinite(outputFraction) && outputFraction > 0 && outputFraction <= 1), `${preset.id}: invalid output/context fraction`);
-    // The effective-context fraction is only meaningful for true local inference
-    // (Ollama/LM Studio/oMLX); hosted-inference providers — including the BYoM
-    // Hugging Face router — must leave it null.
-    assert(isLocalInference(preset.provider) ? outputFraction !== null : outputFraction === null, `${preset.id}: output/context fraction must match deployment`);
+    // The effective-context fraction was only meaningful for the removed local
+    // inference runtimes; every surviving provider (including the BYoM Hugging
+    // Face router) must leave it null.
+    assert(outputFraction === null, `${preset.id}: output/context fraction must be null`);
     assert(Number.isInteger(params.contextWindow) && params.contextWindow >= 512, `${preset.id}: invalid context default`);
     assert(params.contextWindow <= limits.contextWindow, `${preset.id}: context default exceeds limit`);
     assert(Number.isInteger(params.maxOutputTokens) && params.maxOutputTokens >= 128, `${preset.id}: invalid output default`);
@@ -135,16 +115,10 @@ function validateCatalog(value) {
     } else {
       assert(typeof params.reasoning.parameter === 'string' && params.reasoning.parameter, `${preset.id}: reasoning parameter is required`);
     }
-    if (isLocalInference(preset.provider)) {
-      assert(JSON_MODES[preset.provider].has(params.jsonMode), `${preset.id}: invalid JSON mode`);
-    } else {
-      assert(params.jsonMode === null, `${preset.id}: hosted JSON mode must be null`);
-    }
-    if (preset.provider === 'lmstudio' || preset.provider === 'omlx') {
-      assert(CONTEXT_MODES.has(params.contextMode), `${preset.id}: invalid context mode`);
-    } else {
-      assert(params.contextMode === null, `${preset.id}: context mode only applies to OpenAI-compatible local providers`);
-    }
+    // JSON constraint and context-window management modes were features of the
+    // removed local providers; every surviving preset leaves them null.
+    assert(params.jsonMode === null, `${preset.id}: JSON mode must be null`);
+    assert(params.contextMode === null, `${preset.id}: context mode must be null`);
     // Optional indicative cost (manually maintained). Only validated when present
     // so older catalogs without pricing still load.
     if (preset.cost !== undefined) {
@@ -212,7 +186,7 @@ function getPreset(id) {
 }
 
 function presetsForRole(role) {
-  // Purpose roles are provider-flexible: any preset (local or hosted) is valid.
+  // Purpose roles are provider-flexible: any preset is valid.
   if (isPurposeRole(role)) return catalog.presets;
   const deployment = ROLE_DEPLOYMENT[role];
   return deployment ? catalog.presets.filter((preset) => preset.deployment === deployment) : [];
@@ -266,12 +240,9 @@ function modelMatchesPreset(preset, value) {
   if (preset.id === 'custom') return true;
   const actual = normalizedModel(model);
   const patterns = [preset.model, ...(preset.modelPatterns || [])].map(normalizedModel).filter(Boolean);
-  // Locally-loaded model files carry noisy names (quant/repo suffixes), so local
-  // inference matches by substring; every hosted-inference vendor (Codex, Claude,
-  // and the BYoM Hugging Face router) uses canonical ids, so match exactly.
-  return isLocalInference(preset.provider)
-    ? patterns.some((pattern) => actual.includes(pattern))
-    : patterns.includes(actual);
+  // Every surviving provider (Codex, Claude, Antigravity, and the BYoM Hugging
+  // Face router) uses canonical model ids, so match exactly.
+  return patterns.includes(actual);
 }
 
 function normalizeParameters(preset, overrides = {}) {
@@ -287,11 +258,11 @@ function normalizeParameters(preset, overrides = {}) {
   const contextWindow = caps.contextWindowConfigurable
     ? clampInt(overrides.contextWindow, 512, limits.contextWindow, defaults.contextWindow)
     : defaults.contextWindow;
-  const outputMinimum = preset.provider === 'lmstudio' || preset.provider === 'omlx' ? 256 : 128;
+  const outputMinimum = 128;
   let outputLimit = limits.maxOutputTokens;
   // The catalog carries the effective request rule separately from the model's
-  // absolute output capability. LM Studio reserves half the loaded context;
-  // Ollama only requires output not to exceed its request context.
+  // absolute output capability. Surviving presets leave the fraction null; the
+  // branch stays for dynamically-built (runtime) presets that may set it.
   const outputFraction = preset.requestLimits && preset.requestLimits.maxOutputContextFraction;
   if (Number.isFinite(outputFraction)) {
     outputLimit = Math.min(outputLimit, Math.max(outputMinimum, Math.floor(contextWindow * outputFraction)));
@@ -307,12 +278,8 @@ function normalizeParameters(preset, overrides = {}) {
   const repeatPenalty = defaults.repeatPenalty === null
     ? null
     : clampNumber(overrides.repeatPenalty, 0, 2, defaults.repeatPenalty);
-  const allowedJson = JSON_MODES[preset.provider];
-  const jsonMode = allowedJson && allowedJson.has(overrides.jsonMode) ? overrides.jsonMode : defaults.jsonMode;
-  const contextMode =
-    (preset.provider === 'lmstudio' || preset.provider === 'omlx') && CONTEXT_MODES.has(overrides.contextMode)
-      ? overrides.contextMode
-      : defaults.contextMode;
+  const jsonMode = defaults.jsonMode;
+  const contextMode = defaults.contextMode;
   // Streaming: only Claude exposes it (default on); other providers force it on
   // elsewhere. An explicit boolean override wins, else the preset default (on).
   const streaming = typeof overrides.streaming === 'boolean' ? overrides.streaming : defaults.streaming !== false;
@@ -339,50 +306,6 @@ function normalizeParameters(preset, overrides = {}) {
 /** Materialize a normalized preset into the existing flat settings schema. */
 function settingsPatchForPreset(preset, overrides = {}) {
   const params = normalizeParameters(preset, overrides);
-  if (preset.provider === 'ollama') {
-    return {
-      ollamaModel: params.model,
-      ollamaContextWindow: params.contextWindow,
-      ollamaNumTokens: params.maxOutputTokens,
-      ollamaTemperature: params.temperature,
-      ollamaTopP: params.topP,
-      ollamaTopK: params.topK,
-      ollamaRepeatPenalty: params.repeatPenalty,
-      ollamaReasoningEffort: params.reasoningEffort,
-      ollamaReasoningAdapter: params.reasoningAdapter,
-      ollamaJsonMode: params.jsonMode,
-    };
-  }
-  if (preset.provider === 'lmstudio') {
-    return {
-      lmstudioModel: params.model,
-      lmstudioContextWindow: params.contextWindow,
-      lmstudioNumTokens: params.maxOutputTokens,
-      lmstudioTemperature: params.temperature,
-      lmstudioTopP: params.topP,
-      lmstudioTopK: params.topK,
-      lmstudioRepeatPenalty: params.repeatPenalty,
-      lmstudioReasoningEffort: params.reasoningEffort,
-      lmstudioReasoningAdapter: params.reasoningAdapter,
-      lmstudioJsonMode: params.jsonMode,
-      lmstudioContextMode: params.contextMode,
-    };
-  }
-  if (preset.provider === 'omlx') {
-    return {
-      omlxModel: params.model,
-      omlxContextWindow: params.contextWindow,
-      omlxNumTokens: params.maxOutputTokens,
-      omlxTemperature: params.temperature,
-      omlxTopP: params.topP,
-      omlxTopK: params.topK,
-      omlxRepeatPenalty: params.repeatPenalty,
-      omlxReasoningEffort: params.reasoningEffort,
-      omlxReasoningAdapter: params.reasoningAdapter,
-      omlxJsonMode: params.jsonMode,
-      omlxContextMode: params.contextMode,
-    };
-  }
   if (preset.provider === 'codex') {
     return {
       codexModel: params.model,
@@ -542,53 +465,11 @@ function runtimePresetForProfile(provider, profile) {
   };
 }
 
-/**
- * Unknown local model names are valid, but their capabilities are unknowable.
- * Start them from a deliberately neutral profile instead of inheriting a
- * model-specific reasoning adapter from the previously selected model.
- */
-function neutralLocalPreset(provider, value) {
-  if (!['ollama', 'lmstudio', 'omlx'].includes(provider)) return null;
-  const model = sanitizeModelId(value);
-  if (!model) return null;
-  const openAiCompatible = provider === 'lmstudio' || provider === 'omlx';
-  return {
-    id: 'custom',
-    label: model,
-    deployment: 'byom',
-    provider,
-    model,
-    limits: { contextWindow: 262144, maxOutputTokens: 128000 },
-    requestLimits: { maxOutputContextFraction: openAiCompatible ? 0.5 : 1 },
-    capabilities: {
-      toolCalling: true,
-      structuredOutput: true,
-      temperature: true,
-      contextWindowConfigurable: true,
-      reasoningAdapter: 'none',
-      reasoningEfforts: ['none'],
-    },
-    parameters: {
-      contextWindow: 8192,
-      maxOutputTokens: 4096,
-      temperature: 0,
-      topP: null,
-      topK: null,
-      repeatPenalty: null,
-      reasoning: { effort: 'none', parameter: null },
-      jsonMode: openAiCompatible ? 'text' : 'json',
-      contextMode: openAiCompatible ? 'summarize' : null,
-    },
-  };
-}
-
 /** Materialize only fields that a reasoning dropdown is allowed to change. */
 function settingsPatchForReasoning(preset, reasoningEffort, model = preset && preset.model) {
   if (!preset || !preset.capabilities.reasoningEfforts.includes(reasoningEffort)) return null;
   const params = normalizeParameters(preset, { model, reasoningEffort });
-  const prefix = preset.provider === 'ollama'
-    ? 'ollama'
-    : preset.provider === 'lmstudio' ? 'lmstudio' : preset.provider;
+  const prefix = preset.provider;
   return {
     [`${prefix}Model`]: params.model,
     [`${prefix}ReasoningEffort`]: params.reasoningEffort,
@@ -599,83 +480,6 @@ function settingsPatchForReasoning(preset, reasoningEffort, model = preset && pr
 /** Build a safe editable profile for settings created before preset catalog v1. */
 function customPresetForSettings(provider, settings) {
   if (!PROVIDER_DEPLOYMENT[provider]) return null;
-  if (provider === 'ollama') {
-    const adapter = ['ollama-think-effort', 'ollama-think-toggle'].includes(settings.ollamaReasoningAdapter)
-      ? settings.ollamaReasoningAdapter
-      : 'none';
-    const efforts = adapter === 'ollama-think-effort'
-      ? ['low', 'medium', 'high']
-      : adapter === 'ollama-think-toggle' ? ['none', 'medium'] : ['none'];
-    return {
-      id: 'custom', provider, deployment: 'byom', model: settings.ollamaModel || 'custom-model',
-      limits: { contextWindow: 262144, maxOutputTokens: 128000 },
-      requestLimits: { maxOutputContextFraction: 1 },
-      capabilities: {
-        temperature: true, contextWindowConfigurable: true,
-        reasoningAdapter: adapter, reasoningEfforts: efforts,
-      },
-      parameters: {
-        contextWindow: settings.ollamaContextWindow || 8192,
-        maxOutputTokens: settings.ollamaNumTokens || 8192,
-        temperature: settings.ollamaTemperature ?? 0,
-        topP: settings.ollamaTopP ?? null,
-        topK: settings.ollamaTopK ?? null,
-        repeatPenalty: settings.ollamaRepeatPenalty ?? null,
-        reasoning: { effort: efforts.includes(settings.ollamaReasoningEffort) ? settings.ollamaReasoningEffort : efforts[0], parameter: adapter === 'none' ? null : 'think' },
-        jsonMode: settings.ollamaJsonMode || 'json', contextMode: null,
-      },
-    };
-  }
-  if (provider === 'lmstudio') {
-    const adapter = settings.lmstudioReasoningAdapter === 'openai-compatible' ? 'openai-compatible' : 'none';
-    return {
-      id: 'custom', provider, deployment: 'byom', model: settings.lmstudioModel || 'custom-model',
-      limits: { contextWindow: 262144, maxOutputTokens: 128000 },
-      requestLimits: { maxOutputContextFraction: 0.5 },
-      capabilities: {
-        temperature: true, contextWindowConfigurable: true, reasoningAdapter: adapter,
-        reasoningEfforts: adapter === 'openai-compatible' ? ['none', 'low', 'medium', 'high'] : ['none'],
-      },
-      parameters: {
-        contextWindow: settings.lmstudioContextWindow || 8192,
-        maxOutputTokens: settings.lmstudioNumTokens || 16000,
-        temperature: settings.lmstudioTemperature ?? 0,
-        topP: settings.lmstudioTopP ?? null,
-        topK: settings.lmstudioTopK ?? null,
-        repeatPenalty: settings.lmstudioRepeatPenalty ?? null,
-        reasoning: { effort: settings.lmstudioReasoningEffort || 'none', parameter: adapter === 'openai-compatible' ? 'reasoning_effort' : null },
-        jsonMode: settings.lmstudioJsonMode || 'text', contextMode: settings.lmstudioContextMode || 'summarize',
-      },
-    };
-  }
-  if (provider === 'omlx') {
-    const adapter = settings.omlxReasoningAdapter === 'omlx-template-effort' ? 'omlx-template-effort' : 'none';
-    const efforts = adapter === 'omlx-template-effort' ? ['low', 'medium', 'high'] : ['none'];
-    const defaultEffort = efforts.includes(settings.omlxReasoningEffort) ? settings.omlxReasoningEffort : efforts[0];
-    return {
-      id: 'custom', provider, deployment: 'byom', model: settings.omlxModel || 'custom-model',
-      limits: { contextWindow: 262144, maxOutputTokens: 128000 },
-      requestLimits: { maxOutputContextFraction: 0.5 },
-      capabilities: {
-        temperature: true, contextWindowConfigurable: true, reasoningAdapter: adapter,
-        reasoningEfforts: efforts,
-      },
-      parameters: {
-        contextWindow: settings.omlxContextWindow || 8192,
-        maxOutputTokens: settings.omlxNumTokens || 4096,
-        temperature: settings.omlxTemperature ?? 0,
-        topP: settings.omlxTopP ?? null,
-        topK: settings.omlxTopK ?? null,
-        repeatPenalty: settings.omlxRepeatPenalty ?? null,
-        reasoning: {
-          effort: defaultEffort,
-          parameter: adapter === 'omlx-template-effort' ? 'chat_template_kwargs.reasoning_effort' : null,
-        },
-        jsonMode: settings.omlxJsonMode || 'text',
-        contextMode: settings.omlxContextMode || 'summarize',
-      },
-    };
-  }
   if (provider === 'codex') {
     const adapter = settings.codexReasoningAdapter === 'openai' ? 'openai' : 'none';
     const knownPreset = presetForModel('codex', settings.codexModel);
@@ -818,7 +622,6 @@ module.exports = {
   MODEL_ROLE_META,
   COMPLEXITY_TIERS,
   COMPLEXITY_TIER_IDS,
-  isLocalInference,
   isPurposeRole,
   validateCatalog,
   getPreset,
@@ -833,6 +636,5 @@ module.exports = {
   settingsPatchForReasoning,
   customPresetForSettings,
   runtimePresetForProfile,
-  neutralLocalPreset,
   publicCatalog,
 };

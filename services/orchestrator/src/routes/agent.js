@@ -27,9 +27,8 @@ const {
 const { getProjectsWithLabels, getAllProjectLabels } = require('@software-factory/shared/linear');
 const { asyncHandler } = require('@software-factory/shared/util');
 const { CONFIG } = require('@software-factory/shared/config');
-const { SENTINEL_TOKEN, projectEgressHeaders } = require('@software-factory/shared/egress');
+const { SENTINEL_TOKEN } = require('@software-factory/shared/egress');
 const { resolveMissingSecrets } = require('@software-factory/shared/secrets/s2s-resolver');
-const { currentWorkspaceContext } = require('@software-factory/shared/store/workspace-context');
 const scheduler = require('@software-factory/shared/agent/scheduler');
 const { llmReady, providerForRole } = require('@software-factory/shared/agent/llm');
 const localIntelligence = require('@software-factory/shared/agent/local-intelligence');
@@ -150,12 +149,10 @@ function activeModelFor(provider, settings) {
     const fallback = CONFIG.OAUTH.backend === 'chatgpt' ? CONFIG.OAUTH.chatgptModel : CONFIG.OAUTH.defaultModel;
     return settings.codexModel || fallback;
   }
-  if (provider === 'lmstudio') return settings.lmstudioModel;
-  if (provider === 'omlx') return settings.omlxModel;
   if (provider === 'huggingface') return settings.huggingfaceModel;
   if (provider === 'antigravity') return settings.antigravityModel || CONFIG.ANTIGRAVITY.defaultModel;
   if (provider === 'qoder') return settings.qoderModel || CONFIG.QODER.defaultModel;
-  return settings.ollamaModel;
+  return null;
 }
 
 function sanitizeLabels(value, fallback) {
@@ -199,91 +196,6 @@ router.get('/models', (req, res) => {
   res.json({ intervals: CONFIG.INTERVAL_OPTIONS });
 });
 
-// GET /api/agent/ollama-models — models installed on the configured Ollama host.
-// Best-effort: returns an empty list if Ollama is unreachable.
-router.get(
-  '/ollama-models',
-  asyncHandler(async (req, res) => {
-    const host = String(
-      CONFIG.EGRESS_PROXY_URL ? CONFIG.OLLAMA.defaultHost : getSettings().ollamaHost || CONFIG.OLLAMA.defaultHost
-    ).replace(/\/$/, '');
-    const headers = CONFIG.EGRESS_PROXY_URL ? projectEgressHeaders(currentWorkspaceContext()) : {};
-    try {
-      const resp = await fetch(`${host}/api/tags`, { headers, signal: AbortSignal.timeout(4000) });
-      if (!resp.ok) return res.json({ models: [], reachable: false });
-      const data = await resp.json();
-      const models = (data.models || []).map((m) => m.name).filter(Boolean).sort();
-      res.json({ models, reachable: true });
-    } catch (_) {
-      res.json({ models: [], reachable: false });
-    }
-  })
-);
-
-// GET /api/agent/lmstudio-models — models available on the configured LM Studio
-// host. LM Studio exposes an OpenAI-compatible list at `/v1/models`. Best-effort:
-// returns an empty list if LM Studio is unreachable.
-router.get(
-  '/lmstudio-models',
-  asyncHandler(async (req, res) => {
-    const host = String(
-      CONFIG.EGRESS_PROXY_URL ? CONFIG.LMSTUDIO.defaultHost : getSettings().lmstudioHost || CONFIG.LMSTUDIO.defaultHost
-    ).replace(/\/$/, '');
-    const headers = CONFIG.EGRESS_PROXY_URL ? projectEgressHeaders(currentWorkspaceContext()) : {};
-    try {
-      const resp = await fetch(`${host}/v1/models`, { headers, signal: AbortSignal.timeout(4000) });
-      if (!resp.ok) return res.json({ models: [], reachable: false });
-      const data = await resp.json();
-      const models = (data.data || []).map((m) => m.id).filter(Boolean).sort();
-      res.json({ models, reachable: true });
-    } catch (_) {
-      res.json({ models: [], reachable: false });
-    }
-  })
-);
-
-// GET /api/agent/omlx-models — models advertised by the configured oMLX server.
-// oMLX auto-loads/evicts models, so discovery represents availability rather
-// than the model's current in-memory state. Optional API-key auth stays server-side.
-router.get(
-  '/omlx-models',
-  asyncHandler(async (req, res) => {
-    const settings = getSettings();
-    const host = String(CONFIG.EGRESS_PROXY_URL ? CONFIG.OMLX.defaultHost : settings.omlxHost || CONFIG.OMLX.defaultHost)
-      .replace(/\/v1\/?$/i, '')
-      .replace(/\/$/, '');
-    const headers = { Accept: 'application/json' };
-    if (CONFIG.EGRESS_PROXY_URL) Object.assign(headers, projectEgressHeaders(currentWorkspaceContext()));
-    if (CONFIG.EGRESS_PROXY_URL || settings.omlxApiKey) {
-      headers.Authorization = `Bearer ${CONFIG.EGRESS_PROXY_URL ? SENTINEL_TOKEN : settings.omlxApiKey}`;
-    }
-    try {
-      const resp = await fetch(`${host}${CONFIG.OMLX.apiPath}/models`, {
-        headers,
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!resp.ok) return res.json({ models: [], reachable: false });
-      const data = await resp.json();
-      const models = (data.data || [])
-        .map((model) => {
-          const id = String(model && model.id || '').trim();
-          if (!id) return null;
-          const contextWindow = Number(model.max_model_len);
-          return {
-            id,
-            label: id,
-            ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
-          };
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.id.localeCompare(b.id));
-      res.json({ models, reachable: true, source: 'local' });
-    } catch (_) {
-      res.json({ models: [], reachable: false });
-    }
-  })
-);
-
 // GET /api/agent/labels — distinct Linear project labels (for the dropdown).
 router.get(
   '/labels',
@@ -316,7 +228,7 @@ router.get('/status', (req, res) => {
   // The planner runs on the `thinking` role, so the dashboard LLM pill reflects
   // that role's provider/model and readiness.
   const provider = providerForRole(settings, 'thinking');
-  const byomProvider = settings.byomProvider || settings.llmProvider || 'ollama';
+  const byomProvider = settings.byomProvider || settings.llmProvider || null;
   res.json({
     ...schedulerStatusForContext(context),
     assumedRole: getAssumedRole(),
@@ -325,10 +237,7 @@ router.get('/status', (req, res) => {
     // Model for the active provider — used for the dashboard's LLM pill.
     activeModel: activeModelFor(provider, settings),
     byomProvider: byomProvider,
-    byomActiveModel: activeModelFor(byomProvider, settings),
-    ollamaModel: settings.ollamaModel,
-    lmstudioModel: settings.lmstudioModel,
-    omlxModel: settings.omlxModel,
+    byomActiveModel: byomProvider ? activeModelFor(byomProvider, settings) : null,
     huggingfaceModel: settings.huggingfaceModel,
     antigravityModel: settings.antigravityModel,
     codexModel: settings.codexModel || CONFIG.OAUTH.defaultModel,
@@ -894,7 +803,7 @@ router.post(
 router.use(require('./agent-attachments'));
 
 // POST /api/agent/enrich-input — turn short user notes into a clearer brief via
-// the configured LOCAL role only (Ollama / LM Studio / oMLX; never a hosted fallback).
+// the configured model for the enrichment role (never an implicit local default).
 router.post(
   '/enrich-input',
   asyncHandler(async (req, res) => {

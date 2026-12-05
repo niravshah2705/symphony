@@ -3,7 +3,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { CONFIG } = require('../config');
-const { SENTINEL_TOKEN } = require('../egress');
 
 const DEFAULT_TIMEOUT_MS = 1800;
 const MAX_TIMEOUT_MS = 5000;
@@ -178,14 +177,6 @@ function integrationChecks(settings) {
 }
 
 function sdkChecks(settings, resolver) {
-  const localProvider = ['ollama', 'lmstudio', 'omlx'].includes(settings.byomProvider)
-    ? settings.byomProvider
-    : 'ollama';
-  const localReady = localProvider === 'lmstudio'
-    ? Boolean(settings.lmstudioHost && settings.lmstudioModel)
-    : localProvider === 'omlx'
-      ? Boolean(settings.omlxHost && settings.omlxModel)
-      : Boolean(settings.ollamaHost && settings.ollamaModel);
   const codexAuth = configuredToken(settings.codexTokens);
   const claudeAuth = configuredToken(settings.claudeTokens);
   const qoderAuth = Boolean(settings.qoderAccessToken);
@@ -194,8 +185,8 @@ function sdkChecks(settings, resolver) {
       id: 'deepagents-sdk',
       label: 'Deep Agents SDK',
       packageName: 'deepagents',
-      authReady: localReady || codexAuth || claudeAuth,
-      action: 'Configure at least one local or hosted model runtime in Settings.',
+      authReady: codexAuth || claudeAuth,
+      action: 'Configure at least one hosted model runtime in Settings.',
     },
     {
       id: 'codex-sdk',
@@ -255,43 +246,6 @@ async function serviceChecks(services, dependencies) {
   }));
 }
 
-async function localModelCheck(settings, dependencies) {
-  const provider = ['ollama', 'lmstudio', 'omlx'].includes(settings.byomProvider)
-    ? settings.byomProvider
-    : 'ollama';
-  const base = provider === 'lmstudio'
-    ? settings.lmstudioHost
-    : provider === 'omlx'
-      ? CONFIG.EGRESS_PROXY_URL ? CONFIG.OMLX.defaultHost : settings.omlxHost
-      : settings.ollamaHost;
-  const model = provider === 'lmstudio'
-    ? settings.lmstudioModel
-    : provider === 'omlx' ? settings.omlxModel : settings.ollamaModel;
-  const url = endpoint(base, provider === 'ollama' ? '/api/tags' : '/v1/models');
-  if (!model || !url) {
-    return check(
-      'local-model',
-      'Local model',
-      'attention',
-      `${provider} needs a valid host and model.`,
-      'Complete the local model configuration in Settings.',
-      { provider, configured: false }
-    );
-  }
-  const headers = provider === 'omlx' && (CONFIG.EGRESS_PROXY_URL || settings.omlxApiKey)
-    ? { authorization: `Bearer ${CONFIG.EGRESS_PROXY_URL ? SENTINEL_TOKEN : settings.omlxApiKey}` }
-    : {};
-  const result = await probe(url, dependencies, { headers });
-  return check(
-    'local-model',
-    'Local model',
-    result.status,
-    result.status === 'healthy' ? `${provider} is reachable.` : result.summary,
-    result.status === 'healthy' ? 'Run a local enrichment to verify the selected model.' : `Start ${provider} and verify its host in Settings.`,
-    { provider, configured: true, credentialVerified: false, ...(result.details || {}) }
-  );
-}
-
 function reportStatus(checks) {
   if (checks.some((item) => item.status === 'unavailable')) return 'degraded';
   if (checks.some((item) => item.status === 'attention' || item.status === 'not-configured')) return 'attention';
@@ -302,16 +256,12 @@ function reportStatus(checks) {
 async function runDiagnostics(settings = {}, dependencies = {}) {
   const services = dependencies.services || CONFIG.SERVICES;
   const resolver = dependencies.resolvePackage || require.resolve;
-  const [serviceResults, modelResult] = await Promise.all([
-    serviceChecks(services, dependencies),
-    localModelCheck(settings, dependencies),
-  ]);
+  const serviceResults = await serviceChecks(services, dependencies);
   const logResult = dependencies.readLogTail
     ? await dependencies.readLogTail(CONFIG.LOG_FILE, MAX_LOG_TAIL_BYTES)
     : readBoundedLog(CONFIG.LOG_FILE, MAX_LOG_TAIL_BYTES);
   const checks = [
     ...serviceResults,
-    modelResult,
     summarizeLogTail(logResult),
     ...integrationChecks(settings),
     ...sdkChecks(settings, resolver),

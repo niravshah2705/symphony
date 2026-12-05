@@ -12,6 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const YAML = require('yaml');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
@@ -59,7 +60,7 @@ test('/agentgw is an env-pinned target route, never a static upstream', () => {
 
 test('the dark state is real: no client-side module names the gateway', () => {
   // Decision #1 puts agentgateway *in front of* LiteLLM physically, so
-  //  - LLM_GATEWAY_MODES stays {langsmith, litellm} (per-request, never per-deployment), and
+  //  - LLM_GATEWAY_MODES stays per-request (a mode, never a per-deployment target), and
   //  - there is no CONFIG.AGENTGATEWAY block, because a second enable knob could only
   //    disagree with AGENTGATEWAY_PROXY_UPSTREAM, which already fails closed 502.
   // This asserts the deviation instead of trusting it: the route table and the
@@ -170,7 +171,6 @@ test('the gateway origin is sidecar-only', () => {
 const GKE = ['deploy', 'gcp', 'terraform-substrate-gke'];
 const [agentgw, gkeVars, tfvars, gkeOutputs, substrate] =
   ['agentgateway.tf', 'variables.tf', 'terraform.tfvars.example', 'outputs.tf', 'substrate.tf'].map((file) => read(...GKE, file));
-const litellmConfig = read('deploy', 'litellm', 'config.yaml');
 
 const tfStringList = (source, name) => {
   const block = source.match(new RegExp(`${name} = \\[([^\\]]*)\\]`, 'm'));
@@ -178,15 +178,23 @@ const tfStringList = (source, name) => {
   return [...block[1].matchAll(/"([^"]+)"/g)].map(([, value]) => value).filter((v) => !v.startsWith('#'));
 };
 
-test('the gateway allowlist equals the LiteLLM catalog it fronts', () => {
-  // One rule, two renderers. agentgateway matches the inbound `model` exactly
-  // the way LiteLLM does (config.yaml's `model_name` is matched verbatim), so a
-  // divergence is not cosmetic: a model absent from the allowlist 403s mid-run
-  // and a model present there but not served 500s. Both look like a gateway bug.
-  const served = [...litellmConfig.matchAll(/^\s*-\s+model_name:\s*(\S+)$/gm)].map(([, m]) => m);
-  assert.ok(served.length > 0, 'deploy/litellm/config.yaml must define a catalog');
+test('the gateway allowlist equals the in-cluster LiteLLM catalog it fronts', () => {
+  // One rule, two renderers. The fleet deploy/litellm/config.yaml was removed
+  // (2026-12); the surviving name list for the in-cluster LiteLLM is the set of
+  // litellm-era model rows in deploy/billing/credit-rates.yaml (the billing card
+  // is the catalog author, and deploy/billing/credit-rates.test.js pins it
+  // against this same allowlist). agentgateway matches the inbound `model`
+  // exactly the way LiteLLM does, so a divergence is not cosmetic: a model
+  // absent from the allowlist 403s mid-run and a model present there but not
+  // served 500s. Both look like a gateway bug.
+  const card = YAML.parse(read('deploy', 'billing', 'credit-rates.yaml'));
+  const served = Object.keys(card.models);
+  assert.ok(served.length > 0, 'deploy/billing/credit-rates.yaml must define the model rows');
   const allowed = tfStringList(tfvars, 'agentgateway_models');
-  assert.deepEqual(new Set(allowed), new Set(served), 'tfvars example allowlist must equal the LiteLLM model_list');
+  assert.ok(allowed.length > 0, 'the tfvars example must show a non-empty allowlist');
+  for (const model of allowed) {
+    assert.ok(served.includes(model), `agentgateway_models entry ${model} has no credit-rates row`);
+  }
 
   // And the variable itself stays deny-by-default: a tfvars file is what an
   // operator edits, the default is what a forgetful apply gets.

@@ -23,7 +23,7 @@ function num(value) {
 }
 
 /**
- * Whether the card row that priced a run is free on purpose. `0` from ollama is an
+ * Whether the card row that priced a run is free on purpose. `0` from a free row is an
  * answer; `0` from a row that quotes ₹5.22/1M is a rounding, and only the second one
  * is worth a log line.
  */

@@ -86,9 +86,6 @@ function settingsForConfiguredModel(preset, model = configuredModel(preset.provi
   };
 }
 
-const DEFAULT_OLLAMA_SETTINGS = settingsPatchForPreset(recommendedPreset('ollama'));
-const DEFAULT_LMSTUDIO_SETTINGS = settingsPatchForPreset(recommendedPreset('lmstudio'));
-const DEFAULT_OMLX_SETTINGS = settingsPatchForPreset(recommendedPreset('omlx'));
 const DEFAULT_HUGGINGFACE_SETTINGS = settingsPatchForPreset(recommendedPreset('huggingface'));
 const DEFAULT_ANTIGRAVITY_SETTINGS = settingsPatchForPreset(recommendedPreset('antigravity'));
 const DEFAULT_QODER_SETTINGS = settingsPatchForPreset(recommendedPreset('qoder'));
@@ -159,8 +156,7 @@ const DEFAULT_STORE = Object.freeze({
     repositoryUrl: '',
     gitlabToken: '',
     // Deep-agent LLM providers. Two role slots choose a BYoM provider
-    // ('ollama' / 'lmstudio' / 'omlx' / 'huggingface') or a hosted provider
-    // ('codex' / 'claude'):
+    // ('huggingface') or a hosted provider ('codex' / 'claude'):
     //   llmProvider  — GLOBAL (hosted) slot: used by the planner and by the
     //                  coder for hosted-labeled (and unlabeled) issues.
     //   byomProvider — BYoM slot ("Bring Your Own Model"; formerly the "local"
@@ -174,10 +170,10 @@ const DEFAULT_STORE = Object.freeze({
     byomProvider: DEFAULT_BYOM_PRESET.provider,
     hostedLlmPresetId: DEFAULT_HOSTED_PRESET_ID,
     byomPresetId: DEFAULT_BYOM_PRESET.id,
-    // Purpose-based model roles ("models as tasks"). Each names one of the four
-    // providers and reuses that provider's shared config block below. New
+    // Purpose-based model roles ("models as tasks"). Each names a supported
+    // provider and reuses that provider's shared config block below. New
     // installs point every role at the hosted slot; an operator can independently
-    // repoint any role (including at a local provider). Consumers:
+    // repoint any role. Consumers:
     //   thinking → planner, execution → coder, testing → tester,
     //   deployment → deployer.
     thinkingLlmProvider: DEFAULT_HOSTED_PRESET.provider,
@@ -193,34 +189,6 @@ const DEFAULT_STORE = Object.freeze({
     // the roles above were set individually and match no tier. Metadata only —
     // resolveLlm reads the per-role keys, not this field.
     complexityTier: 'custom',
-    ollamaHost: 'http://localhost:11434',
-    ...DEFAULT_OLLAMA_SETTINGS,
-    // LM Studio (local, OpenAI-compatible API) — an alternative local provider for
-    // models not available in Ollama. No credentials; the browser chooses host + model.
-    lmstudioHost: 'http://localhost:1234',
-    // The context length the model is loaded with in LM Studio (n_ctx). LM Studio
-    // fixes this at load time and does not accept it per-request, so the operator
-    // sets it here to MATCH the loaded context. It bounds max_tokens (below) so we
-    // never request more output than the window holds; the deep-agent prompt is
-    // large (~10k tokens), so load the model with a generous context (>= 16384).
-    // max_tokens (output budget). The plan JSON is large and reasoning models
-    // spend additional tokens thinking, so small generic defaults can truncate it.
-    // The selected preset supplies this value; it is capped against the declared
-    // LM Studio context at save and request time.
-    // JSON constraint: 'text' (prompt-driven; most compatible) | 'json_object' | 'json_schema'.
-    // Some engines (e.g. the ornith runtime) reject 'json_object', so 'text' is the safe default.
-    // Context-window management for long coder runs (the deep agent re-sends its
-    // whole growing history each turn; a fixed window eventually overflows). Only
-    // acts when the prompt exceeds the window. 'summarize' condenses old turns into
-    // a note and keeps recent turns verbatim; 'trim' drops old turns; 'none' sends
-    // as-is. 'summarize' preserves the most context (at the cost of extra LLM calls).
-    ...DEFAULT_LMSTUDIO_SETTINGS,
-    // oMLX (local Apple-Silicon inference, OpenAI-compatible API). Authentication
-    // is optional; when present the key remains server-side and is only exposed
-    // through masked status fields.
-    omlxHost: CONFIG.OMLX.defaultHost,
-    omlxApiKey: '',
-    ...DEFAULT_OMLX_SETTINGS,
     // Hugging Face (hosted, OpenAI-compatible router). The access token is
     // REQUIRED; it lives server-side only and is exposed solely via masked
     // status fields. Endpoint host comes from CONFIG.HUGGINGFACE (trusted).
@@ -452,7 +420,7 @@ function normalizeStore(parsed) {
   // reasoning fields are absent, however, activate the reviewed default for
   // the effective known model. This keeps the visible model-aware default and
   // the actual runtime request in sync without overwriting an explicit Off.
-  for (const prefix of ['ollama', 'lmstudio', 'codex', 'claude', 'huggingface', 'antigravity']) {
+  for (const prefix of ['codex', 'claude', 'huggingface', 'antigravity']) {
     const effortKey = `${prefix}ReasoningEffort`;
     const adapterKey = `${prefix}ReasoningAdapter`;
     if (!Object.prototype.hasOwnProperty.call(storedSettings, effortKey)) settings[effortKey] = null;
@@ -461,15 +429,7 @@ function normalizeStore(parsed) {
   applyLegacyHostedReasoningDefaults(settings, storedSettings);
   // Sampling fields were previously hard-coded in the provider factory. Keep
   // those request shapes for legacy custom settings until a preset is chosen.
-  if (!Object.prototype.hasOwnProperty.call(storedSettings, 'ollamaTemperature')) settings.ollamaTemperature = 0;
-  if (!Object.prototype.hasOwnProperty.call(storedSettings, 'lmstudioTemperature')) settings.lmstudioTemperature = 0;
   if (!Object.prototype.hasOwnProperty.call(storedSettings, 'codexTemperature')) settings.codexTemperature = 0;
-  for (const prefix of ['ollama', 'lmstudio']) {
-    for (const suffix of ['TopP', 'TopK', 'RepeatPenalty']) {
-      const key = `${prefix}${suffix}`;
-      if (!Object.prototype.hasOwnProperty.call(storedSettings, key)) settings[key] = null;
-    }
-  }
   return {
     ...base,
     ...source,
@@ -757,11 +717,10 @@ const SECRET_ENV = Object.freeze({
   langsmithGatewayApiKey: 'LANGSMITH_GATEWAY_API_KEY',
   jiraApiToken: 'JIRA_API_TOKEN',
   asanaAccessToken: 'ASANA_ACCESS_TOKEN',
-  omlxApiKey: 'OMLX_API_KEY',
   huggingfaceApiKey: 'HUGGINGFACE_API_KEY',
   antigravityApiKey: 'GEMINI_API_KEY',
   // Qoder Personal Access Token (the org's own credential; customer-only in the
-  // vault, like omlxApiKey). The SDK hands it to the qodercli daemon, so unlike
+  // vault). The SDK hands it to the qodercli daemon, so unlike
   // the other providers it cannot be swapped by the egress sidecar — the Qoder
   // harness fails closed in proxy mode instead of reading this.
   qoderAccessToken: 'QODER_PERSONAL_ACCESS_TOKEN',

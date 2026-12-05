@@ -26,14 +26,14 @@ function command({ stages = ['plan'], workItem = {}, request = {}, priorResults 
     workItem,
     stageConfiguration: {
       plan: {
-        harness: 'deepagent', provider: 'ollama', model: 'gpt-oss:20b',
-        modelId: 'ollama-gpt-oss-20b', providerReady: true, brokered: true,
+        harness: 'deepagent', provider: 'huggingface', model: 'gpt-oss:20b',
+        modelId: 'huggingface-llama-3-3-70b', providerReady: true, brokered: true,
       },
     },
     policy: {
       effectivePolicy: {
         harness: { effective: ['deepagent'] }, tools: { effective: [] }, skills: { effective: [] },
-        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['ollama-gpt-oss-20b'] },
+        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['huggingface-llama-3-3-70b'] },
       },
       prefs: {},
     },
@@ -61,14 +61,14 @@ function codeCommand(stage) {
     workItem: { issueId: 'issue-a' },
     stageConfiguration: {
       [stage]: {
-        harness: 'deepagent', provider: 'ollama', model: 'm',
-        modelId: 'ollama-m', providerReady: true, brokered: true,
+        harness: 'deepagent', provider: 'huggingface', model: 'm',
+        modelId: 'huggingface-m', providerReady: true, brokered: true,
       },
     },
     policy: {
       effectivePolicy: {
         harness: { effective: ['deepagent'] }, tools: { effective: [] }, skills: { effective: [] },
-        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['ollama-m'] },
+        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['huggingface-m'] },
       },
       prefs: {},
     },
@@ -125,7 +125,7 @@ test('planner resolves the admitted agent exactly and returns deterministic codi
       return {
         settings: { linearApiKey: 'linear-key' },
         effectivePolicy: { harness: { effective: ['deepagent'] } },
-        llm: { provider: 'ollama', model: 'gpt-oss:20b', host: 'http://ollama' },
+        llm: { provider: 'huggingface', model: 'gpt-oss:20b', host: 'https://router.huggingface.co' },
         harness: 'deepagent',
         workflowPattern: 'sequential',
       };
@@ -163,7 +163,7 @@ test('planner resolves the admitted agent exactly and returns deterministic codi
   assert.equal(value.status, 'succeeded');
   assert.deepEqual(value.output.workItems.map((item) => item.identifier), ['ENG-10', 'ENG-20']);
   assert.equal(value.output.selectedHarness, 'deepagent');
-  assert.equal(value.output.provider, 'ollama');
+  assert.equal(value.output.provider, 'huggingface');
   assert.equal(value.output.model, 'gpt-oss:20b');
   assert.equal(generatedCalls.length, 1);
   assert.equal(generatedCalls[0].keys.requestHarnesses.plan, 'deepagent');
@@ -190,7 +190,7 @@ test('planner never falls back to unrelated open project issues', async () => {
     resolveStageAgent: async () => ({
       settings: { linearApiKey: 'linear-key' },
       effectivePolicy: { harness: { effective: ['deepagent'] } },
-      llm: { provider: 'ollama', model: 'gpt-oss:20b' },
+      llm: { provider: 'huggingface', model: 'gpt-oss:20b' },
       harness: 'deepagent',
       workflowPattern: 'sequential',
     }),

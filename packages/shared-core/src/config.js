@@ -53,23 +53,20 @@ const LLM_GATEWAY = Object.freeze({
 });
 
 /**
- * LiteLLM proxy — self-hosted LLM gateway with request tracing. Same shape as
- * LLM_GATEWAY above: a PER-REQUEST feature flag, not a deployment mode. `enabled`
- * is only the server-side availability gate, and it additionally requires a route
- * that can actually be reached — in proxy mode the agent needs nothing beyond the
- * sidecar prefix (the proxy holds LITELLM_PROXY_UPSTREAM), while direct/local mode
- * needs LITELLM_URL. Without that guard an operator flipping the gate on before
- * deploying LiteLLM would send opted-in runs to an empty base URL.
- * Base-URL selection happens per run in resolveLlm — never here — so unflagged
- * traffic keeps today's provider base URLs byte-for-byte.
+ * Self-hosted LiteLLM — billing reconciliation only.
+ *
+ * The fleet LiteLLM deployment and its per-request `X-AI-Fleet-Llm-Gateway:
+ * litellm` mode were removed; the only surviving LiteLLM is the in-cluster
+ * kagent/GKE one (`http://litellm.litellm.svc.cluster.local:4000`). This block
+ * exists so services/billing/reconcile-gateway-spend.js can keep reconciling
+ * gateway spend against that deployment: `url` is its base (LITELLM_URL), and
+ * the per-org virtual key lives in the vault under `litellmApiKey` (the
+ * `masterKey` is the operator-managed LITELLM_ADMIN_TOKEN, kept for the
+ * reconciliation tooling's admin reads). Nothing here routes agent LLM traffic.
  */
-const LITELLM_UPSTREAM = normalizeProxyBase(process.env.LITELLM_URL);
 const LITELLM = Object.freeze({
-  enabled: String(process.env.LITELLM_GATEWAY_ENABLED || '').trim().toLowerCase() === 'true'
-    && Boolean(LITELLM_UPSTREAM || EGRESS_PROXY_URL),
-  url: LITELLM_UPSTREAM,
-  claudeBaseUrl: proxied('/litellm', LITELLM_UPSTREAM, ''),
-  openaiBaseUrl: proxied('/litellm/v1', LITELLM_UPSTREAM ? `${LITELLM_UPSTREAM}/v1` : '', ''),
+  url: normalizeProxyBase(process.env.LITELLM_URL),
+  masterKey: process.env.LITELLM_ADMIN_TOKEN || '',
 });
 
 /**
@@ -86,7 +83,6 @@ const LITELLM = Object.freeze({
  */
 const LLM_GATEWAY_MODES = Object.freeze({
   langsmith: Object.freeze({ block: LLM_GATEWAY, secretKey: 'langsmithGatewayApiKey', keyLabel: 'workspace key' }),
-  litellm: Object.freeze({ block: LITELLM, secretKey: 'litellmApiKey', keyLabel: 'virtual key' }),
 });
 
 /**
@@ -363,65 +359,23 @@ const CLAUDE = Object.freeze({
 });
 
 /**
- * LM Studio (local, OpenAI-compatible) provider configuration.
- *
- * LM Studio serves an OpenAI-compatible API (default http://localhost:1234/v1),
- * so — like Ollama — it needs no credentials and is meant for a local, single-user
- * deployment. It exists alongside Ollama because some models are only available in
- * LM Studio's catalog. The operator-supplied host is stored server-side; the
- * browser only chooses the host + model.
- *
- * `defaultHost` is env-overridable (LMSTUDIO_HOST). `apiPath` is the OpenAI-compatible
- * mount LM Studio exposes; access tokens/models are used against `${host}${apiPath}`.
+ * Shared context-budget defaults for the provider-agnostic prompt-window engine
+ * (packages/shared/src/agent/lmstudio-context.js, used by the Codex, Hugging
+ * Face, and Antigravity managed-ChatOpenAI paths). The local-inference providers
+ * (Ollama / LM Studio / oMLX) were removed; these are the conservative fallbacks
+ * those providers used, kept as the engine's own defaults:
+ *   charsPerToken      — chars→tokens estimate used for the (model-agnostic)
+ *                        budget. Deliberately low (code is token-dense) so we
+ *                        over-estimate tokens and trim conservatively rather
+ *                        than under-count and overflow.
+ *   promptMarginTokens — fixed headroom left under the window for chat-template
+ *                        framing the char estimate doesn't see.
+ *   summaryMaxTokens   — output cap for the 'summarize' mode's condensed note.
  */
-const LMSTUDIO = Object.freeze({
-  defaultHost: proxied('/lmstudio', process.env.LMSTUDIO_HOST, 'http://localhost:1234'),
-  apiPath: process.env.LMSTUDIO_API_PATH || '/v1',
-  // Per-request timeout for LM Studio calls. The OpenAI SDK default is 600000ms
-  // (10 min); a large local reasoning model (e.g. a 35B) can spend longer than
-  // that on a single coder turn and hit "Request timed out." Default 30 min,
-  // env-overridable. Pair with a small retry count so a genuine timeout isn't
-  // retried 2× (the SDK default), which would triple the wait.
-  requestTimeoutMs: Number(process.env.LMSTUDIO_REQUEST_TIMEOUT_MS) || 30 * 60 * 1000,
-  maxRetries: Number.isFinite(Number(process.env.LMSTUDIO_MAX_RETRIES)) ? Number(process.env.LMSTUDIO_MAX_RETRIES) : 1,
-  // Prompt-budget trimming. The deep agent re-sends its whole (growing) history
-  // each turn; LM Studio's loaded context window is fixed, so an unbounded history
-  // eventually overflows it ("...tokens to keep from the initial prompt is greater
-  // than the context length"). We trim the oldest turns to fit a token budget.
-  //   charsPerToken     — chars→tokens estimate used for the (model-agnostic) budget.
-  //                       Deliberately low (code is token-dense) so we over-estimate
-  //                       tokens and trim conservatively rather than under-count and
-  //                       overflow. Raise for prose-heavy workloads.
-  //   promptMarginTokens — fixed headroom left under the window for chat-template
-  //                       framing the char estimate doesn't see.
-  charsPerToken: Number(process.env.LMSTUDIO_CHARS_PER_TOKEN) || 3,
-  promptMarginTokens: Number(process.env.LMSTUDIO_PROMPT_MARGIN_TOKENS) || 1024,
-  // Output budget for the summarization sub-call ('summarize' context mode): the
-  // condensed history note is capped to this many tokens so it stays compact.
-  summaryMaxTokens: Number(process.env.LMSTUDIO_SUMMARY_MAX_TOKENS) || 1024,
-});
-
-/** Ollama local inference; proxy mode pins its target in the sidecar env. */
-const OLLAMA = Object.freeze({
-  defaultHost: proxied('/ollama', process.env.OLLAMA_HOST, 'http://localhost:11434'),
-});
-
-/**
- * oMLX (local, OpenAI-compatible) provider configuration.
- *
- * oMLX serves multiple MLX models on Apple Silicon and exposes its OpenAI API
- * below `/v1`. Keep its runtime knobs separate from LM Studio: the two servers
- * accept different provider-native request fields even though both implement
- * Chat Completions.
- */
-const OMLX = Object.freeze({
-  defaultHost: proxied('/omlx', process.env.OMLX_HOST, 'http://127.0.0.1:8000'),
-  apiPath: process.env.OMLX_API_PATH || '/v1',
-  requestTimeoutMs: Number(process.env.OMLX_REQUEST_TIMEOUT_MS) || 30 * 60 * 1000,
-  maxRetries: Number.isFinite(Number(process.env.OMLX_MAX_RETRIES)) ? Number(process.env.OMLX_MAX_RETRIES) : 1,
-  charsPerToken: Number(process.env.OMLX_CHARS_PER_TOKEN) || 3,
-  promptMarginTokens: Number(process.env.OMLX_PROMPT_MARGIN_TOKENS) || 1024,
-  summaryMaxTokens: Number(process.env.OMLX_SUMMARY_MAX_TOKENS) || 1024,
+const CONTEXT_BUDGET = Object.freeze({
+  charsPerToken: Number(process.env.CONTEXT_BUDGET_CHARS_PER_TOKEN) || 3,
+  promptMarginTokens: Number(process.env.CONTEXT_BUDGET_PROMPT_MARGIN_TOKENS) || 1024,
+  summaryMaxTokens: Number(process.env.CONTEXT_BUDGET_SUMMARY_MAX_TOKENS) || 1024,
 });
 
 /**
@@ -706,10 +660,6 @@ const ORG_SERVICE_PORT = Number(process.env.ORG_SERVICE_PORT) || 8000;
 // Settings-policy service (Python/FastAPI, Firestore). Local default 8100 so it
 // does not clash with the org service's 8000 when both run on one host.
 const SETTINGS_SERVICE_PORT = Number(process.env.SETTINGS_SERVICE_PORT) || 8100;
-// Self-hosted LiteLLM proxy. The upstream image listens on 4000 and keeps that port
-// in Cloud Run, where the container owns the instance — but 4000 is already the
-// gateway's local port, so a single-host dev profile uses 4090.
-const LITELLM_SERVICE_PORT = Number(process.env.LITELLM_SERVICE_PORT) || 4090;
 const SERVICES = Object.freeze({
   gatewayPort: PORT,
   agentPort: AGENT_SERVICE_PORT,
@@ -735,11 +685,6 @@ const SERVICES = Object.freeze({
   settingsUrl: process.env.SETTINGS_URL || (process.env.NODE_ENV === 'production' ? '' : `http://localhost:${SETTINGS_SERVICE_PORT}`),
   layaUrl: process.env.LAYA_INFERENCE_URL || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:8088'),
   clmUrl: process.env.CLM_INFERENCE_URL || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:8089'),
-  // Self-hosted LiteLLM proxy (LLM gateway + request tracing). Empty when unset in
-  // production so an unconfigured deployment simply cannot satisfy the litellm flag
-  // rather than silently sending LLM traffic to localhost.
-  litellmPort: LITELLM_SERVICE_PORT,
-  litellmUrl: process.env.LITELLM_URL || (process.env.NODE_ENV === 'production' ? '' : `http://localhost:${LITELLM_SERVICE_PORT}`),
   skillRouter: Object.freeze({
     backend: process.env.SKILL_ROUTER_BACKEND || 'laya',
     timeoutMs: Math.max(10, Number(process.env.SKILL_ROUTER_TIMEOUT_MS) || 150),
@@ -988,7 +933,7 @@ const CONFIG = Object.freeze({
   EGRESS_PROXY_INCLUDE_SDK,
   // Per-request LangSmith LLM Gateway feature flag (availability gate + bases).
   LLM_GATEWAY,
-  // Per-request self-hosted LiteLLM proxy feature flag (same shape as above).
+  // Billing-only self-hosted LiteLLM base/admin key (see LITELLM above).
   LITELLM,
   // The llm-gateway selector's mode table, shared by every hop that validates
   // or threads the per-request flag.
@@ -1026,28 +971,14 @@ const CONFIG = Object.freeze({
   // tasks, preparing a business). Acceptance is recorded per user/org against
   // this version; bumping it re-prompts everyone. Trusted server-side config.
   EULA_VERSION: String(process.env.EULA_VERSION || '1.0.0'),
-  // Deep-agent LLM providers.
-  LLM_PROVIDERS: ['ollama', 'lmstudio', 'omlx', 'codex', 'claude', 'huggingface', 'antigravity', 'qoder'],
-  // How each local provider constrains JSON output for the planner's structured
-  // calls. Not every model/engine accepts the same format (e.g. some LM Studio
-  // engines reject `json_object` and require `json_schema` or `text`), so the
-  // operator can pick a compatible mode per provider.
-  //   ollama:   'json'        → Ollama `format: 'json'` (native constrained mode)
-  //             'text'        → prompt-driven only (parsed loosely)
-  //   lmstudio: 'text'        → prompt-driven only; most compatible (default)
-  //             'json_object' → OpenAI-style `response_format: json_object`
-  //             'json_schema' → OpenAI-style structured output (permissive object)
-  OLLAMA_JSON_MODES: ['json', 'text'],
-  LMSTUDIO_JSON_MODES: ['text', 'json_object', 'json_schema'],
-  OMLX_JSON_MODES: ['text', 'json_object', 'json_schema'],
-  // How the LM Studio provider keeps the deep-agent prompt within the loaded window
-  // (only acts when the prompt exceeds it): summarize old turns, trim (drop) them,
-  // or none (send as-is — may overflow). 'summarize' preserves the most context.
-  LMSTUDIO_CONTEXT_MODES: ['summarize', 'trim', 'none'],
-  OMLX_CONTEXT_MODES: ['summarize', 'trim', 'none'],
-  // Codex reuses the same prompt-budget strategy as the local providers. Default
-  // is 'trim' (no extra hosted call); 'summarize' condenses old turns via one
-  // extra Codex call, 'none' sends the history as-is.
+  // Deep-agent LLM providers. The local-inference providers (ollama, lmstudio,
+  // omlx) were removed; stored settings still naming one fail validation and
+  // resolve to the not-configured error path (no migration).
+  LLM_PROVIDERS: ['codex', 'claude', 'huggingface', 'antigravity', 'qoder'],
+  // Codex keeps the deep-agent prompt within its context window on long runs
+  // (only acts when the prompt overflows): summarize old turns, trim (drop)
+  // them, or none (send as-is — may overflow). 'trim' is the default (no extra
+  // hosted call); 'summarize' condenses old turns via one extra Codex call.
   CODEX_CONTEXT_MODES: ['summarize', 'trim', 'none'],
   // Retry an LLM stream once, by default, on a transient/in-stream error (an
   // OpenAI stream `error` event, a 5xx/429, or a dropped connection). These
@@ -1057,9 +988,7 @@ const CONFIG = Object.freeze({
   LLM_STREAM_RETRIES: Number.isFinite(Number(process.env.LLM_STREAM_RETRIES)) ? Number(process.env.LLM_STREAM_RETRIES) : 1,
   OAUTH,
   CLAUDE,
-  OLLAMA,
-  LMSTUDIO,
-  OMLX,
+  CONTEXT_BUDGET,
   HUGGINGFACE,
   ANTIGRAVITY,
   QODER,

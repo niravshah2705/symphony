@@ -202,19 +202,16 @@ The canonical prefix→upstream map is `EGRESS_ROUTES`
 | OpenAI / Codex Responses | `/openai` | `codex-api` / `codex-chatgpt` | `openaiApiKey` / `codexTokenBundle` |
 | Bedrock bearer | (AWS SDK, gateway-injected) | — | — |
 | Gemini API | `/gemini`, `/gemini-native` | `apiKey` | `geminiApiKey` |
-| LiteLLM gateway | `/litellm` | `apiKey` (bearer) | `litellmApiKey` (per-org vault) |
-| LiteLLM (direct/local) | `LITELLM_URL` | bearer | `litellmApiKey` |
 | LangSmith LLM GW | `/llmgw` | `llm-gateway` | `langsmithGatewayApiKey` |
 | AgentGateway | `/agentgw` | `apiKey` | `fleetGatewayApiKey` |
-| OpenRouter / Ollama / LMStudio / oMLX / HF | `/openrouter` `/ollama` `/lmstudio` `/omlx` `/hf` | apiKey/url-secret | provider keys |
+| OpenRouter / HF | `/openrouter` `/hf` | apiKey | `openrouterApiKey` / `huggingfaceApiKey` |
 
 - **Qoder cannot be proxied.** The sidecar cannot broker the qodercli endpoint, so a proxied Qoder
   run fails closed with `runtime_unavailable` (503): `packages/shared/src/agent/harnesses/qoder.js`.
-- LLM Gateway is a **per-request feature flag** (`X-AI-Fleet-Llm-Gateway: langsmith|litellm`) gated by
-  `LLM_GATEWAY_ENABLED` / `LITELLM_GATEWAY_ENABLED`. Mode list is `CONFIG.LLM_GATEWAY_MODES`
+- LLM Gateway is a **per-request feature flag** (`X-AI-Fleet-Llm-Gateway: langsmith`) gated by
+  `LLM_GATEWAY_ENABLED`. Mode list is `CONFIG.LLM_GATEWAY_MODES`
   (`packages/shared-core/src/config.js`) — never re-spell `=== 'langsmith'` mid-pipe. The flag changes
-  **routing only**, never model selection; LiteLLM matches the **bare** model id verbatim, so its
-  catalog entries must equal the bare id (`llm.js` `wireModelId`). See
+  **routing only**, never model selection (`llm.js` `wireModelId`). See
   [`LLM_GATEWAY.md`](./LLM_GATEWAY.md).
 
 ## 4. Parameters / environment variables

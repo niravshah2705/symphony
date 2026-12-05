@@ -41,9 +41,6 @@ substitutions:
   _EMAIL_FROM: ""
   _PIPELINE_ORCHESTRATOR_ENABLED: "false"
   _SETTINGS_OPERATOR_INVOKER: ""
-  _OMLX_PROXY_UPSTREAM: ""
-  _OLLAMA_PROXY_UPSTREAM: ""
-  _LMSTUDIO_PROXY_UPSTREAM: ""
   # Empty derives the URL of the GCS object published by this pipeline.
   # Set an explicit HTTPS URL when a custom domain/CDN fronts the SPA.
   _EMAIL_PUBLIC_APP_URL: ""
@@ -378,9 +375,6 @@ steps:
           -var="custom_domain=$${CUSTOM_DOMAIN_ARG}" \
           -var="pipeline_orchestrator_enabled=${_PIPELINE_ORCHESTRATOR_ENABLED}" \
           -var="settings_operator_invoker=${_SETTINGS_OPERATOR_INVOKER}" \
-          -var="omlx_proxy_upstream=${_OMLX_PROXY_UPSTREAM}" \
-          -var="ollama_proxy_upstream=${_OLLAMA_PROXY_UPSTREAM}" \
-          -var="lmstudio_proxy_upstream=${_LMSTUDIO_PROXY_UPSTREAM}" \
           -var="email_smtp_host=${_EMAIL_SMTP_HOST}" \
           -var="email_smtp_port=${_EMAIL_SMTP_PORT}" \
           -var="email_smtp_secure=${_EMAIL_SMTP_SECURE}" \

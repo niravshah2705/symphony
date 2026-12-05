@@ -30,9 +30,6 @@ services:
       PROXY_ORG_ID: "${PROXY_ORG_ID:?set an organization id}"
       SETTINGS_URL: "${SETTINGS_URL:?set the settings service URL}"
       ORG_INTERNAL_API_TOKEN: "${ORG_INTERNAL_API_TOKEN:?set the org-scoped settings token}"
-      OMLX_PROXY_UPSTREAM: "${OMLX_PROXY_UPSTREAM:-}"
-      OLLAMA_PROXY_UPSTREAM: "${OLLAMA_PROXY_UPSTREAM:-}"
-      LMSTUDIO_PROXY_UPSTREAM: "${LMSTUDIO_PROXY_UPSTREAM:-}"
     healthcheck:
       # node:alpine has no curl; use a tiny inline Node probe.
       test:

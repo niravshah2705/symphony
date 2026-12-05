@@ -21,11 +21,8 @@ explains what the software does, and points you at the code you'll be working in
 | ----------- | ----- |
 | **Node.js ≥ 22** | Services and the `adlc` CLI target Node 22 (the deploy images are `node:22-alpine`). Check with `node -v`. |
 | **A Linear account + personal API key** | Create one at <https://linear.app/settings/api>. Required for every feature. |
-| **LLM routes** (for the agents only) | For full routing, configure one local preset (Ollama, LM Studio, or OMLX) and one hosted preset (OpenAI or Claude OAuth). Not needed just to browse projects/board. |
+| **LLM routes** (for the agents only) | Configure one hosted preset (OpenAI or Claude OAuth). Not needed just to browse projects/board. |
 | **git** | Required by the **code-writer** agent (it clones and pushes). |
-| **Ollama** (optional) | Only if you use the Ollama local route. Install from <https://ollama.com>, then `ollama pull gpt-oss:20b` (or another model offered by the preset dropdown). |
-| **LM Studio** (optional) | Only if you use the LM Studio local provider (handy for models not in Ollama's catalog). Install from <https://lmstudio.ai>, load a **tool-capable** model, then start its server (Developer → Start Server, default `http://localhost:1234`). |
-| **OMLX** (optional) | Only if you use the OMLX local provider. On an Apple Silicon Mac running macOS 15 or newer, install and start [OMLX](https://github.com/jundot/omlx) with a model or profile available; its default origin is `http://127.0.0.1:8000`. |
 
 No database, no build step, no framework — the frontend is plain ES modules
 served straight from `public/`.
@@ -104,18 +101,11 @@ required for normal use. Secrets are validated and stored **server-side** in
    switch it on in the same section.)
 2. **Task Models** → assign a model to each task role ("models as tasks"):
    **Thinking** (planner), **Execution** (coder), **Testing** (tester), and
-   **Deployment** (retired deploy stage). Each role picks any provider — local (Ollama / LM Studio / OMLX) or
-   hosted (OpenAI / Anthropic). Selecting a preset applies its model,
+   **Deployment** (retired deploy stage). Each role picks a
+   hosted provider (OpenAI / Anthropic). Selecting a preset applies its model,
    context/output budgets, sampling, JSON mode, and native reasoning control
    together. Expand **Customize parameters** only for an override; **Reset to
    recommended** restores the JSON catalog values.
-   - **Local providers (Ollama / LM Studio / OMLX)** — detected compatible model
-     ids can be mapped from the status row. Configure the local connection in its
-     card (defaults: Ollama `:11434`, LM Studio `:1234`, OMLX
-     `http://127.0.0.1:8000`). Ollama and LM Studio need no key; OMLX accepts
-     either the origin or a trailing `/v1`, discovers models from `GET /v1/models`,
-     and only needs a key when its server has API-key protection enabled. LM
-     Studio's context must match the loaded model context.
    - **Hosted providers (OpenAI / Anthropic)** — provision Codex out of band with
      the IAM-authenticated `adlc admin codex import --org-id <uuid>
      --settings-url <url>` command. Browser login is removed. For Claude, click
@@ -160,8 +150,8 @@ skills, builds the `deepagents` agent (FilesystemBackend for the planner,
 LocalShellBackend for the coder), and runs it. Both share the LLM provider factory
 (`agent/llm.js` → `resolveLlm`), which resolves a model by **task role**: the
 planner runs on **`thinking`**, coder on **`execution`**, tester on **`testing`**.
-Each role independently names any provider — local (Ollama / LM Studio) or hosted
-(OpenAI / Anthropic) — and reuses that provider's shared config block. Repoint a
+Each role independently names a hosted
+provider (OpenAI / Anthropic) — and reuses that provider's shared config block. Repoint a
 role in **Settings → Task Models** to change which model runs that task.
 
 > **Legacy note:** the planner may still stamp `local`/`hosted` size labels under
@@ -317,16 +307,6 @@ The full table lives in the root `README.md` (§ *API*). Most-used endpoints:
 - **Agent tab returns 403** → assume a role in **Settings** (server-enforced).
 - **Enrichment never runs** → the scheduler only processes projects once a role is
   assumed, the selected scope reports a ready Linear credential, and an LLM provider is fully configured.
-- **Ollama model is missing/incompatible** → install the model named by the
-  preset (`gpt-oss:20b` is the practical default) or use the compatible-model
-  action shown in Settings. Local inference speed depends heavily on hardware.
-- **LM Studio "not reachable" / empty model list** → start its server (Developer →
-  Start Server) and load a **tool-capable** model; the host must match (default
-  `http://localhost:1234`). Reload Settings after starting it.
-- **OMLX "not reachable" / empty model list** → start OMLX and make a model or
-  profile available. The host can be `http://127.0.0.1:8000` or the equivalent
-  `/v1` base; check the saved API key when the server requires authentication,
-  then use **Refresh models** in Settings.
 - **Code-writer does nothing** → set `CODER_REPO_URL`, and start the monitor
   (`POST /api/coder/monitor {"action":"start"}`) or run a single ticket.
 - **`data/` is git-ignored** — it holds your secrets, config, and jobs. Don't commit it.

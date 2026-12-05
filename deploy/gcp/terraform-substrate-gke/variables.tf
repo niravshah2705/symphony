@@ -394,7 +394,7 @@ variable "agentgateway_ingress_hostname" {
 }
 
 variable "agentgateway_llm_upstream_host" {
-  description = "Bare host of the LiteLLM proxy agentgateway forwards to (no scheme, no path), e.g. litellm-proxy-abc123.a.run.app. The egress boundary depends on this being the only LLM target the gateway knows."
+  description = "Bare host of the LiteLLM proxy agentgateway forwards to (no scheme, no path), e.g. the in-cluster litellm.litellm.svc.cluster.local (the fleet Cloud Run gateway was removed 2026-12). The egress boundary depends on this being the only LLM target the gateway knows."
   type        = string
   default     = ""
 
@@ -405,13 +405,13 @@ variable "agentgateway_llm_upstream_host" {
 }
 
 variable "agentgateway_llm_upstream_port" {
-  description = "Port of the LiteLLM proxy. 443 for a TLS origin (the Cloud Run default); 8080 only when pointed at a cluster-local Service."
+  description = "Port of the LiteLLM proxy. 443 for a TLS origin; 4000 for the in-cluster LiteLLM Service (the fleet default since the Cloud Run gateway was removed)."
   type        = number
   default     = 443
 }
 
 variable "agentgateway_llm_upstream_tls" {
-  description = "Forward to LiteLLM over TLS, setting SNI to the upstream host. True for a run.app / public origin; set false only for a cluster-local Service where the mesh or loopback terminates."
+  description = "Forward to LiteLLM over TLS, setting SNI to the upstream host. True only for a public origin; false (with the in-cluster Service as host) is the current shape, where the cluster network or mesh terminates."
   type        = bool
   default     = true
 }
@@ -425,11 +425,13 @@ variable "agentgateway_provider_key_secret" {
 variable "agentgateway_models" {
   description = <<-EOT
     Model ids the gateway may serve — the allowlist that the tenant's virtual
-    key is scoped to. Must equal every `model_name` in
-    deploy/litellm/config.yaml, which in turn must equal the `model` field of
-    every claude/codex preset in packages/shared/src/agent/model-presets.js.
-    deploy/gcp/agentgateway-config.test.js fails CI on drift, because the
-    runtime symptom of a missing entry is a 403 in the middle of a coding run.
+    key is scoped to. Must equal the model names the in-cluster LiteLLM serves,
+    i.e. the litellm-era rows of deploy/billing/credit-rates.yaml (the fleet
+    deploy/litellm/config.yaml was removed 2026-12), which in turn must equal
+    the `model` field of every claude/codex preset in
+    packages/shared/src/agent/model-presets.js. Deploy-billing CI pins the card
+    against this list, because the runtime symptom of a missing entry is a 403
+    in the middle of a coding run.
     Empty renders a deny-everything rule rather than an allow-all rule.
   EOT
   type        = list(string)

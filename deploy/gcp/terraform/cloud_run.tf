@@ -112,27 +112,8 @@ locals {
       PROXY_CAPABILITIES = "egress"
       SETTINGS_URL       = local.settings_url
     },
-    trimspace(var.omlx_proxy_upstream) != "" ? {
-      OMLX_PROXY_UPSTREAM = trimspace(var.omlx_proxy_upstream)
-    } : {},
-    trimspace(var.ollama_proxy_upstream) != "" ? {
-      OLLAMA_PROXY_UPSTREAM = trimspace(var.ollama_proxy_upstream)
-    } : {},
-    trimspace(var.lmstudio_proxy_upstream) != "" ? {
-      LMSTUDIO_PROXY_UPSTREAM = trimspace(var.lmstudio_proxy_upstream)
-    } : {},
-    # Self-hosted LiteLLM gateway (litellm.tf). The real origin lives ONLY here on
-    # the sidecar — an agent container must not learn it, because model-generated
-    # code in the coder could otherwise drive an arbitrary target through the
-    # /litellm passthrough. Empty while var.litellm_enabled is false, so the route
-    # fails closed instead of relaying. Operators additionally set
-    # LITELLM_GATEWAY_ENABLED on the agent services to admit the browser flag,
-    # exactly as LLM_GATEWAY_ENABLED is supplied out-of-band today.
-    trimspace(local.litellm_url) != "" ? {
-      LITELLM_PROXY_UPSTREAM = local.litellm_url
-    } : {},
-    # agentgateway (the in-cluster L7 front for LLM, MCP and A2A). Same rule as
-    # LiteLLM, one gateway later: the origin lives ONLY on the sidecar, because
+    # agentgateway (the in-cluster L7 front for LLM, MCP and A2A): the origin lives
+    # ONLY on the sidecar, because
     # the /agentgw route forwards any sub-path and model-generated code in the
     # coder would otherwise drive an arbitrary target through a front that holds
     # a real provider key.

@@ -73,14 +73,14 @@ function messageCharLength(message) {
 }
 
 /** Token estimate for a free-text string. */
-function estimateTextTokens(text, charsPerToken = CONFIG.LMSTUDIO.charsPerToken) {
-  const cpt = Number(charsPerToken) || CONFIG.LMSTUDIO.charsPerToken;
+function estimateTextTokens(text, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
+  const cpt = Number(charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
   return Math.ceil((typeof text === 'string' ? text.length : 0) / cpt);
 }
 
 /** Model-agnostic token estimate for a single chat message (over-estimates by design). */
-function estimateMessageTokens(message, charsPerToken = CONFIG.LMSTUDIO.charsPerToken) {
-  const cpt = Number(charsPerToken) || CONFIG.LMSTUDIO.charsPerToken;
+function estimateMessageTokens(message, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
+  const cpt = Number(charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
   return Math.ceil(messageCharLength(message) / cpt) + LMSTUDIO_MESSAGE_TOKEN_OVERHEAD;
 }
 
@@ -116,7 +116,7 @@ function serializeMessageForSummary(message) {
  * dropped or summarized). A tool result never leads the tail — its assistant
  * tool_call sits in the middle — so it is moved into the middle instead.
  */
-function splitForBudget(messages, { budget, summaryReserve = 0, charsPerToken = CONFIG.LMSTUDIO.charsPerToken }) {
+function splitForBudget(messages, { budget, summaryReserve = 0, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken }) {
   const cost = (m) => estimateMessageTokens(m, charsPerToken);
   const head = [];
   let i = 0;
@@ -144,7 +144,7 @@ function splitForBudget(messages, { budget, summaryReserve = 0, charsPerToken = 
  * and OpenAI-compatible APIs reject an orphaned tool message). budgetTokens <= 0 (or
  * a history that already fits) is a pass-through.
  */
-function trimMessagesForBudget(messages, budgetTokens, charsPerToken = CONFIG.LMSTUDIO.charsPerToken) {
+function trimMessagesForBudget(messages, budgetTokens, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
   if (!Array.isArray(messages) || !(budgetTokens > 0)) return messages;
   if (totalTokens(messages, charsPerToken) <= budgetTokens) return messages;
   const { head, tail } = splitForBudget(messages, { budget: budgetTokens, summaryReserve: 0, charsPerToken });
@@ -209,7 +209,7 @@ async function prepareMessages({ messages, mode, budget, charsPerToken, summaryM
   if (totalTokens(messages, charsPerToken) <= budget) return messages; // only when bigger
   if (mode !== 'summarize') return trimMessagesForBudget(messages, budget, charsPerToken);
 
-  const reserve = Number(summaryMaxTokens) || CONFIG.LMSTUDIO.summaryMaxTokens;
+  const reserve = Number(summaryMaxTokens) || CONFIG.CONTEXT_BUDGET.summaryMaxTokens;
   const { head, middle, tail } = splitForBudget(messages, { budget, summaryReserve: reserve, charsPerToken });
   if (!middle.length) return trimMessagesForBudget(messages, budget, charsPerToken);
 

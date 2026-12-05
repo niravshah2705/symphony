@@ -16,7 +16,6 @@ const {
   presetForModel,
   sanitizeModelId,
   runtimePresetForProfile,
-  neutralLocalPreset,
   isPurposeRole,
   MODEL_ROLES,
 } = require('@software-factory/shared/agent/model-presets');
@@ -54,11 +53,13 @@ const ROLE_KEYS = Object.freeze({
   testing: { provider: 'testingLlmProvider', preset: 'testingLlmPresetId' },
   deployment: { provider: 'deploymentLlmProvider', preset: 'deploymentLlmPresetId' },
 });
-// BYoM ("Bring Your Own Model") providers: the local-inference runtimes plus the
-// Hugging Face hosted router. Codex/Claude/Antigravity/Qoder are the managed
-// hosted providers. Qoder is harness-only: qodercli owns inference, so a role
-// set to it only works with the Qoder Agent SDK runtime.
-const BYOM_PROVIDERS = Object.freeze(['ollama', 'lmstudio', 'omlx', 'huggingface']);
+// BYoM ("Bring Your Own Model") providers: the Hugging Face hosted router. The
+// local-inference runtimes (Ollama, LM Studio, oMLX) were removed with no
+// replacement, and stored settings rows naming them are trimmed, never mapped.
+// Codex/Claude/Antigravity/Qoder are the managed hosted providers. Qoder is
+// harness-only: qodercli owns inference, so a role set to it only works with the
+// Qoder Agent SDK runtime.
+const BYOM_PROVIDERS = Object.freeze(['huggingface']);
 const HOSTED_PROVIDERS = Object.freeze(['codex', 'claude', 'antigravity', 'qoder']);
 
 // Every purpose role now has a live pipeline consumer, so the persisted
@@ -163,66 +164,28 @@ function publicSettings() {
     repositoryConfigured: false,
     // Deep-agent provider slots. `llmProvider` = GLOBAL (hosted) slot (planner +
     // coder's hosted/unlabeled route); `byomProvider` = BYoM slot (coder's
-    // "byom"/XS route). BYoM providers are Ollama, LM Studio, oMLX, or Hugging
-    // Face; hosted providers are OpenAI/Codex or Anthropic/Claude.
-    llmProvider: s.llmProvider || 'ollama',
-    byomProvider: s.byomProvider || 'lmstudio',
+    // "byom"/XS route). The only BYoM provider is Hugging Face; hosted providers
+    // are Codex/Claude/Antigravity/Qoder. No local-runtime defaults remain: an
+    // unset slot stays null here and the run surfaces the not-configured path.
+    llmProvider: s.llmProvider || null,
+    byomProvider: s.byomProvider || null,
     hostedLlmPresetId: s.hostedLlmPresetId || 'custom',
     byomPresetId: s.byomPresetId || 'custom',
     // Task-model roles. Each names a provider and reuses that provider's block:
     // thinking → planner, execution → coder, testing → reserved tool calling,
     // deployment → deployer/release stage.
-    thinkingLlmProvider: s.thinkingLlmProvider || s.llmProvider || 'ollama',
+    thinkingLlmProvider: s.thinkingLlmProvider || s.llmProvider || null,
     thinkingLlmPresetId: s.thinkingLlmPresetId || 'custom',
-    executionLlmProvider: s.executionLlmProvider || s.llmProvider || 'ollama',
+    executionLlmProvider: s.executionLlmProvider || s.llmProvider || null,
     executionLlmPresetId: s.executionLlmPresetId || 'custom',
-    testingLlmProvider: s.testingLlmProvider || s.llmProvider || 'ollama',
+    testingLlmProvider: s.testingLlmProvider || s.llmProvider || null,
     testingLlmPresetId: s.testingLlmPresetId || 'custom',
-    deploymentLlmProvider: s.deploymentLlmProvider || s.llmProvider || 'ollama',
+    deploymentLlmProvider: s.deploymentLlmProvider || s.llmProvider || null,
     deploymentLlmPresetId: s.deploymentLlmPresetId || 'custom',
     // Complexity slider tier. Derived: the stored tier is returned only while the
     // current settings still match it, else 'custom' (a manual model/param change
     // diverges it). Metadata only; the per-role fields above drive resolution.
     complexityTier: effectiveComplexityTier(s),
-    ollamaHost: s.ollamaHost,
-    ollamaModel: s.ollamaModel,
-    ollamaContextWindow: s.ollamaContextWindow,
-    ollamaNumTokens: s.ollamaNumTokens,
-    ollamaTemperature: s.ollamaTemperature ?? null,
-    ollamaTopP: s.ollamaTopP ?? null,
-    ollamaTopK: s.ollamaTopK ?? null,
-    ollamaRepeatPenalty: s.ollamaRepeatPenalty ?? null,
-    ollamaReasoningEffort: s.ollamaReasoningEffort || 'none',
-    ollamaReasoningAdapter: s.ollamaReasoningAdapter || 'none',
-    ollamaJsonMode: s.ollamaJsonMode || 'json',
-    // LM Studio (local, OpenAI-compatible) — an alternative local provider.
-    lmstudioHost: s.lmstudioHost,
-    lmstudioModel: s.lmstudioModel,
-    lmstudioContextWindow: s.lmstudioContextWindow,
-    lmstudioNumTokens: s.lmstudioNumTokens,
-    lmstudioTemperature: s.lmstudioTemperature ?? null,
-    lmstudioTopP: s.lmstudioTopP ?? null,
-    lmstudioTopK: s.lmstudioTopK ?? null,
-    lmstudioRepeatPenalty: s.lmstudioRepeatPenalty ?? null,
-    lmstudioReasoningEffort: s.lmstudioReasoningEffort || 'none',
-    lmstudioReasoningAdapter: s.lmstudioReasoningAdapter || 'none',
-    lmstudioJsonMode: s.lmstudioJsonMode || 'text',
-    lmstudioContextMode: s.lmstudioContextMode || 'summarize',
-    // oMLX (local, OpenAI-compatible). The optional API key is never returned.
-    omlxHost: s.omlxHost,
-    omlxModel: s.omlxModel,
-    omlxContextWindow: s.omlxContextWindow,
-    omlxNumTokens: s.omlxNumTokens,
-    omlxTemperature: s.omlxTemperature ?? null,
-    omlxTopP: s.omlxTopP ?? null,
-    omlxTopK: s.omlxTopK ?? null,
-    omlxRepeatPenalty: s.omlxRepeatPenalty ?? null,
-    omlxReasoningEffort: s.omlxReasoningEffort || 'none',
-    omlxReasoningAdapter: s.omlxReasoningAdapter || 'none',
-    omlxJsonMode: s.omlxJsonMode || 'text',
-    omlxContextMode: s.omlxContextMode || 'summarize',
-    hasOmlxApiKey: false,
-    maskedOmlxApiKey: '',
     // Hosted model values are not secrets; OAuth tokens remain masked in their
     // dedicated status endpoints.
     codexModel: s.codexModel,
@@ -299,10 +262,10 @@ function publicSettings() {
 }
 
 /**
- * Validate an operator-supplied local inference host. This
- * is a local single-user tool, so localhost is the intended target (unlike a
- * public SSRF sink). We only enforce a well-formed http/https URL; the host is
- * stored server-side and is never taken from a request parameter at call time.
+ * Validate an operator-supplied inference host. This is a local single-user
+ * tool, so localhost is an intended target (unlike a public SSRF sink). We only
+ * enforce a well-formed http/https URL; the host is stored server-side and is
+ * never taken from a request parameter at call time.
  */
 function normalizeHost(value, fallback) {
   const raw = String(value || '').trim();
@@ -316,8 +279,8 @@ function normalizeHost(value, fallback) {
   }
 }
 
-/** Accept either the oMLX server origin or its documented `/v1` client URL. */
-function normalizeOmlxHost(value, fallback) {
+/** Accept either the OpenAI-compatible server origin or its documented `/v1` client URL. */
+function normalizeOpenAiV1Host(value, fallback) {
   const normalized = normalizeHost(value, fallback);
   return String(normalized || '').replace(/\/v1\/?$/i, '');
 }
@@ -363,9 +326,6 @@ async function selectionPreset(provider, model) {
   // the Codex-only `ultra` level, so resolve even known models through its
   // backend-specific discovery fallback below.
   if (preset && !(provider === 'codex' && CONFIG.OAUTH.backend === 'api')) return preset;
-  if (provider === 'ollama' || provider === 'lmstudio' || provider === 'omlx') {
-    return neutralLocalPreset(provider, model);
-  }
 
   // Lazy import keeps the static catalog usable if discovery is temporarily
   // unavailable during startup or an installation upgrade.
@@ -437,20 +397,9 @@ router.put('/llm-preset', (req, res) => {
     });
   }
   const patch = settingsPatchForPreset(preset, overrides);
-  if (preset.provider === 'ollama' && overrides.host !== undefined) {
-    patch.ollamaHost = normalizeHost(overrides.host, current.ollamaHost);
-  }
-  if (preset.provider === 'lmstudio' && overrides.host !== undefined) {
-    patch.lmstudioHost = normalizeHost(overrides.host, current.lmstudioHost);
-  }
-  if (preset.provider === 'omlx') {
-    if (overrides.host !== undefined) {
-      patch.omlxHost = normalizeOmlxHost(overrides.host, current.omlxHost || CONFIG.OMLX.defaultHost);
-    }
-  }
   if (preset.provider === 'huggingface') {
     if (overrides.host !== undefined) {
-      patch.huggingfaceHost = normalizeOmlxHost(overrides.host, current.huggingfaceHost || CONFIG.HUGGINGFACE.defaultHost);
+      patch.huggingfaceHost = normalizeOpenAiV1Host(overrides.host, current.huggingfaceHost || CONFIG.HUGGINGFACE.defaultHost);
     }
   }
   if (preset.provider === 'antigravity') {
@@ -534,160 +483,6 @@ router.put('/complexity', (req, res) => {
 router.put('/', (_req, res) => res.status(400).json({
   error: 'linearApiKey is no longer accepted here. Store it in the organization or project vault.',
 }));
-
-// PUT /api/settings/llm — save the local Ollama configuration for the deep agent.
-// Provider selection is separate (PUT /api/settings/provider), so saving Ollama
-// settings does not silently switch an operator off the Codex provider.
-router.put('/llm', (req, res) => {
-  const b = req.body || {};
-  const current = getSettings();
-  const hasModelOverride = b.ollamaModel !== undefined;
-  const model = hasModelOverride ? String(b.ollamaModel).trim() : current.ollamaModel;
-  const matchedPreset = presetForModel('ollama', model);
-  const currentPreset = presetForModel('ollama', current.ollamaModel);
-  const modelFamilyChanged = hasModelOverride && (matchedPreset
-    ? !currentPreset || currentPreset.id !== matchedPreset.id
-    : model !== current.ollamaModel);
-  const preservedAdapter = ['ollama-think-effort', 'ollama-think-toggle'].includes(current.ollamaReasoningAdapter)
-    ? current.ollamaReasoningAdapter
-    : 'none';
-  const reasoningAdapter = matchedPreset
-    ? matchedPreset.capabilities.reasoningAdapter
-    : hasModelOverride && model !== current.ollamaModel ? 'none' : preservedAdapter;
-  const reasoningEfforts = matchedPreset
-    ? matchedPreset.capabilities.reasoningEfforts
-    : reasoningAdapter === 'ollama-think-effort'
-      ? ['low', 'medium', 'high']
-      : reasoningAdapter === 'ollama-think-toggle' ? ['none', 'medium'] : ['none'];
-  const defaultEffort = !modelFamilyChanged && reasoningEfforts.includes(current.ollamaReasoningEffort)
-    ? current.ollamaReasoningEffort
-    : matchedPreset ? matchedPreset.parameters.reasoning.effort : reasoningEfforts[0];
-  const samplingDefaults = matchedPreset && modelFamilyChanged ? matchedPreset.parameters : null;
-  const contextWindow = clampInt(b.ollamaContextWindow, 512, 262144, current.ollamaContextWindow);
-  const maxOutputTokens = Math.min(128000, contextWindow);
-  const patch = {
-    ollamaHost: normalizeHost(b.ollamaHost, current.ollamaHost),
-    ollamaContextWindow: contextWindow,
-    ollamaNumTokens: clampInt(
-      b.ollamaNumTokens,
-      128,
-      maxOutputTokens,
-      Math.min(Number(current.ollamaNumTokens) || 8192, maxOutputTokens)
-    ),
-    ollamaTemperature: clampNumber(
-      b.ollamaTemperature,
-      0,
-      2,
-      samplingDefaults ? samplingDefaults.temperature : current.ollamaTemperature ?? 0
-    ),
-    ollamaTopP: clampNumber(
-      b.ollamaTopP,
-      0,
-      1,
-      samplingDefaults ? samplingDefaults.topP : current.ollamaTopP ?? null
-    ),
-    ollamaTopK: b.ollamaTopK === null ? null : clampInt(
-      b.ollamaTopK,
-      1,
-      1000,
-      samplingDefaults ? samplingDefaults.topK : current.ollamaTopK ?? null
-    ),
-    ollamaRepeatPenalty: clampNumber(
-      b.ollamaRepeatPenalty,
-      0,
-      2,
-      samplingDefaults ? samplingDefaults.repeatPenalty : current.ollamaRepeatPenalty ?? null
-    ),
-    ollamaReasoningEffort: oneOf(b.ollamaReasoningEffort, reasoningEfforts, defaultEffort),
-    ollamaReasoningAdapter: reasoningAdapter,
-    ollamaJsonMode: oneOf(b.ollamaJsonMode, CONFIG.OLLAMA_JSON_MODES, current.ollamaJsonMode || 'json'),
-  };
-  if (hasModelOverride) patch.ollamaModel = model;
-  if (current.byomProvider === 'ollama') patch.byomPresetId = 'custom';
-  if (current.llmProvider === 'ollama') patch.hostedLlmPresetId = 'custom';
-  patchSettings(patch);
-  res.json(publicSettings());
-});
-
-// PUT /api/settings/lmstudio — save the local LM Studio configuration for the deep
-// agent. Like Ollama, this is a local provider; provider selection stays separate
-// (PUT /api/settings/provider), so saving LM Studio settings does not switch the
-// active provider.
-router.put('/lmstudio', (req, res) => {
-  const b = req.body || {};
-  const current = getSettings();
-  const hasModelOverride = b.lmstudioModel !== undefined;
-  const model = hasModelOverride ? String(b.lmstudioModel).trim() : current.lmstudioModel;
-  const matchedPreset = presetForModel('lmstudio', model);
-  const currentPreset = presetForModel('lmstudio', current.lmstudioModel);
-  const modelFamilyChanged = hasModelOverride && (matchedPreset
-    ? !currentPreset || currentPreset.id !== matchedPreset.id
-    : model !== current.lmstudioModel);
-  const requestedAdapter = oneOf(
-    b.lmstudioReasoningAdapter,
-    ['none', 'openai-compatible'],
-    current.lmstudioReasoningAdapter || 'none'
-  );
-  const reasoningAdapter = matchedPreset
-    ? matchedPreset.capabilities.reasoningAdapter
-    : hasModelOverride && model !== current.lmstudioModel ? 'none' : requestedAdapter;
-  const reasoningEfforts = matchedPreset
-    ? matchedPreset.capabilities.reasoningEfforts
-    : reasoningAdapter === 'openai-compatible' ? ['none', 'low', 'medium', 'high'] : ['none'];
-  const defaultEffort = !modelFamilyChanged && reasoningEfforts.includes(current.lmstudioReasoningEffort)
-    ? current.lmstudioReasoningEffort
-    : matchedPreset ? matchedPreset.parameters.reasoning.effort : reasoningEfforts[0];
-  const samplingDefaults = matchedPreset && modelFamilyChanged ? matchedPreset.parameters : null;
-  const contextWindow = clampInt(b.lmstudioContextWindow, 512, 262144, current.lmstudioContextWindow);
-  const maxOutputTokens = Math.min(128000, Math.max(256, Math.floor(contextWindow / 2)));
-  const patch = {
-    lmstudioHost: normalizeHost(b.lmstudioHost, current.lmstudioHost),
-    lmstudioContextWindow: contextWindow,
-    lmstudioNumTokens: clampInt(
-      b.lmstudioNumTokens,
-      256,
-      maxOutputTokens,
-      Math.min(Number(current.lmstudioNumTokens) || 4096, maxOutputTokens)
-    ),
-    lmstudioTemperature: clampNumber(
-      b.lmstudioTemperature,
-      0,
-      2,
-      samplingDefaults ? samplingDefaults.temperature : current.lmstudioTemperature ?? 0
-    ),
-    lmstudioTopP: clampNumber(
-      b.lmstudioTopP,
-      0,
-      1,
-      samplingDefaults ? samplingDefaults.topP : current.lmstudioTopP ?? null
-    ),
-    lmstudioTopK: b.lmstudioTopK === null ? null : clampInt(
-      b.lmstudioTopK,
-      1,
-      1000,
-      samplingDefaults ? samplingDefaults.topK : current.lmstudioTopK ?? null
-    ),
-    lmstudioRepeatPenalty: clampNumber(
-      b.lmstudioRepeatPenalty,
-      0,
-      2,
-      samplingDefaults ? samplingDefaults.repeatPenalty : current.lmstudioRepeatPenalty ?? null
-    ),
-    lmstudioReasoningEffort: oneOf(
-      b.lmstudioReasoningEffort,
-      reasoningEfforts,
-      defaultEffort
-    ),
-    lmstudioReasoningAdapter: reasoningAdapter,
-    lmstudioJsonMode: oneOf(b.lmstudioJsonMode, CONFIG.LMSTUDIO_JSON_MODES, current.lmstudioJsonMode || 'text'),
-    lmstudioContextMode: oneOf(b.lmstudioContextMode, CONFIG.LMSTUDIO_CONTEXT_MODES, current.lmstudioContextMode || 'summarize'),
-  };
-  if (hasModelOverride) patch.lmstudioModel = model;
-  if (current.byomProvider === 'lmstudio') patch.byomPresetId = 'custom';
-  if (current.llmProvider === 'lmstudio') patch.hostedLlmPresetId = 'custom';
-  patchSettings(patch);
-  res.json(publicSettings());
-});
 
 // PUT /api/settings/provider — choose a deep-agent LLM provider for a role.
 // Body: { llmProvider|provider: <name>, role?: 'global'|'byom'|'thinking'|
