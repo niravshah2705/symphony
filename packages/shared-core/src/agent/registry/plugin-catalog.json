@@ -767,6 +767,83 @@
           ]
         }
       }
+    },
+    {
+      "id": "a2ui-ui-kit",
+      "label": "A2UI UI Kit",
+      "upstream": {
+        "repository": "niravshah2705/symphony",
+        "url": "https://github.com/niravshah2705/symphony.git",
+        "release": "1.0.0",
+        "releasedAt": "2026-12-06",
+        "commit": "426b2b0457c8090fcfb4696b356c2a20899b2b93",
+        "license": "MIT",
+        "versionSource": "package.json"
+      },
+      "bundle": {
+        "version": "1.0.0",
+        "image": "ghcr.io/niravshah2705/symphony/a2ui-ui-kit-plugin",
+        "dockerfile": "deploy/kagent/a2ui-ui-kit/Dockerfile.a2ui-ui-kit-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/a2ui-ui-kit/a2ui-ui-kit-codex.yaml",
+          "claude": "deploy/kagent/a2ui-ui-kit/a2ui-ui-kit-claude.yaml",
+          "kagent": "deploy/kagent/a2ui-ui-kit/a2ui-ui-kit-kagent.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": true,
+        "digest": null,
+        "synthesized": true
+      },
+      "versions": [
+        { "version": "1.0.0", "releasedAt": "2026-12-06", "commit": "426b2b0457c8090fcfb4696b356c2a20899b2b93" }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/a2ui-ui-kit.svg",
+        "href": "/icons/plugins/a2ui-ui-kit.svg"
+      },
+      "skills": [
+        { "name": "interactive-ui", "enabled": true }
+      ],
+      "requirements": {
+        "packages": ["git"],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "When the user must choose between concrete options or approve a stateful action, call render_choices or render_confirmation instead of writing a markdown list or a plain-text question, then stop and wait for the client's action payload.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "1.0.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "Plugin-declared mcp.json binds only on the kagent engine, so a2ui-tools must come from a RemoteMCPServer bound on the AgentTemplate; without that binding the skill names tools that are not present."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "1.0.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "Plugin-declared mcp.json binds only on the kagent engine, so a2ui-tools must come from a RemoteMCPServer bound on the AgentTemplate; without that binding the skill names tools that are not present."
+          ]
+        },
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "1.0.0",
+          "cliKey": "kagent",
+          "mcp": true
+        }
+      }
     }
   ]
 }

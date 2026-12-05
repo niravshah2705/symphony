@@ -243,9 +243,9 @@ test('the ecc record agrees with the harness-rootfs sources.json', () => {
   assert.match(eccSourceAgreement(versionDrift, ECC_SOURCE).join('\n'), /versionRange/);
 });
 
-test('the catalog covers all nine packs tracked in the matrix', () => {
+test('the catalog covers all ten packs tracked in the matrix', () => {
   assert.deepEqual(CATALOG.plugins.map((p) => p.id).sort(), [
-    'agent-skills', 'claude-mem', 'code-review-graph', 'ecc', 'egm', 'graphify', 'hallmark', 'spec-kit',
+    'a2ui-ui-kit', 'agent-skills', 'claude-mem', 'code-review-graph', 'ecc', 'egm', 'graphify', 'hallmark', 'spec-kit',
     'superpowers',
   ]);
 });

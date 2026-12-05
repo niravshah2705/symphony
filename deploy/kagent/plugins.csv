@@ -8,3 +8,4 @@ code-review-graph,https://github.com/tirth8205/code-review-graph.git,b3f1285965a
 hallmark,https://github.com/Nutlope/hallmark.git,04977e15f3dfd6ee4b74c887dac3eb52665d6c92,2.0.0,.claude-plugin/plugin.json,ghcr.io/niravshah2705/symphony/hallmark-plugin,deploy/kagent/hallmark/Dockerfile.hallmark-plugin,true
 egm,https://github.com/google/elephant-goldfish-model.git,dea7761de06ce5b51c177ebb9bba0469f24af5a4,0.1.1,plugin.json,ghcr.io/niravshah2705/symphony/egm-plugin,deploy/kagent/egm/Dockerfile.egm-plugin,true
 claude-mem,https://github.com/thedotmack/claude-mem.git,8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc,17.1.1,package.json,ghcr.io/niravshah2705/symphony/claude-mem-plugin,deploy/kagent/claude-mem/Dockerfile.claude-mem-plugin,true
+a2ui-ui-kit,https://github.com/niravshah2705/symphony.git,426b2b0457c8090fcfb4696b356c2a20899b2b93,1.0.0,package.json,ghcr.io/niravshah2705/symphony/a2ui-ui-kit-plugin,deploy/kagent/a2ui-ui-kit/Dockerfile.a2ui-ui-kit-plugin,true

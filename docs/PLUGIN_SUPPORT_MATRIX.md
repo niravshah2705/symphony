@@ -37,6 +37,7 @@ typed.
 | plugin | [hallmark](https://github.com/Nutlope/hallmark) | | 2.0.0 | 2.0.0 | | | |
 | plugin | [egm](https://github.com/google/elephant-goldfish-model) | | 0.1.1 | 0.1.1 | | | |
 | plugin | [claude-mem](https://github.com/thedotmack/claude-mem) | | 17.1.1 | 17.1.1 | 17.1.1 | | |
+| plugin | [a2ui-ui-kit](../deploy/kagent/a2ui-ui-kit) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
 | skill | [security-audit](https://github.com/cloudflare/security-audit-skill) | c1c8a8c14710 | c1c8a8c14710 | c1c8a8c14710 | | | |
 
 (Columns `deepagent`, `antigravity`, `pi`, `omp` are in the CSV and are blank for
