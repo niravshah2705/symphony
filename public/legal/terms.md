@@ -135,7 +135,7 @@ and configure**, and to send data to them on Your behalf. Depending on Your
 configuration this may include, without limitation:
 
 - **LLM providers** — hosted providers such as OpenAI/Codex, Anthropic/Claude,
-  and Google (Gemini); and local providers such as Ollama, LM Studio, and OMLX.
+  Google (Gemini), and models served through the Hugging Face router.
 - **Project trackers** — Linear, Jira, or Asana.
 - **Source-code hosts** — GitHub or GitLab.
 - **Web search** — DuckDuckGo.
@@ -147,10 +147,8 @@ configuration this may include, without limitation:
 **Data egress depends on Your choices.** When You route a task to a **hosted**
 LLM provider, the Software transmits the relevant prompt, plan, ticket, or
 repository content to that provider, where it is processed under **that
-provider's own terms and privacy policy**. When You route a task to a **local**
-provider, that content is processed on Your own machine and is not sent to a
-hosted provider for that task. Where cloud deployment is used, Your data may
-reside in the storage region of Your configured cloud project.
+provider's own terms and privacy policy**. Where cloud deployment is used, Your
+data may reside in the storage region of Your configured cloud project.
 
 You are the controller of Your own data and Credentials. You are solely
 responsible for (a) Your accounts, subscriptions, and Credentials with each
@@ -176,7 +174,7 @@ personal data, it prevails over this Agreement.
 ## 8. Credentials and security responsibility
 
 The Software stores Credentials (for example, tracker and observability API
-keys, an optional local-model API key, and OAuth tokens) on the server side —
+keys, hosted LLM provider API keys, and OAuth tokens) on the server side —
 in a local data store (`data/store.json`) in the local deployment, or in managed
 services (for example Firestore and a secret manager) in a cloud deployment. The
 Software masks Credentials in its API responses and is designed not to return

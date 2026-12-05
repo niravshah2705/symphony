@@ -48,7 +48,7 @@ async def test_preflight_resolves_request_stage_global_precedence_and_broker_gua
                 "agentRuntime": "deepagent",
                 "planHarness": "antigravity-sdk",
                 "codeHarness": "codex-sdk",
-                "llmProvider": "ollama",
+                "llmProvider": "codex",
             }
         },
     )
@@ -60,9 +60,9 @@ async def test_preflight_resolves_request_stage_global_precedence_and_broker_gua
         json={
             "stages": ["plan", "code"],
             "harnesses": {"plan": "deepagent"},
-            "providers": {"plan": "ollama", "code": "codex"},
+            "providers": {"plan": "huggingface", "code": "codex"},
             "models": {
-                "plan": "ollama-gpt-oss-20b",
+                "plan": "huggingface-kimi-k3",
                 "code": "codex-gpt-5-6-sol",
             },
         },
@@ -71,8 +71,8 @@ async def test_preflight_resolves_request_stage_global_precedence_and_broker_gua
     body = response.json()
     assert len(body["decision_id"]) == 24
     assert body["stages"][0]["harness"] == "deepagent"  # request wins
-    assert body["stages"][0]["provider"] == "ollama"
-    assert body["stages"][0]["model"] == "ollama-gpt-oss-20b"
+    assert body["stages"][0]["provider"] == "huggingface"
+    assert body["stages"][0]["model"] == "huggingface-kimi-k3"
     assert body["stages"][1]["harness"] == "codex-sdk"  # per-stage pref
     assert "brokered_stage_unsupported" in body["stages"][1]["errors"]
     assert body["domains"]["models"]
@@ -88,7 +88,7 @@ async def test_preflight_snapshots_initiating_user_model_policy(client):
         json={
             "domains": {
                 "models": {
-                    "include": ["ollama-gpt-oss-20b"],
+                    "include": ["huggingface-kimi-k3"],
                     "exclude": [],
                 }
             }
@@ -107,7 +107,7 @@ async def test_preflight_snapshots_initiating_user_model_policy(client):
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["domains"]["models"] == ["ollama-gpt-oss-20b"]
+    assert body["domains"]["models"] == ["huggingface-kimi-k3"]
     assert "model_denied" in body["stages"][0]["errors"]
     assert body["ready"] is False
 
@@ -272,7 +272,7 @@ async def test_s2s_org_effective_policy_reflects_org_denies(client):
         headers=auth(token),
         json={
             "domains": {
-                "models": {"include": [], "exclude": ["ollama-*"]},
+                "models": {"include": [], "exclude": ["huggingface-*"]},
                 "harness": {"include": [], "exclude": ["codex-sdk"]},
             }
         },
@@ -288,7 +288,7 @@ async def test_s2s_org_effective_policy_reflects_org_denies(client):
     resp = await client.get(url, headers={"X-Internal-Token": INTERNAL_TOKEN})
     assert resp.status_code == 200
     domains = resp.json()["domains"]
-    assert "ollama-gpt-oss-20b" not in domains["models"]["effective"]
+    assert "huggingface-kimi-k3" not in domains["models"]["effective"]
     assert "codex-sdk" not in domains["harness"]["effective"]
     # No user scope in the S2S resolve → effective == the org-level allowed set.
     assert domains["models"]["effective"] == domains["models"]["org"]
@@ -362,7 +362,7 @@ async def test_org_domain_lock_freezes_models_against_user(client):
         "/api/v1/settings/org",
         headers=auth(token),
         json={
-            "domains": {"models": {"include": [], "exclude": ["ollama-gpt-oss-20b"]}},
+            "domains": {"models": {"include": [], "exclude": ["huggingface-kimi-k3"]}},
             "locks": ["models"],
         },
     )
@@ -379,5 +379,5 @@ async def test_org_domain_lock_freezes_models_against_user(client):
     models = eff["domains"]["models"]["effective"]
     assert "claude-opus-4-8" in models  # frozen at org — user shortlist ignored
     assert "claude-sonnet-5" in models  # still allowed despite the user's shortlist
-    assert "ollama-gpt-oss-20b" not in models  # org's deny holds
+    assert "huggingface-kimi-k3" not in models  # org's deny holds
     assert "models" in eff["locks"]

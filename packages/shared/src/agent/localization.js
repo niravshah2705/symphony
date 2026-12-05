@@ -10,7 +10,6 @@ const {
   resolveLocalLlm,
   runBoundedStructured,
 } = require('./local-intelligence');
-const { providerForRole } = require('./llm');
 
 /**
  * A deliberately small, reviewed UI-language catalog. Tags follow BCP 47 and
@@ -517,11 +516,10 @@ class TranslationCache {
 const translationCache = new TranslationCache();
 let currentLocationCache = { value: null, expiresAt: 0, pending: null };
 
-function configuredLocalIdentity(settings) {
-  const provider = providerForRole(settings || {}, 'local');
-  if (provider === 'lmstudio') return { provider, model: settings && settings.lmstudioModel || null };
-  if (provider === 'omlx') return { provider, model: settings && settings.omlxModel || null };
-  if (provider === 'ollama') return { provider, model: settings && settings.ollamaModel || null };
+function configuredLocalIdentity() {
+  // The local-inference providers were removed; there is no local model identity
+  // to key on. translateTexts therefore resolves to the deterministic identity
+  // fallback (resolveLocalLlm fails closed).
   return { provider: null, model: null };
 }
 

@@ -35,9 +35,9 @@ test('DOMAINS are the six settings domains', () => {
 
 test('models domain cascades: org/project deny then user shortlist', () => {
   const universe = {
-    models: ['claude-opus-4-8', 'claude-sonnet-5', 'codex-gpt-5-5', 'ollama-gpt-oss-20b'],
+    models: ['claude-opus-4-8', 'claude-sonnet-5', 'codex-gpt-5-5', 'huggingface-llama-3-3-70b'],
   };
-  const org = { domains: { models: dp([], ['ollama-*']) } };
+  const org = { domains: { models: dp([], ['huggingface-*']) } };
   const project = { domains: { models: dp([], ['codex-gpt-5-5']) } };
   const user = { domains: { models: dp(['claude-*', 'codex-gpt-5-5'], []) } };
   const eff = resolveEffective(universe, { org, project, user });

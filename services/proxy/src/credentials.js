@@ -138,10 +138,6 @@ function normalizeTrustedUpstream(value, label) {
   return url.toString().replace(/\/$/, '');
 }
 
-function normalizeOmlxUpstream(value) {
-  return normalizeTrustedUpstream(value, 'OMLX_PROXY_UPSTREAM');
-}
-
 function normalizeJiraConfig(config) {
   const rawOrigin = config && (config.jira_origin || config.jiraOrigin);
   const email = safeCredential(config && (config.jira_email || config.jiraEmail), 'Jira account email');
@@ -197,20 +193,9 @@ function normalizeSlackWebhook(value) {
 
 async function resolveUpstream(route, opts = {}) {
   if (route.upstream) return route.upstream;
-  if (route.target === 'omlx') {
+  if (route.target === 'agentgateway') {
     const env = opts.env || process.env;
-    return normalizeOmlxUpstream(env.OMLX_PROXY_UPSTREAM);
-  }
-  if (route.target === 'ollama' || route.target === 'lmstudio' || route.target === 'openswe' || route.target === 'litellm' || route.target === 'agentgateway') {
-    const env = opts.env || process.env;
-    const name = {
-      ollama: 'OLLAMA_PROXY_UPSTREAM',
-      lmstudio: 'LMSTUDIO_PROXY_UPSTREAM',
-      openswe: 'OPENSWE_PROXY_UPSTREAM',
-      litellm: 'LITELLM_PROXY_UPSTREAM',
-      agentgateway: 'AGENTGATEWAY_PROXY_UPSTREAM',
-    }[route.target];
-    return normalizeTrustedUpstream(env[name], name);
+    return normalizeTrustedUpstream(env.AGENTGATEWAY_PROXY_UPSTREAM, 'AGENTGATEWAY_PROXY_UPSTREAM');
   }
   if (route.target === 'jira') {
     const config = opts.egressConfig !== undefined
@@ -312,7 +297,7 @@ async function buildInjection(route, opts = {}) {
         allowMissing: route.optionalCredential === true,
         allowCustomerMissing: route.optionalCredential === true,
       });
-      if (!key) return headers; // oMLX is the only explicitly anonymous route.
+      if (!key) return headers; // anonymous apiKey routes inject nothing.
       if (route.scheme === 'raw') headers.authorization = key;
       else if (route.scheme === 'x-api-key') headers['x-api-key'] = key;
       else if (route.scheme === 'x-goog-api-key') headers['x-goog-api-key'] = key;
@@ -343,7 +328,6 @@ module.exports = {
   clearCache,
   resolveStaticKey,
   normalizeTrustedUpstream,
-  normalizeOmlxUpstream,
   normalizeJiraConfig,
   normalizeSlackWebhook,
   resolveUpstream,

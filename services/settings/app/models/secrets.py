@@ -42,7 +42,6 @@ SECRET_KEYS: tuple[str, ...] = (
     "gitlabToken",
     "jiraApiToken",
     "asanaAccessToken",
-    "omlxApiKey",
     "slackWebhookUrl",
     "anthropicApiKey",
     "openaiApiKey",
@@ -64,10 +63,12 @@ SECRET_KEYS: tuple[str, ...] = (
     # above. Managed-only: it bills the platform's LangSmith workspace, so it is
     # resolved like any managed key but never writable by a browser.
     "langsmithGatewayApiKey",
-    # Self-hosted LiteLLM proxy credential for the `litellm` gateway mode. An
-    # operator writes it into each org's vault; there is no seeder, because
-    # /key/generate mints a NEW token per call and nothing here can receive one
-    # back. See CUSTOMER_ONLY_SECRET_KEYS below and docs/LLM_GATEWAY.md.
+    # Per-org virtual key for the in-cluster kagent/GKE LiteLLM deployment (the
+    # fleet `litellm` gateway mode is retired; services/billing reconciles spend
+    # against LITELLM_URL with this key). An operator writes it into each org's
+    # vault; there is no seeder, because /key/generate mints a NEW token per
+    # call and nothing here can receive one back. See CUSTOMER_ONLY_SECRET_KEYS
+    # below and docs/LLM_GATEWAY.md.
     "litellmApiKey",
     # agentgateway virtual key for the `/agentgw` egress route — an L7 front for
     # LLM, MCP and A2A traffic, deployed in-cluster. Same shape as litellmApiKey:
@@ -98,7 +99,7 @@ SECRET_KEYS: tuple[str, ...] = (
 # shared trace sink, and a writable key would let a tenant redirect its
 # observations into a project the platform does not control. The LiteLLM
 # credential is operator-written too: a browser-writable value would let an org
-# point the platform's LiteLLM-routed traffic at an arbitrary gateway. The
+# repoint the platform's spend reconciliation at an arbitrary gateway. The
 # agentgateway virtual key is excluded for exactly that reason, one gateway
 # later. The Substrate ateapi token is the platform's own control-plane
 # credential, so it is resolved dynamically and never written through the
@@ -140,7 +141,6 @@ CUSTOMER_ONLY_SECRET_KEYS: frozenset[str] = frozenset(
         "gitlabToken",
         "jiraApiToken",
         "asanaAccessToken",
-        "omlxApiKey",
         "slackWebhookUrl",
         "digilockerClientId",
         "digilockerClientSecret",
@@ -151,15 +151,13 @@ CUSTOMER_ONLY_SECRET_KEYS: frozenset[str] = frozenset(
         # secrets_service). It is still never browser-writable through the plain field
         # (see BROWSER_WRITABLE_SECRET_KEYS) — only the secure-token route writes it.
         # The LiteLLM credential is per-organization by ADDRESS, not by economics:
-        # there is no platform-shared LiteLLM account to manage, and resolving one
-        # would bill every tenant's traffic against a single virtual key.
+        # the surviving LiteLLM is each tenant's in-cluster kagent/GKE deployment,
+        # and billing reconciles against it with that org's own virtual key.
         # Customer-only, so the resolver reads this org's vault with no selection
         # record required, and resolve_managed_secrets() (the shared stack) omits
         # it entirely. The value is an operator-minted, model-scoped virtual key —
-        # never the gateway master key, because the /litellm route forwards any
-        # sub-path and a coder-reachable admin key is the exact failure the egress
-        # sidecar exists to prevent. docs/LLM_GATEWAY.md covers the ephemeral-DB
-        # consequence (re-mint after a redeploy; runs fail closed until then).
+        # never the gateway admin key, because an agent-reachable admin key is the
+        # exact failure the egress sidecar exists to prevent.
         "litellmApiKey",
         # The agentgateway virtual key is per-organization by address for the same
         # reason, and there is no platform-shared gateway account to manage: one

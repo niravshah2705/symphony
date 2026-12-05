@@ -17,13 +17,13 @@
 const { normalizeAgentRuntime, normalizeWorkflowPattern } = require('./runtimes');
 const { COMPLEXITY_TIER_IDS } = require('./model-presets');
 
-const ALL_PROVIDERS = Object.freeze(['ollama', 'lmstudio', 'omlx', 'codex', 'claude', 'huggingface', 'antigravity', 'qoder']);
+const ALL_PROVIDERS = Object.freeze(['codex', 'claude', 'huggingface', 'antigravity', 'qoder']);
 // The complexity slider stores one of the catalog tiers, or 'custom' when the
 // roles were set individually and match no tier.
 const COMPLEXITY_TIER_VALUES = Object.freeze([...COMPLEXITY_TIER_IDS, 'custom']);
-// BYoM ("Bring Your Own Model") slot providers — the true local-inference
-// runtimes plus the Hugging Face hosted router (formerly the "local" providers).
-const BYOM_PROVIDERS = Object.freeze(['ollama', 'lmstudio', 'omlx', 'huggingface']);
+// BYoM ("Bring Your Own Model") slot providers — the Hugging Face hosted router
+// (the former local-inference runtimes were removed).
+const BYOM_PROVIDERS = Object.freeze(['huggingface']);
 const PLANNING_PROVIDERS = Object.freeze(['linear', 'jira', 'asana']);
 const REPOSITORY_PROVIDERS = Object.freeze(['github', 'gitlab']);
 const RUNTIME_IDS = Object.freeze(['deepagent', 'codex-sdk', 'claude-agent-sdk', 'antigravity-sdk', 'qoder-sdk']);
@@ -94,24 +94,6 @@ const patternCoerce = (v) => {
 
 /* ---------------------- per-provider param blocks --------------------- */
 
-function localParamKeys(p, { contextMode = false } = {}) {
-  const map = {
-    [`${p}Host`]: httpUrl(),
-    [`${p}Model`]: str(200),
-    [`${p}ContextWindow`]: num(0, 100_000_000),
-    [`${p}NumTokens`]: num(0, 100_000_000),
-    [`${p}Temperature`]: num(0, 2),
-    [`${p}TopP`]: num(0, 1),
-    [`${p}TopK`]: num(0, 100_000),
-    [`${p}RepeatPenalty`]: num(0, 10),
-    [`${p}ReasoningEffort`]: str(40),
-    [`${p}ReasoningAdapter`]: str(40),
-    [`${p}JsonMode`]: str(40),
-  };
-  if (contextMode) map[`${p}ContextMode`] = str(40);
-  return map;
-}
-
 function hostedParamKeys(p, { contextMode = false } = {}) {
   const map = {
     [`${p}Model`]: str(200),
@@ -158,9 +140,6 @@ const ALLOWED = Object.freeze({
   complexityTier: oneOf(COMPLEXITY_TIER_VALUES),
 
   // Per-provider model/host/parameter blocks
-  ...localParamKeys('ollama'),
-  ...localParamKeys('lmstudio', { contextMode: true }),
-  ...localParamKeys('omlx', { contextMode: true }),
   ...hostedParamKeys('codex', { contextMode: true }),
   ...hostedParamKeys('claude'),
   ...hostedParamKeys('huggingface'),
@@ -262,7 +241,7 @@ function describeEditableSettings() {
     `- byomProvider: ${BYOM_PROVIDERS.join(' | ')}`,
     `- planningProvider: ${PLANNING_PROVIDERS.join(' | ')}`,
     `- repositoryProvider: ${REPOSITORY_PROVIDERS.join(' | ')}`,
-    `- lmstudioContextMode / omlxContextMode / codexContextMode: ${CONTEXT_MODES.join(' | ')}`,
+    `- codexContextMode: ${CONTEXT_MODES.join(' | ')}`,
     `- complexityTier: ${COMPLEXITY_TIER_VALUES.join(' | ')}`,
     '- langfuseTracing: true | false',
     '',

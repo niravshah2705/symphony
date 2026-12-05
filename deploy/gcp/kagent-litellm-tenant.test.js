@@ -5,7 +5,9 @@
 //     (Namespace + Harness + ModelConfig + Agent), all in the SAME namespace, with the
 //     Agent's harnessRef pointing at the in-namespace Harness;
 //   - no raw credential is ever baked into the agent (sentinel-only invariant);
-//   - the LiteLLM route + sidecar-only origin + kagent adapter gating still hold.
+//   - the model endpoint is the IN-CLUSTER LiteLLM Service (the fleet `/litellm`
+//     sidecar route and its LITELLM_PROXY_UPSTREAM origin were removed 2026-12),
+//     and the kagent adapter gating still holds.
 //
 // Self-contained on purpose: parse with a tiny indentation reader rather than the
 // `yaml` package, so this runs under plain `node --test` without a devDependency.
@@ -88,13 +90,13 @@ test('the Agent references an in-namespace Harness that selects a published runt
   assert.match(joined, /location:\s*\S+/, 'substrate.snapshotPolicy.location is required');
 });
 
-test('the ModelConfig serves a BARE model id and points at the loopback sentinel route', () => {
+test('the ModelConfig serves a BARE model id and points at the in-cluster LiteLLM Service', () => {
   const lines = docFor('ModelConfig');
   const model = scalarAt(lines, 'model', 2);
   assert.doesNotMatch(model, /\//, 'model must be the bare id (no provider/ prefix)');
   const apiBase = scalarAt(lines, 'api_base', 2);
-  assert.match(apiBase, /^http:\/\/127\.0\.0\.1:4030\/litellm/,
-    'api_base must target the sidecar loopback /litellm route');
+  assert.match(apiBase, /^http:\/\/litellm\.litellm\.svc\.cluster\.local:4000\/v1$/,
+    'api_base must target the in-cluster LiteLLM Service, the style every sibling deploy/kagent manifest uses');
 });
 
 test('the agent surface bakes in no credential literal and no raw provider key', () => {
@@ -108,25 +110,20 @@ test('the agent surface bakes in no credential literal and no raw provider key',
     'no credential-shaped literal may appear outside comments');
 });
 
-test('egress route + gating contract still holds for the litellm path', () => {
-  // Assert on the route source directly so the test stays dependency-free (no
-  // installed workspace link required). The /litellm contract is one source of truth.
-  const egress = read('packages', 'shared-core', 'src', 'egress.js');
-  const litellmRoute = egress.match(/litellm:\s*Object\.freeze\(\{[^}]*\}\)/);
-  assert.ok(litellmRoute, 'egress.js must declare the /litellm route');
-  const block = litellmRoute[0];
-  assert.match(block, /prefix:\s*'\s*\/litellm/, "route prefix must be '/litellm'");
-  assert.match(block, /target:\s*'litellm'/, "target must be 'litellm' (env-pinned upstream)");
-  assert.match(block, /auth:\s*'apiKey'/, "auth must be 'apiKey' (bearer injection)");
-  assert.match(block, /secretKey:\s*'litellmApiKey'/, 'must resolve the per-org virtual key');
-  assert.doesNotMatch(block, /upstream:/, 'route upstream must stay env-pinned, never static');
+test('the removed fleet /litellm sidecar path stays removed', () => {
+  // The fleet gateway route (X-AI-Fleet-Llm-Gateway: litellm, /litellm prefix,
+  // LITELLM_PROXY_UPSTREAM) was retired 2026-12; this sample must not reference
+  // it, and the Cloud Run root must not republish the sidecar origin.
+  assert.doesNotMatch(EXAMPLE, /127\.0\.0\.1:4030/,
+    'the sample must not route through the removed egress-proxy /litellm prefix');
+  assert.doesNotMatch(EXAMPLE, /X-AI-Fleet-Llm-Gateway/i,
+    'the per-request litellm flag no longer exists');
 
-  // The real origin may appear ONLY on the sidecar (local.proxy_plain_env).
   const cloudRun = read('deploy', 'gcp', 'terraform', 'cloud_run.tf');
-  assert.match(cloudRun, /LITELLM_PROXY_UPSTREAM\s*=\s*local\.litellm_url/,
-    'LITELLM_PROXY_UPSTREAM must be set from local.litellm_url on the sidecar');
-  assert.doesNotMatch(cloudRun, /LITELLM_PROXY_UPSTREAM\s*=\s*"https:\/\//,
-    'the gateway origin must never be hardcoded onto an agent container');
+  assert.doesNotMatch(cloudRun, /LITELLM_PROXY_UPSTREAM/,
+    'the fleet gateway origin was removed from the sidecar env');
+  assert.equal(fs.existsSync(path.join(ROOT, 'deploy', 'gcp', 'terraform', 'litellm.tf')), false,
+    'deploy/gcp/terraform/litellm.tf must not come back: the fleet Cloud Run LiteLLM was retired');
 });
 
 test('the kagent adapter is dark unless BOTH enabled and apiUrl are set', () => {

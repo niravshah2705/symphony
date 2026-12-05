@@ -39,7 +39,7 @@ function codexPublic() {
   const connected = Boolean(t && (t.accessToken || t.refreshToken));
   const { backend, baseUrl, defaultModel } = backendDefaults();
   return {
-    provider: s.llmProvider || 'ollama',
+    provider: s.llmProvider || null,
     connected,
     backend,
     model: s.codexModel || defaultModel,

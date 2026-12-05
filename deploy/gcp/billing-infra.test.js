@@ -194,7 +194,8 @@ test('Cashfree secrets go to the recharge Job only; internal token to recharge, 
   const job = block(jobTf, 'resource "google_cloud_run_v2_job" "billing"');
   assert.match(job, /each\.value\.cashfree \? local\.billing_job_cashfree_secrets : \{\}/);
   assert.match(jobEntry('reconcile'), /SETTINGS_URL\s*=\s*local\.settings_url/);
-  assert.match(jobEntry('reconcile'), /LITELLM_URL\s*=\s*local\.litellm_url/);
+  assert.match(jobEntry('reconcile'), /LITELLM_URL\s*=\s*trimspace\(var\.litellm_url\)/,
+    'the reconcile Job keeps a billing-only LITELLM_URL leg sourced from the operator var (GKE in-cluster LiteLLM); empty disables it');
   for (const key of ['recharge', 'usage-debit']) {
     assert.match(jobEntry(key), /ORG_URL\s*=\s*local\.org_url/, `${key} marks or reads the org row and needs the org service address`);
   }

@@ -41,13 +41,16 @@ function streamRetryLogger(provider) {
 
 /**
  * Deep-agent LLM provider factory. Five providers are supported:
- *   - 'ollama'   — local inference (ChatOllama), no credentials.
- *   - 'lmstudio' — local inference via LM Studio's OpenAI-compatible API
- *                  (ChatOpenAI against http://localhost:1234/v1), no credentials.
- *   - 'omlx'     — local Apple-Silicon inference via oMLX's OpenAI-compatible API
- *                  (ChatOpenAI against http://127.0.0.1:8000/v1), optional key.
  *   - 'codex'    — OpenAI via OAuth (ChatOpenAI) with a Bearer access token.
  *   - 'claude'   — Anthropic via OAuth (ChatAnthropic) with a Bearer access token.
+ *   - 'huggingface' — hosted HF router (ChatOpenAI) with a Bearer HF token.
+ *   - 'antigravity' — Gemini (ChatOpenAI against the OpenAI-compatible endpoint)
+ *                     with a Bearer API key.
+ *   - 'qoder'    — harness-only (no LangChain chat model; createChatModel rejects).
+ *
+ * The local-inference providers (ollama / lmstudio / omlx) and the fleet litellm
+ * gateway mode were removed; a descriptor naming one throws instead of silently
+ * falling back.
  *
  * plan.js is provider-agnostic: it builds a provider `llm` descriptor (via
  * resolveLlm) and asks this factory for a chat model. Tokens never leave the
@@ -55,61 +58,10 @@ function streamRetryLogger(provider) {
  */
 
 /**
- * The ChatGPT Codex backend rejects `role:"system"` items in `input` (it expects
- * the system prompt as top-level `instructions`, and injects its own). LangChain
- * only auto-maps system→developer on one of its two Responses converter paths, so
- * messages carrying `output_version:"v1"` (e.g. from the deep agent) slip through
- * as `role:"system"` and 400. Normalizing every system message to a generic
- * `developer` ChatMessage makes BOTH converter paths emit `developer` (accepted).
- */
-/**
- * Map an LM Studio JSON mode to the `modelKwargs` for the OpenAI-compatible call.
- * Returns null when no request-level constraint should be sent (prompt-driven).
- *   - 'json_object' — classic OpenAI JSON mode (rejected by some engines, e.g. ornith)
- *   - 'json_schema' — structured output constrained to a permissive JSON object;
- *     the planner's prompts already pin the exact shape, so a generic object schema
- *     (strict:false) is enough to force valid JSON without over-constraining.
- *   - anything else (incl. 'text') — no response_format; rely on the prompt +
- *     parseJsonLoose (identical to how the Claude provider handles JSON).
- */
-function lmstudioJsonKwargs(mode) {
-  if (mode === 'json_object') return { response_format: { type: 'json_object' } };
-  if (mode === 'json_schema') {
-    return {
-      response_format: {
-        type: 'json_schema',
-        json_schema: { name: 'response', strict: false, schema: { type: 'object', additionalProperties: true } },
-      },
-    };
-  }
-  return null;
-}
-
-/**
- * Output-token budget for LM Studio, bounded by the loaded context window. LM
- * Studio can't resize n_ctx per request, so the prompt + output must fit the
- * loaded window. We reserve roughly half the window for the (large) deep-agent
- * prompt and cap max_tokens at the rest, so a request never asks for more output
- * than the context can hold (which triggers "n_keep >= n_ctx" 400s).
- */
-function lmstudioMaxTokens(llm) {
-  const ctx = Number(llm.contextWindow) || 8192;
-  const want = Number(llm.numTokens) || 4096;
-  return Math.max(256, Math.min(want, Math.floor(ctx / 2)));
-}
-
-/** oMLX output budget; saved presets already reserve prompt room explicitly. */
-function omlxMaxTokens(llm) {
-  const ctx = Number(llm.contextWindow) || 8192;
-  const want = Number(llm.numTokens) || 4096;
-  return Math.max(256, Math.min(want, Math.max(256, ctx - 256)));
-}
-
-/**
  * Output-token reserve used when sizing the Codex prompt budget. The ChatGPT
- * backend rejects `max_output_tokens` (we send `maxTokens:-1`), so unlike LM
- * Studio this does NOT cap output — it only reserves room for the response when
- * computing how much of the context window the prompt may occupy.
+ * backend rejects `max_output_tokens` (we send `maxTokens:-1`), so this does
+ * NOT cap output — it only reserves room for the response when computing how
+ * much of the context window the prompt may occupy.
  */
 function codexMaxTokens(llm) {
   const want = Number(llm && llm.numTokens) || 4096;
@@ -119,8 +71,8 @@ function codexMaxTokens(llm) {
 /**
  * Prompt-token budget for Codex: the model's context window minus the output
  * reserve and a fixed margin. Returns 0 when no window is known (→ context
- * management disabled). Mirrors lmstudioPromptBudget so a long deep-agent run
- * can't overflow even a large hosted window.
+ * management disabled), so a long deep-agent run can't overflow even a large
+ * hosted window.
  */
 function codexPromptBudget(llm) {
   const ctx = Number(llm && llm.contextWindow) || 0;
@@ -141,86 +93,13 @@ const {
 } = require('./lmstudio-context');
 
 /**
- * Max prompt tokens for LM Studio: the operator-declared context window minus the
- * reserved output budget (the max_tokens we send) and a safety margin. Returns 0
- * when no context window is known (→ context management disabled). Uses the declared
- * window, which should be ≤ the model's loaded window, so the estimate stays
- * conservative.
+ * The ChatGPT Codex backend rejects `role:"system"` items in `input` (it expects
+ * the system prompt as top-level `instructions`, and injects its own). LangChain
+ * only auto-maps system→developer on one of its two Responses converter paths, so
+ * messages carrying `output_version:"v1"` (e.g. from the deep agent) slip through
+ * as `role:"system"` and 400. Normalizing every system message to a generic
+ * `developer` ChatMessage makes BOTH converter paths emit `developer` (accepted).
  */
-function lmstudioPromptBudget(llm) {
-  const ctx = Number(llm && llm.contextWindow) || 0;
-  if (ctx <= 0) return 0;
-  const budget = ctx - lmstudioMaxTokens(llm) - CONFIG.LMSTUDIO.promptMarginTokens;
-  return Math.max(0, budget);
-}
-
-function omlxPromptBudget(llm) {
-  const ctx = Number(llm && llm.contextWindow) || 0;
-  if (ctx <= 0) return 0;
-  return Math.max(0, ctx - omlxMaxTokens(llm) - CONFIG.OMLX.promptMarginTokens);
-}
-
-// Dedup key for the "loaded < configured" warning so resolveLlm (called on every
-// scheduler/monitor tick) logs it once per distinct situation, not every tick.
-let lastCtxMismatchWarning = null;
-
-/**
- * Warn (at most once per distinct model/loaded/declared combination) when LM Studio
- * loaded a smaller context window than the operator configured.
- */
-function warnContextMismatch(model, loaded, declared) {
-  if (!(loaded && declared && loaded < declared)) return;
-  const key = `${model}:${loaded}:${declared}`;
-  if (key === lastCtxMismatchWarning) return;
-  lastCtxMismatchWarning = key;
-  logger.warn(
-    `LM Studio: model "${model}" is loaded with only ${loaded} context tokens, but the app is configured for ${declared}. Using ${loaded}. Reload the model in LM Studio with a larger context window (it must exceed the coder's initial prompt, ~10–20k tokens) to run the coder.`
-  );
-}
-
-/**
- * Reconcile the operator-declared context window with the value LM Studio actually
- * loaded the model with. LM Studio fixes n_ctx at load time and may load a model
- * with a SMALLER window than configured (e.g. reduced to fit memory). Keying the
- * prompt budget to a too-large window sends prompts the model can't hold → instant
- * "tokens to keep from the initial prompt is greater than the context length" 400s.
- * Prefer the smaller of the two (and fall back to whichever is known).
- */
-function clampContextWindow(declared, loaded) {
-  const d = Number(declared) || 0;
-  const l = Number(loaded) || 0;
-  if (d > 0 && l > 0) return Math.min(d, l);
-  return l > 0 ? l : d;
-}
-
-/**
- * Read the actually-loaded context length for `model` from LM Studio's native REST
- * API (/api/v0/models exposes `loaded_context_length`). Returns null when it can't
- * be determined (old LM Studio, model not loaded, endpoint unreachable) so callers
- * fall back to the operator setting. Short timeout so a run never hangs on it.
- */
-async function fetchLmstudioLoadedContext(host, model) {
-  const url = `${String(host || '').replace(/\/$/, '')}/api/v0/models`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2000);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: proxyProjectHeaders(),
-    });
-    if (!res.ok) return null;
-    const body = await res.json();
-    const models = (body && (body.data || body.models)) || [];
-    const found = Array.isArray(models) ? models.find((m) => m && m.id === model) : null;
-    const n = found && Number(found.loaded_context_length);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function systemToDeveloper(messages) {
   const { ChatMessage } = require('@langchain/core/messages');
   return messages.map((m) =>
@@ -229,7 +108,7 @@ function systemToDeveloper(messages) {
 }
 
 // Lazily built (and cached) so the heavy @langchain/openai import stays off the
-// Ollama path. Extends the shared context-managed base (prompt budget + stream
+// require path until a model is actually constructed. Extends the shared context-managed base (prompt budget + stream
 // retry) and additionally rewrites system→developer messages, which the ChatGPT
 // Codex backend requires. `_prepareMessages` composes the base's budget step with
 // that rewrite; `_buildSummarizer` reuses THIS authenticated Codex model (with the
@@ -378,8 +257,8 @@ function getClaudeChatModelClass() {
  */
 /**
  * Extra Anthropic client headers per descriptor: the OAuth beta header on the
- * direct/subscription path; NONE for ANY gateway descriptor (LangSmith and
- * LiteLLM both authenticate with a Bearer gateway key, never Claude OAuth —
+ * direct/subscription path; NONE for ANY gateway descriptor (LangSmith
+ * authenticates with a Bearer gateway key, never Claude OAuth —
  * `oauth-2025-04-20` would be rejected upstream). Gate on `gateway` being set
  * rather than a specific mode so a new gateway can't silently re-add it.
  */
@@ -407,7 +286,7 @@ function createClaudeModel(llm /* , json */) {
     // exceed the 10-minute non-streaming ceiling. Streaming routes through the
     // SDK's .stream() (headers/tokens arrive incrementally), so the guard never
     // fires. LangChain aggregates the chunks, so .invoke() callers (the deep-agent
-    // loop) are unaffected. Mirrors the lmstudio/omlx paths. Only an explicit
+    // loop) are unaffected. Only an explicit
     // `false` disables it — turning it off re-breaks large max output.
     streaming: llm.streaming !== false,
     // No apiKey — createClient supplies OAuth Bearer auth, so x-api-key is never sent.
@@ -438,12 +317,12 @@ function createClaudeModel(llm /* , json */) {
   return new ClaudeChatModel(opts);
 }
 
-// Lazily built + cached so @langchain/openai stays off the Ollama/Claude paths.
+// Lazily built + cached so @langchain/openai stays off the Claude path.
 // Subclasses ChatOpenAI to (a) bound the (unbounded, re-sent-every-turn) deep-agent
 // history to `promptBudget` tokens before each call — via the configured strategy
 // (trim | summarize | none) and ONLY when the prompt actually exceeds the budget —
 // and (b) retry a transient/in-stream error `streamRetries` times. Shared by the
-// LM Studio, oMLX, Codex, and Hugging Face paths (Codex subclasses it to add its
+// Codex, Hugging Face, and Antigravity paths (Codex subclasses it to add its
 // system→developer rewrite). Overrides withConfig, which otherwise rebuilds a base
 // ChatOpenAI (bindTools wraps `this`) and would drop these behaviors.
 let ManagedChatOpenAIClass = null;
@@ -455,9 +334,9 @@ function getManagedChatOpenAIClass() {
       super(fields);
       // 0/undefined budget → context management disabled (pass-through).
       this.promptBudget = Number(fields && fields.promptBudget) || 0;
-      this.charsPerToken = Number(fields && fields.charsPerToken) || CONFIG.LMSTUDIO.charsPerToken;
+      this.charsPerToken = Number(fields && fields.charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
       this.contextMode = (fields && fields.contextMode) || 'trim';
-      this.summaryMaxTokens = Number(fields && fields.summaryMaxTokens) || CONFIG.LMSTUDIO.summaryMaxTokens;
+      this.summaryMaxTokens = Number(fields && fields.summaryMaxTokens) || CONFIG.CONTEXT_BUDGET.summaryMaxTokens;
       this.streamRetries = clampStreamRetries(fields && fields.streamRetries);
       this.retryProvider = (fields && fields.retryProvider) || 'openai';
       // Captured for the (separate, tool-free) summarizer sub-model.
@@ -544,33 +423,6 @@ function getManagedChatOpenAIClass() {
   return ManagedChatOpenAIClass;
 }
 
-// Lazily built + cached so @langchain/ollama stays off the other providers' paths.
-// Subclasses ChatOllama to add the same transient/in-stream retry as the hosted
-// providers. No withConfig override is needed: base Runnable.withConfig wraps
-// `this` (as for ChatAnthropic), so the overridden methods survive bindTools.
-let OllamaChatModelClass = null;
-function getOllamaChatModelClass() {
-  if (OllamaChatModelClass) return OllamaChatModelClass;
-  const { ChatOllama } = require('@langchain/ollama');
-  OllamaChatModelClass = class RetryingChatOllama extends ChatOllama {
-    constructor(fields) {
-      super(fields);
-      this.streamRetries = clampStreamRetries(fields && fields.streamRetries);
-    }
-    // ChatOllama._generate aggregates by iterating THIS._streamResponseChunks, so
-    // wrapping only the stream covers both .invoke() and .stream() with a single
-    // retry layer (wrapping _generate too would nest retries).
-    async *_streamResponseChunks(messages, options, runManager) {
-      yield* streamWithRetry(
-        () => super._streamResponseChunks(messages, options, runManager),
-        this.streamRetries,
-        streamRetryLogger('ollama')
-      );
-    }
-  };
-  return OllamaChatModelClass;
-}
-
 /** Build a LangChain chat model for the given provider descriptor. */
 function createChatModel(llm, { json = false } = {}) {
   if (llm.provider === 'qoder') {
@@ -612,7 +464,7 @@ function createChatModel(llm, { json = false } = {}) {
     if ((llm.reasoningAdapter !== 'openai' || llm.reasoningEffort === 'none') && typeof llm.temperature === 'number' && Number.isFinite(llm.temperature)) {
       opts.temperature = llm.temperature;
     }
-    // Constrained JSON output (equivalent to Ollama's format:'json').
+    // Constrained JSON output via the OpenAI-compatible response_format.
     if (json) opts.modelKwargs = { response_format: { type: 'json_object' } };
     return new ManagedChatOpenAI(opts);
   }
@@ -662,129 +514,7 @@ function createChatModel(llm, { json = false } = {}) {
     if (json) opts.modelKwargs = { response_format: { type: 'json_object' } };
     return new ManagedChatOpenAI(opts);
   }
-  if (llm.provider === 'lmstudio') {
-    // LM Studio serves an OpenAI-compatible API, so ChatOpenAI targets it directly.
-    // No real key is needed (LM Studio ignores it), but the SDK requires a non-empty
-    // apiKey, so we pass a placeholder. Context length is fixed when the model is
-    // loaded in LM Studio and cannot be set per-request, so we cap the OUTPUT budget
-    // (max_tokens) to fit the operator-declared context window, reserving room for
-    // the (large) deep-agent prompt. Without this, sending max_tokens > n_ctx (e.g.
-    // 16000 in an 8192 window) yields LM Studio 400s like "n_keep >= n_ctx".
-    const LmStudioChatModel = getManagedChatOpenAIClass();
-    const opts = {
-      model: llm.model,
-      apiKey: 'lm-studio',
-      maxTokens: lmstudioMaxTokens(llm),
-      streamRetries: clampStreamRetries(llm.streamRetries),
-      retryProvider: 'lmstudio',
-      // Stream responses. A slow local model can take minutes per turn; a
-      // NON-streaming request holds the socket until the whole answer is ready, so
-      // Node's undici HTTP client aborts it at its default 5-min headers timeout
-      // (which the SDK's `timeout` below does NOT override) — killing a generation
-      // that is actually still progressing. Streaming sends headers immediately and
-      // tokens incrementally, so the 5-min cutoff never fires on a live generation.
-      streaming: true,
-      // Slow local reasoning models can exceed the OpenAI SDK's 10-min default per
-      // turn; use a generous, env-configurable timeout and few retries so a genuine
-      // timeout fails once instead of being retried into a much longer wait.
-      timeout: CONFIG.LMSTUDIO.requestTimeoutMs,
-      maxRetries: CONFIG.LMSTUDIO.maxRetries,
-      configuration: { baseURL: llm.baseUrl, defaultHeaders: proxyProjectHeaders() },
-      // Bound the growing deep-agent history to fit the loaded context window, so a
-      // long run can't overflow it (the max_tokens cap only bounds OUTPUT, not the
-      // re-sent input). `contextMode` picks the strategy (trim | summarize | none);
-      // `promptBudget` is 0 when no context window is declared → management disabled.
-      promptBudget: lmstudioPromptBudget(llm),
-      contextMode: llm.contextMode,
-      summaryMaxTokens: CONFIG.LMSTUDIO.summaryMaxTokens,
-    };
-    if (typeof llm.temperature === 'number' && Number.isFinite(llm.temperature)) {
-      opts.temperature = llm.temperature;
-    }
-    if (typeof llm.topP === 'number' && Number.isFinite(llm.topP)) opts.topP = llm.topP;
-    const modelKwargs = {};
-    if (typeof llm.topK === 'number' && Number.isFinite(llm.topK)) modelKwargs.top_k = llm.topK;
-    if (typeof llm.repeatPenalty === 'number' && Number.isFinite(llm.repeatPenalty)) {
-      modelKwargs.repeat_penalty = llm.repeatPenalty;
-    }
-    if (llm.reasoningAdapter === 'openai-compatible' && ['low', 'medium', 'high'].includes(llm.reasoningEffort)) {
-      modelKwargs.reasoning_effort = llm.reasoningEffort;
-    }
-    // Constrained JSON output — the accepted format varies by model/engine, so the
-    // mode is operator-selectable ('text' sends nothing and relies on the prompt).
-    if (json) {
-      const kwargs = lmstudioJsonKwargs(llm.jsonMode);
-      if (kwargs) Object.assign(modelKwargs, kwargs);
-    }
-    if (Object.keys(modelKwargs).length) opts.modelKwargs = modelKwargs;
-    return new LmStudioChatModel(opts);
-  }
-  if (llm.provider === 'omlx') {
-    const OmlxChatModel = getManagedChatOpenAIClass();
-    const opts = {
-      model: llm.model,
-      apiKey: llm.apiKey || 'omlx-local',
-      maxTokens: omlxMaxTokens(llm),
-      streaming: true,
-      timeout: CONFIG.OMLX.requestTimeoutMs,
-      maxRetries: CONFIG.OMLX.maxRetries,
-      configuration: { baseURL: llm.baseUrl, defaultHeaders: proxyProjectHeaders() },
-      promptBudget: omlxPromptBudget(llm),
-      charsPerToken: CONFIG.OMLX.charsPerToken,
-      contextMode: llm.contextMode,
-      summaryMaxTokens: CONFIG.OMLX.summaryMaxTokens,
-      streamRetries: clampStreamRetries(llm.streamRetries),
-      retryProvider: 'omlx',
-    };
-    if (typeof llm.temperature === 'number' && Number.isFinite(llm.temperature)) {
-      opts.temperature = llm.temperature;
-    }
-    if (typeof llm.topP === 'number' && Number.isFinite(llm.topP)) opts.topP = llm.topP;
-    const modelKwargs = {};
-    if (typeof llm.topK === 'number' && Number.isFinite(llm.topK)) modelKwargs.top_k = llm.topK;
-    if (typeof llm.repeatPenalty === 'number' && Number.isFinite(llm.repeatPenalty)) {
-      // oMLX names this field differently from LM Studio.
-      modelKwargs.repetition_penalty = llm.repeatPenalty;
-    }
-    if (llm.reasoningAdapter === 'omlx-template-effort' && ['low', 'medium', 'high'].includes(llm.reasoningEffort)) {
-      modelKwargs.chat_template_kwargs = { reasoning_effort: llm.reasoningEffort };
-    }
-    if (json) {
-      const kwargs = lmstudioJsonKwargs(llm.jsonMode);
-      if (kwargs) Object.assign(modelKwargs, kwargs);
-    }
-    if (Object.keys(modelKwargs).length) opts.modelKwargs = modelKwargs;
-    return new OmlxChatModel(opts);
-  }
-  if (llm.provider !== 'ollama') {
-    throw new TypeError(`Unsupported LLM provider: ${llm.provider || 'unknown'}`);
-  }
-  // Local Ollama.
-  const OllamaChatModel = getOllamaChatModelClass();
-  const opts = {
-    baseUrl: llm.host,
-    headers: proxyProjectHeaders(),
-    model: llm.model,
-    numCtx: llm.contextWindow,
-    numPredict: llm.numTokens,
-    streamRetries: clampStreamRetries(llm.streamRetries),
-  };
-  if (typeof llm.temperature === 'number' && Number.isFinite(llm.temperature)) {
-    opts.temperature = llm.temperature;
-  }
-  if (typeof llm.topP === 'number' && Number.isFinite(llm.topP)) opts.topP = llm.topP;
-  if (typeof llm.topK === 'number' && Number.isFinite(llm.topK)) opts.topK = llm.topK;
-  if (typeof llm.repeatPenalty === 'number' && Number.isFinite(llm.repeatPenalty)) {
-    opts.repeatPenalty = llm.repeatPenalty;
-  }
-  if (llm.reasoningAdapter === 'ollama-think-effort' && ['low', 'medium', 'high'].includes(llm.reasoningEffort)) {
-    opts.think = llm.reasoningEffort;
-  } else if (llm.reasoningAdapter === 'ollama-think-toggle') {
-    opts.think = llm.reasoningEffort !== 'none';
-  }
-  // 'json' uses Ollama's native constrained mode; 'text' relies on the prompt.
-  if (json && llm.jsonMode !== 'text') opts.format = 'json';
-  return new OllamaChatModel(opts);
+  throw new TypeError(`Unsupported LLM provider: ${llm.provider || 'unknown'}`);
 }
 
 // ensureFreshCodexTokens / ensureFreshClaudeTokens are provided by ./oauth-tokens
@@ -797,8 +527,7 @@ function createChatModel(llm, { json = false } = {}) {
  *     'global' (default) — hosted slot (settings.llmProvider),
  *     'byom'             — BYoM slot (settings.byomProvider); used by
  *                          localization / local-intelligence. Falls back to the
- *                          global slot when unset. 'local' is accepted as a
- *                          back-compat alias for callers not yet renamed.
+ *                          global slot when unset.
  *   Purpose roles (provider-flexible; see MODEL_ROLES):
  *     'thinking'  — planner model (settings.thinkingLlmProvider),
  *     'execution' — coder model (settings.executionLlmProvider),
@@ -810,7 +539,6 @@ function createChatModel(llm, { json = false } = {}) {
 const ROLE_PROVIDER_KEYS = Object.freeze({
   global: 'llmProvider',
   byom: 'byomProvider',
-  local: 'byomProvider', // legacy alias — the "local" slot was renamed to BYoM
   thinking: 'thinkingLlmProvider',
   execution: 'executionLlmProvider',
   testing: 'testingLlmProvider',
@@ -819,7 +547,7 @@ const ROLE_PROVIDER_KEYS = Object.freeze({
 
 function providerForRole(settings, role) {
   const key = ROLE_PROVIDER_KEYS[role] || 'llmProvider';
-  return settings[key] || settings.llmProvider || 'ollama';
+  return settings[key] || settings.llmProvider || '';
 }
 
 /**
@@ -857,11 +585,6 @@ function gatewayCredential(settings, gateway) {
  * bare for policy enforcement (enforceLlmModel) and admission snapshots.
  * Derived at use time (not stored at resolve time) so a policy model swap can
  * never leave a stale prefixed name behind.
- *
- * LiteLLM deliberately keeps the BARE name: its `model_list` entries are matched
- * by `model_name` verbatim, so a `provider/model` prefix is rejected (403) on
- * every opted-in run. LiteLLM's config must therefore declare `model_name` equal to
- * the bare provider model id that `enforceLlmModel` can produce.
  */
 function wireModelId(llm) {
   if (!llm || llm.gateway !== 'langsmith') return llm && llm.model;
@@ -994,59 +717,6 @@ async function resolveLlm(settings, role = 'global') {
       streamRetries,
     };
   }
-  if (provider === 'lmstudio') {
-    const host = String(
-      CONFIG.EGRESS_PROXY_URL ? CONFIG.LMSTUDIO.defaultHost : settings.lmstudioHost || CONFIG.LMSTUDIO.defaultHost
-    ).replace(/\/$/, '');
-    // Key the prompt budget to the window the model is ACTUALLY loaded with (LM
-    // Studio may load it smaller than configured), not just the operator setting.
-    const declaredCtx = Number(settings.lmstudioContextWindow) || 0;
-    const loadedCtx = await fetchLmstudioLoadedContext(host, settings.lmstudioModel);
-    const contextWindow = clampContextWindow(declaredCtx, loadedCtx);
-    warnContextMismatch(settings.lmstudioModel, loadedCtx, declaredCtx);
-    return {
-      provider: 'lmstudio',
-      host,
-      // OpenAI-compatible endpoint the ChatOpenAI client targets.
-      baseUrl: `${host}${CONFIG.LMSTUDIO.apiPath}`,
-      model: settings.lmstudioModel,
-      contextWindow,
-      numTokens: settings.lmstudioNumTokens,
-      temperature: settings.lmstudioTemperature ?? null,
-      topP: settings.lmstudioTopP ?? null,
-      topK: settings.lmstudioTopK ?? null,
-      repeatPenalty: settings.lmstudioRepeatPenalty ?? null,
-      reasoningEffort: settings.lmstudioReasoningEffort || 'none',
-      reasoningAdapter: settings.lmstudioReasoningAdapter || 'none',
-      jsonMode: settings.lmstudioJsonMode || 'text',
-      // How to keep the prompt within the loaded window: trim | summarize | none.
-      contextMode: settings.lmstudioContextMode || 'summarize',
-      streamRetries,
-    };
-  }
-  if (provider === 'omlx') {
-    const host = String(CONFIG.EGRESS_PROXY_URL ? CONFIG.OMLX.defaultHost : settings.omlxHost || CONFIG.OMLX.defaultHost)
-      .replace(/\/v1\/?$/i, '')
-      .replace(/\/$/, '');
-    return {
-      provider: 'omlx',
-      host,
-      baseUrl: `${host}${CONFIG.OMLX.apiPath}`,
-      apiKey: CONFIG.EGRESS_PROXY_URL ? SENTINEL_TOKEN : settings.omlxApiKey || '',
-      model: settings.omlxModel,
-      contextWindow: settings.omlxContextWindow,
-      numTokens: settings.omlxNumTokens,
-      temperature: settings.omlxTemperature ?? null,
-      topP: settings.omlxTopP ?? null,
-      topK: settings.omlxTopK ?? null,
-      repeatPenalty: settings.omlxRepeatPenalty ?? null,
-      reasoningEffort: settings.omlxReasoningEffort || 'none',
-      reasoningAdapter: settings.omlxReasoningAdapter || 'none',
-      jsonMode: settings.omlxJsonMode || 'text',
-      contextMode: settings.omlxContextMode || 'summarize',
-      streamRetries,
-    };
-  }
   if (provider === 'huggingface') {
     const host = String(CONFIG.EGRESS_PROXY_URL ? CONFIG.HUGGINGFACE.defaultHost : settings.huggingfaceHost || CONFIG.HUGGINGFACE.defaultHost)
       .replace(/\/v1\/?$/i, '')
@@ -1107,24 +777,7 @@ async function resolveLlm(settings, role = 'global') {
       streamRetries,
     };
   }
-  if (provider !== 'ollama') throw new TypeError(`Unsupported LLM provider: ${provider || 'unknown'}`);
-  return {
-    provider: 'ollama',
-    host: String(
-      CONFIG.EGRESS_PROXY_URL ? CONFIG.OLLAMA.defaultHost : settings.ollamaHost || CONFIG.OLLAMA.defaultHost
-    ).replace(/\/$/, ''),
-    model: settings.ollamaModel,
-    contextWindow: settings.ollamaContextWindow,
-    numTokens: settings.ollamaNumTokens,
-    temperature: settings.ollamaTemperature ?? null,
-    topP: settings.ollamaTopP ?? null,
-    topK: settings.ollamaTopK ?? null,
-    repeatPenalty: settings.ollamaRepeatPenalty ?? null,
-    reasoningEffort: settings.ollamaReasoningEffort || 'none',
-    reasoningAdapter: settings.ollamaReasoningAdapter || 'none',
-    jsonMode: settings.ollamaJsonMode || 'json',
-    streamRetries,
-  };
+  throw new TypeError(`Unsupported LLM provider: ${provider || 'not-configured'}`);
 }
 
 /**
@@ -1147,12 +800,6 @@ function llmReady(settings, role = 'global') {
     const hasModel = Boolean(settings.codexModel || CONFIG.OAUTH.defaultModel);
     return hasToken && hasModel;
   }
-  if (provider === 'lmstudio') {
-    return Boolean(settings.lmstudioHost && settings.lmstudioModel);
-  }
-  if (provider === 'omlx') {
-    return Boolean(settings.omlxHost && settings.omlxModel);
-  }
   if (provider === 'huggingface') {
     // The HF access token is mandatory (the router rejects unauthenticated calls).
     return Boolean(settings.huggingfaceApiKey && settings.huggingfaceModel);
@@ -1168,7 +815,8 @@ function llmReady(settings, role = 'global') {
     // harness fails closed there (see harnesses/qoder.js).
     return Boolean(!CONFIG.EGRESS_PROXY_URL && settings.qoderAccessToken);
   }
-  return Boolean(settings.ollamaHost && settings.ollamaModel);
+  // No supported provider for this role — fail closed (not configured).
+  return false;
 }
 
 /** Human-readable "not ready" reason for the given role's provider. */
@@ -1179,12 +827,6 @@ function notReadyReason(settings, role = 'global') {
   }
   if (provider === 'codex') {
     return 'Sign in with Codex (OpenAI) in Settings → LLM to enable enrichment.';
-  }
-  if (provider === 'lmstudio') {
-    return 'Set the LM Studio host and model in Settings → LLM to enable enrichment.';
-  }
-  if (provider === 'omlx') {
-    return 'Set the oMLX host and model in Settings → LLM to enable enrichment.';
   }
   if (provider === 'huggingface') {
     return 'Add your Hugging Face access token and model in Settings → LLM to enable enrichment.';
@@ -1197,7 +839,7 @@ function notReadyReason(settings, role = 'global') {
       ? 'The Qoder harness needs the qodercli daemon to log in directly, which the egress sidecar cannot broker; run it outside proxy mode.'
       : 'Add your Qoder Personal Access Token in Settings → LLM to enable enrichment.';
   }
-  return 'Set the Ollama host and model in Settings → LLM to enable enrichment.';
+  return 'Configure a supported LLM provider (Codex, Claude, Hugging Face, Antigravity, or Qoder) in Settings → LLM to enable enrichment.';
 }
 
 module.exports = {
@@ -1210,14 +852,9 @@ module.exports = {
   providerForRole,
   llmReady,
   notReadyReason,
-  lmstudioMaxTokens,
-  lmstudioPromptBudget,
-  omlxMaxTokens,
-  omlxPromptBudget,
   codexMaxTokens,
   codexPromptBudget,
   clampStreamRetries,
-  clampContextWindow,
   trimMessagesForBudget,
   estimateMessageTokens,
 };

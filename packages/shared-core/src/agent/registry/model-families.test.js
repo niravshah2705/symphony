@@ -106,7 +106,7 @@ test('a malformed registry degrades to an empty vocabulary instead of throwing',
 
   const messy = load(write('messy.json', {
     families: [
-      { id: 'byok', label: 'BYOK', providers: ['ollama', 'Bad Provider', 'ollama'], order: 20 },
+      { id: 'byok', label: 'BYOK', providers: ['huggingface', 'Bad Provider', 'huggingface'], order: 20 },
       { id: 'Not An Id' },
       { id: 'byok', label: 'dupe' },
       { providers: ['x'] },
@@ -114,7 +114,7 @@ test('a malformed registry degrades to an empty vocabulary instead of throwing',
     ],
   }));
   assert.deepEqual(messy.families.map((family) => family.id), ['byok', 'mystery']);
-  assert.deepEqual(messy.families[0].providers, ['ollama'], 'a bad provider is dropped, the record survives');
+  assert.deepEqual(messy.families[0].providers, ['huggingface'], 'a bad provider is dropped, the record survives');
   assert.equal(messy.families[0].icon, 'byom', 'a record with no icon falls back to the generic one');
   assert.equal(messy.families[1].label, 'mystery', 'a record with no label shows its id');
   assert.equal(messy.families[1].enabled, true);

@@ -86,9 +86,6 @@ const EGRESS_ROUTES = Object.freeze({
   // Jira's tenant origin and account email are non-secret organization config,
   // resolved S2S by the proxy. The token still comes from the encrypted vault.
   jiraApi: Object.freeze({ prefix: '/jira-api', target: 'jira', auth: 'jira', secretKey: 'jiraApiToken' }),
-  // oMLX may live on a private deployment network. Its upstream is accepted
-  // only from the proxy's trusted OMLX_PROXY_UPSTREAM environment variable.
-  omlx: Object.freeze({ prefix: '/omlx', target: 'omlx', auth: 'apiKey', scheme: 'bearer', secretKey: 'omlxApiKey', optionalCredential: true }),
   // A Slack webhook URL is itself a credential. The caller gets one fixed path
   // and cannot append a path/query that would select another target.
   slackWebhook: Object.freeze({ prefix: '/slack-webhook', target: 'slack-webhook', auth: 'url-secret', secretKey: 'slackWebhookUrl', exact: true }),
@@ -109,34 +106,16 @@ const EGRESS_ROUTES = Object.freeze({
   ipwho: Object.freeze({ prefix: '/ipwho', upstream: 'https://ipwho.is', auth: 'none' }),
   codexOauthToken: Object.freeze({ prefix: '/codex-oauth-token', upstream: 'https://auth.openai.com/oauth/token', auth: 'none', exact: true }),
   claudeOauthToken: Object.freeze({ prefix: '/claude-oauth-token', upstream: 'https://console.anthropic.com/v1/oauth/token', auth: 'none', exact: true }),
-  // Local inference origins are trusted deployment configuration on the proxy,
-  // never browser/settings-selected targets while proxy mode is active.
-  ollama: Object.freeze({ prefix: '/ollama', target: 'ollama', auth: 'none' }),
-  lmstudio: Object.freeze({ prefix: '/lmstudio', target: 'lmstudio', auth: 'none' }),
-  // LiteLLM proxy (self-hosted LLM gateway + request tracing). A `target` route
-  // rather than a static `upstream` so its origin is trusted deployment config
-  // read through normalizeTrustedUpstream on the proxy (same idiom as ollama /
-  // lmstudio / openswe) — that validation is what keeps this from becoming an
-  // SSRF pivot, since LiteLLM itself fans out to the internet. The bearer key is
-  // a per-org LiteLLM virtual key: `apiKey` resolves it from the org's vault via
-  // fetchOrgSecrets(PROXY_ORG_ID) and fails closed when absent, so spend on the
-  // gateway attributes to the tenant that caused it.
-  litellm: Object.freeze({ prefix: '/litellm', target: 'litellm', auth: 'apiKey', scheme: 'bearer', secretKey: 'litellmApiKey' }),
   // agentgateway — an L7 front for LLM, MCP and A2A traffic, deployed in-cluster.
   // One prefix is enough for all three because MCP and A2A ride the same target as
-  // sub-paths. A `target` route for the same reason LiteLLM is one: the gateway
-  // fans out to the internet and holds a real provider key, so a caller-selected
+  // sub-paths. A `target` route because the gateway fans out to the internet and
+  // holds a real provider key, so a caller-selected
   // origin would be an SSRF pivot with a credential attached to it.
   //
   // There is no enable flag. With AGENTGATEWAY_PROXY_UPSTREAM unset, resolveUpstream
   // fails closed 502 — which is the dark state, enforced by deployment config
-  // instead of a second knob that can disagree with the first. A `litellm` run is
-  // unaffected: this deployment puts the gateway *in front of* LiteLLM, so the
-  // physical target of LITELLM_PROXY_UPSTREAM moves and no route or mode does.
+  // instead of a second knob that can disagree with the first.
   agentgateway: Object.freeze({ prefix: '/agentgw', target: 'agentgateway', auth: 'apiKey', scheme: 'bearer', secretKey: 'fleetGatewayApiKey' }),
-  // OpenSWE is a separate LangGraph server. Its real origin is trusted
-  // sidecar-only deployment config; the coder sees only this fixed route.
-  openSwe: Object.freeze({ prefix: '/openswe', target: 'openswe', auth: 'none' }),
   openrouter: Object.freeze({ prefix: '/openrouter', upstream: 'https://openrouter.ai/api/v1', auth: 'apiKey', scheme: 'bearer', secretKey: 'openrouterApiKey' }),
 });
 

@@ -24,7 +24,7 @@
 runs two isolated **deep agents** over one shared library: a **business-owner planner**
 that turns a project into a validated plan (milestones, issues, dependencies), and a
 **code-writer** that drives a single ticket end-to-end to a pull request — each powered
-by local (Ollama / LM Studio / OMLX) or hosted (Codex / Claude) models.
+by hosted (Codex / Claude) models.
 
 > **New here?** Start with the [Developer Onboarding guide](docs/DEVELOPER_ONBOARDING.md)
 > — prerequisites, start commands, first-run config, and the code map.
@@ -61,15 +61,15 @@ key** (create one at <https://linear.app/settings/api>). See [Run](#run) for opt
 - **Projects** — project list + a **milestone planning view** (timeline of milestones with issues grouped under each).
 - **Board** — Linear issues shown as a Kanban **board** by workflow state, with drag-and-drop to move issues between columns.
 - **Business** — a Business tab where each business is backed by a Linear project in the background. **OTA** is pre-seeded as the initial business.
-- **Agent** — a **business-owner planning deep agent** (Ollama, LM Studio, OMLX, Codex, or Claude + web search) enriches projects **carrying any of the chosen labels** (default `AI`): it checks business viability (unfit → `aifail`), writes a business plan — **MVB** (Minimal Viable Business) first, then business metrics, branding, and beyond — creates milestones, tasks, and dependencies, and marks the project **`aidone`** once issues exist. Interrupted projects **resume on restart** (missing issues get created). Projects are **discovered and processed on a configurable 5/10/15-minute schedule**.
+- **Agent** — a **business-owner planning deep agent** (Codex or Claude + web search) enriches projects **carrying any of the chosen labels** (default `AI`): it checks business viability (unfit → `aifail`), writes a business plan — **MVB** (Minimal Viable Business) first, then business metrics, branding, and beyond — creates milestones, tasks, and dependencies, and marks the project **`aidone`** once issues exist. Interrupted projects **resume on restart** (missing issues get created). Projects are **discovered and processed on a configurable 5/10/15-minute schedule**.
 - **Code-writer agent** — a second deep agent that works a **single Linear ticket end-to-end** inside an **isolated git clone**: it implements the change, keeps one **`## Workpad`** comment as the source of truth, and drives the ticket through its state machine to a **pull request** (stamped with a configurable label). The durable pipeline dispatches runs per ticket, up to a concurrency cap. See [Code-writer agent](#code-writer-agent) below.
 - **Settings** — a guided page with a configuration-health overview and category navigation for **Models & runtime**, **Connections**, **Automation**, and **Identity**. **Models & runtime** holds **Task Models** — a **Thinking**, **Execution**, and **Testing** model (provider, model, and model-aware reasoning per role). Local server address and authentication sit in the primary model flow; less common tuning remains collapsed. All secrets are validated/stored **server-side** and never returned to the browser.
 - **Agent activity omnibox** — one intent-aware entry point routes greetings, bounded workspace/document search, business evaluation, safe-policy responses, troubleshooting, general planning, and confirmed implementation-task creation. Route-specific evidence and actions stay in the side panel.
 - **Organization workflow designer** — compose browser-local ADLC diagrams from curated or custom agents, Dev/Beta/Prod execution contexts, and role-based human approvals. Five realistic examples cover gated releases, research, commercial launch, incident response, and independent operations; diagrams are intentionally non-executable prototypes.
 - **Agentic call recorder** — record a shared screen or camera with microphone audio, review/download the recording locally, and use the configured local model to organize typed call notes. Recording media never leaves the browser.
-- **Local trace analysis** — paste logs or a structured agent trace and get a concise explanation, evidence, bottlenecks, and next actions from the configured Ollama, LM Studio, or OMLX model.
+- **Local trace analysis** — paste logs or a structured agent trace and get a concise explanation, evidence, bottlenecks, and next actions from the configured model.
 - **Tool integrations** — choose **GitHub or GitLab** as the repository host and save a default repository/token; choose **Linear, Jira, or Asana** as the planning connector in Settings. A server-side repository broker owns authenticated clone/fetch/push and PR/MR/check/merge calls through the providers' official APIs. Existing live project/board automation remains Linear-backed while the additional planning credentials provide the configuration surface for connector routing.
-- **Multilingual workspace** — the gateway uses coarse IP location plus the browser's BCP 47 language preferences to suggest at most five useful languages. English and Gujarati remain available. Menu text has immediate built-in English/Gujarati/Hindi copy; the configured local Ollama, LM Studio, or OMLX model translates the rest of the UI, including internal status text and visible attributes, without sending it to a hosted provider.
+- **Multilingual workspace** — the gateway uses coarse IP location plus the browser's BCP 47 language preferences to suggest at most five useful languages. English and Gujarati remain available. Menu text has immediate built-in English/Gujarati/Hindi copy; the configured model translates the rest of the UI, including internal status text and visible attributes.
 - **Runtime and workflow controls** — choose DeepAgent, the official Codex SDK, or the Claude Agent SDK, plus sequential, fan-out, evaluator, or supervisor guidance for new compatible runs. Every effective runtime receives a Langfuse root trace when tracing is enabled.
 - **Operations** — Analytics shows per-change trace cost, tokens, latency, and failures from Langfuse without treating missing telemetry as zero. Troubleshooting performs secret-free readiness checks for services, local inference, integrations, SDK packages, and tracing. The desktop navigation collapses to an accessible icon rail.
 
@@ -97,7 +97,7 @@ Software Factory in action — from creating a business to shipping merged PRs:
 
 <p align="center">
   <img src="diagrams/model-routing.png" width="100%"
-       alt="Task Models routing: the Thinking (planner), Execution (coder), and Testing roles each flow through the LLM router to any local provider (Ollama, LM Studio, OMLX) or hosted provider (OpenAI/Codex, Anthropic/Claude).">
+       alt="Task Models routing: the Thinking (planner), Execution (coder), and Testing roles each flow through the LLM router to a hosted provider (OpenAI/Codex, Anthropic/Claude).">
 </p>
 
 <sub><b>Task Models</b> — each role (Thinking / Execution / Testing) can point at any local or hosted provider ("models as tasks").</sub>
@@ -106,19 +106,12 @@ Collapsible sections:
 
 1. **Scope vault & connections** — organization administrators store provider credentials in the encrypted organization vault, with optional per-project overrides. Linear is customer-owned and has no process-wide or platform-managed fallback. The UI exposes only masked presence/source metadata and connector readiness.
 2. **Tool integrations** — choose a planning connector (**Linear / Jira / Asana**) and repository host (**GitHub / GitLab**), then save non-secret connector metadata separately from credentials. Agent containers send sentinel credentials to their loopback egress proxy; only the proxy resolves and injects the selected organization/project vault value.
-3. **Task Models** — choose **Provider**, **Model**, and **Reasoning** for each task role ("models as tasks"): **Thinking** (planner), **Execution** (coder), **Testing** (tester), and **Deployment** (retired deploy stage). Each role picks any provider — local (Ollama / LM Studio / OMLX) or hosted (OpenAI / Anthropic). Selecting a model atomically applies its recommended context, output, sampling, and provider-native reasoning defaults. Expand **Customize parameters** to change supported numeric values later.
-   - **Ollama / LM Studio / OMLX (local)** — the page renders immediately, discovers available models asynchronously, and offers a refresh action. In proxied deployments their network origins are trusted operator configuration on the proxy, never browser-selected targets. Ollama and LM Studio require no key; an optional OMLX key belongs in the scope vault. LM Studio's configured context must match the context used when loading the model, and its output budget is capped at half that context so prompt and output fit together.
+3. **Task Models** — choose **Provider**, **Model**, and **Reasoning** for each task role ("models as tasks"): **Thinking** (planner), **Execution** (coder), **Testing** (tester), and **Deployment** (retired deploy stage). Each role picks a hosted provider (OpenAI / Anthropic). Selecting a model atomically applies its recommended context, output, sampling, and provider-native reasoning defaults. Expand **Customize parameters** to change supported numeric values later.
    - **OpenAI / Codex** — browser OAuth is intentionally disabled. An organization administrator imports a Codex token bundle out of band with `adlc admin codex import --org-id <uuid> --settings-url <url>` (stdin by default, or `--token-file`); the IAM-gated settings service encrypts it in the org vault. The browser exposes status/model selection only and never receives the bundle.
    - **Anthropic / Claude OAuth** — **Sign in with Claude**, approve in the opened tab, then paste the returned `code#state`. Available models are queried from Anthropic with bundled fallbacks, and only each model's advertised adaptive-thinking effort values are shown.
 
 The committed source of truth is [`packages/shared/src/agent/llm-presets.json`](packages/shared/src/agent/llm-presets.json). It separates model limits from request defaults and records the exact reasoning adapter used by each provider.
 
-For **OMLX**, start the server with at least one model or profile available, then
-select an OMLX preset. Its default origin is `http://127.0.0.1:8000`; Settings
-accepts either that origin or `http://127.0.0.1:8000/v1` and stores the normalized
-origin. Model discovery calls the server's OpenAI-compatible `GET /v1/models`
-endpoint. If the server was started with API-key protection, enter the key in the
-OMLX connection card; it remains masked and server-side.
 4. **Agent runtime & workflow** — select a default and optional per-stage harness for planning, coding, testing, and deployment, then choose bounded sequential/fan-out/evaluator/supervisor guidance. Only catalog entries marked available are selectable; OpenCode, Pi, Oh My Pi, and DeepSeek remain experimental metadata until reviewed runtime executors exist. DeepAgent remains the full brokered Linear + GitHub/GitLab lifecycle. SDK runtimes operate only with a compatible hosted provider and never receive application-owned tracker or repository credentials.
 5. **Assume Role** — pick a workspace member (validated server-side). The assumed role owns enriched projects and is shown in the **top toolbar**.
 6. **Deep Agent** — **enrich labels** (multi-select dropdown of your Linear project labels), **scheduler cadence** (5 / 10 / 15 minutes), parallelism, and per-run/milestone/issue caps, plus toggles.
@@ -203,7 +196,7 @@ its proxy identity to resolve or rotate another organization's credentials.
 
 ### How the deep agent works (business-owner planner)
 
-The agent plans **as a business owner**, not a software PM — it does **not** produce a software development lifecycle. It is built on `deepagents` (LangGraph), provider-specific LangChain clients for Ollama, LM Studio, OMLX, OpenAI, and Anthropic, plus keyless **web search** (DuckDuckGo); tracing uses the Langfuse JS SDK (OTLP). Steps, all traced and recorded on the job:
+The agent plans **as a business owner**, not a software PM — it does **not** produce a software development lifecycle. It is built on `deepagents` (LangGraph), provider-specific LangChain clients for OpenAI and Anthropic, plus keyless **web search** (DuckDuckGo); tracing uses the Langfuse JS SDK (OTLP). Steps, all traced and recorded on the job:
 
 1. **Viability gate** — web-researches the domain and decides whether the project is a business product that can be delivered as a software-driven solution. **If not viable**, it appends a note to the project description and switches the project's label to **`aifail`** (removing the enrich label, so it isn't retried) — no milestones are created.
 2. **Business plan** — if viable, it web-researches each phase and drafts business milestones in order:
@@ -220,7 +213,6 @@ The agent plans **as a business owner**, not a software PM — it does **not** p
 
 If a run is interrupted after milestones are created but before issues (crash/restart), the project keeps the enrich label. On the next tick — and **immediately on restart** — the agent **reviews the existing milestones and creates the missing issues** (researching tasks per milestone), then marks the project `aidone`. Milestones that already have issues are left untouched (no duplicates).
 
-- **Local-first (Ollama, LM Studio, or OMLX):** run a tool-capable model locally and choose its preset. Point any task role (Thinking / Execution / Testing) at a local provider and nothing is sent to a hosted LLM for that role. Ollama receives `think`; compatible LM Studio and OMLX runtimes receive their provider-native reasoning controls.
 - **Codex (OpenAI) provider:** the same deep-agent pipeline runs against OpenAI (`@langchain/openai` → `ChatOpenAI`) when the hosted preset is Codex, authenticated by the OAuth flow above. The ChatGPT backend uses Responses-format JSON and reasoning effort; tokens are refreshed on demand before each run.
 - **Claude (Anthropic) provider:** the same pipeline runs against Anthropic (`@langchain/anthropic` → `ChatAnthropic`) when the active provider is **Claude**, authenticated by the Claude OAuth flow above (subscription bearer token + `anthropic-beta` header). Tokens are refreshed on demand before each run.
 - **Web search** runs **in parallel**: the deep agent's `web_search` tool takes an array of queries and fans them out concurrently, and the per-phase / per-milestone research searches are issued together (`webSearchMany` → `Promise.all`). Results are untrusted and fenced as data in prompts (prompt-injection defense), like Linear content.
@@ -230,7 +222,7 @@ If a run is interrupted after milestones are created but before issues (crash/re
 A second deep agent (a focused equivalent of OpenAI Symphony, built on `deepagents`
 instead of Codex) works a **single Linear ticket end-to-end** inside an **isolated
 git clone** and drives it to a pull request. It reuses the same LLM provider chosen
-in **Task Models** (each of Thinking / Execution / Testing picks any local Ollama/LM Studio/OMLX or hosted Codex/Claude model).
+in **Task Models** (each of Thinking / Execution / Testing picks a hosted Codex/Claude model).
 
 - **One attempt per ticket** (`packages/shared/src/agent/coder.js`) — the agent runs in an
   isolated workspace (a per-ticket clone under `CODER_WORKSPACE_ROOT`). It has
@@ -282,11 +274,6 @@ answers `410`; dispatch moved to the durable pipeline above.
 Progress is reported to the server logs (`data/app.log`) and to the ticket's
 `## Workpad` comment in Linear.
 
-`CODER_BACKEND=openswe` is a legacy GitHub-only adapter configured on the OpenSWE
-side (`OPENSWE_REPO`/`CODER_REPO_URL`); it does not use the local repository broker
-or the selected repository setting. A GitLab selection therefore fails closed.
-Use the default local backend for brokered GitHub/GitLab operation.
-
 ## Security notes
 
 <p align="center">
@@ -296,7 +283,7 @@ Use the default local backend for brokered GitHub/GitLab operation.
 
 - **Role assumption is enforced server-side** — enrich endpoints return `403` without an assumed role; the assumed member id is validated against the real workspace member list.
 - **EULA acceptance gates "actual work"** — the omnibox answers read-only RAG questions freely, but scheduling enrichment (`/api/agent/enqueue`), preparing a business (`/api/agent/business/prepare`), and creating an implementation task (`POST /api/issues`) return `403 EULA_REQUIRED` until the caller accepts the [EULA](./EULA.md). Acceptance is recorded per user (keyed by verified identity) and per organisation; **members of an organisation are considered already accepted**. Decisions (including rejections) persist in the shared store and the version is tracked, so a user is asked exactly once per EULA version. The API is the trust boundary — the gate is enforced server-side, not only in the SPA.
-- **Secrets stay on the server** — Linear/Langfuse keys, the optional **OMLX API key**, and **Codex/Claude OAuth tokens** live only in `data/store.json`, are masked in API responses, and are never sent to the browser. Ollama needs no key.
+- **Secrets stay on the server** — Linear/Langfuse keys and **Codex/Claude OAuth tokens** live only in `data/store.json`, are masked in API responses, and are never sent to the browser.
 - **Repository credentials are brokered** — stored GitHub/GitLab tokens never enter the code agent's `LocalShellBackend` environment, prompt, tool arguments, origin URL, or `.git/config`. Authenticated Git executes from a broker-private bare staging repository with a fixed host/repository/branch/refspec; PR/MR creation, check/review reads, and SHA-checked squash merge use the official GitHub/GitLab HTTP APIs. Provider redirects, arbitrary URLs/refspecs, force pushes, and broad GitHub MCP access are denied.
 - **Local shell trust boundary** — `LocalShellBackend` is a host shell rooted by convention, not an OS security sandbox. It runs with the coder service user's filesystem permissions and can read other paths that user can access (including the plaintext local store if it discovers its path). Environment sanitization and the repository broker prevent routine credential injection, but do not contain adversarial shell code. Run the coder only for trusted repositories/tickets in this local deployment; stronger isolation requires a separate container/VM or OS identity with a narrowly mounted workspace and an external secret broker.
 - **Codex credentials** — browser OAuth/login and sign-out routes are tombstoned. The operator CLI sends a bounded token bundle directly to the IAM-gated settings service, which requires an authenticated org-admin principal and encrypts the bundle in the organization vault. Refresh rotation uses compare-and-swap so a stale worker cannot overwrite newer tokens. Browser-settable model overrides remain allowlisted and model-family checked.
@@ -358,7 +345,7 @@ packages/shared/
       analytics.js diagnostics.js workflow-patterns.js  ← operations
       workflows/          planning.workflow.js · coding.workflow.js (declarative)
       schema.js plan.js apply.js scheduler.js search.js   ← planner
-      coder.js workspace.js repository-broker.js openswe.js  ← code-writer
+      coder.js workspace.js repository-broker.js  ← code-writer
       tools.js mcp.js safe-read.js   built-in tools (web_search, linear_graphql) + optional MCP
       llm.js llm-presets.json model-presets.js model-discovery.js lmstudio-context.js  ← LLM router + catalog
       oauth.js pkce.js claude-oauth.js trace-annotations.js
@@ -484,7 +471,7 @@ npm run test:e2e:debug         # headed Playwright inspector
    each maps to one Linear project. Use the **Planning** / **Board** buttons to jump
    straight to that business's project views.
 5. **Settings** → in **Task Models** pick a model for the **Thinking**, **Execution**, **Testing**, and **Deployment** roles.
-   Start Ollama, LM Studio, or OMLX for a local route. For Codex, an organization
+   For Codex, an organization
    administrator provisions the token bundle with the IAM-authenticated `adlc admin codex import`
    command; for Claude, use **Sign in with Claude** and paste back the `code#state`.
    Recommended parameters are applied automatically; customization is optional.
@@ -544,8 +531,6 @@ rather than stuck in "running".
 | GET | `/api/issues/board/:projectId` | Issues grouped into board columns |
 | PATCH | `/api/issues/:id/state` | Move an issue to another state |
 | GET/POST/PUT/DELETE | `/api/businesses[...]` | Manage businesses ↔ project mapping |
-| PUT | `/api/settings/llm` | Save Ollama config (host, model, num_ctx, num_predict) |
-| PUT | `/api/settings/lmstudio` | Save legacy/custom LM Studio config |
 | PUT | `/api/settings/langfuse` | Toggle Langfuse tracing for this scope; the key pair is operator-provisioned and the project + base URL are deployment config |
 | GET/POST | `/api/settings/codex[...]` | Codex provider status and model selection. Browser login/callback/pending/sign-out endpoints return `410`; org admins provision/delete bundles through the IAM-gated settings operator API via `adlc admin codex`. |
 | GET/POST/DELETE | `/api/settings/claude[...]` | Claude provider status / model / sign-out (`/login`, `/exchange`, `/test` for OAuth) |
@@ -556,9 +541,6 @@ rather than stuck in "running".
 | GET | `/api/observability/troubleshooting` | Secret-free service, local-model, integration, SDK, and tracing checks |
 | GET | `/api/observability/workflows` | Supported workflow-guidance catalog |
 | POST | `/api/observability/workflows/validate` | Validate a bounded declarative workflow definition |
-| GET | `/api/agent/ollama-models` | Models installed on the configured Ollama host |
-| GET | `/api/agent/lmstudio-models` | Models exposed by the configured LM Studio server |
-| GET | `/api/agent/omlx-models` | Models exposed by the configured OMLX server (`GET /v1/models`) |
 | GET | `/api/roles/members` | Assumable workspace members |
 | GET/PUT/DELETE | `/api/roles/assumed` | Get / assume (validated) / clear the role |
 | GET/PUT | `/api/agent/config` | Agent config (labels, interval, parallelism, caps, model, toggles) |
@@ -587,13 +569,11 @@ rather than stuck in "running".
   (5/10/15 min), plus a one-off **resume pass a few seconds after restart**. Each
   tick it **auto-discovers** projects still carrying an enrich label and processes
   them — only once a role is assumed, the selected scope reports a ready Linear credential, and an LLM provider
-  (Ollama / LM Studio / OMLX / Codex / Claude) is fully configured. Completed projects become
+  (Codex / Claude) is fully configured. Completed projects become
   `aidone` / `aifail` (the label is replaced), so they drop out of discovery and
   are not re-processed.
-- **An LLM provider is required** for enrichment and the code-writer. For **Ollama**,
-  **LM Studio**, or **OMLX** (local): install it, run it, and make a tool-capable model available — local inference is
-  slower than a hosted API (expect tens of seconds per project depending on
-  model/hardware). For **Codex**/**Claude**: complete the OAuth sign-in in Settings.
+- **An LLM provider is required** for enrichment and the code-writer. For
+  **Codex**/**Claude**: complete the OAuth sign-in in Settings.
 
 ## Contributing
 

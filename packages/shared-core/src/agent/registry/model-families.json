@@ -49,7 +49,7 @@
       "id": "byok",
       "label": "Bring your own model",
       "icon": "byom",
-      "providers": ["ollama", "lmstudio", "omlx", "huggingface"],
+      "providers": ["huggingface"],
       "order": 70
     }
   ]

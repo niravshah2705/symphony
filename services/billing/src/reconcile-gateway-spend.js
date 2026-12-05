@@ -372,7 +372,10 @@ async function reconcileOrg(orgId, options) {
     if (!deps.baseUrl) return deps.fetchGatewaySpend({ orgId, ...window, baseUrl: '' });
     try {
       const secrets = await deps.fetchS2sSecrets({ organizationId: orgId });
-      const secretKey = CONFIG.LLM_GATEWAY_MODES.litellm.secretKey;
+      // Literal vault key: the fleet `litellm` per-request mode left
+      // CONFIG.LLM_GATEWAY_MODES, but reconciliation still reads the per-org
+      // virtual key (now for the GKE deployment) under this name.
+      const secretKey = 'litellmApiKey';
       return deps.fetchGatewaySpend({
         orgId,
         ...window,

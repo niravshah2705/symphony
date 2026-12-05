@@ -100,7 +100,7 @@ flowchart TB
     Events[("Local: in-process event bus\nCloud: Firestore event relay")]
     Runtime["DeepAgent runtime\nplanner/coder workflows · skills · LLM router"]
     Linear["Linear GraphQL"]
-    LLM["Local: Ollama / LM Studio / OMLX\nHosted: OpenAI Codex / Claude"]
+    LLM["Hosted: OpenAI Codex / Claude"]
     Repo["GitHub / GitLab\nrepository broker"]
     Logs["data/app.log / Cloud logs\nLangfuse traces"]
   end

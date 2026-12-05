@@ -27,12 +27,12 @@ const WORKFLOWS = Object.freeze({
   deploy: 'deployment',
 });
 const TEST_SETTINGS = Object.freeze({
-  llmProvider: 'ollama',
-  thinkingLlmProvider: 'ollama',
-  executionLlmProvider: 'ollama',
-  testingLlmProvider: 'ollama',
-  deploymentLlmProvider: 'ollama',
-  ollamaModel: 'gpt-oss:20b',
+  llmProvider: 'codex',
+  thinkingLlmProvider: 'codex',
+  executionLlmProvider: 'codex',
+  testingLlmProvider: 'codex',
+  deploymentLlmProvider: 'codex',
+  codexModel: 'gpt-5.6-sol',
   agentRuntime: 'deepagent',
 });
 
@@ -65,7 +65,7 @@ function readyDecision(stages, overrides = {}) {
     decision_id: 'decision-123',
     project_id: 'project-1',
     ready: true,
-    prefs: { agentRuntime: 'deepagent', llmProvider: 'ollama' },
+    prefs: { agentRuntime: 'deepagent', llmProvider: 'codex' },
     locks: ['agentRuntime'],
     domains: {
       harness: ['deepagent'],
@@ -73,16 +73,16 @@ function readyDecision(stages, overrides = {}) {
       skills: [],
       plugins: [],
       hooks: [],
-      models: ['ollama-gpt-oss-20b'],
+      models: ['codex-gpt-5-6-sol'],
     },
     stages: stages.map((stage) => {
-      const provider = providers[stage] || 'ollama';
+      const provider = providers[stage] || 'codex';
       return {
       stage,
       workflow: WORKFLOWS[stage],
       harness: 'deepagent',
       provider,
-      model: models[stage] || 'ollama-gpt-oss-20b',
+      model: models[stage] || 'codex-gpt-5-6-sol',
       allowed: true,
       available: true,
       supported: true,
@@ -295,7 +295,7 @@ test('admission forwards user auth and authoritative scope, then dispatches only
             project_id: context.projectId,
             stages: readyDecision(['plan', 'code']).stages.map((stage, index) => ({
               ...stage,
-              credential: { ready: true, source: index ? 'customer' : 'managed' },
+              credential: { ...stage.credential, ready: true, source: index ? 'customer' : 'managed' },
             })),
           },
         };
@@ -353,8 +353,8 @@ test('admission forwards user auth and authoritative scope, then dispatches only
     project_id: context.projectId,
     stages: ['plan', 'code'],
     harnesses: { plan: 'deepagent' },
-    providers: { plan: 'ollama', code: 'ollama' },
-    models: { plan: 'ollama-gpt-oss-20b', code: 'ollama-gpt-oss-20b' },
+    providers: { plan: 'codex', code: 'codex' },
+    models: { plan: 'codex-gpt-5-6-sol', code: 'codex-gpt-5-6-sol' },
   });
 
   const dispatch = calls[1];
@@ -375,7 +375,7 @@ test('admission forwards user auth and authoritative scope, then dispatches only
   assert.equal(start.request.policy.decisionId, 'decision-123');
   assert.equal(start.request.policy.stages[0].providerReady, true);
   assert.equal(start.request.policy.stages[0].providerSource, 'managed');
-  assert.deepEqual(start.request.policy.effectivePolicy.models.effective, ['ollama-gpt-oss-20b']);
+  assert.deepEqual(start.request.policy.effectivePolicy.models.effective, ['codex-gpt-5-6-sol']);
   assert.deepEqual(start.request.repository, {
     provider: 'github',
     owner: 'trusted',
@@ -385,11 +385,11 @@ test('admission forwards user auth and authoritative scope, then dispatches only
   });
   assert.deepEqual(start.request.stageConfiguration, {
     plan: {
-      harness: 'deepagent', provider: 'ollama', model: 'gpt-oss:20b', modelId: 'ollama-gpt-oss-20b',
+      harness: 'deepagent', provider: 'codex', model: 'gpt-5.6-sol', modelId: 'codex-gpt-5-6-sol',
       providerReady: true, providerSource: 'managed', brokered: true,
     },
     code: {
-      harness: 'deepagent', provider: 'ollama', model: 'gpt-oss:20b', modelId: 'ollama-gpt-oss-20b',
+      harness: 'deepagent', provider: 'codex', model: 'gpt-5.6-sol', modelId: 'codex-gpt-5-6-sol',
       providerReady: true, providerSource: 'customer', brokered: true,
     },
   });
@@ -571,18 +571,25 @@ test('gateway reserves transport space for maximum prior results before dispatch
 
 test('SDK-free local preflight enforces catalog availability, broker support, and provider readiness', () => {
   const ready = localPreflightDecision(['plan', 'code'], {}, {
-    settings: { agentRuntime: 'deepagent', llmProvider: 'ollama' },
+    settings: {
+      agentRuntime: 'deepagent', llmProvider: 'codex', codexModel: 'gpt-5.6-sol', codexTokens: { accessToken: 'tok' },
+    },
   });
   assert.equal(ready.ready, true);
-  assert.equal(ready.stages[0].provider, 'ollama');
+  assert.equal(ready.stages[0].provider, 'codex');
   assert.equal(ready.stages[1].brokered, true);
   assert.ok(ready.domains.tools.includes('quality'));
   assert.ok(ready.domains.tools.includes('playwright'));
-  assert.ok(ready.domains.models.includes('ollama-gpt-oss-20b'));
+  assert.ok(ready.domains.models.includes('codex-gpt-5-6-sol'));
   assert.equal(JSON.stringify(ready).includes('apiKey'), false);
 
   const unsupported = localPreflightDecision(['code'], { code: 'codex-sdk' }, {
-    settings: { agentRuntime: 'deepagent', llmProvider: 'ollama', codexTokens: { accessToken: 'hidden' } },
+    settings: {
+      agentRuntime: 'deepagent',
+      llmProvider: 'codex',
+      codexModel: 'gpt-5.6-sol',
+      codexTokens: { accessToken: 'hidden' },
+    },
   });
   assert.equal(unsupported.ready, false);
   assert.ok(unsupported.stages[0].errors.includes('brokered_stage_unsupported'));
@@ -590,7 +597,8 @@ test('SDK-free local preflight enforces catalog availability, broker support, an
   const missingProvider = localPreflightDecision(['plan'], { plan: 'claude-agent-sdk' }, {
     settings: {
       agentRuntime: 'deepagent',
-      llmProvider: 'ollama',
+      llmProvider: 'codex',
+      codexModel: 'gpt-5.6-sol',
       thinkingLlmProvider: 'claude',
       claudeModel: 'claude-opus-4-8',
       claudeTokens: null,

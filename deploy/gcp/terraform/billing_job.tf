@@ -67,7 +67,9 @@ locals {
       internal = true
       env = merge(
         { SETTINGS_URL = local.settings_url },
-        local.litellm_url != "" ? { LITELLM_URL = local.litellm_url } : {},
+        # Billing-only leg: the GKE/in-cluster LiteLLM whose spend logs the
+        # reconciler joins against our records. Empty disables that leg.
+        var.litellm_url != "" ? { LITELLM_URL = trimspace(var.litellm_url) } : {},
       )
     }
   }

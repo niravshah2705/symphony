@@ -205,28 +205,30 @@ test('Gujarati prompt explicitly requests all UI and internal-status communicati
   assert.match(protectedPrompt, /Only copy tokens already present/);
 });
 
-test('translation uses exact deterministic source fallback when local inference is unavailable', async () => {
+test('translation uses exact deterministic source fallback when inference is unavailable', async () => {
   const input = ['Agent started', 'Open {project}'];
   const result = await translateTexts(
     {
       locale: 'gu-IN',
       texts: input,
-      settings: { byomProvider: 'ollama', ollamaModel: 'local-model' },
+      settings: { byomProvider: 'huggingface', huggingfaceModel: 'custom-model' },
     },
     { resolveLocal: async () => { throw new Error('offline'); }, cache: null }
   );
   assert.deepEqual(result.translations, input);
-  assert.equal(result.provider, 'ollama');
-  assert.equal(result.model, 'local-model');
+  // The local-inference providers were removed: a failed run reports no model
+  // identity, only the deterministic source fallback.
+  assert.equal(result.provider, null);
+  assert.equal(result.model, null);
   assert.equal(result.fallback, true);
 });
 
-test('successful local translations are cached by model, locale, and input without raw cache keys', async () => {
+test('successful BYoM translations are cached by model, locale, and input without raw cache keys', async () => {
   const cache = new TranslationCache({ maxEntries: 2, ttlMs: 60_000 });
   let calls = 0;
   const deps = {
     cache,
-    resolveLocal: async () => ({ provider: 'ollama', model: 'gemma-local', host: 'http://localhost' }),
+    resolveLocal: async () => ({ provider: 'huggingface', model: 'gemma-local', baseUrl: 'http://localhost' }),
     runStructured: async ({ normalize }) => {
       calls += 1;
       return {
@@ -238,7 +240,7 @@ test('successful local translations are cached by model, locale, and input witho
   const request = {
     locale: 'gu-IN',
     texts: ['Agent', 'Settings'],
-    settings: { byomProvider: 'ollama', ollamaModel: 'gemma-local' },
+    settings: { byomProvider: 'huggingface', huggingfaceModel: 'gemma-local' },
   };
   const first = await translateTexts(request, deps);
   const second = await translateTexts(request, deps);

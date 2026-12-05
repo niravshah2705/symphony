@@ -124,24 +124,27 @@ agentgateway_enabled = false
 # the control plane; changing one without the other is an unsupported upgrade.
 agentgateway_version = "v1.7.0"
 
-# Bare hostname of the LiteLLM deployment the gateway forwards to (its run.app
-# host, or a private DNS name). NOT a URL: no scheme, no path, no port. The
-# gate is `https://<this>:<port>`, so a value carrying a path silently 502s on
-# the first token request instead of failing at plan time.
-agentgateway_llm_upstream_host = "litellm-ai-fleet.a.run.app"
-agentgateway_llm_upstream_port = 443
-agentgateway_llm_upstream_tls  = true
+# Bare hostname of the LiteLLM deployment the gateway forwards to. NOT a URL:
+# no scheme, no path, no port. The fleet Cloud Run LiteLLM was removed
+# (2026-12); this now points at the in-cluster LiteLLM Service itself (the
+# same endpoint the kagent harnesses use). The gate is
+# `<host>:<port>` over TLS or plaintext, so a value carrying a path silently
+# 502s on the first token request instead of failing at plan time.
+agentgateway_llm_upstream_host = "litellm.litellm.svc.cluster.local"
+agentgateway_llm_upstream_port = 4000
+agentgateway_llm_upstream_tls  = false
 
 # NAME of the Kubernetes Secret holding LiteLLM's model-scoped virtual key —
 # never the key itself, and never the LiteLLM master key. `gw.virtualkey` in
 # the environment-init job writes that Secret; Terraform must never see it.
 agentgateway_provider_key_secret = "agentgateway-litellm-key"
 
-# The model allowlist, and it must equal deploy/litellm/config.yaml's
-# `model_name` values verbatim: agentgateway matches the inbound `model` the
+# The model allowlist, and it must equal the model names the in-cluster
+# LiteLLM serves — which are the litellm-era rows of
+# deploy/billing/credit-rates.yaml (deploy/litellm/config.yaml was removed with
+# the fleet gateway, 2026-12). agentgateway matches the inbound `model` the
 # same way LiteLLM does, so a model missing here 403s mid-run and a model here
-# that LiteLLM does not serve 502s. deploy/gcp/agentgateway-config.test.js
-# enforces that equality in CI. Leave empty to render a deny-everything rule.
+# that LiteLLM does not serve 502s. Leave empty to render a deny-everything rule.
 agentgateway_models = [
   "claude-opus-4-8",
   "claude-sonnet-5",

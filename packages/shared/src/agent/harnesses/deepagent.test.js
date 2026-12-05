@@ -109,7 +109,7 @@ test('DeepAgent receives immutable workflow permissions for filesystem-only stag
       permissions,
       systemPrompt: 'Use only the brokered deployment tool.',
     },
-    llm: { provider: 'ollama', model: 'fixture' },
+    llm: { provider: 'huggingface', model: 'fixture' },
     backend: {},
     skillPaths: [],
     ctx: {

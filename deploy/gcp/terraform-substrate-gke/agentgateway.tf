@@ -4,14 +4,13 @@
 #
 # Position in the pipe (read this before adding a route):
 #
-#   browser ──(X-AI-Fleet-Llm-Gateway: litellm)──▶ sidecar /agentgw ──▶ THIS
-#                                                          └─▶ LiteLLM ─▶ provider
+#   flagged agent ──▶ sidecar /agentgw ──▶ THIS ──▶ in-cluster LiteLLM ─▶ provider
 #
-# agentgateway sits IN FRONT of LiteLLM, not beside it. `LLM_GATEWAY_MODES`
-# stays {langsmith, litellm}: the flag is per-request and never per-deployment,
-# so adding a third mode would rewrite the glossary's meaning of the header.
-# What changes is the physical target the sidecar forwards to, decided by the
-# operator, never by the client.
+# agentgateway sits IN FRONT of the in-cluster LiteLLM, not beside it. The
+# per-request `litellm` gateway mode and the fleet Cloud Run gateway were
+# removed (2026-12); what remains here is the physical front itself, reached
+# through the sidecar's `/agentgw` route (currently dark until an authenticated
+# path exists). The target is decided by the operator, never by the client.
 #
 # Placement rules that are NOT negotiable:
 #   * The gateway is reached over the cluster network by default. A public front
@@ -59,8 +58,9 @@ locals {
   # rule that refuses every POST rather than one that permits every model: the
   # first run 403s and somebody reads this comment, whereas a permissive default
   # silently serves models no org was granted.
-  # deploy/gcp/agentgateway-config.test.js is what keeps var.agentgateway_models
-  # equal to deploy/litellm/config.yaml's model_list.
+  # The list must equal the model names the in-cluster LiteLLM serves — the
+  # litellm-era rows of deploy/billing/credit-rates.yaml (deploy/litellm/
+  # config.yaml was removed with the fleet gateway, 2026-12).
   agentgateway_models = length(var.agentgateway_models) > 0 ? var.agentgateway_models : ["__agentgateway_models_unset__"]
 
   # CEL for the allowlist. Non-POST passes through: `/v1/models` is a metadata
@@ -141,7 +141,7 @@ locals {
     spec = {
       ai = {
         provider = {
-          # formats declares what deploy/litellm/config.yaml actually serves:
+          # formats declares what the in-cluster LiteLLM serves:
           # Completions + Responses for the OpenAI surface, Messages for
           # /v1/messages. `/v1/models` is deliberately absent — declaring it
           # would have the gateway price a metadata probe.

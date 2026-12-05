@@ -67,12 +67,12 @@ function toBeReleasedUiRequested(req) {
 }
 
 /**
- * Availability gate for the per-request llm-gateway flag: a deployment with
- * NEITHER gateway configured drops the header at ingestion, so no task record
- * ever carries a dead flag. This is a coarse "at least one mode is provisioned"
- * gate — the mode itself is allowlisted by cleanLlmGateway and re-checked
- * per-mode in resolveLlm, so an enabled-langsmith-but-not-litellm deployment
- * leaves a litellm-flagged run on the direct path rather than a broken one.
+ * Availability gate for the per-request llm-gateway flag: a deployment with no
+ * provisioned gateway drops the header at ingestion, so no task record ever
+ * carries a dead flag. This is a coarse "at least one mode is provisioned"
+ * gate — the mode itself is allowlisted by cleanLlmGateway (CONFIG.LLM_GATEWAY_MODES,
+ * langsmith only) and re-checked per-mode in resolveLlm, so a run flagged for
+ * an unprovisioned gateway stays on the direct path rather than a broken one.
  * Lazy require keeps this module import-light for tests.
  */
 function llmGatewayAvailable() {

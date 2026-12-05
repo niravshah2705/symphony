@@ -76,9 +76,9 @@ function attachmentDeps(context) {
   };
 }
 
-// Duplicated in business-pipeline.js/rubric-middleware.js/framework.js/
-// local-intelligence.js/lmstudio-context.js — small enough that extracting a
-// shared helper isn't worth a new cross-module dependency for this one call site.
+// Duplicated in business-pipeline.js/rubric-middleware.js/framework.js —
+// small enough that extracting a shared helper isn't worth a new
+// cross-module dependency for this one call site.
 function messageText(response) {
   if (!response) return '';
   const content = response.content;

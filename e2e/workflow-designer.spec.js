@@ -298,7 +298,7 @@ async function installDesignerStubs(page, {
         harnesses: [{ runtime: 'claude-code', image: 'ghcr.io/x/claude-code', version: '1.2.3' }],
         modelFamilies: [
           { id: 'anthropic', label: 'Anthropic Claude', icon: 'anthropic', providers: ['claude'], order: 10, enabled: true },
-          { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['ollama'], order: 20, enabled: true },
+          { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['huggingface'], order: 20, enabled: true },
           { id: 'bedrock', label: 'AWS Bedrock', icon: 'graph', providers: [], order: 30, enabled: true },
           { id: 'vertexai', label: 'Google Vertex AI', icon: 'chart', providers: [], order: 40, enabled: false },
         ],
@@ -312,7 +312,7 @@ async function installDesignerStubs(page, {
       return json(route, {
         presets: presets === null ? [
           { id: 'claude-opus-4-8', provider: 'claude', model: 'claude-opus-4-8', label: 'Claude Opus' },
-          { id: 'ollama-gpt-oss-20b', provider: 'ollama', model: 'gpt-oss:20b', label: 'GPT-OSS 20B' },
+          { id: 'huggingface-deepseek-v3', provider: 'huggingface', model: 'deepseek-ai/DeepSeek-V3-0324', label: 'DeepSeek V3' },
         ] : presets,
       });
     }
@@ -775,7 +775,7 @@ test('a model catalog that cannot be read says so and retries on demand', async 
   let catalogDown = true;
   const families = [
     { id: 'anthropic', label: 'Anthropic Claude', icon: 'anthropic', providers: ['claude'], order: 10, enabled: true },
-    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['ollama'], order: 20, enabled: true },
+    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['huggingface'], order: 20, enabled: true },
   ];
   await page.route('**/api/workflows/catalog', (route) => route.fulfill(catalogDown ? {
     status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'catalog unavailable' }),

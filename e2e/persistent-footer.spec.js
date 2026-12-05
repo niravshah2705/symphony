@@ -82,7 +82,7 @@ function disabledApiPayload(request) {
   if (path === '/api/settings/codex' || path === '/api/settings/claude') return { connected: false };
   if (path === '/api/roles/assumed') return { assumedRole: null };
   if (path === '/api/roles/members') return { members: [] };
-  if (path === '/api/agent/status') return { scheduleEnabled: false, counts: {}, localActiveModel: 'Test model' };
+  if (path === '/api/agent/status') return { scheduleEnabled: false, counts: {}, byomActiveModel: 'Test model' };
   if (path === '/api/agent/jobs') return { jobs: [] };
   if (path === '/api/agent/conversations') return { conversations: [] };
   if (path === '/api/agent/config') return { config: {} };

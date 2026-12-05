@@ -2979,12 +2979,12 @@ function renderAgentRail(host, status, analysis) {
   clear(host);
   if (analysis) {
     host.append(
-      railIntro('Local enrichment details', 'The context behind the friendly answer.'),
+      railIntro('Enrichment details', 'The context behind the friendly answer.'),
       el('div', { class: 'rail-section-label' }, 'Model provenance'),
       detailCard([
-        ['Provider', analysis.provider || 'local'],
+        ['Provider', analysis.provider || 'Configured model'],
         ['Model', analysis.model || 'configured model'],
-        ['Data route', 'Configured local-model host'],
+        ['Data route', 'Configured model provider'],
         ['Result', analysis.usedFallback ? 'Safe basic fallback' : 'Model-generated'],
       ]),
       analysis.constraints.length ? railList('Constraints', analysis.constraints) : null,
@@ -3009,7 +3009,7 @@ function renderAgentRail(host, status, analysis) {
     el('div', { class: 'rail-section-label' }, 'Current setup'),
     detailCard([
       ['Planning', pause ? t('agentPaused', 'Paused') : safe.scheduleEnabled ? `Every ${safe.intervalMinutes || 5} minutes` : 'Paused'],
-      ['Model', safe.byomActiveModel || safe.ollamaModel || 'Not configured'],
+      ['Model', safe.byomActiveModel || 'Not configured'],
       ['Acting as', safe.assumedRole ? safe.assumedRole.name : 'No role selected'],
       ['Labels', (safe.enrichLabels || []).join(', ') || 'Any'],
     ]),

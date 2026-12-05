@@ -48,7 +48,7 @@ gate nobody trusts.
 | No provenance property becomes a group-by dimension | `services/billing/src/flexprice-reads.test.js` | Add `inr_cost` to the `DIMENSIONS` allow-list in `flexprice-reads.js`. |
 | A credit surface declares one currency formatter | `balance-authority.test.js` (`RUPEE_VIEWS`) | Import `inr()` into a credits-only view, or add a second `style: 'currency'` formatter. |
 | A read envelope carries no rupee field | `flexprice-reads.test.js` | Put `currency: 'INR'` or any `…paise` key on a `/overview`-shaped answer. |
-| The card is fail-closed and never silently stale | `deploy/billing/credit-rates.test.js` | `the shipped card loads from the default path the loader computes`, `the card prices nothing the gateway refuses to serve` (break it **both** ways: delete a model row that `deploy/litellm/config.yaml` serves, then add a row for a model it does not), `the offered packages are the offers…`, `the card says where its prices came from…`. |
+| The card is fail-closed and never silently stale | `deploy/billing/credit-rates.test.js` | `the shipped card loads from the default path the loader computes`, `the card prices nothing the gateway refuses to serve` (break it **both** ways: delete a model row that the in-cluster gateway `agentgateway_models` allowlist in `deploy/gcp/terraform-substrate-gke/terraform.tfvars.example` serves, then add a row for a model it does not), `the offered packages are the offers…`, `the card says where its prices came from…`. |
 | Every image that meters a run bakes the card in | `deploy/billing/credit-rates.test.js` → `each image that meters a run bakes the card in, at the path its own ENV names` and `each metering process gates its own boot on the card` | Delete the `COPY deploy/billing/credit-rates.yaml …` line from `Dockerfile.orchestrator` or `Dockerfile.substrate-actor`, or drop the `ensureLoaded()` call from one entrypoint. This is the failure mode that ships green and costs a month of unmetered runs, because `recordUsage` is deliberately fail-open. |
 | `settle()` never consults the card | `services/billing/src/recharge-settle.test.js` → `settle() never consults the rate card, in code` and `a package repriced or retired after the order still settles at the frozen numbers` | Add a defensive "is this package still enabled?" check to `settle()`. The test exists precisely so that later helpfulness cannot strand a paid order. |
 | An order's money **and** its tax location are frozen at quote time | `recharge-settle.test.js` → `the store freezes intent money and offer identity…`, `a GSTIN saved after the quote is only drift if it changes the money` | Drop `supplierStateCode` from the freeze list in `store.js` — the interstate swap keeps `totalPaise` byte-identical, which is why `quote_drift` alone could never see it. |
@@ -371,7 +371,8 @@ Nothing here rescaled a number, so a revert needs no backfill:
 
 Auto-recharge still settles nothing (it validates and stores `autoRecharge.packageId` and
 deliberately does not use it); subscriptions and invoices are not part of the debit path, which
-is why both LLM prices are ₹0.00; `antigravity` and local providers stay direct, so no card
-prices their runs; and the per-tenant GCP path (Cloud Run ↔ GKE, the `litellm` gateway mode) is
+is why both LLM prices are ₹0.00; `antigravity` stays direct, so no card
+prices its runs; and the per-tenant GCP path (Cloud Run ↔ GKE, the in-cluster
+LiteLLM) is
 unproven independent of this work. See `docs/BILLING_IMPLEMENTATION_PLAN.md` for the phase map
 and `docs/FLEXPRICE_FINDINGS.md` for the measured engine behaviours this plan leans on.

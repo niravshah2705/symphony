@@ -8,8 +8,8 @@ durable `plan → code → test` control plane, and the Agent Substrate
 control plane. The approval-gated deployer was retired (2026-11): runs end
 after test.
 Every agent run itself executes in an **Agent Substrate actor** — an ephemeral
-gVisor sandbox per run, not a service. Linear is the ticket system, Ollama/LM Studio/OMLX provide
-the local route, OpenAI/Claude provide the hosted route, and the DeepAgent runtime
+gVisor sandbox per run, not a service. Linear is the ticket system, OpenAI/Claude provide
+the hosted model route, and the DeepAgent runtime
 (shipped once in `@software-factory/shared`) uses skills plus Linear/GitHub tools to plan
 and execute work.
 
@@ -55,21 +55,12 @@ flowchart LR
 
   AgentSvc -->|scheduler, run-now, run one ticket<br/>(each run in a substrate actor)| AgentRuntime
 
-  subgraph LocalLlm["Local LLM providers"]
-    Ollama["Ollama<br/>http://localhost:11434<br/>@langchain/ollama"]
-    LmStudio["LM Studio<br/>http://localhost:1234/v1<br/>OpenAI-compatible API"]
-    Omlx["OMLX<br/>http://127.0.0.1:8000/v1<br/>OpenAI-compatible API"]
-  end
-
   subgraph HostedLlm["Hosted LLM providers"]
     OpenAI["OpenAI GPT-5.5<br/>org-admin provisioned Codex token"]
     Claude["Claude Opus 4.8<br/>Anthropic OAuth"]
   end
 
   LlmRouter -->|sentinel / fixed route| EgressProxy
-  EgressProxy -->|trusted local target| Ollama
-  EgressProxy -->|trusted local target| LmStudio
-  EgressProxy -->|trusted local target| Omlx
   EgressProxy -->|injected hosted credential| OpenAI
   EgressProxy -->|injected hosted credential| Claude
 
@@ -113,11 +104,9 @@ sequenceDiagram
 
 - **Linear** is the source of truth for ticket management: projects, issues,
   labels, dependencies, state transitions, and Workpad comments.
-- **Ollama**, **LM Studio**, and **OMLX** are local inference providers. OMLX
-  discovers models through `GET /v1/models` and supports an optional server-held
-  API key. **OpenAI** and **Claude** are hosted providers authenticated with
+- **OpenAI** and **Claude** are hosted providers authenticated with
   OAuth. The planner uses the
-  hosted route; the coder selects local or hosted by issue label.
+  hosted route; the coder selects its model by task role.
 - **The JSON preset catalog** owns model limits, recommended request parameters,
   provider-native reasoning adapters, and effective output/context constraints.
 - **DeepAgent skills** improve execution by giving the agent reusable operating

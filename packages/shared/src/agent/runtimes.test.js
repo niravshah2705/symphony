@@ -121,7 +121,7 @@ test('DeepAgent adapter preserves behavior and normalizes usage', async () => {
     runtime: 'deepagent',
     workflowPattern: 'sequential',
     prompt: 'Ship it',
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     invokeConfig: { runId: 'ignored-by-test', tags: ['coder'] },
     deepAgentInvoke: async (prompt, config) => {
       invoked = { prompt, config };
@@ -437,7 +437,7 @@ test('runtime/provider mismatches fall back to traced DeepAgent execution', asyn
     runtime: 'codex-sdk',
     prompt: 'local task',
     rootDir: root,
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     deepAgentInvoke: async () => ({ messages: [{ role: 'assistant', content: 'local done' }] }),
     lastText: (result) => result.messages.at(-1).content,
     loaders: { 'codex-sdk': async () => { seen.sdkLoads += 1; return {}; } },
@@ -475,7 +475,7 @@ test('RubricMiddleware grades a DeepAgent run and surfaces its verdict on the tr
   const execution = await executeAgentRuntime({
     runtime: 'deepagent',
     prompt: 'Ship the feature',
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     deepAgentInvoke: async () => ({ messages: [{ role: 'assistant', content: 'Opened PR #7.' }] }),
     lastText: (result) => result.messages.at(-1).content,
     rubric: '- feature works\n- PR opened',
@@ -540,7 +540,7 @@ test('a grader defect never fails a completed run (fail-open backstop)', async (
   const execution = await executeAgentRuntime({
     runtime: 'deepagent',
     prompt: 'task',
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     deepAgentInvoke: async () => ({ messages: [{ role: 'assistant', content: 'done' }] }),
     lastText: (result) => result.messages.at(-1).content,
     rubric: ['a'],
@@ -563,7 +563,7 @@ test('a prebuilt rubricMiddleware instance is honored', async (t) => {
   const execution = await executeAgentRuntime({
     runtime: 'deepagent',
     prompt: 'task',
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     deepAgentInvoke: async () => ({ messages: [{ role: 'assistant', content: 'done' }] }),
     lastText: (result) => result.messages.at(-1).content,
     rubricMiddleware: middleware,
@@ -576,7 +576,7 @@ test('runs without a rubric attach no review (opt-in, backwards compatible)', as
   const execution = await executeAgentRuntime({
     runtime: 'deepagent',
     prompt: 'task',
-    llm: { provider: 'ollama', model: 'qwen' },
+    llm: { provider: 'huggingface', model: 'qwen' },
     deepAgentInvoke: async () => ({ messages: [{ role: 'assistant', content: 'done' }] }),
     lastText: (result) => result.messages.at(-1).content,
     trace: false,

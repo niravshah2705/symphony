@@ -15,7 +15,6 @@ const {
   settingsPatchForReasoning,
   customPresetForSettings,
   runtimePresetForProfile,
-  neutralLocalPreset,
   MODEL_ROLES,
   COMPLEXITY_TIERS,
   COMPLEXITY_TIER_IDS,
@@ -35,11 +34,11 @@ test('LLM preset catalog has valid, unique byom and hosted defaults', () => {
   assert.equal(getPreset(catalog.defaults.hosted).deployment, 'hosted');
 });
 
-test('catalog validation rejects defaults that violate an effective context fraction', () => {
+test('catalog validation rejects an effective-context fraction on surviving presets', () => {
   const invalid = JSON.parse(JSON.stringify(publicCatalog()));
-  const lmstudio = invalid.presets.find((preset) => preset.id === 'lmstudio-gpt-oss-20b');
-  lmstudio.parameters.maxOutputTokens = 40000;
-  assert.throws(() => validateCatalog(invalid), /effective context rule/);
+  const preset = invalid.presets.find((p) => p.id === 'huggingface-llama-3-3-70b');
+  preset.requestLimits.maxOutputContextFraction = 0.5;
+  assert.throws(() => validateCatalog(invalid), /output\/context fraction must be null/);
 });
 
 test('hosted catalog exposes current models and shared reasoning labels', () => {
@@ -115,8 +114,8 @@ test('legacy known hosted models receive their real reasoning default but explic
 });
 
 test('presetForRole prevents a byom preset from entering the hosted slot and vice versa', () => {
-  assert.equal(presetForRole('ollama-gpt-oss-20b', 'byom').provider, 'ollama');
-  assert.equal(presetForRole('ollama-gpt-oss-20b', 'global'), null);
+  assert.equal(presetForRole('huggingface-llama-3-3-70b', 'byom').provider, 'huggingface');
+  assert.equal(presetForRole('huggingface-llama-3-3-70b', 'global'), null);
   assert.equal(presetForRole('claude-opus-4-8', 'global').provider, 'claude');
   assert.equal(presetForRole('claude-opus-4-8', 'byom'), null);
   assert.equal(presetForRole('does-not-exist', 'byom'), null);
@@ -124,7 +123,7 @@ test('presetForRole prevents a byom preset from entering the hosted slot and vic
 
 test('presetForRole lets purpose roles select any deployment (byom or hosted)', () => {
   for (const role of MODEL_ROLES) {
-    assert.equal(presetForRole('ollama-gpt-oss-20b', role).provider, 'ollama');
+    assert.equal(presetForRole('huggingface-llama-3-3-70b', role).provider, 'huggingface');
     assert.equal(presetForRole('claude-opus-4-8', role).provider, 'claude');
     assert.equal(presetForRole('does-not-exist', role), null);
   }
@@ -138,51 +137,44 @@ test('fresh store seeds every purpose model role from the hosted slot', () => {
   }
 });
 
-test('named presets accept compatible local aliases but reject cross-model overrides', () => {
-  const local = getPreset('ollama-gpt-oss-20b');
+test('named presets accept canonical aliases but reject cross-model overrides', () => {
+  const byom = getPreset('huggingface-qwen2-5-coder-32b');
   const hosted = getPreset('claude-opus-4-8');
-  assert.equal(modelMatchesPreset(local, 'hf.co/openai/gpt-oss-20b-Q4_K_M'), true);
-  assert.equal(modelMatchesPreset(local, 'qwen3-coder:30b'), false);
+  assert.equal(modelMatchesPreset(byom, 'Qwen/Qwen2.5-Coder-32B-Instruct'), true);
+  assert.equal(modelMatchesPreset(byom, 'meta-llama/Llama-3.3-70B-Instruct'), false);
   assert.equal(modelMatchesPreset(hosted, 'claude-opus-4-8'), true);
   assert.equal(modelMatchesPreset(hosted, 'claude-opus-4-8-custom'), false);
-  assert.equal(presetForModel('ollama', 'qwen3-coder:30b').id, 'ollama-qwen3-coder-30b');
+  assert.equal(presetForModel('huggingface', 'qwen/qwen2.5-coder-32b-instruct').id, 'huggingface-qwen2-5-coder-32b');
   assert.equal(presetForModel('claude', 'some-custom-model'), null);
 });
 
-test('Ollama preset materializes model, token, temperature, JSON, and reasoning fields', () => {
-  const patch = settingsPatchForPreset(getPreset('ollama-gpt-oss-20b'));
+test('Hugging Face preset materializes model, token, and temperature fields', () => {
+  const patch = settingsPatchForPreset(getPreset('huggingface-llama-3-3-70b'));
   assert.deepEqual(patch, {
-    ollamaModel: 'gpt-oss:20b',
-    ollamaContextWindow: 65536,
-    ollamaNumTokens: 16384,
-    ollamaTemperature: 1,
-    ollamaTopP: 1,
-    ollamaTopK: null,
-    ollamaRepeatPenalty: null,
-    ollamaReasoningEffort: 'medium',
-    ollamaReasoningAdapter: 'ollama-think-effort',
-    ollamaJsonMode: 'json',
+    huggingfaceModel: 'meta-llama/Llama-3.3-70B-Instruct',
+    huggingfaceContextWindow: 32768,
+    huggingfaceMaxTokens: 8192,
+    huggingfaceTemperature: 0.7,
+    huggingfaceReasoningEffort: 'none',
+    huggingfaceReasoningAdapter: 'none',
   });
 });
 
-test('Qwen coder presets carry the model-card sampling defaults', () => {
-  const ollama = settingsPatchForPreset(getPreset('ollama-qwen3-coder-30b'));
-  assert.equal(ollama.ollamaContextWindow, 131072);
-  assert.equal(ollama.ollamaNumTokens, 65536);
-  assert.equal(ollama.ollamaTemperature, 0.7);
-  assert.equal(ollama.ollamaTopP, 0.8);
-  assert.equal(ollama.ollamaTopK, 20);
-  assert.equal(ollama.ollamaRepeatPenalty, 1.05);
-  assert.equal(ollama.ollamaReasoningAdapter, 'none');
+test('Hugging Face coder preset carries conservative sampling defaults', () => {
+  const patch = settingsPatchForPreset(getPreset('huggingface-qwen2-5-coder-32b'));
+  assert.equal(patch.huggingfaceContextWindow, 32768);
+  assert.equal(patch.huggingfaceMaxTokens, 8192);
+  assert.equal(patch.huggingfaceTemperature, 0.2);
+  assert.equal(patch.huggingfaceReasoningAdapter, 'none');
 });
 
-test('Ollama output overrides cannot exceed the configured context', () => {
-  const patch = settingsPatchForPreset(getPreset('ollama-qwen3-coder-30b'), {
-    contextWindow: 32768,
-    maxOutputTokens: 65536,
+test('Hugging Face output overrides cannot exceed the preset limits', () => {
+  const patch = settingsPatchForPreset(getPreset('huggingface-qwen2-5-coder-32b'), {
+    contextWindow: 999999,
+    maxOutputTokens: 999999,
   });
-  assert.equal(patch.ollamaContextWindow, 32768);
-  assert.equal(patch.ollamaNumTokens, 32768);
+  assert.equal(patch.huggingfaceContextWindow, 32768, 'context is not request-configurable');
+  assert.equal(patch.huggingfaceMaxTokens, 32768, 'output clamps to the model limit');
 });
 
 test('preset overrides are allowlisted and clamped to model capabilities', () => {
@@ -251,21 +243,9 @@ test('discovered hosted profiles are converted to a closed, safe runtime preset'
   assert.equal(untrusted, null);
 });
 
-test('unknown local models start neutral and reasoning-only patches preserve numeric settings', () => {
-  const neutral = neutralLocalPreset('ollama', 'my-local-model:latest');
-  const defaults = settingsPatchForPreset(neutral);
-  assert.equal(defaults.ollamaModel, 'my-local-model:latest');
-  assert.equal(defaults.ollamaContextWindow, 8192);
-  assert.equal(defaults.ollamaNumTokens, 4096);
-  assert.equal(defaults.ollamaReasoningAdapter, 'none');
-  assert.equal(settingsPatchForReasoning(neutral, 'high'), null);
-
-  const localAlias = settingsPatchForReasoning(
-    getPreset('ollama-gpt-oss-20b'),
-    'high',
-    'hf.co/openai/gpt-oss-20b-Q4_K_M'
-  );
-  assert.equal(localAlias.ollamaModel, 'hf.co/openai/gpt-oss-20b-Q4_K_M');
+test('reasoning-only patches stay inside the advertised efforts of a preset', () => {
+  // Hugging Face presets advertise no reasoning efforts: a reasoning-only patch cannot apply.
+  assert.equal(settingsPatchForReasoning(getPreset('huggingface-llama-3-3-70b'), 'high'), null);
 
   const reasoning = settingsPatchForReasoning(getPreset('codex-gpt-5-6-sol'), 'ultra');
   assert.deepEqual(reasoning, {
@@ -276,61 +256,30 @@ test('unknown local models start neutral and reasoning-only patches preserve num
   assert.equal(settingsPatchForReasoning(getPreset('codex-gpt-5-5'), 'ultra'), null);
 });
 
-test('LM Studio reasoning adapter is opt-in per preset', () => {
-  const reasoning = settingsPatchForPreset(getPreset('lmstudio-gpt-oss-20b'), { reasoningEffort: 'high' });
-  const noReasoning = settingsPatchForPreset(getPreset('lmstudio-qwen3-coder-30b'), { reasoningEffort: 'high' });
-  assert.equal(reasoning.lmstudioReasoningAdapter, 'openai-compatible');
-  assert.equal(reasoning.lmstudioReasoningEffort, 'high');
-  assert.equal(noReasoning.lmstudioReasoningAdapter, 'none');
-  assert.equal(noReasoning.lmstudioReasoningEffort, 'none');
-});
-
-test('LM Studio preset overrides keep output within half the loaded context', () => {
-  const patch = settingsPatchForPreset(getPreset('lmstudio-qwen3-coder-30b'), {
-    contextWindow: 32768,
-    maxOutputTokens: 65536,
-  });
-  assert.equal(patch.lmstudioContextWindow, 32768);
-  assert.equal(patch.lmstudioNumTokens, 16384);
-});
-
 test('legacy custom settings remain editable without selecting a preset first', () => {
-  const custom = customPresetForSettings('lmstudio', {
-    lmstudioModel: 'my-local-model',
-    lmstudioContextWindow: 32768,
-    lmstudioNumTokens: 8000,
-    lmstudioTemperature: 0.2,
-    lmstudioReasoningEffort: null,
-    lmstudioReasoningAdapter: 'none',
-    lmstudioJsonMode: 'text',
-    lmstudioContextMode: 'trim',
+  const custom = customPresetForSettings('huggingface', {
+    huggingfaceModel: 'my-custom-model',
+    huggingfaceContextWindow: 32768,
+    huggingfaceMaxTokens: 8000,
+    huggingfaceTemperature: 0.2,
+    huggingfaceReasoningEffort: null,
+    huggingfaceReasoningAdapter: 'none',
   });
-  const patch = settingsPatchForPreset(custom, { model: 'my-local-model-v2', maxOutputTokens: 9000 });
+  const patch = settingsPatchForPreset(custom, { model: 'my-custom-model-v2', maxOutputTokens: 9000 });
   assert.equal(custom.id, 'custom');
-  assert.equal(patch.lmstudioModel, 'my-local-model-v2');
-  assert.equal(patch.lmstudioContextWindow, 32768);
-  assert.equal(patch.lmstudioNumTokens, 9000);
-  assert.equal(patch.lmstudioReasoningAdapter, 'none');
+  assert.equal(patch.huggingfaceModel, 'my-custom-model-v2');
+  assert.equal(patch.huggingfaceContextWindow, 32768);
+  assert.equal(patch.huggingfaceMaxTokens, 9000);
+  assert.equal(patch.huggingfaceReasoningAdapter, 'none');
 });
 
 test('provider clients receive native reasoning parameters and safe temperatures', () => {
-  const ollama = createChatModel({
-    provider: 'ollama', host: 'http://localhost:11434', model: 'gpt-oss:20b',
-    contextWindow: 65536, numTokens: 16384, temperature: 1, topP: 1,
-    reasoningEffort: 'medium', reasoningAdapter: 'ollama-think-effort', jsonMode: 'json',
+  const huggingface = createChatModel({
+    provider: 'huggingface', baseUrl: 'http://localhost/v1', model: 'meta-llama/Llama-3.3-70B-Instruct',
+    apiKey: 'hf_test', numTokens: 8192, temperature: 0.2, reasoningEffort: 'none', reasoningAdapter: 'none',
   });
-  assert.equal(ollama.think, 'medium');
-  assert.equal(ollama.temperature, 1);
-  assert.equal(ollama.topP, 1);
-
-  const lmstudio = createChatModel({
-    provider: 'lmstudio', baseUrl: 'http://localhost:1234/v1', model: 'gpt-oss-20b',
-    contextWindow: 65536, numTokens: 16384, temperature: 0.7, topP: 0.8, topK: 20, repeatPenalty: 1.05,
-    reasoningEffort: 'high', reasoningAdapter: 'openai-compatible', jsonMode: 'text', contextMode: 'summarize',
-  });
-  assert.deepEqual(lmstudio.modelKwargs, { top_k: 20, repeat_penalty: 1.05, reasoning_effort: 'high' });
-  assert.equal(lmstudio.temperature, 0.7);
-  assert.equal(lmstudio.topP, 0.8);
+  assert.equal(huggingface.temperature, 0.2);
+  assert.equal(huggingface.streaming, true);
 
   const codex = createChatModel({
     provider: 'codex', backend: 'api', baseUrl: 'http://localhost/v1', model: 'gpt-5.5',
@@ -367,8 +316,8 @@ test('every preset carries an indicative cost with a valid shape', () => {
     assert.equal(preset.cost.currency, 'USD');
     assert.match(preset.cost.asOf, /^\d{4}-\d{2}-\d{2}$/);
   }
-  // Self-hosted BYoM (true local inference) is free at inference time.
-  assert.equal(getPreset('ollama-gpt-oss-20b').cost.inputPer1M, 0);
+  // BYoM Hugging Face usage is billed to the customer's own HF account.
+  assert.equal(getPreset('huggingface-llama-3-3-70b').cost.inputPer1M, null);
   assert.equal(getPreset('claude-opus-4-8').cost.outputPer1M, 75);
 });
 

@@ -87,7 +87,7 @@ async function executeClaude(options, prompt) {
   const cwd = assertWorkingDirectory(options.rootDir);
   const env = buildSafeAgentEnv(options.env || process.env, cwd);
   const credential = String(options.llm.accessToken || '');
-  // Any gateway descriptor (LangSmith or LiteLLM) authenticates with a plain
+  // Any gateway descriptor (LangSmith) authenticates with a plain
   // Bearer credential and supplies its own base URL — never Claude OAuth.
   const viaLlmGateway = Boolean(options.llm.gateway);
   if (credential) {
@@ -100,7 +100,7 @@ async function executeClaude(options, prompt) {
   env.CLAUDE_AGENT_SDK_CLIENT_APP = 'tech-symphony/1.0';
   // Proxy mode also replaces any caller-supplied custom-header bundle with the
   // validated project context. A gateway descriptor then selects its own
-  // prefix (/llmgw or /litellm, or the direct gateway base); an ordinary
+  // prefix (/llmgw, or the direct gateway base); an ordinary
   // descriptor keeps the /anthropic base.
   applyClaudeProxyEnv(env);
   if (viaLlmGateway) {

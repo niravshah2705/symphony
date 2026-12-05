@@ -32,7 +32,6 @@ const { CONFIG } = require('../config');
 const { SENTINEL_TOKEN } = require('../egress');
 const { TRACEPARENT_HEADER, cleanTraceparent } = require('@software-factory/shared-core/traceparent');
 const log = require('../logger');
-const { isLocalInference } = require('./model-presets');
 
 const FLUSH_TIMEOUT_MS = 3_000;
 const PROJECT_TIMEOUT_MS = 3_000;
@@ -178,12 +177,13 @@ function runWithRemoteTraceparent(traceparent, execute) {
 }
 
 /**
- * Privacy gate: local inference must never be exported to a third-party trace sink.
- * Replaces the LangSmith `RunTree(tracingEnabled:false)` context that
- * local-intelligence.js used to wrap its own invokes in.
+ * Privacy gate: the local-inference providers (ollama / lmstudio / omlx) were
+ * removed, so no supported provider is private-by-default any more. Callers that
+ * promise content stays on the machine use runUntraced() explicitly; this gate
+ * stays as the (currently always-false) provider-level hook.
  */
-function isPrivateLlm(llm) {
-  return isLocalInference(llm && llm.provider);
+function isPrivateLlm() {
+  return false;
 }
 
 /**

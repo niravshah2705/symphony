@@ -238,7 +238,7 @@ test('runWorkflow filters denied plugins before the MCP loader is called', async
         mcp: ['linear', 'playwright', 'github'],
         systemPrompt: 'test',
       },
-      llm: { provider: 'ollama', model: 'test' },
+      llm: { provider: 'huggingface', model: 'test' },
       userMessage: 'test',
       backend: {},
       skillPaths: [],

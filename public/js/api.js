@@ -408,7 +408,7 @@ export const api = {
     request(`/businesses/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteBusiness: (id) => request(`/businesses/${id}`, { method: 'DELETE' }),
 
-  // Local/hosted LLM and Langfuse tracing settings
+  // Hosted LLM and Langfuse tracing settings
   getLlmPresets: () => request('/settings/llm-presets'),
   applyLlmPreset: (payload) =>
     request('/settings/llm-preset', { method: 'PUT', body: JSON.stringify(payload) }),
@@ -418,7 +418,6 @@ export const api = {
   applyLlmTier: (tier) =>
     request('/settings/complexity', { method: 'PUT', body: JSON.stringify({ tier }) }),
   saveLlm: (payload) => request('/settings/llm', { method: 'PUT', body: JSON.stringify(payload) }),
-  saveLmstudio: (payload) => request('/settings/lmstudio', { method: 'PUT', body: JSON.stringify(payload) }),
   saveLangfuse: (payload) =>
     request('/settings/langfuse', { method: 'PUT', body: JSON.stringify(payload) }),
   saveIntegrations: (payload) =>
@@ -428,14 +427,8 @@ export const api = {
   getSettingsJson: () => request('/settings/json'),
   saveSettingsJson: (settings) =>
     request('/settings/json', { method: 'PUT', body: JSON.stringify({ settings }) }),
-  getOllamaModels: () => request('/agent/ollama-models'),
-  getLmstudioModels: () => request('/agent/lmstudio-models'),
-  getOmlxModels: () => request('/agent/omlx-models'),
   getProviderModels: (provider, refresh = false) => {
     const suffix = `?refresh=${refresh ? '1' : '0'}`;
-    if (provider === 'ollama') return request(`/agent/ollama-models${suffix}`);
-    if (provider === 'lmstudio') return request(`/agent/lmstudio-models${suffix}`);
-    if (provider === 'omlx') return request(`/agent/omlx-models${suffix}`);
     if (provider === 'codex' || provider === 'claude') {
       return request(`/settings/${provider}/models${suffix}`);
     }
@@ -606,13 +599,12 @@ export const api = {
     request(`/agent/conversations/${conversationId}/attachments/ask`, { method: 'POST', body: JSON.stringify({ question }) }),
   enrichInput: (payload) =>
     request('/agent/enrich-input', { method: 'POST', body: JSON.stringify(payload) }),
-  settingsCommand: (payload) =>
-    request('/agent/settings-command', { method: 'POST', body: JSON.stringify(payload) }),
   clearFinishedJobs: () => request('/agent/jobs', { method: 'DELETE' }),
   deleteJob: (id) => request(`/agent/jobs/${id}`, { method: 'DELETE' }),
 
   // Locale suggestions use browser language hints plus best-effort server IP
-  // geolocation. Translation always runs through the configured local model.
+  // geolocation. On-device model inference was removed, so translation answers
+  // from its deterministic fallback path.
   getLocaleSuggestions: (languages = [], options = {}) => {
     const query = new URLSearchParams({ languages: languages.join(',') });
     return request(`/locale/suggestions?${query}`, options);

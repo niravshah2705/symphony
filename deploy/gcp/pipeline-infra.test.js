@@ -39,14 +39,13 @@ test('all Cloud Run services use the gen2 execution environment', () => {
     ['pipeline.tf', ['orchestrator']],
     ['provisioner.tf', ['provisioner']],
     ['stream_token_service.tf', ['stream_token_broker']],
-    // Three containers, one service: LiteLLM + its Postgres/Redis sidecars share a
-    // network namespace and must scale as a unit (see litellm.tf's header).
-    ['litellm.tf', ['litellm']],
+    // The fleet Cloud Run LiteLLM gateway was removed (2026-12); the in-cluster
+    // (GKE) LiteLLM of the substrate root is the surviving deployment.
   ]);
   const expectedInventory = [...servicesByFile]
     .flatMap(([file, services]) => services.map((service) => [file, service]))
     .sort(([fileA, serviceA], [fileB, serviceB]) => `${fileA}:${serviceA}`.localeCompare(`${fileB}:${serviceB}`));
-  assert.equal(expectedInventory.length, 10);
+  assert.equal(expectedInventory.length, 9);
 
   const terraformDir = path.join(ROOT, 'deploy/gcp/terraform');
   const actualInventory = fs.readdirSync(terraformDir)
@@ -482,23 +481,6 @@ test('proxy artifact retention preserves a multi-revision broker rollback window
   const artifactRegistry = read('deploy/gcp/terraform/artifact_registry.tf');
   assert.match(variableBlock(variables, 'artifact_retention_count'), /default\s*=\s*[3-9][0-9]*/);
   assert.match(artifactRegistry, /keep_count\s*=\s*var\.artifact_retention_count/);
-});
-
-test('OpenSWE upstream is trusted proxy-only deployment configuration', () => {
-  const cloudRun = read('deploy/gcp/terraform/cloud_run.tf');
-  const variables = read('deploy/gcp/terraform/variables.tf');
-  const block = variableBlock(variables, 'openswe_proxy_upstream');
-  assert.match(block, /default\s*=\s*""/);
-  assert.match(block, /without credentials, query, or fragment/);
-
-  const egressEnvStart = cloudRun.indexOf('egress_env =');
-  const proxyEnvStart = cloudRun.indexOf('proxy_plain_env =', egressEnvStart);
-  assert.ok(egressEnvStart >= 0 && proxyEnvStart > egressEnvStart);
-  assert.doesNotMatch(cloudRun.slice(egressEnvStart, proxyEnvStart), /OPENSWE_(?:URL|PROXY_UPSTREAM)/);
-  assert.match(
-    cloudRun.slice(proxyEnvStart),
-    /OPENSWE_PROXY_UPSTREAM\s*=\s*trimspace\(var\.openswe_proxy_upstream\)/,
-  );
 });
 
 test('orchestrator image packages every workspace its own dependency list declares', () => {

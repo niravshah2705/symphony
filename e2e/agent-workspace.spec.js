@@ -91,7 +91,7 @@ async function mockAgentWorkspace(page, {
     scheduleEnabled: true,
     intervalMinutes: 5,
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
     assumedRole: { id: 'member-1', name: 'Ada Operator' },
     paused: false,
     pauseReason: null,

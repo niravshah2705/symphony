@@ -33,10 +33,6 @@ console.log(JSON.stringify({
   repoHttps: repo.https,
   gitlabApi: gitlab.apiOrigin,
   gitlabHttps: gitlab.https,
-  omlx: CONFIG.OMLX.defaultHost,
-  ollama: CONFIG.OLLAMA.defaultHost,
-  lmstudio: CONFIG.LMSTUDIO.defaultHost,
-  openswe: CONFIG.CODER.openswe.url,
   search: CONFIG.DUCKDUCKGO_HTML_ORIGIN,
   ipwho: CONFIG.IPWHO_ORIGIN,
   codexToken: CONFIG.OAUTH.tokenUrl,
@@ -56,21 +52,10 @@ test('direct mode (no EGRESS_PROXY_URL) keeps real upstreams — backward compat
   assert.equal(cfg.gitlabApi, 'https://gitlab.com/api/v4');
   assert.equal(cfg.gitlabHttps, 'https://gitlab.com/acme/platform/widget.git');
   assert.equal(cfg.sdkProxy, false);
-  assert.equal(cfg.ollama, 'http://localhost:11434');
-  assert.equal(cfg.lmstudio, 'http://localhost:1234');
-  assert.equal(cfg.openswe, 'http://localhost:2024');
   assert.equal(cfg.search, 'https://html.duckduckgo.com');
   assert.equal(cfg.ipwho, 'https://ipwho.is');
   assert.equal(cfg.codexToken, 'https://auth.openai.com/oauth/token');
   assert.equal(cfg.claudeToken, 'https://console.anthropic.com/v1/oauth/token');
-});
-
-test('direct development preserves a trusted OPENSWE_URL override', () => {
-  const cfg = JSON.parse(evalWith({
-    EGRESS_PROXY_URL: '',
-    OPENSWE_URL: 'http://127.0.0.1:2121',
-  }, DUMP));
-  assert.equal(cfg.openswe, 'http://127.0.0.1:2121');
 });
 
 test('proxy mode retargets every provider base at the sidecar prefixes', () => {
@@ -87,10 +72,6 @@ test('proxy mode retargets every provider base at the sidecar prefixes', () => {
   assert.equal(cfg.repoHttps, 'http://127.0.0.1:4030/git/github/acme/widget.git');
   assert.equal(cfg.gitlabApi, 'http://127.0.0.1:4030/gitlab-api');
   assert.equal(cfg.gitlabHttps, 'http://127.0.0.1:4030/git/gitlab/acme/platform/widget.git');
-  assert.equal(cfg.omlx, 'http://127.0.0.1:4030/omlx');
-  assert.equal(cfg.ollama, 'http://127.0.0.1:4030/ollama');
-  assert.equal(cfg.lmstudio, 'http://127.0.0.1:4030/lmstudio');
-  assert.equal(cfg.openswe, 'http://127.0.0.1:4030/openswe');
   assert.equal(cfg.search, 'http://127.0.0.1:4030/duckduckgo-html');
   assert.equal(cfg.ipwho, 'http://127.0.0.1:4030/ipwho');
   assert.equal(cfg.codexToken, 'http://127.0.0.1:4030/codex-oauth-token');
@@ -100,18 +81,19 @@ test('proxy mode retargets every provider base at the sidecar prefixes', () => {
   assert.equal(cfg.sdkProxy, true);
 });
 
-test('proxy mode ignores settings-selected Ollama and LM Studio origins', () => {
+test('proxy mode resolves retired local providers to the not-configured path', async () => {
   const code = `
 global.fetch = async () => ({ ok:false });
 const { resolveLlm } = require('./src/agent/llm');
 Promise.all([
-  resolveLlm({ llmProvider:'ollama', ollamaHost:'http://attacker.invalid:11434', ollamaModel:'x' }),
-  resolveLlm({ llmProvider:'lmstudio', lmstudioHost:'http://attacker.invalid:1234', lmstudioModel:'x' }),
-]).then(([ollama, lmstudio]) => console.log(JSON.stringify({ ollama:ollama.host, lmstudio:lmstudio.host })));
+  resolveLlm({ llmProvider:'ollama', ollamaHost:'http://attacker.invalid:11434', ollamaModel:'x' }).catch((e) => ({ error: e.message })),
+  resolveLlm({ llmProvider:'lmstudio', lmstudioHost:'http://attacker.invalid:1234', lmstudioModel:'x' }).catch((e) => ({ error: e.message })),
+]).then(([ollama, lmstudio]) => console.log(JSON.stringify({ ollama, lmstudio })));
 `;
   const resolved = JSON.parse(evalWith({ EGRESS_PROXY_URL: 'http://127.0.0.1:4030' }, code));
-  assert.equal(resolved.ollama, 'http://127.0.0.1:4030/ollama');
-  assert.equal(resolved.lmstudio, 'http://127.0.0.1:4030/lmstudio');
+  // No silent local default survives: both retired providers fail closed.
+  assert.match(resolved.ollama.error, /Unsupported LLM provider|not configured/i);
+  assert.match(resolved.lmstudio.error, /Unsupported LLM provider|not configured/i);
 });
 
 test('OAuth exchange and refresh POST only to fixed proxy token routes', () => {
@@ -137,16 +119,14 @@ const claude=require('./src/agent/claude-oauth');
   ]);
 });
 
-test('explicit per-provider and OpenSWE env overrides cannot bypass proxy mode', () => {
+test('explicit per-provider env overrides cannot bypass proxy mode', () => {
   const cfg = JSON.parse(
     evalWith({
       EGRESS_PROXY_URL: 'http://127.0.0.1:4030',
       CLAUDE_ANTHROPIC_BASE_URL: 'https://direct.example',
-      OPENSWE_URL: 'https://openswe-direct.example',
     }, DUMP)
   );
   assert.equal(cfg.claude, 'http://127.0.0.1:4030/anthropic');
-  assert.equal(cfg.openswe, 'http://127.0.0.1:4030/openswe');
   // Others still route through the proxy.
   assert.equal(cfg.linear, 'http://127.0.0.1:4030/linear');
 });

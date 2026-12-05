@@ -73,15 +73,12 @@ let shuttingDown = false;
  * processes; the gateway reads its own in-process bus (no self-sink).
  */
 function envFor(name) {
-  // Never copy ambient provider/stream credentials or the direct OpenSWE target
-  // into application children. The settings service owns provider credentials;
-  // only the appropriate proxy gets its scoped control or trusted target config.
+  // Never copy ambient provider/stream credentials into application children.
+  // The settings service owns provider credentials; only the appropriate proxy
+  // gets its scoped control or trusted target config.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => (
     key === 'FIREBASE_API_KEY'
-    || (
-      key !== 'OPENSWE_URL'
-      && !/(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)$/i.test(key)
-    )
+    || !/(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)$/i.test(key)
   )));
   env.INTERNAL_API_TOKEN = localInternalToken;
   if (name === 'egress-proxy') {
@@ -90,18 +87,6 @@ function envFor(name) {
     env.PROXY_ORG_ID = String(process.env.PROXY_ORG_ID || process.env.FLEET_ORG_ID || '').trim();
     env.ORG_INTERNAL_API_TOKEN = String(process.env.ORG_INTERNAL_API_TOKEN || '').trim();
     env.SETTINGS_URL = process.env.SETTINGS_URL || 'http://127.0.0.1:8100';
-    env.OLLAMA_PROXY_UPSTREAM = process.env.OLLAMA_PROXY_UPSTREAM
-      || process.env.OLLAMA_HOST
-      || 'http://127.0.0.1:11434';
-    env.LMSTUDIO_PROXY_UPSTREAM = process.env.LMSTUDIO_PROXY_UPSTREAM
-      || process.env.LMSTUDIO_HOST
-      || 'http://127.0.0.1:1234';
-    env.OMLX_PROXY_UPSTREAM = process.env.OMLX_PROXY_UPSTREAM
-      || process.env.OMLX_HOST
-      || 'http://127.0.0.1:8000';
-    env.OPENSWE_PROXY_UPSTREAM = process.env.OPENSWE_PROXY_UPSTREAM
-      || process.env.OPENSWE_URL
-      || 'http://127.0.0.1:2024';
   } else if (name === 'stream-token-broker') {
     delete env.INTERNAL_API_TOKEN;
     env.PORT = String(streamTokenPort);

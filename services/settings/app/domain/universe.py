@@ -106,13 +106,6 @@ HOOKS: tuple[str, ...] = (
 # effective-set DISPLAY: a model missing here is still deny-able by a glob and still
 # enforced at model-resolution time. Keep in sync when the catalog changes.
 MODELS: tuple[str, ...] = (
-    "ollama-gpt-oss-20b",
-    "ollama-qwen3-coder-30b",
-    "ollama-gpt-oss-120b",
-    "lmstudio-gpt-oss-20b",
-    "lmstudio-qwen3-coder-30b",
-    "omlx-gpt-oss-20b",
-    "omlx-qwen3-coder-next",
     "codex-gpt-5-6-sol",
     "codex-gpt-5-6-terra",
     "codex-gpt-5-6-luna",

@@ -15,19 +15,14 @@ const { requiresNetworkIsolation } = require('./harnesses/deepagent');
 const codingWorkflow = require('./workflows/coding.workflow');
 
 /**
- * Code-writer agent — works a single Linear ticket end-to-end. Two execution
- * backends, selected by CONFIG.CODER.backend:
+ * Code-writer agent — works a single Linear ticket end-to-end.
  *
- *   - 'local'  (default) — the framework's coding workflow: a `deepagents` deep
- *     agent on a LocalShellBackend rooted at an isolated git clone. This IS the
- *     local sandbox (skills + shell + the injected linear_graphql tool).
- *   - 'openswe'          — dispatch the ticket to a running Open SWE LangGraph
- *     server (see ./openswe.js), which runs the coding loop in ITS sandbox
- *     (configure Open SWE with SANDBOX_TYPE=local for a local sandbox) and opens
- *     the PR. Selected via CODER_BACKEND=openswe.
+ *   - The framework's coding workflow: a `deepagents` deep agent on a
+ *     LocalShellBackend rooted at an isolated git clone. This IS the local
+ *     sandbox (skills + shell + the injected linear_graphql tool).
  *
- * Either way the deepagents wiring lives in the framework; this module owns the
- * per-ticket prompt, the workspace lifecycle, and backend selection.
+ * The deepagents wiring lives in the framework; this module owns the
+ * per-ticket prompt and the workspace lifecycle.
  */
 
 class CoderError extends Error {
@@ -81,15 +76,6 @@ function isCoderLlmUsable(llm) {
   if (llm.provider === 'claude') return Boolean(llm.accessToken);
   if (llm.provider === 'codex') return Boolean(llm.accessToken && llm.baseUrl);
   return Boolean(llm.host); // Local host-based providers.
-}
-
-function assertOpenSweRepositoryProvider(provider) {
-  if (String(provider || 'github').toLowerCase() !== 'github') {
-    throw new CoderError(
-      'The OpenSWE backend is GitHub-only and does not use the scoped repository broker. Select the local coder backend for GitLab.',
-      400
-    );
-  }
 }
 
 function activeRepositoryBranch(initialBranch, repositoryBroker) {
@@ -340,21 +326,6 @@ async function runCoderLocal({ issue, llm, apiKey, keys = {}, onStep, settings =
 }
 
 /**
- * Run one code-writer attempt, dispatching to the configured backend. 'openswe'
- * hands off to a running Open SWE server; anything else uses the local framework
- * sandbox. Kept as the single entry point so the orchestrator/route are unaware
- * of which backend is active.
- */
-async function runCoder(args) {
-  if (CONFIG.CODER.backend === 'openswe') {
-    assertOpenSweRepositoryProvider(store.getRepositoryConfig().provider);
-    const { runOpenSwe } = require('./openswe');
-    return runOpenSwe(args);
-  }
-  return runCoderLocal(args);
-}
-
-/**
  * Run a PLANNED task (aiplanned flow): monorepo workspace at
  * <plannedWorkspaceRoot>/<project-slug>/, a per-task branch, and brokered repository auth.
  * Uses the same coding workflow/skills as the local coder but roots it at the
@@ -470,35 +441,11 @@ async function runPlannedCoderLocal({
   }
 }
 
-/** Planned-task entry point, backend-aware ('openswe' delegates to Open SWE). */
-async function runPlannedCoder(args) {
-  if (CONFIG.CODER.backend === 'openswe') {
-    const business = args.project && store.getBusinessByProjectId(args.project.id);
-    const selection = resolvePlannedRepository({
-      business,
-      globalRepository: store.getRepositoryConfig(),
-      repositoryUrl: args.repositoryUrl,
-      repositoryProvider: args.repositoryProvider,
-      repositoryToken: args.repositoryToken,
-      githubToken: args.githubToken,
-      configuredRepoUrl: CONFIG.CODER.repoUrl,
-      tokenForProvider: store.getRepositoryToken,
-    });
-    assertOpenSweRepositoryProvider(selection.provider);
-    const { runOpenSwe } = require('./openswe');
-    return runOpenSwe(args);
-  }
-  return runPlannedCoderLocal(args);
-}
-
 module.exports = {
   CoderError,
-  runCoder,
   runCoderLocal,
-  runPlannedCoder,
   runPlannedCoderLocal,
   isCoderLlmUsable,
-  assertOpenSweRepositoryProvider,
   activeRepositoryBranch,
   activeRepositoryArtifactReceipt,
   resolvePlannedRepository,

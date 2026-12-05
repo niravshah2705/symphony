@@ -33,14 +33,14 @@ function command({ workItem = {}, request = {}, priorResults, repository } = {})
     workItem,
     stageConfiguration: {
       code: {
-        harness: 'deepagent', provider: 'ollama', model: 'qwen2.5-coder:7b',
-        modelId: 'ollama-qwen2.5-coder-7b', providerReady: true, brokered: true,
+        harness: 'deepagent', provider: 'huggingface', model: 'qwen2.5-coder:7b',
+        modelId: 'huggingface-qwen-coder', providerReady: true, brokered: true,
       },
     },
     policy: {
       effectivePolicy: {
         harness: { effective: ['deepagent'] }, tools: { effective: [] }, skills: { effective: [] },
-        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['ollama-qwen2.5-coder-7b'] },
+        plugins: { effective: [] }, hooks: { effective: [] }, models: { effective: ['huggingface-qwen-coder'] },
       },
       prefs: {},
     },
@@ -61,7 +61,7 @@ function exactAgent() {
   return {
     settings: { linearApiKey: 'linear-key' },
     effectivePolicy: { harness: { effective: ['deepagent'] } },
-    llm: { provider: 'ollama', model: 'qwen2.5-coder:7b', host: 'http://ollama' },
+    llm: { provider: 'huggingface', model: 'qwen2.5-coder:7b', host: 'https://router.huggingface.co' },
     harness: 'deepagent',
     workflowPattern: 'sequential',
   };
@@ -162,7 +162,7 @@ test('coder consumes planner work items deterministically and propagates exact h
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(result.output.workItems.map((item) => item.identifier), ['ENG-10', 'ENG-20']);
   assert.equal(result.output.selectedHarness, 'deepagent');
-  assert.equal(result.output.provider, 'ollama');
+  assert.equal(result.output.provider, 'huggingface');
   assert.equal(result.output.model, 'qwen2.5-coder:7b');
   assert.deepEqual(result.artifact, { commitSha: COMMIT_B, treeSha: TREE_B });
   assert.equal(result.output.finalBaseSha, COMMIT_B);

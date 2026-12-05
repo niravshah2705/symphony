@@ -9,45 +9,47 @@ const { PlanSchema, normalizeTshirtSize } = require('./schema');
 /* ----------------------------- providerForRole ------------------------- */
 
 test('providerForRole: global role uses the hosted slot (llmProvider)', () => {
-  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'lmstudio' }, 'global'), 'claude');
+  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'huggingface' }, 'global'), 'claude');
 });
 
 test('providerForRole: byom role uses the BYoM slot (byomProvider)', () => {
-  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'lmstudio' }, 'byom'), 'lmstudio');
+  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'huggingface' }, 'byom'), 'huggingface');
 });
 
-test('providerForRole: legacy "local" role alias still reads the BYoM slot', () => {
-  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'lmstudio' }, 'local'), 'lmstudio');
+test('providerForRole: the retired "local" role alias resolves the hosted slot', () => {
+  // The local providers were removed; "local" is no longer a role key, so it
+  // degrades to the hosted slot instead of a silent local default.
+  assert.strictEqual(providerForRole({ llmProvider: 'claude', byomProvider: 'huggingface' }, 'local'), 'claude');
 });
 
 test('providerForRole: default role is global', () => {
-  assert.strictEqual(providerForRole({ llmProvider: 'codex', byomProvider: 'ollama' }), 'codex');
+  assert.strictEqual(providerForRole({ llmProvider: 'codex', byomProvider: 'huggingface' }), 'codex');
 });
 
-test('providerForRole: byom falls back to global, then ollama', () => {
+test('providerForRole: byom falls back to global, then fails closed', () => {
   assert.strictEqual(providerForRole({ llmProvider: 'codex' }, 'byom'), 'codex');
-  assert.strictEqual(providerForRole({}, 'byom'), 'ollama');
+  assert.strictEqual(providerForRole({}, 'byom'), '', 'no implicit local default — the not-configured path');
 });
 
 test('providerForRole: purpose roles read their own provider slot', () => {
   const settings = {
     llmProvider: 'claude',
     thinkingLlmProvider: 'codex',
-    executionLlmProvider: 'ollama',
-    testingLlmProvider: 'lmstudio',
+    executionLlmProvider: 'huggingface',
+    testingLlmProvider: 'qoder',
     deploymentLlmProvider: 'claude',
   };
   assert.strictEqual(providerForRole(settings, 'thinking'), 'codex');
-  assert.strictEqual(providerForRole(settings, 'execution'), 'ollama');
-  assert.strictEqual(providerForRole(settings, 'testing'), 'lmstudio');
+  assert.strictEqual(providerForRole(settings, 'execution'), 'huggingface');
+  assert.strictEqual(providerForRole(settings, 'testing'), 'qoder');
   assert.strictEqual(providerForRole(settings, 'deployment'), 'claude');
 });
 
-test('providerForRole: purpose roles fall back to the hosted slot, then ollama', () => {
+test('providerForRole: purpose roles fall back to the hosted slot, then fail closed', () => {
   assert.strictEqual(providerForRole({ llmProvider: 'claude' }, 'thinking'), 'claude');
   assert.strictEqual(providerForRole({ llmProvider: 'codex' }, 'execution'), 'codex');
-  assert.strictEqual(providerForRole({}, 'testing'), 'ollama');
-  assert.strictEqual(providerForRole({}, 'deployment'), 'ollama');
+  assert.strictEqual(providerForRole({}, 'testing'), '');
+  assert.strictEqual(providerForRole({}, 'deployment'), '');
 });
 
 /* --------------------------- schema: tshirtSize ------------------------- */

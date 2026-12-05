@@ -8,9 +8,9 @@ const { repoParts } = require('./workspace');
 const { MODEL_ROLES } = require('./model-presets');
 
 // Roles that may be surfaced on a public pause reason (deployment slots plus the
-// purpose roles). 'byom' is the canonical BYoM slot; 'local' stays as its legacy
-// alias. Anything else is dropped so the UI never shows a stray value.
-const KNOWN_PAUSE_ROLES = new Set(['byom', 'local', 'global', ...MODEL_ROLES]);
+// purpose roles). 'byom' is the canonical BYoM slot. Anything else is dropped so
+// the UI never shows a stray value.
+const KNOWN_PAUSE_ROLES = new Set(['byom', 'global', ...MODEL_ROLES]);
 
 const PROBE_TIMEOUT_MS = 5000;
 const MODEL_ERROR_CODES = new Set([
@@ -54,23 +54,17 @@ function publicAvailabilityMessage(resource, context = {}) {
     const provider = context.provider === 'gitlab' ? 'GitLab' : 'GitHub';
     return `${provider} repository access is unavailable. Check the repository and token in Settings, then resume agent jobs.`;
   }
-  const provider = context.provider === 'lmstudio'
-    ? 'LM Studio'
-    : context.provider === 'omlx'
-      ? 'oMLX'
-    : context.provider === 'ollama'
-      ? 'Ollama'
-      : context.provider === 'claude'
-        ? 'Claude'
-        : context.provider === 'codex'
-          ? 'Codex'
-          : context.provider === 'huggingface'
-            ? 'Hugging Face'
-            : context.provider === 'antigravity'
-              ? 'Antigravity'
-              : context.provider === 'qoder'
-                ? 'Qoder'
-                : 'selected';
+  const provider = context.provider === 'claude'
+    ? 'Claude'
+    : context.provider === 'codex'
+      ? 'Codex'
+      : context.provider === 'huggingface'
+        ? 'Hugging Face'
+        : context.provider === 'antigravity'
+          ? 'Antigravity'
+          : context.provider === 'qoder'
+            ? 'Qoder'
+            : 'selected';
   return `The ${provider} model is unavailable. Check the model in Settings, then resume agent jobs.`;
 }
 
@@ -136,29 +130,6 @@ async function probeModelAvailability(llm, dependencies = {}) {
   }
 
   try {
-    if (llm.provider === 'ollama' || llm.provider === 'lmstudio' || llm.provider === 'omlx') {
-      if (typeof fetchImpl !== 'function' || !llm.host) throw new Error('Local model host is not configured.');
-      const path = llm.provider === 'ollama' ? '/api/tags' : '/v1/models';
-      const headers = { Accept: 'application/json' };
-      if (CONFIG.EGRESS_PROXY_URL) Object.assign(headers, projectEgressHeaders(currentWorkspaceContext()));
-      if (llm.provider === 'omlx' && (llm.apiKey || CONFIG.EGRESS_PROXY_URL)) {
-        headers.Authorization = `Bearer ${CONFIG.EGRESS_PROXY_URL ? SENTINEL_TOKEN : llm.apiKey}`;
-      }
-      const response = await fetchImpl(`${String(llm.host).replace(/\/$/, '')}${path}`, {
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) throw Object.assign(new Error('Local model service rejected the readiness check.'), { status: response.status });
-      const body = await response.json();
-      const models = llm.provider === 'ollama'
-        ? (Array.isArray(body.models) ? body.models : []).map((entry) => entry && (entry.name || entry.model))
-        : (Array.isArray(body.data) ? body.data : []).map((entry) => entry && entry.id);
-      if (!selectedModelExists(llm.model, models)) {
-        throw new AgentAvailabilityError('model', publicAvailabilityMessage('model', context), 404, 'model_not_found');
-      }
-      return { available: true, provider: llm.provider, model: llm.model };
-    }
-
     if (llm.provider === 'codex' || llm.provider === 'claude') {
       const credentials = llm.provider === 'codex'
         ? { accessToken: llm.accessToken, accountId: llm.accountId }

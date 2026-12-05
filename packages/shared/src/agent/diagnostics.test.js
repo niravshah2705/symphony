@@ -23,9 +23,6 @@ const configuredSettings = {
   langfuseTracing: true,
   langfusePublicKey: 'pk-lf-public',
   langfuseSecretKey: 'langfuse-secret',
-  byomProvider: 'ollama',
-  ollamaHost: 'http://127.0.0.1:11434',
-  ollamaModel: 'local-model',
   codexTokens: { accessToken: 'codex-secret' },
   claudeTokens: { refreshToken: 'claude-secret' },
   qoderAccessToken: 'qoder-secret',
@@ -52,7 +49,7 @@ test('package detection recognizes installed ESM packages without a default expo
   }), false);
 });
 
-test('diagnostics report services, local model, integrations, and SDK readiness without secrets', async () => {
+test('diagnostics report services, integrations, and SDK readiness without secrets', async () => {
   const requested = [];
   const report = await runDiagnostics(configuredSettings, {
     services: { agentUrl: 'http://agent.internal:4010' },
@@ -68,12 +65,11 @@ test('diagnostics report services, local model, integrations, and SDK readiness 
   assert.equal(report.status, 'healthy');
   assert.equal(report.generatedAt, '2026-07-16T12:00:00.000Z');
   assert.deepEqual(requested.sort(), [
-    'http://127.0.0.1:11434/api/tags',
     'http://agent.internal:4010/api/agent/status',
   ]);
   const ids = new Set(report.checks.map((item) => item.id));
   for (const id of [
-    'agent-surface', 'local-model', 'planning-integration', 'repository-integration',
+    'agent-surface', 'planning-integration', 'repository-integration',
     'service-log', 'langfuse-integration', 'deepagents-sdk', 'codex-sdk', 'claude-sdk', 'qoder-sdk',
   ]) assert.equal(ids.has(id), true, id);
 
@@ -86,9 +82,6 @@ test('diagnostics report services, local model, integrations, and SDK readiness 
 
 test('diagnostics distinguish unavailable endpoints and missing SDK packages', async () => {
   const report = await runDiagnostics({
-    byomProvider: 'lmstudio',
-    lmstudioHost: 'http://localhost:1234',
-    lmstudioModel: 'model',
     planningProvider: 'linear',
     repositoryProvider: 'github',
   }, {

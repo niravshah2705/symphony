@@ -117,7 +117,7 @@ test('each metric filter names a field the emitting code actually writes', () =>
   // go permanently, silently on.
   assert.equal(pricing.priceMatchOf({ provider: 'not-a-provider' }), cost[0].value);
   assert.notEqual(pricing.priceMatchOf({ model: 'claude-sonnet-5', provider: 'claude' }), cost[0].value);
-  assert.notEqual(pricing.priceMatchOf({ provider: 'ollama' }), cost[0].value, 'modeled at zero is still modeled');
+  assert.notEqual(pricing.priceMatchOf({ provider: 'huggingface' }), cost[0].value, 'modeled at zero is still modeled');
 });
 
 test('observability is dark by default, and every resource is gated', () => {

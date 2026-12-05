@@ -42,7 +42,7 @@ function claudePublic() {
   const t = s.claudeTokens;
   const connected = Boolean(t && (t.accessToken || t.refreshToken));
   return {
-    provider: s.llmProvider || 'ollama',
+    provider: s.llmProvider || null,
     connected,
     model: s.claudeModel || CONFIG.CLAUDE.defaultModel,
     configuredModel: s.claudeModel || '',

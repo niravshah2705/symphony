@@ -92,7 +92,7 @@ test('suggestions remain usable when lookup is offline or the request address is
 });
 
 test('translation body passes only locale, texts, and server settings to the translator', async () => {
-  const settings = { byomProvider: 'ollama', ollamaModel: 'gemma-local' };
+  const settings = { byomProvider: 'huggingface', huggingfaceModel: 'llama-3.3-70b' };
   let received = null;
   const payload = await translationForBody(
     { locale: 'gu-IN', texts: ['Agent', 'Settings'], ignored: 'not forwarded' },
@@ -103,8 +103,8 @@ test('translation body passes only locale, texts, and server settings to the tra
         return {
           locale: 'gu-IN',
           translations: ['એજન્ટ', 'સેટિંગ્સ'],
-          provider: 'ollama',
-          model: 'gemma-local',
+          provider: 'huggingface',
+          model: 'llama-3.3-70b',
           fallback: false,
         };
       },

@@ -6,16 +6,10 @@ const assert = require('node:assert');
 const {
   activeRepositoryArtifactReceipt,
   activeRepositoryBranch,
-  assertOpenSweRepositoryProvider,
   executeCodingRuntime,
 } = require('./coder');
 const { pickStateByType } = require('../linear');
 const framework = require('./framework');
-
-test('OpenSWE fails closed for a GitLab repository selection', () => {
-  assert.doesNotThrow(() => assertOpenSweRepositoryProvider('github'));
-  assert.throws(() => assertOpenSweRepositoryProvider('gitlab'), /GitHub-only/);
-});
 
 test('coder results report the broker branch after an automatic retry rotation', () => {
   const broker = { publicInfo: () => ({ branch: 'task-123-retry-17' }) };
@@ -63,7 +57,7 @@ test('proxied coding isolates DeepAgent shell and developer-tool contexts', asyn
   });
 
   const result = await executeCodingRuntime({
-    llm: { provider: 'ollama', model: 'fixture', host: 'http://127.0.0.1:4030/ollama' },
+    llm: { provider: 'huggingface', model: 'fixture', baseUrl: 'http://127.0.0.1:4030/agentgw/v1' },
     keys: { agentRuntime: 'deepagent', workflowPattern: 'sequential' },
     apiKey: 'sentinel',
     step: () => {},

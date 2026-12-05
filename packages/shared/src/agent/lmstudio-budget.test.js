@@ -3,78 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const { lmstudioMaxTokens, resolveLlm, lmstudioPromptBudget, clampContextWindow, trimMessagesForBudget, estimateMessageTokens } = require('./llm');
+// Provider-neutral budget engine tests (the local lmstudio/ollama/omlx arms and
+// their lmstudioMaxTokens / lmstudioPromptBudget / clampContextWindow helpers
+// were removed with the local providers; codex-budget.test.js covers the
+// surviving codex/huggingface budget surface).
+const { trimMessagesForBudget, estimateMessageTokens } = require('./llm');
 const { SystemMessage, HumanMessage, AIMessage, ToolMessage } = require('@langchain/core/messages');
-
-/* --------------------------- lmstudioMaxTokens -------------------------- */
-
-test('lmstudioMaxTokens caps output at half the context window', () => {
-  // 16000 requested, 8192 window → half = 4096.
-  assert.strictEqual(lmstudioMaxTokens({ numTokens: 16000, contextWindow: 8192 }), 4096);
-});
-
-test('lmstudioMaxTokens keeps the requested budget when it fits', () => {
-  // 16000 requested, 40960 window → half = 20480 ≥ 16000, keep 16000.
-  assert.strictEqual(lmstudioMaxTokens({ numTokens: 16000, contextWindow: 40960 }), 16000);
-});
-
-test('lmstudioMaxTokens never returns less than 256', () => {
-  assert.strictEqual(lmstudioMaxTokens({ numTokens: 16000, contextWindow: 512 }), 256);
-});
-
-test('lmstudioMaxTokens defaults a missing context window to 8192', () => {
-  assert.strictEqual(lmstudioMaxTokens({ numTokens: 16000 }), 4096);
-});
-
-/* ----------------------------- resolveLlm ------------------------------- */
-
-test('resolveLlm surfaces the LM Studio context window on the descriptor', async () => {
-  const llm = await resolveLlm({
-    llmProvider: 'lmstudio',
-    lmstudioHost: 'http://localhost:1234',
-    lmstudioModel: 'ornith-1.0-35b',
-    lmstudioContextWindow: 32768,
-    lmstudioNumTokens: 16000,
-  });
-  assert.strictEqual(llm.provider, 'lmstudio');
-  assert.strictEqual(llm.contextWindow, 32768);
-  assert.strictEqual(lmstudioMaxTokens(llm), 16000); // half of 32768 = 16384 ≥ 16000
-});
-
-/* -------------------------- lmstudioPromptBudget ------------------------ */
-
-test('lmstudioPromptBudget reserves the output cap + margin below the window', () => {
-  // 129536 window, output cap 16000 (half=64768 ≥ 16000), 1024 margin → 112512.
-  assert.strictEqual(lmstudioPromptBudget({ contextWindow: 129536, numTokens: 16000 }), 112512);
-});
-
-test('lmstudioPromptBudget returns 0 (trimming disabled) when no window is known', () => {
-  assert.strictEqual(lmstudioPromptBudget({ numTokens: 16000 }), 0);
-});
-
-test('lmstudioPromptBudget never goes negative on a tiny window', () => {
-  // 512 window, output cap 256, 1024 margin → clamped to 0.
-  assert.strictEqual(lmstudioPromptBudget({ contextWindow: 512, numTokens: 16000 }), 0);
-});
-
-/* ---------------------------- clampContextWindow ------------------------ */
-
-test('clampContextWindow uses the loaded window when it is smaller than configured', () => {
-  // The real bug: configured 129536 but model loaded at 8192.
-  assert.strictEqual(clampContextWindow(129536, 8192), 8192);
-});
-
-test('clampContextWindow respects a configured window smaller than the loaded one', () => {
-  assert.strictEqual(clampContextWindow(4096, 8192), 4096);
-});
-
-test('clampContextWindow falls back to configured when the loaded window is unknown', () => {
-  assert.strictEqual(clampContextWindow(129536, null), 129536);
-});
-
-test('clampContextWindow uses the loaded window when nothing is configured', () => {
-  assert.strictEqual(clampContextWindow(0, 8192), 8192);
-});
 
 /* ------------------------- trimMessagesForBudget ------------------------ */
 

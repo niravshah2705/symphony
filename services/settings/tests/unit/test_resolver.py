@@ -154,12 +154,12 @@ def test_models_cascade_org_project_deny_then_user_shortlist():
         "claude-sonnet-5",
         "claude-haiku-4-5",
         "codex-gpt-5-5",
-        "ollama-gpt-oss-20b",
+        "huggingface-kimi-k3",
     ]
     org = SettingsPolicy(
         scope_type="org",
         scope_id="o1",
-        domains={"models": dp(exclude=["ollama-*"])},  # org bans local BYoM
+        domains={"models": dp(exclude=["huggingface-*"])},  # org bans the BYoM router
     )
     project = SettingsPolicy(
         scope_type="project",
@@ -174,7 +174,7 @@ def test_models_cascade_org_project_deny_then_user_shortlist():
     )
     res = resolve_effective({"models": models}, org, project, user)["models"]
 
-    assert "ollama-gpt-oss-20b" not in res.effective  # org-denied everywhere below
+    assert "huggingface-kimi-k3" not in res.effective  # org-denied everywhere below
     assert "codex-gpt-5-5" not in res.effective  # project-denied; user cannot re-add
     assert res.effective == ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"]
 

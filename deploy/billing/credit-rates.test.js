@@ -1,7 +1,9 @@
 'use strict';
 
 // The rate card is the author of every rupee-per-token price, so it has to agree with
-// the only other place a model name is authoritative: the LiteLLM gateway's model list.
+// the remaining places a model name is authoritative: the in-cluster (GKE) LiteLLM
+// catalog — the `agentgateway_models` allowlist of the substrate root, since the fleet
+// deploy/litellm/config.yaml was removed (2026-12) — and the local dev gateway.
 // Drift here is silent in both directions — a gateway model with no row gets priced from
 // `defaults` (a wrong number that looks right), and a card row for a model nobody can
 // call is a stale price an operator believes they are charging. So both are CI failures.
@@ -19,8 +21,15 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const CARD_PATH = path.join(ROOT, 'deploy', 'billing', 'credit-rates.yaml');
 
 const card = rates.loadCard({ file: CARD_PATH });
-const litellm = YAML.parse(fs.readFileSync(path.join(ROOT, 'deploy', 'litellm', 'config.yaml'), 'utf8'));
-const gatewayModels = litellm.model_list.map((entry) => entry.model_name);
+
+// The GKE in-cluster LiteLLM catalog, as the substrate root states it: the
+// agentgateway allowlist example is the surviving name list for the gateway the
+// billing reconciler now points at (var.litellm_url). The card rows themselves
+// remain the pricing source of truth for kagent in-cluster model names.
+const tfvars = fs.readFileSync(path.join(
+  ROOT, 'deploy', 'gcp', 'terraform-substrate-gke', 'terraform.tfvars.example'), 'utf8');
+const gatewayModels = [...(tfvars.match(/agentgateway_models = \[([\s\S]*?)\]/)[1]
+  .matchAll(/"([^"]+)"/g))].map(([, name]) => name);
 
 // fleet-local serves a different name set, and it is the one actually running in
 // development: its own model_list, plus whatever the `openrouter/*` wildcard route is

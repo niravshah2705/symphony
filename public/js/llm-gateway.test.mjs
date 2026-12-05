@@ -11,19 +11,24 @@ function storage(values = {}) {
   };
 }
 
+test('the flag carries only the surviving gateway modes', () => {
+  assert.deepEqual([...LLM_GATEWAY_MODES], ['langsmith']);
+});
+
 test('an organization-scoped toggle wins over the global one', () => {
   const store = storage({
-    [LLM_GATEWAY_STORAGE_KEY]: 'litellm',
-    [`${LLM_GATEWAY_STORAGE_KEY}:org-b`]: 'langsmith',
+    [LLM_GATEWAY_STORAGE_KEY]: 'langsmith',
+    [`${LLM_GATEWAY_STORAGE_KEY}:org-b`]: 'off',
   });
-  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-b' }), 'langsmith');
-  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-a' }), 'litellm',
+  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-b' }), '',
+    'the pinned org answers its own value, not the global toggle');
+  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-a' }), 'langsmith',
     'a tenant nobody pinned keeps the global toggle, which is the documented devtools flow');
 });
 
 test('pinning one tenant does not route its siblings', () => {
-  const store = storage({ [`${LLM_GATEWAY_STORAGE_KEY}:org-a`]: 'litellm' });
-  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-a' }), 'litellm');
+  const store = storage({ [`${LLM_GATEWAY_STORAGE_KEY}:org-a`]: 'langsmith' });
+  assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-a' }), 'langsmith');
   assert.equal(readLlmGatewayFlag({ storage: store, organizationId: 'org-b' }), '',
     'org B has no gateway configured, and a header naming one would only fail its runs');
   assert.equal(readLlmGatewayFlag({ storage: store, organizationId: '' }), '',
@@ -31,11 +36,11 @@ test('pinning one tenant does not route its siblings', () => {
 });
 
 test('anything that is not a known mode is dropped, never forwarded', () => {
-  for (const value of ['', '  ', 'LangSmith ', 'AGENTGATEWAY', 'litellm; DROP', 'null']) {
+  for (const value of ['', '  ', 'LangSmith ', 'AGENTGATEWAY', 'litellm', 'litellm; DROP', 'null']) {
     const store = storage({ [LLM_GATEWAY_STORAGE_KEY]: value });
     const flag = readLlmGatewayFlag({ storage: store, organizationId: '' });
-    assert.ok(value.trim().toLowerCase() === 'langsmith' ? flag === 'langsmith' : !LLM_GATEWAY_MODES.includes(flag) || flag === value.trim().toLowerCase(),
-      `${JSON.stringify(value)} must not reach the wire as-is`);
+    assert.ok(value.trim().toLowerCase() === 'langsmith' ? flag === 'langsmith' : flag === '',
+      `${JSON.stringify(value)} must not reach the wire as a gateway flag`);
   }
   assert.equal(readLlmGatewayFlag({ storage: storage({ [LLM_GATEWAY_STORAGE_KEY]: 'agentgateway' }), organizationId: '' }), '');
 });

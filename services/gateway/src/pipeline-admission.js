@@ -198,7 +198,9 @@ function decisionStages(decision) {
 function stageModelSelections(stages, settings = {}) {
   return Object.fromEntries(stages.map((stage) => {
     const role = STAGE_MODEL_ROLES[stage];
-    const provider = String(settings[`${role}LlmProvider`] || settings.llmProvider || 'ollama')
+    // No implicit provider default: an unconfigured slot yields an empty
+    // provider and the run fails closed as `pipeline_model_not_configured`.
+    const provider = String(settings[`${role}LlmProvider`] || settings.llmProvider || '')
       .trim()
       .toLowerCase();
     const descriptor = customPresetForSettings(provider, settings);

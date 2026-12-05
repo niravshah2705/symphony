@@ -125,13 +125,13 @@ test('model families come from the served registry, models from the preset provi
   const presets = [
     { id: 'claude-opus-4-8', provider: 'claude', model: 'claude-opus-4-8', label: 'Claude Opus' },
     { id: 'gpt-5-codex', provider: 'codex', model: 'gpt-5-codex', label: 'GPT-5 Codex' },
-    { id: 'ollama-gpt-oss-20b', provider: 'ollama', model: 'gpt-oss:20b', label: 'GPT-OSS 20B' },
+    { id: 'huggingface-deepseek-v3', provider: 'huggingface', model: 'deepseek-ai/DeepSeek-V3-0324', label: 'DeepSeek V3' },
   ];
   const families = [
     { id: 'anthropic', label: 'Anthropic Claude', icon: 'anthropic', providers: ['claude'], order: 10, enabled: true },
     { id: 'openai', label: 'OpenAI', icon: 'openai', providers: ['codex'], order: 20, enabled: true },
     { id: 'bedrock', label: 'AWS Bedrock', icon: 'graph', providers: [], order: 30, enabled: true },
-    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['ollama', 'lmstudio'], order: 40, enabled: true },
+    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['huggingface'], order: 40, enabled: true },
     { id: 'vertexai', label: 'Google Vertex AI', icon: 'chart', providers: [], order: 50, enabled: false },
   ];
   assert.deepEqual(modelFamilyChoices(families).map((item) => [item.value, item.label, item.source]), [
@@ -157,11 +157,11 @@ test('model families come from the served registry, models from the preset provi
   assert.deepEqual(modelFamilyChoices([]), [], 'an unread catalog offers no families rather than an invented list');
 
   assert.deepEqual(modelChoices(presets, 'anthropic', families), [{ value: 'claude-opus-4-8', label: 'Claude Opus · claude-opus-4-8', source: 'global' }]);
-  assert.deepEqual(modelChoices(presets, 'byok', families).map((item) => item.value), ['ollama-gpt-oss-20b']);
+  assert.deepEqual(modelChoices(presets, 'byok', families).map((item) => item.value), ['huggingface-deepseek-v3']);
   assert.deepEqual(modelChoices(presets, 'bedrock', families), [], 'a family that claims no provider has no preset models');
   assert.deepEqual(modelChoices(presets, 'anthropic', []), [], 'without the registry there is no provider mapping to filter by');
   assert.deepEqual(modelChoices(presets, '', families), []);
-  assert.deepEqual(familyProviders(families, 'byok'), ['ollama', 'lmstudio']);
+  assert.deepEqual(familyProviders(families, 'byok'), ['huggingface']);
   assert.deepEqual(familyProviders(families, 'nope'), []);
 });
 
