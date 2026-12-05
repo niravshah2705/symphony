@@ -21,6 +21,7 @@ import (
 
 	apia2a "github.com/niravshah2705/symphony/go/api/a2a"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/hitl"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
 )
@@ -629,8 +630,12 @@ func inputRequiredMessage(reqCtx *a2asrv.ExecutorContext, request runtime.InputR
 		}
 		message := taskMessage(reqCtx, request.Hint)
 		if err := apia2a.AttachHITL(message, apia2a.ToolApprovalRequest{
-			Type:  apia2a.HITLTypeToolApprovalRequest,
-			Tools: []apia2a.HITLTool{{ID: request.ID, CallID: request.CallID, Name: request.Name, Args: request.Args}},
+			Type: apia2a.HITLTypeToolApprovalRequest,
+			// Args are bounded and redacted here, at the one place a pause becomes public:
+			// this message is persisted as task history, replayed by every GetTask, and
+			// rendered by the browser, so an unbounded argument is a durable artifact and a
+			// credential in it is a disclosure nobody approved.
+			Tools: []apia2a.HITLTool{{ID: request.ID, CallID: request.CallID, Name: request.Name, Args: hitl.Args(request.Args, hitl.DefaultArgsLimit)}},
 		}); err != nil {
 			return nil, err
 		}
