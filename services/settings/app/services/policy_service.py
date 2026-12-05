@@ -331,10 +331,9 @@ _PROVIDER_SECRETS = {
     # Qoder account (customer-owned; the platform holds no managed Qoder key).
     "qoder": ("qoderAccessToken",),
 }
+# The local-inference runtimes (ollama, lmstudio, omlx) were removed with no
+# replacement; a stored pref or request naming them is an unknown provider.
 _KNOWN_MODEL_PROVIDERS = {
-    "ollama",
-    "lmstudio",
-    "omlx",
     *_PROVIDER_SECRETS.keys(),
 }
 

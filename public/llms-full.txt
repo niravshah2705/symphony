@@ -43,7 +43,7 @@ ADLC does not remove human accountability. People define goals and policy, appro
 - Business and project planning agents that can research viability, create milestones and acceptance criteria, and resume interrupted work without duplicating completed items.
 - A code-writer agent that works one ticket in an isolated clone, maintains a review workpad, runs checks, and drives the ticket toward a pull request or merge request.
 - GitHub or GitLab repository hosting and Linear, Jira, or Asana planning configuration, with server-side credential handling and scoped brokers.
-- Local or hosted model choices, including Ollama, LM Studio, OMLX, OpenAI, Anthropic, and Gemini-compatible configuration where supported.
+- Hosted model choices — OpenAI, Anthropic, Google Gemini, and models served through the Hugging Face router — with platform-managed or organization-held API keys.
 - Human approval gates, organization and project policy, role-based access, secret scanning, and egress proxy isolation for agent runtimes.
 - Langfuse-backed operational tracing plus analytics for available cost, token, latency, and failure signals.
 

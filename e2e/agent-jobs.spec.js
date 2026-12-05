@@ -36,7 +36,7 @@ async function mockShell(page, { locale = 'en' } = {}) {
   await page.route('**/api/agent/status', (route) => json(route, {
     scheduleEnabled: false,
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
     paused: false,
     pauseReason: null,
   }));
@@ -317,7 +317,7 @@ test('Agent surfaces deduplicate Git pauses and explain recovery in plain langua
   await page.route('**/api/agent/status', (route) => json(route, {
     scheduleEnabled: true,
     counts: { paused: 1 },
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
     paused: true,
     pauseReason: rawReason,
   }));
@@ -362,7 +362,7 @@ test('Agent workspace clears a model pause from a workspace SSE agent-status eve
   const modelPause = {
     code: 'model-unavailable',
     resource: 'model',
-    message: 'The selected Ollama model is unavailable.',
+    message: 'The selected model is unavailable.',
     since: '2026-07-17T10:00:00.000Z',
   };
   const historicalPausedJob = {
@@ -379,7 +379,7 @@ test('Agent workspace clears a model pause from a workspace SSE agent-status eve
     scheduleEnabled: true,
     assumedRole: { id: 'role-1', name: 'Product lead' },
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
     paused: true,
     pauseReason: modelPause,
   };
@@ -387,7 +387,7 @@ test('Agent workspace clears a model pause from a workspace SSE agent-status eve
     scheduleEnabled: true,
     assumedRole: { id: 'role-1', name: 'Product lead' },
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
     paused: false,
     pauseReason: null,
   };

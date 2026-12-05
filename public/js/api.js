@@ -599,13 +599,12 @@ export const api = {
     request(`/agent/conversations/${conversationId}/attachments/ask`, { method: 'POST', body: JSON.stringify({ question }) }),
   enrichInput: (payload) =>
     request('/agent/enrich-input', { method: 'POST', body: JSON.stringify(payload) }),
-  settingsCommand: (payload) =>
-    request('/agent/settings-command', { method: 'POST', body: JSON.stringify(payload) }),
   clearFinishedJobs: () => request('/agent/jobs', { method: 'DELETE' }),
   deleteJob: (id) => request(`/agent/jobs/${id}`, { method: 'DELETE' }),
 
   // Locale suggestions use browser language hints plus best-effort server IP
-  // geolocation. Translation always runs through the configured local model.
+  // geolocation. On-device model inference was removed, so translation answers
+  // from its deterministic fallback path.
   getLocaleSuggestions: (languages = [], options = {}) => {
     const query = new URLSearchParams({ languages: languages.join(',') });
     return request(`/locale/suggestions?${query}`, options);

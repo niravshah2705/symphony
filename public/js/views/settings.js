@@ -342,7 +342,6 @@ function overlayVaultState(settings, secrets = {}, connectors = {}, readiness = 
   settings.hasGitlabToken = isSet('gitlabToken');
   settings.hasJiraToken = isSet('jiraApiToken');
   settings.hasAsanaToken = isSet('asanaAccessToken');
-  settings.hasOmlxApiKey = isSet('omlxApiKey');
   settings.hasHuggingfaceApiKey = isSet('huggingfaceApiKey');
   settings.hasAntigravityApiKey = isSet('geminiApiKey');
   // qoderAccessToken + openrouterApiKey live in per-tenant Secret Manager, not the
@@ -1300,7 +1299,6 @@ function advancedGroup(ctx) {
     agentSection({ config: configRes.config, intervals: modelsRes.intervals || [5, 10, 15], labels: labelsRes.labels || [], view: ctx.view }),
     roleSection({ members: membersRes.members || [], assumedRole: roleRes.assumedRole, view: ctx.view }),
     jsonSection({ view: ctx.view, doc: (jsonRes && jsonRes.settings) || {} }),
-    settingsCommandCard({ view: ctx.view }),
   ]);
 }
 
@@ -1530,7 +1528,6 @@ const VAULT_SECRETS = [
   { key: 'gitlabToken', label: 'GitLab token', hint: 'Customer-only. Used by repository egress for GitLab.' },
   { key: 'jiraApiToken', label: 'Jira API token', hint: 'Customer-only. Jira execution is not yet routable.' },
   { key: 'asanaAccessToken', label: 'Asana access token', hint: 'Customer-only. Asana execution is not yet routable.' },
-  { key: 'omlxApiKey', label: 'oMLX API key', hint: 'Customer-only. Optional authentication for the configured oMLX server.' },
   { key: 'slackWebhookUrl', label: 'Slack webhook URL', hint: 'Customer-only. Used by brokered Slack notifications.' },
   { key: 'anthropicApiKey', label: 'Anthropic API key', hint: 'Used by the Claude provider (managed alternative to Sign in with Claude).' },
   { key: 'openaiApiKey', label: 'OpenAI API key', hint: 'Used by the OpenAI provider (managed alternative to Sign in with ChatGPT).' },
@@ -1828,56 +1825,6 @@ function jsonSection({ view, doc }) {
     el('p', { class: 'muted', style: 'font-size:12px;margin-top:0' }, 'The full non-secret configuration as JSON. Edit and save to apply; only known keys are accepted and validated. Secrets and tokens keep their own fields and are never shown here.'),
     editor,
     el('div', { class: 'row', style: 'margin-top:10px;gap:8px;flex-wrap:wrap' }, [save, copy, download, status]),
-  ]);
-}
-
-function settingsCommandCard({ view }) {
-  const input = el('textarea', {
-    rows: '2',
-    placeholder: 'e.g. Set the harness to codex and turn off Langfuse tracing',
-    style: 'width:100%;box-sizing:border-box',
-  });
-  const run = el('button', { class: 'primary', type: 'button' }, 'Apply with local model');
-  const status = el('span', { class: 'muted', role: 'status', style: 'font-size:11px' });
-  const result = el('pre', {
-    style: 'display:none;white-space:pre-wrap;margin-top:10px;padding:10px;border-radius:8px;background:rgba(127,127,127,0.12);font-size:12px;overflow:auto',
-  });
-
-  run.addEventListener('click', async () => {
-    const instruction = input.value.trim();
-    if (!instruction) {
-      status.textContent = 'Describe the change first.';
-      return;
-    }
-    run.disabled = true;
-    run.textContent = 'Thinking…';
-    try {
-      const res = await api.settingsCommand({ instruction });
-      const command = res.command || {};
-      const applied = res.applied || [];
-      const rejected = res.rejected || [];
-      result.style.display = 'block';
-      result.textContent = JSON.stringify(command.patch || {}, null, 2);
-      status.textContent =
-        (command.notes ? `${command.notes} ` : '') +
-        `Applied ${applied.length} setting${applied.length === 1 ? '' : 's'}.` +
-        (rejected.length ? ` Rejected: ${rejected.map((r) => r.key).join(', ')}.` : '');
-      toast(applied.length ? 'Settings updated by the local model.' : 'No changes applied.', applied.length ? 'ok' : 'err');
-      if (applied.length && view) setTimeout(() => renderSettings(view), 900);
-    } catch (err) {
-      status.textContent = err.message;
-      toast(err.message, 'err');
-    } finally {
-      run.disabled = false;
-      run.textContent = 'Apply with local model';
-    }
-  });
-
-  return section('Change settings by typing', 'Local model · never leaves your machine', false, [
-    el('p', { class: 'muted', style: 'font-size:12px;margin-top:0' }, 'Describe a change in plain language. The configured local model proposes a validated settings patch, which is saved to data/store.json. Secrets can only be changed through their own fields.'),
-    field('Request', input),
-    el('div', { class: 'row', style: 'gap:8px' }, [run, status]),
-    result,
   ]);
 }
 
@@ -2947,11 +2894,11 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
     ...(preset.capabilities.contextWindowConfigurable ? {} : { disabled: 'disabled' }),
   });
   const outputInput = el('input', {
-    type: 'number', min: preset.provider === 'lmstudio' || preset.provider === 'omlx' ? '256' : '128',
+    type: 'number', min: '128',
     max: String(preset.limits.maxOutputTokens), value: String(params.maxOutputTokens),
   });
   // Streaming toggle — only where the provider lets it vary (Claude). Codex's
-  // Responses API and the local providers force streaming on regardless. Gate on
+  // Responses API forces streaming on regardless. Gate on
   // provider so it shows for both the catalog preset and the client-built custom
   // preset paths (streamingConfigurable is set on both, but provider is surest).
   const streamingConfigurable = preset.provider === 'claude' || (preset.capabilities && preset.capabilities.streamingConfigurable);
@@ -2970,27 +2917,18 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
   const repeatPenaltyInput = preset.parameters.repeatPenalty !== null
     ? el('input', { type: 'number', min: '0', max: '2', step: '0.01', value: String(params.repeatPenalty ?? preset.parameters.repeatPenalty) })
     : null;
-  const jsonInput = preset.provider === 'ollama'
-    ? optionSelect([['json', 'Constrained JSON'], ['text', 'Prompt-only text']], params.jsonMode)
-    : preset.provider === 'lmstudio' || preset.provider === 'omlx'
-      ? optionSelect([['text', 'Prompt-only text'], ['json_object', 'OpenAI json_object'], ['json_schema', 'Structured json_schema']], params.jsonMode)
-      : null;
-  const contextModeInput = preset.provider === 'lmstudio' || preset.provider === 'omlx'
-    ? optionSelect([['summarize', 'Summarize old turns'], ['trim', 'Trim old turns'], ['none', 'None']], params.contextMode)
-    : null;
   const info = el('div', { class: 'muted preset-save-info', role: 'status', 'aria-live': 'polite' });
 
-  const syncLocalOutputLimit = () => {
+  const syncOutputLimit = () => {
     const fraction = preset.requestLimits && preset.requestLimits.maxOutputContextFraction;
     if (!Number.isFinite(fraction)) return;
-    const minimum = preset.provider === 'lmstudio' || preset.provider === 'omlx' ? 256 : 128;
-    const contextCap = Math.max(minimum, Math.floor(Number(contextInput.value) * fraction));
+    const contextCap = Math.max(128, Math.floor(Number(contextInput.value) * fraction));
     const cap = Math.min(preset.limits.maxOutputTokens, contextCap);
     outputInput.max = String(cap);
     if (Number(outputInput.value) > cap) outputInput.value = String(cap);
   };
-  contextInput.addEventListener('input', syncLocalOutputLimit);
-  syncLocalOutputLimit();
+  contextInput.addEventListener('input', syncOutputLimit);
+  syncOutputLimit();
 
   const save = async (reset = false) => {
     const numericInputs = [contextInput, outputInput, temperatureInput, topPInput, topKInput, repeatPenaltyInput]
@@ -3010,8 +2948,8 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
       topK: topKInput ? Number(topKInput.value) : null,
       repeatPenalty: repeatPenaltyInput ? Number(repeatPenaltyInput.value) : null,
       reasoningEffort: params.reasoningEffort,
-      jsonMode: jsonInput ? jsonInput.value : null,
-      contextMode: contextModeInput ? contextModeInput.value : null,
+      jsonMode: null,
+      contextMode: null,
       ...(streamingInput ? { streaming: streamingInput.value !== 'off' } : {}),
     };
     info.textContent = 'Saving…';
@@ -3034,11 +2972,7 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
 
   const fields = [
     field('Context window', contextInput, preset.capabilities.contextWindowConfigurable
-      ? preset.provider === 'lmstudio'
-        ? 'Match the context used when loading the model in LM Studio.'
-        : preset.provider === 'omlx'
-          ? 'Keep this within the model context reported by oMLX.'
-          : 'Maximum prompt and response context for this local model.'
+      ? 'Maximum prompt and response context for this model.'
       : 'Model capability; hosted providers do not change it per request.'),
     field('Max output tokens', outputInput,
       preset.provider === 'codex'
@@ -3054,8 +2988,6 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
     topPInput ? field('Top P', topPInput) : null,
     topKInput ? field('Top K', topKInput) : null,
     repeatPenaltyInput ? field('Repeat penalty', repeatPenaltyInput) : null,
-    jsonInput ? field('JSON output mode', jsonInput) : null,
-    contextModeInput ? field('Context overflow', contextModeInput) : null,
   ];
 
   return el('details', { class: 'preset-customize' }, [

@@ -95,7 +95,7 @@ test('workspace renders while optional locale and Linear discovery are stalled',
   await page.route('**/api/agent/status', (route) => json(route, {
     scheduleEnabled: false,
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
   }));
   await page.route('**/api/agent/jobs', (route) => json(route, { jobs: [] }));
   await page.route('**/api/coder', (route) => json(route, {
@@ -339,7 +339,7 @@ test('authenticated Firebase session adds a bearer token and reports only gatewa
   await page.route('**/api/agent/status', (route) => authorizedJson(route, {
     scheduleEnabled: false,
     counts: {},
-    localActiveModel: 'Local test model',
+    byomActiveModel: 'Test model',
   }));
   await page.route('**/api/agent/jobs', (route) => authorizedJson(route, { jobs: [] }));
   await page.route('**/api/coder', (route) => authorizedJson(route, {

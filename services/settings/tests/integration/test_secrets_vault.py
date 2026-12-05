@@ -302,7 +302,6 @@ async def test_selection_persists_in_masked_view(client):
         "gitlabToken",
         "jiraApiToken",
         "asanaAccessToken",
-        "omlxApiKey",
         # qoderAccessToken is intentionally NOT here any more: it moved out of
         # customer-only so the secure-token flow can store a per-tenant BYOK value
         # in Secret Manager with a platform common-tenant fallback (see

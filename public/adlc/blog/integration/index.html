@@ -186,19 +186,19 @@
             </li>
           </ul>
 
-          <h3>Local Models (Ollama, LM Studio)</h3>
+          <h3>Hugging Face (Bring Your Own Model router)</h3>
           <ul>
             <li>
-              <strong>Setup:</strong> Point ADLC to a local model endpoint (e.g.,
-              <code>http://localhost:11434</code> for Ollama).
+              <strong>Setup:</strong> Add a Hugging Face access token in Settings and pick any
+              model routable through HF Inference Providers.
             </li>
             <li>
-              <strong>Best for:</strong> Experimentation, privacy-sensitive work (medical,
-              legal), or air-gapped environments.
+              <strong>Best for:</strong> Choosing your own open-weight model and billing it to
+              your Hugging Face account.
             </li>
             <li>
-              <strong>Tradeoff:</strong> Slower inference than cloud providers. Requires
-              powerful hardware to run larger models.
+              <strong>Tradeoff:</strong> Latency and availability follow the router's providers
+              rather than a dedicated cloud account.
             </li>
           </ul>
 
@@ -231,15 +231,16 @@
           <ul>
             <li>GitHub for primary development, GitLab for infrastructure-as-code.</li>
             <li>Linear for product work, Jira for ops/infra tracking.</li>
-            <li>Claude for complex planning, GPT-4 for coding (lower cost at scale), Ollama for
-            sensitive work.</li>
+            <li>Claude for complex planning, GPT-4 for coding (lower cost at scale), Hugging
+            Face-routed models for open-weight or cost-sensitive work.</li>
           </ul>
 
           <h3>Privacy-First (Self-Hosted)</h3>
           <ul>
             <li>GitLab self-hosted for code.</li>
             <li>Jira self-hosted for tracking.</li>
-            <li>Ollama local for all inference (zero external API calls).</li>
+            <li>Bring-your-own-model inference via the Hugging Face router, with credentials kept
+            in the organization vault.</li>
           </ul>
         </section>
 

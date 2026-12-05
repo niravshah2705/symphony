@@ -32,7 +32,7 @@ const {
 const router = express.Router();
 const LEGACY_PLAINTEXT_SECRET_FIELDS = Object.freeze([
   'linearApiKey', 'githubToken', 'gitlabToken', 'jiraApiToken',
-  'asanaAccessToken', 'omlxApiKey', 'huggingfaceApiKey',
+  'asanaAccessToken', 'huggingfaceApiKey',
   'antigravityApiKey', 'geminiApiKey', 'langsmithApiKey', 'slackWebhookUrl',
   'qoderAccessToken', 'langfusePublicKey', 'langfuseSecretKey',
 ]);
