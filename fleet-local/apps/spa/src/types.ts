@@ -47,6 +47,20 @@ export interface ModelOption {
   label: string;
   model: string;
   default: boolean;
+  /** Which kind of pause this row can produce; absent means the run never asks.
+   *  Mirrors ModelCatalogEntry.hitl in packages/shared/src/index.ts. */
+  hitl?: 'durable' | 'live';
+}
+
+/** Mirrors PendingInterrupt in apps/control-plane/src/agui/pending.ts: what this
+ *  conversation is paused on, read from the task rather than from anything stored. */
+export interface PendingInterrupt {
+  /** The paused A2A task — the same handle a resume names. */
+  id: string;
+  reason: string;
+  message?: string;
+  expiresAt?: string;
+  metadata?: { hitl?: Record<string, unknown> };
 }
 
 // Mirrors Outcome in apps/control-plane/src/a2a/contract.ts and the sessions

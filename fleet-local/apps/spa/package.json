@@ -9,6 +9,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@a2ui/markdown-it": "^0.2.5",
+    "@a2ui/react": "^0.17.0",
+    "@a2ui/web_core": "^0.17.0",
     "@ag-ui/client": "^1.0.5",
     "@assistant-ui/react": "0.15.37",
     "@assistant-ui/react-ag-ui": "^0.1.12",

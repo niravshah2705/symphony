@@ -3,6 +3,7 @@ package agentstream
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"time"
@@ -40,6 +41,19 @@ func readStamped(r io.Reader, max int, done <-chan struct{}, dialect string) <-c
 	return lines
 }
 
+// LineReader yields one transcript line at a time, and io.EOF once the writer is gone.
+type LineReader func() ([]byte, error)
+
+// NewLineReader reads a stream synchronously instead of through the goroutine readStamped runs
+// for a one-shot parse. A driver that stops inside a stream — to answer the CLI, then keep
+// reading — needs that: a prefetched reader keeps pulling bytes after the parse stops, so
+// whatever it took off the pipe while nobody was listening is gone when the next stretch begins.
+// One reader, held for the life of the process, is what makes the pause lossless.
+func NewLineReader(r io.Reader, max int, dialect string) LineReader {
+	buffered := bufio.NewReaderSize(r, min(max+1, 64*1024))
+	return func() ([]byte, error) { return readBoundedLine(buffered, max, dialect) }
+}
+
 func readBoundedLine(r *bufio.Reader, max int, dialect string) ([]byte, error) {
 	var line []byte
 	for {
@@ -72,6 +86,27 @@ func eachLine(r io.Reader, max int, dialect string, decode func([]byte, time.Tim
 		if item.err != nil {
 			return fmt.Errorf("read %s event: %w", dialect, item.err)
 		}
+	}
+	return nil
+}
+
+// decode unmarshals one stream line, naming the dialect that produced it.
+func decode[T any](line []byte, dialect string) (T, error) {
+	var value T
+	if err := json.Unmarshal(line, &value); err != nil {
+		return value, fmt.Errorf("decode %s event: %w", dialect, err)
+	}
+	return value, nil
+}
+
+// asArguments keeps a tool's captured input, which a CLI reports as an object but may report as
+// text for a call whose arguments never parsed.
+func asArguments(value any) map[string]any {
+	if args, ok := value.(map[string]any); ok {
+		return args
+	}
+	if text, ok := value.(string); ok && text != "" {
+		return map[string]any{"input": text}
 	}
 	return nil
 }

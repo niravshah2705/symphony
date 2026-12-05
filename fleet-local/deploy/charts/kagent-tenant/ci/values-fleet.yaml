@@ -59,7 +59,26 @@ models:
       x-fleet-project-id: PROJECT_UUID
   - name: deepseek
     provider: OpenAI
-    model: openrouter/deepseek/deepseek-chat
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  # opencode/gemini are the same shape again: the chart owns no list of BYO
+  # runtime names, so a new one is only a new set of objects here and in tenant-values.ts.
+  # These exist so helm lint and the install-path test see five of them, not three.
+  - name: opencode
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    apiFormat: chatCompletions
+    stream: true
+    defaultHeaders:
+      x-fleet-org-id: ORG_UUID
+      x-fleet-project-id: PROJECT_UUID
+  - name: gemini
+    provider: OpenAI
+    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
     apiFormat: chatCompletions
     stream: true
     defaultHeaders:
@@ -111,6 +130,30 @@ harnesses:
         value: kagent-egress-placeholder
       - name: OPENAI_BASE_URL
         value: http://litellm.litellm.svc.cluster.local:4000/v1
+  # The two remaining BYO images, on the identical env pair: the adapter holds no credential,
+  # so what lands in the release is the inert value and the in-cluster base URL. opencode's digest
+  # is the rebuild that carries this branch's ADK loader; gemini carries it too but no row can
+  # settle a turn on it yet. See deploy/bff/configmap.yaml for what each can do.
+  - name: opencode
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:482e449c4742ee99e5d5f073f00febacfdd17697669a786fbcf23343ff1d7af1
+    command:
+      - /usr/local/bin/opencode-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
+  - name: gemini
+    type: byo
+    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:5e03f208d863a82d917e3f8a47a6617484bf4fa2db3490b68cc958f12fe5ea5a
+    command:
+      - /usr/local/bin/gemini-runtime
+    env:
+      - name: OPENAI_API_KEY
+        value: kagent-egress-placeholder
+      - name: OPENAI_BASE_URL
+        value: http://litellm.litellm.svc.cluster.local:4000/v1
 templates:
   - name: coding
     modelConfig: mock
@@ -132,6 +175,16 @@ templates:
     description: Fleet coding workflow (DeepSeek runtime)
     systemPrompt: |
       You are a concise coding agent. Plan, then act.
+  - name: opencode-coding
+    modelConfig: opencode
+    description: Fleet coding workflow (OpenCode runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
+  - name: gemini-coding
+    modelConfig: gemini
+    description: Fleet coding workflow (Gemini CLI runtime)
+    systemPrompt: |
+      You are a concise coding agent. Plan, then act.
 agents:
   - name: worker
     template: coding
@@ -151,6 +204,21 @@ agents:
   - name: deepseek-worker
     template: deepseek-coding
     harness: deepseek
+    egress:
+      - litellm
+      - otel
+  # Every LiteLLM-dialing BYO row has this identical pair: litellm because the harness
+  # env carries only the inert key, otel because the harness advertises the collector
+  # endpoint unconditionally.
+  - name: opencode-worker
+    template: opencode-coding
+    harness: opencode
+    egress:
+      - litellm
+      - otel
+  - name: gemini-worker
+    template: gemini-coding
+    harness: gemini
     egress:
       - litellm
       - otel

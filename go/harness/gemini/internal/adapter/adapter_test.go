@@ -33,6 +33,7 @@ type recordingSink struct{}
 
 func (recordingSink) SessionStarted(runtime.SessionStarted) error { return nil }
 func (recordingSink) TextDelta(runtime.TextDelta) error           { return nil }
+func (recordingSink) ReasoningDelta(runtime.ReasoningDelta) error { return nil }
 func (recordingSink) ToolCall(runtime.ToolCall) error             { return nil }
 func (recordingSink) ToolResult(runtime.ToolResult) error         { return nil }
 func (recordingSink) ModelCall(runtime.ModelCall)                 {}
@@ -169,5 +170,40 @@ func TestRunPassesNoInstructionFlag(t *testing.T) {
 		if !strings.Contains(argv, want) {
 			t.Fatalf("argv = %q, missing %q", argv, want)
 		}
+	}
+}
+
+// The byo door mounts this image with the ADK configuration document, not the
+// compiler's strict one. Refusing it is what kept a bundle from booting past
+// config decode, so acceptance is asserted on adapter.New — the call the Actor
+// makes — and not only in the config package.
+func TestNewAcceptsTheByoADKDocument(t *testing.T) {
+	root := t.TempDir()
+	document := `{"runtime":{"name":"harness-gemini","namespace":"tenant-1",` +
+		`"control_plane_url":"http://kagent-control-plane.kagent.svc","log_level":"info"},` +
+		`"agent":{"name":"agent-gemini-worker","instruction":"You are terse.\n",` +
+		`"model":{"model":"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"}}}`
+	if _, err := New(context.Background(), Input{
+		ConfigJSON:   []byte(document),
+		Workspace:    root + "/workspace",
+		DurableDir:   root + "/durable",
+		EphemeralDir: root + "/ephemeral",
+		Environment:  []string{"PATH=/bin:/usr/bin"},
+	}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+}
+
+// The fallback is for ADK bundles, not for anything the strict shape rejects.
+func TestNewRefusesADocumentThatIsNeitherShape(t *testing.T) {
+	root := t.TempDir()
+	if _, err := New(context.Background(), Input{
+		ConfigJSON:   []byte(`{"executable":"/bin/true","unrelated":true}`),
+		Workspace:    root + "/workspace",
+		DurableDir:   root + "/durable",
+		EphemeralDir: root + "/ephemeral",
+		Environment:  []string{"PATH=/bin:/usr/bin"},
+	}); err == nil {
+		t.Fatal("New accepted a document with neither a runtime nor an agent object")
 	}
 }

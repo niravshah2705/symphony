@@ -120,7 +120,7 @@ export async function aguiRun(
     });
     // An abort means the reader is gone: the terminal event would go nowhere, and
     // pumpTurn has already settled the row, so there is nothing left to report.
-    if (!isAborted()) write(encoder.end({ settlement, ...last }));
+    if (!isAborted()) write(encoder.end({ settlement, ...last, expiresAt: settlement.expiresAt }));
   } finally {
     reply.raw.end();
   }

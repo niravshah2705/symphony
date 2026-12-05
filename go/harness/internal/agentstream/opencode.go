@@ -11,9 +11,9 @@ import (
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
 )
 
-// The OpenCode CLI's --format json writes one event per line, and the OpenCode-derived Kilo CLI
-// writes the same vocabulary: the envelope is always {type, timestamp, sessionID} plus a part (or an
-// error), verified against a live run of each pinned binary that executed a tool.
+// The OpenCode CLI's --format json writes one event per line: the envelope is always
+// {type, timestamp, sessionID} plus a part (or an error), verified against a live run of the
+// pinned binary that executed a tool.
 //
 //	type step_start | text | reasoning | tool_use | step_finish | patch | permission_updated | error
 //
@@ -76,17 +76,19 @@ type opencodeToken struct {
 }
 
 type opencodeParser struct {
-	dialect      string
-	session      string
-	step         time.Time
-	open         map[string]bool
-	text         map[string]struct{}
+	dialect string
+	session string
+	step    time.Time
+	open    map[string]bool
+	// emitted holds the ID of every text-bearing part already spoken, because a
+	// part the CLI restates is the same block arriving again, not a second one.
+	emitted      map[string]struct{}
 	pendingError string
 	progress     bool
 	terminal     bool
 }
 
-// ParseOpencode reads an OpenCode or Kilo --format json transcript and emits the normalized events as
+// ParseOpencode reads an OpenCode --format json transcript and emits the normalized events as
 // they become known.
 //
 // Because the stream has no terminal event, the end of the stream settles the run: an error event
@@ -97,7 +99,7 @@ func ParseOpencode(ctx context.Context, r io.Reader, in Input, emit func(Event) 
 	if in.MaxEventBytes <= 0 {
 		return fmt.Errorf("max event bytes must be positive")
 	}
-	p := &opencodeParser{dialect: cmp.Or(in.Dialect, "opencode"), open: map[string]bool{}, text: map[string]struct{}{}}
+	p := &opencodeParser{dialect: cmp.Or(in.Dialect, "opencode"), open: map[string]bool{}, emitted: map[string]struct{}{}}
 	err := eachLine(r, in.MaxEventBytes, p.dialect, func(line []byte, arrived time.Time) error {
 		return p.parse(line, arrived, emit)
 	})
@@ -152,15 +154,26 @@ func (p *opencodeParser) parse(line []byte, arrived time.Time, emit func(Event) 
 		}
 		p.progress = true
 		if event.Part.ID != "" {
-			if _, seen := p.text[event.Part.ID]; seen {
+			if _, seen := p.emitted[event.Part.ID]; seen {
 				return nil
 			}
-			p.text[event.Part.ID] = struct{}{}
+			p.emitted[event.Part.ID] = struct{}{}
 		}
 		return emit(Event{Kind: EventTextDelta, Text: event.Part.Text})
 	case "reasoning":
-		// The runtime event model has no reasoning event, so a thinking block is not part of the answer.
-		return nil
+		// A thinking block is the model's scratchpad. It reaches the caller marked as
+		// reasoning, so the answer the human reads is still only the text parts.
+		if event.Part == nil || event.Part.Text == "" {
+			return nil
+		}
+		p.progress = true
+		if event.Part.ID != "" {
+			if _, seen := p.emitted[event.Part.ID]; seen {
+				return nil
+			}
+			p.emitted[event.Part.ID] = struct{}{}
+		}
+		return emit(Event{Kind: EventReasoning, Text: event.Part.Text})
 	case "tool_use":
 		return p.tool(event.Part, emit)
 	case "step_finish":
@@ -212,7 +225,7 @@ func (p *opencodeParser) tool(part *opencodePart, emit func(Event) error) error 
 }
 
 // stepFinish reports the model call the step was. Its usage is the provider's own, and its timing is
-// the arrival of the step's two events, since only Kilo's part carries a time block.
+// the arrival of the step's two events: the pinned CLI's step_finish part carries no time block.
 func (p *opencodeParser) stepFinish(part *opencodePart, arrived time.Time, emit func(Event) error) error {
 	if part == nil || part.Tokens == nil {
 		p.step = time.Time{}

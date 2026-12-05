@@ -149,6 +149,13 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS metered_outcome text;
 -- own ceiling, which is the case where the reader died with the process.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS turn_started_at timestamptz NOT NULL DEFAULT now();
 
+-- How long a paused approval may stay paused. A tab that closes on a prompt would
+-- otherwise strand the task: the harness holds a parked journal entry, the row sits in
+-- 'awaiting_input' holding the org's offboarding gate open, and no process is left that
+-- remembers asking. The BFF's sweeper reads this column and answers on expiry — with a
+-- denial. NULL means "not paused", so a resume or a settle clears it.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS awaiting_until timestamptz;
+
 -- Rows metered before this migration already invoiced their wall clock; mark
 -- them fully billed so the delta logic never re-bills history. Idempotent: after
 -- the first pass billed_seconds equals meter_seconds (or the legacy duration).
@@ -161,6 +168,8 @@ UPDATE sessions
 CREATE INDEX IF NOT EXISTS sessions_context_idx ON sessions (project_id, kagent_session_id);
 -- The reaper's whole working set is the rows still streaming, which is a handful.
 CREATE INDEX IF NOT EXISTS sessions_running_idx ON sessions (turn_started_at) WHERE status = 'running';
+-- Same for the approval sweep: expired pauses, which is normally zero rows.
+CREATE INDEX IF NOT EXISTS sessions_approval_deadline_idx ON sessions (awaiting_until) WHERE status = 'awaiting_input';
 
 -- The AG-UI leg's conversation handle is the client's threadId, which arrives on
 -- every turn while the contextId is still unknown (a first turn has none). It is

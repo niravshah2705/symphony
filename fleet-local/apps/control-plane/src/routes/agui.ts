@@ -7,6 +7,7 @@ import { assertOrgActive } from '../lifecycle.ts';
 import { A2ARequestError, type ErrorInfo } from '../a2a/contract.ts';
 import type { FacadeContext } from '../a2a/facade.ts';
 import { aguiRun } from '../agui/server.ts';
+import { pendingInterrupt } from '../agui/pending.ts';
 
 // The AG-UI run endpoint. One URL, because that is all the protocol's core
 // operation needs: a run is POSTed and answered as a stream of events.
@@ -15,7 +16,8 @@ import { aguiRun } from '../agui/server.ts';
 // answers in application/a2a+json with an A2AError body, and an AG-UI client
 // would read that as an unparseable response and report a transport failure
 // instead of the reason.
-const BASE = '/api/agui/orgs/:orgId/projects/:projectId/agent';
+const SCOPE = '/api/agui/orgs/:orgId/projects/:projectId';
+const BASE = `${SCOPE}/agent`;
 
 export async function aguiRoutes(app: FastifyInstance): Promise<void> {
   app.setErrorHandler((err, request, reply) => {
@@ -66,6 +68,36 @@ export async function aguiRoutes(app: FastifyInstance): Promise<void> {
       };
       await aguiRun(ctx, request, reply, request.body);
       return reply;
+    },
+  });
+
+  // What this conversation is paused on, for a client that arrived after the run that
+  // paused it. Deliberately not gated on `assertOrgActive`: the turn already exists, and
+  // an org whose approval prompt is unreachable while it is disabled is a prompt that
+  // expires into a denial nobody was shown. Answering it is the POST above, which is gated.
+  app.route({
+    method: 'GET',
+    url: `${SCOPE}/threads/:threadId/interrupt`,
+    preHandler: async (request, reply) => {
+      await requireAuth(request, reply);
+      const { orgId } = request.params as { orgId: string };
+      await assertMember(orgId, request.fleetUser!.id);
+    },
+    handler: async (request) => {
+      const { orgId, projectId, threadId } = request.params as { orgId: string; projectId: string; threadId: string };
+      const bearer = request.cookies[config.sessionCookie];
+      if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
+      const user = request.fleetUser!;
+      const ctx: FacadeContext = {
+        orgId,
+        projectId,
+        userId: user.id,
+        email: user.email,
+        bearer,
+        facadeBase: a2aFacadeBase(config.publicOrigin, orgId, projectId),
+        log: (message, extra) => request.log.info(extra ?? {}, message),
+      };
+      return { interrupt: await pendingInterrupt(ctx, threadId) };
     },
   });
 }

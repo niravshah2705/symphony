@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useAgUiRuntime, type AgUiAssistantRuntime } from '@assistant-ui/react-ag-ui';
 import { fleetAttachments } from './attachments';
 import { FleetAgUiAgent } from './FleetAgUiAgent';
+import { fleetPendingHistory } from './pendingHistory';
 import { fleetDictation, fleetSpeech } from './useVoice';
 
 export interface FleetAgUiOptions {
@@ -59,11 +60,18 @@ export function useFleetAgUi(options: FleetAgUiOptions): AgUiAssistantRuntime {
     () => new FleetAgUiAgent({ orgId, projectId, threadId, model: () => modelRef.current || undefined }),
   );
 
+  // Stable identity: the controller binds the adapter it is handed once, so a new
+  // object per render would be an adapter that never finishes loading.
+  const history = useMemo(
+    () => fleetPendingHistory(orgId, projectId, threadId),
+    [orgId, projectId, threadId],
+  );
+
   return useAgUiRuntime({
     agent,
     // Inline base64 attachments (image/pdf/text), sent when the composer
     // submits; the BFF turns them into A2A FileParts for kagent.
-    adapters: { attachments: fleetAttachments, dictation: fleetDictation, speech: fleetSpeech },
+    adapters: { attachments: fleetAttachments, dictation: fleetDictation, speech: fleetSpeech, history },
     // What the run endpoint said before it sent a single event: an expired
     // session, an unknown model, a run input it refused to parse, a suspended
     // organisation.

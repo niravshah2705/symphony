@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OFFBOARDING_STEPS, type OffboardingStepId, type StepState } from '@fleet-local/shared';
+import { BYO_RUNTIMES, OFFBOARDING_STEPS, type OffboardingStepId, type StepState } from '@fleet-local/shared';
 import { idempotencyKey, runOffboarding, type StepExecutor } from '../src/onboarding/machine.ts';
 import { TENANT_KINDS, orgLabelSelector } from '../src/offboarding/steps.ts';
 import { buildTenantValues } from '../src/onboarding/tenant-values.ts';
@@ -203,8 +203,11 @@ test('the label the teardown deletes by is the label the release stamps', () => 
     cfg: {
       snapshotRoot: 's3://ate-snapshots',
       litellmUrl: 'http://litellm:4000',
-      qoderRuntimeImage: '',
-      qoderAdapterCommand: '',
+      // Nothing is configured: this catalog has no BYO row, and an unconfigured table is
+      // what a deployment without any published runtime image renders.
+      byo: Object.fromEntries(
+        BYO_RUNTIMES.map((runtime) => [runtime, { image: '', command: '', modelKeyEnv: '', modelBaseUrlEnv: '' }]),
+      ),
       qoderApiKeyEnv: 'QODER_API_KEY',
       qoderBearerOrigins: [],
       qoderGrantOrigins: [],

@@ -30,6 +30,11 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
     note: 'Anthropic provider on the kagent runtime.',
   },
   {
+    id: 'claude-hitl',
+    label: 'Nemotron 550B (Claude runtime, approvals on)',
+    note: 'The Nemotron model the other rows use, on the release claude harness, with the webfetch tool bound for approval: a turn that wants it pauses here for a yes/no instead of fetching on its own.',
+  },
+  {
     id: 'nemotron-codex',
     label: 'Nemotron 550B (Codex runtime)',
     note: 'OpenAI-compatible wire, responses API.',
@@ -51,8 +56,19 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
   },
   {
     id: 'deepseek',
-    label: 'DeepSeek Chat (DeepSeek runtime)',
-    note: 'Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    label: 'Nemotron 550B (DeepSeek runtime)',
+    note: 'The same Nemotron model driven by the DeepSeek harness. Rendered, but not waited on and not in the chat picker: no published image routes it at the tenant LiteLLM yet.',
+    experimental: true,
+  },
+  {
+    id: 'opencode',
+    label: 'Nemotron 550B (OpenCode runtime)',
+    note: 'The OpenCode CLI on the tenant LiteLLM. Its Go loader reads the BYO bundle and generates the provider config, and a turn settled through it in-cluster.',
+  },
+  {
+    id: 'gemini',
+    label: 'Nemotron 550B (Gemini CLI runtime)',
+    note: 'The Gemini CLI on the tenant LiteLLM. Rendered, not waited on: the CLI dials the GenAI route, which only the tenant model groups with a single name segment can match.',
     experimental: true,
   },
   {

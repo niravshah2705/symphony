@@ -316,6 +316,30 @@ test('a HITL request payload rides out on the interrupt metadata', () => {
   assert.deepEqual((interrupt?.metadata as { hitl?: unknown }).hitl, hitl);
 });
 
+// The deadline is the BFF's, written to the session row when the turn paused, and the
+// client library refuses a response submitted after it. So the countdown the user reads
+// and the sweep that posts the denial must come from the same value, and a pause with no
+// advertised deadline must not invent one.
+test('the pause carries the deadline it was written with', () => {
+  const until = '2026-12-05T12:00:00.000Z';
+  const withDeadline = interruptsOf(
+    ended([status('input-required', 'approve this?')], {
+      settlement: settle('awaiting_input'),
+      state: 'input-required',
+      expiresAt: until,
+    }).at(-1),
+  )[0];
+  assert.equal(withDeadline?.expiresAt, until);
+
+  const [without] = interruptsOf(
+    ended([status('input-required', 'approve this?')], {
+      settlement: settle('awaiting_input'),
+      state: 'input-required',
+    }).at(-1),
+  );
+  assert.equal('expiresAt' in (without ?? {}), false, 'a pause with no deadline must not advertise one');
+});
+
 test('a completed turn is a success outcome carrying the A2A identity', () => {
   const events = ended([answer('yes')], {
     settlement: settle('completed'),

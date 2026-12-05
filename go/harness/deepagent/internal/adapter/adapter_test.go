@@ -135,6 +135,7 @@ func TestNewTakesInstructionsFromTheByoAdkDocument(t *testing.T) {
 // observed through the child process rather than through unexported fields.
 type textSink struct {
 	text    strings.Builder
+	thought strings.Builder
 	session string
 }
 
@@ -142,6 +143,14 @@ func (s *textSink) SessionStarted(e runtime.SessionStarted) error {
 	s.session = e.ContinuationID
 	return nil
 }
+
+// ReasoningDelta records thinking apart from the answer, so a test can assert
+// the two never merge.
+func (s *textSink) ReasoningDelta(e runtime.ReasoningDelta) error {
+	s.thought.WriteString(e.Text)
+	return nil
+}
+
 func (s *textSink) TextDelta(e runtime.TextDelta) error { s.text.WriteString(e.Text); return nil }
 func (s *textSink) ToolCall(runtime.ToolCall) error     { return nil }
 func (s *textSink) ToolResult(runtime.ToolResult) error { return nil }

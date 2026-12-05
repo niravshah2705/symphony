@@ -4,7 +4,7 @@
 // Agent per catalog entry, plus one Harness per runtime the catalog uses. It is a
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
-import { FLEET_HEADERS, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
+import { FLEET_HEADERS, BYO_RUNTIMES, byoDialsTenantLitellm, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
 import { litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
 
 // OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
@@ -69,24 +69,36 @@ const OTEL_ENV = [
 // so every harness can carry the org attribute.
 const fleetOrgAttr = (orgId: string) => ({ name: 'OTEL_RESOURCE_ATTRIBUTES', value: `fleet.org_id=${orgId}` });
 
+// What one BYO runtime needs from the deployment to render: the image the byo Harness
+// runs, the adapter binary inside it, and the env names its CLI reads for the model
+// endpoint. The two env names are empty for a runtime that dials a vendor cloud (qoder),
+// because there is no such variable in its request path.
+export interface ByoRuntimeSpec {
+  image: string;
+  command: string;
+  modelKeyEnv: string;
+  modelBaseUrlEnv: string;
+}
+
+// A catalog row's runtime is a BYO one, so it owns a Harness of its own name rather than
+// binding the platform-managed `app` Harness.
+const isByoRuntime = (runtime: string | undefined): runtime is ByoRuntime =>
+  runtime !== undefined && (BYO_RUNTIMES as readonly string[]).includes(runtime);
+
 export interface TenantValuesConfig {
   snapshotRoot: string;
   litellmUrl: string;
-  qoderRuntimeImage: string;
-  qoderAdapterCommand: string;
+  // One entry per BYO runtime, keyed by the shared BYO_RUNTIMES list. An entry with an
+  // empty image is unconfigured: its catalog row is dropped rather than rendered dead.
+  byo: Record<ByoRuntime, ByoRuntimeSpec>;
+  // qoder is the BYO runtime that dials a vendor cloud instead of the tenant LiteLLM, so it
+  // alone needs the credential fields below: the Secret key carrying the org's job token,
+  // the origins that token is substituted onto, and the model origin the CLI elects itself.
   qoderApiKeyEnv: string;
   qoderBearerOrigins: readonly string[];
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
   customClaudeImage: string;
-  deepagentRuntimeImage: string;
-  deepagentAdapterCommand: string;
-  deepagentModelKeyEnv: string;
-  deepagentModelBaseUrlEnv: string;
-  deepseekRuntimeImage: string;
-  deepseekAdapterCommand: string;
-  deepseekModelKeyEnv: string;
-  deepseekModelBaseUrlEnv: string;
   // Full streamable-HTTP MCP endpoint of the claude-mem service (…/mcp). Empty =
   // the feature is off and no claude-mem RemoteMCPServer or template binding is
   // rendered, so an unset CLAUDE_MEM_URL leaves every tenant release unchanged.
@@ -141,20 +153,26 @@ export function memoryWorkerTarget(url: string): { host: string; port: string; o
   }
 }
 
-// Each BYO runtime owns a Harness named after it; every other runtime (and the
-// default) binds the platform-managed `app` Harness.
+// Each BYO runtime owns a Harness named after it; claude and codex own the ones the
+// controller ships; everything else (and the default) binds the platform-managed `app`.
 export const harnessName = (runtime?: string) =>
   runtime === 'claude'
     ? 'claude'
     : runtime === 'codex'
       ? 'codex'
-      : runtime === 'qoder'
-        ? 'qoder'
-        : runtime === 'deepagent'
-          ? 'deepagent'
-          : runtime === 'deepseek'
-            ? 'deepseek'
-            : 'app';
+      : isByoRuntime(runtime)
+        ? runtime
+        : 'app';
+
+// A row can name the Harness its Agent binds instead of taking what its runtime implies.
+// The one that exists is `custom-claude`: this repo's claude-runtime image, newer than the
+// release's. It is an override, not a requirement — the release `claude` Harness ships the
+// same journal (`claude-pending`, `requireApproval`, `deferred_tool_use` are in its
+// kagent-claude binary) — and it is only bootable when its Claude CLI equals the
+// `expected_claude_version` the controller writes into the bootstrap. Keep this in sync with
+// the `harnesses` list below: a name that is never rendered makes an Agent whose Harness
+// reference the chart rejects.
+const boundHarness = (m: { runtime?: string; harness?: string }) => m.harness ?? harnessName(m.runtime);
 
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, projectId, naming, cfg } = input;
@@ -162,34 +180,35 @@ export function buildTenantValues(input: TenantValuesInput) {
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
   // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
   // Harness that does not exist would fail the chart's referential check with a
-  // message that does not name the missing image.
-  const byoImages: Record<ByoRuntime, string> = {
-    qoder: cfg.qoderRuntimeImage,
-    deepagent: cfg.deepagentRuntimeImage,
-    deepseek: cfg.deepseekRuntimeImage,
-  };
+  // message that does not name the missing image. A row that names a Harness directly
+  // is held to the same gate — `custom-claude` only exists when the image is pinned.
   const catalog = input.catalog.filter(
-    (m) => !m.runtime || !(m.runtime in byoImages) || byoImages[m.runtime as ByoRuntime] !== '',
+    (m) =>
+      (!isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '') &&
+      (m.harness !== 'custom-claude' || cfg.customClaudeImage !== ''),
   );
-  const hasClaude = catalog.some((m) => m.runtime === 'claude');
-  const hasCodex = catalog.some((m) => m.runtime === 'codex');
-  const hasQoder = catalog.some((m) => m.runtime === 'qoder');
-  const hasDeepagent = catalog.some((m) => m.runtime === 'deepagent');
-  const hasDeepseek = catalog.some((m) => m.runtime === 'deepseek');
+  const hasClaude = catalog.some((m) => boundHarness(m) === 'claude');
+  const hasCodex = catalog.some((m) => boundHarness(m) === 'codex');
+  // A row survives the image filter only when it is present, so this is the catalog's
+  // own view of which BYO harnesses this tenant gets.
+  const byoPresent = (runtime: ByoRuntime) => catalog.some((m) => m.runtime === runtime);
+  const hasQoder = byoPresent('qoder');
   const orgEnv = [...OTEL_ENV, fleetOrgAttr(orgId)];
-  // The OpenAI-compatible BYO runtimes (deepagent, deepseek) reach the model through
-  // the tenant's LiteLLM like the kagent runtime does. Harness spec.env has no
-  // valueFrom, so the Actor is handed the inert key and the EgressPolicy below
-  // substitutes the tenant's virtual key on the LiteLLM origin at the gateway.
-  const byoLitellmEnv = (keyEnv: string, baseUrlEnv: string) => [
+  // The OpenAI-compatible BYO runtimes reach the model through the tenant's LiteLLM like
+  // the kagent runtime does. Harness spec.env has no valueFrom, so the Actor is handed the
+  // inert key and the EgressPolicy below substitutes the tenant's virtual key on the
+  // LiteLLM origin at the gateway.
+  const byoLitellmEnv = (spec: ByoRuntimeSpec) => [
     ...orgEnv,
-    { name: keyEnv, value: EGRESS_KEY_PLACEHOLDER },
-    { name: baseUrlEnv, value: `${cfg.litellmUrl}/v1` },
+    { name: spec.modelKeyEnv, value: EGRESS_KEY_PLACEHOLDER },
+    { name: spec.modelBaseUrlEnv, value: `${cfg.litellmUrl}/v1` },
   ];
   // An EgressPolicy destination is an origin with no path, while the ModelConfig
   // baseUrl carries /v1; URL.origin is what the CRD pattern accepts.
   const litellmOrigin = new URL(cfg.litellmUrl).origin;
-  const hasByoLitellm = hasDeepagent || hasDeepseek;
+  // Which BYO rows dial LiteLLM comes from the shared predicate, not a list of names
+  // spelled here: a runtime added to BYO_RUNTIMES gets its grant without a second edit.
+  const hasByoLitellm = BYO_RUNTIMES.some((runtime) => byoDialsTenantLitellm(runtime) && byoPresent(runtime));
   // claude-mem is opt-in via the URL, so a disabled deployment renders nothing. The
   // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
   // reference, so the CR carries a name/key and never the value, and the guard derives
@@ -218,15 +237,14 @@ export function buildTenantValues(input: TenantValuesInput) {
   const memoryHooks = Boolean(memoryTarget) && hasQoder;
   // Every BYO agent carries `otel`, the policy its harness env's
   // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
-  const agentEgress = (runtime?: string) => [
-    ...(runtime === 'qoder'
-      ? ['qoder']
-      : runtime === 'deepagent' || runtime === 'deepseek'
-        ? ['litellm']
-        : []),
-    ...(runtime === 'qoder' || runtime === 'deepagent' || runtime === 'deepseek' ? ['otel'] : []),
-    ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
-  ];
+  const agentEgress = (runtime?: string) => {
+    if (!isByoRuntime(runtime)) return [];
+    return [
+      ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? ['litellm'] : []),
+      'otel',
+      ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
+    ];
+  };
 
   return {
     namespace: naming.namespace,
@@ -297,47 +315,29 @@ export function buildTenantValues(input: TenantValuesInput) {
       // <namePrefix>harness-custom-claude<nameSuffix> so an Agent can harnessRef it
       // locally. Empty image disables it; the chart rejects an unpinned one.
       ...(cfg.customClaudeImage ? [{ name: 'custom-claude', type: 'claude', image: cfg.customClaudeImage, env: orgEnv }] : []),
-      ...(hasQoder
-        ? [
-            {
-              name: 'qoder',
-              type: 'byo',
-              image: cfg.qoderRuntimeImage,
-              command: [cfg.qoderAdapterCommand],
-              // The CLI needs *a* credential to put in its Authorization header and to
-              // build its request signing from; the EgressPolicy replaces that header
-              // at the gateway with the tenant's live job token, so this value stays
-              // inert. Harness spec.env has no valueFrom, which is exactly why no
-              // credential can live here.
-              env: [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }, ...memHookEnv],
-            },
-          ]
-        : []),
-      // deepagent-runtime on a byo Harness: there is no spec.deepagent CRD key and no
-      // controller translator, so the ADK bootstrap document is what the image reads
-      // (go/harness/deepagent/config.Load). Same shape for deepseek below.
-      ...(hasDeepagent
-        ? [
-            {
-              name: 'deepagent',
-              type: 'byo',
-              image: cfg.deepagentRuntimeImage,
-              command: [cfg.deepagentAdapterCommand],
-              env: byoLitellmEnv(cfg.deepagentModelKeyEnv, cfg.deepagentModelBaseUrlEnv),
-            },
-          ]
-        : []),
-      ...(hasDeepseek
-        ? [
-            {
-              name: 'deepseek',
-              type: 'byo',
-              image: cfg.deepseekRuntimeImage,
-              command: [cfg.deepseekAdapterCommand],
-              env: byoLitellmEnv(cfg.deepseekModelKeyEnv, cfg.deepseekModelBaseUrlEnv),
-            },
-          ]
-        : []),
+      // One Harness per BYO runtime the tenant has, in BYO_RUNTIMES order: there is no
+      // spec.<runtime> CRD key and no controller translator for these, so the ADK bootstrap
+      // document is what the image reads (go/harness/<runtime>/config.Load) and the model
+      // credential only ever exists at the gateway. The order is stable so two deployments
+      // with the same images render byte-identical documents.
+      ...BYO_RUNTIMES.filter(byoPresent).map((runtime) => {
+        const spec = cfg.byo[runtime];
+        return {
+          name: runtime,
+          type: 'byo',
+          image: spec.image,
+          command: [spec.command],
+          // qoder is the one BYO runtime that dials a vendor cloud, so it is the one whose
+          // env carries the job-token envelope rather than the LiteLLM address: the CLI needs
+          // *a* credential to sign its request with and the EgressPolicy replaces that header
+          // at the gateway with the tenant's live job token, so this value stays inert. Harness
+          // spec.env has no valueFrom, which is exactly why no credential can live here. A
+          // second vendor-dialing runtime needs its own branch, not this envelope.
+          env: byoDialsTenantLitellm(runtime)
+            ? byoLitellmEnv(spec)
+            : [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }, ...memHookEnv],
+        };
+      }),
     ],
     // EgressPolicy objects: the outward origins an Agent may reach, and — on the
     // origins that carry a bearer credential — the Secret key the gateway substitutes
@@ -420,7 +420,7 @@ export function buildTenantValues(input: TenantValuesInput) {
       // The telemetry hop is granted explicitly instead of resting on the substrate's
       // pod-network allowance (docs/TROUBLESHOOTING.md T-16.4): every BYO harness
       // advertises OTEL_EXPORTER_OTLP_ENDPOINT unconditionally through orgEnv, so the
-      // dependency is named where it is created. One policy for all three BYO agents,
+      // dependency is named where it is created. One policy shared by every BYO agent,
       // because the chart refuses an egress entry no agent references. No
       // `authentication`: the collector takes no credential, and a header rewrite on a
       // path that sends none is a 400.
@@ -432,12 +432,21 @@ export function buildTenantValues(input: TenantValuesInput) {
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
       systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
-      mcp: [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
+      // An approvals row marks the servers whose calls must pause for a human. Today the
+      // mechanism is this field alone: a harness reads it as the protected-server list
+      // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), so a row
+      // that asks but marks nothing would never ask. webfetch is the marked one because
+      // it is the only server whose call leaves the workspace; claude-mem is not, because
+      // recall runs on every turn and a prompt per read is how approvals get turned off.
+      // A row with no `hitl` sends bare names, so its render is unchanged.
+      mcp: m.hitl
+        ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
+        : [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,
       template: `${m.id}-coding`,
-      harness: harnessName(m.runtime),
+      harness: boundHarness(m),
       // The egress policies an agent needs, in one place (see agentEgress above): the
       // Qoder endpoint is a third-party origin so it is granted explicitly rather than
       // inferred; a BYO deepagent/deepseek run needs the LiteLLM grant too, because no

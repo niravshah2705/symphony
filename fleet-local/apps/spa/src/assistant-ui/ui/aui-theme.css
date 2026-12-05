@@ -120,6 +120,28 @@
   font-size: 0.75rem;
 }
 
+/* One-line rows: the state word and the live tail of the stream sit inline;
+   the full payload stays behind the disclosure. */
+.aui-toolcall-state {
+  margin-left: 0.375rem;
+  font-style: italic;
+}
+
+.aui-toolcall-tail {
+  display: inline-block;
+  max-width: 46ch;
+  margin-left: 0.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  opacity: 0.75;
+}
+
+.aui-reasoning-label {
+  font-weight: 600;
+}
+
 /* The HITL card is the one control the agent asked for: bordered in primary,
    standing between the transcript and the composer. */
 .aui-hitl-card {
@@ -134,10 +156,35 @@
   font-size: 0.8125rem;
 }
 
+/* The form itself is A2UI's markup (see assistant-ui/a2ui/); this card only
+   frames it and carries the validation hint. The a2ui-dark class on the
+   wrapper pins the basic-catalog tokens to the app's dark scheme. */
+.aui-hitl-a2ui {
+  color-scheme: dark;
+}
+
+.aui-hitl-hint {
+  margin: 0;
+  color: hsl(var(--aui-destructive));
+  font-size: 0.75rem;
+}
+
+/* The rest is the card's own chrome around the A2UI form: the after-state title, the
+   queue of calls still waiting (one decision goes out per resume, so the others are
+   next, not answerable), and the deadline line. */
 .aui-hitl-title {
   margin: 0;
   font-weight: 600;
   color: hsl(var(--aui-foreground));
+}
+
+.aui-hitl-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding-left: 1rem;
+  color: hsl(var(--aui-muted-foreground));
 }
 
 .aui-hitl-tool {
@@ -152,36 +199,15 @@
   color: hsl(var(--aui-foreground));
 }
 
-.aui-hitl-tool-args {
-  flex: 1 1 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.aui-hitl-tool-state {
+  font-size: 0.75rem;
+  font-style: italic;
+}
+
+.aui-hitl-note {
+  margin: 0;
   color: hsl(var(--aui-muted-foreground));
   font-size: 0.75rem;
-}
-
-.aui-hitl-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.375rem;
-  margin-left: auto;
-}
-
-.aui-hitl-question {
-  display: flex;
-  flex-direction: column;
-  gap: 0.375rem;
-}
-
-.aui-hitl-on {
-  border-color: hsl(var(--aui-primary));
-  color: hsl(var(--aui-primary));
-}
-
-.aui-hitl-off {
-  border-color: hsl(var(--aui-destructive));
-  color: hsl(var(--aui-destructive));
 }
 
 .aui-hitl-actions {

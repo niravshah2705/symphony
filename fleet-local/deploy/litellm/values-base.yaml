@@ -95,6 +95,11 @@ proxy_config:
     callbacks:
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
+  # One retry only. The router's default retries a failed upstream call several
+  # times, which turns one dead provider call into repeated spend and tail
+  # latency the agent already surfaces as a Retry — cap it at a single attempt.
+  router_settings:
+    num_retries: 1
   model_list:
     # The public slug `anthropic/claude-sonnet-4` was retired upstream and now 404's,
     # while LiteLLM still answers /model/info with the name listed here — so the

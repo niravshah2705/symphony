@@ -67,12 +67,23 @@ export const MODELS = {
 
 // P6: the chat model is configuration. FLEET_MODELS (BFF configmap) holds a JSON
 // array of these entries; MODELS remains the fallback for the two originals.
-export type HarnessRuntime = 'kagent' | 'claude' | 'codex' | 'qoder' | 'deepagent' | 'deepseek';
+export type HarnessRuntime =
+  | 'kagent'
+  | 'claude'
+  | 'codex'
+  | 'qoder'
+  | 'deepagent'
+  | 'deepseek'
+  | 'opencode'
+  | 'gemini';
 
 // The runtimes that have no kagent CRD key, so they reach the cluster as a `byo`
 // Harness running a fleet-published image. Each one needs its own image to be
 // configured before its catalog entry is offered.
-export type ByoRuntime = Extract<HarnessRuntime, 'qoder' | 'deepagent' | 'deepseek'>;
+export type ByoRuntime = Extract<
+  HarnessRuntime,
+  'qoder' | 'deepagent' | 'deepseek' | 'opencode' | 'gemini'
+>;
 
 export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
   'kagent',
@@ -81,7 +92,28 @@ export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
   'qoder',
   'deepagent',
   'deepseek',
+  'opencode',
+  'gemini',
 ];
+
+// How a runtime asks a human, and therefore what the answer is allowed to promise.
+// 'durable' means the harness journals the pending request, so a resume after a reload —
+// or one landing on a replacement pod after an actor restart — answers the call that
+// is actually outstanding. 'live' means the question only exists inside the CLI
+// process that asked it: refresh or restart abandons the turn. Today the mode reaches
+// the model picker as "asks before acting"; a 'live' row must not be offered the same
+// promise until its card says so.
+export type HitlMode = 'durable' | 'live';
+
+export const HITL_MODES: readonly HitlMode[] = ['durable', 'live'];
+
+// Which harnesses can honor a pause. `claude` and `codex` read the protected-server list
+// out of their own MCP binding (adapter.approvalServerNames), so a marked row there is a
+// gate. On the `byo` door nothing compiles an ask list into the bundle — no `ask_tools`
+// producer, and no `http_tools` materialization into the CLI's MCP config — so a marked
+// row there runs `--auto`/`yolo` while the picker promises it asks. Shipping that promise
+// is a config error, not a degraded mode: reject it where the row is written.
+export const HITL_CAPABLE_RUNTIMES: readonly HarnessRuntime[] = ['claude', 'codex'];
 
 export interface ModelCatalogEntry {
   id: string;
@@ -95,11 +127,22 @@ export interface ModelCatalogEntry {
   // the OpenAI wire + headers. 'qoder' compiles a kagent `byo` Harness running
   // the published qoder-runtime image, dialing Qoder directly with the org's own
   // token (Secret key QODER_API_KEY) substituted per call by an EgressPolicy.
-  // 'deepagent' and 'deepseek' are also `byo` Harnesses on their published
-  // images, but they are OpenAI-compatible CLIs: like 'kagent' they dial the
-  // tenant's LiteLLM, with the virtual key substituted per call by an
-  // EgressPolicy instead of compiled by a controller translator.
+  // 'deepagent', 'deepseek', 'opencode' and 'gemini' are
+  // also `byo` Harnesses on their published images, but they are OpenAI-compatible
+  // CLIs: like 'kagent' they dial the tenant's LiteLLM, with the virtual key
+  // substituted per call by an EgressPolicy instead of compiled by a controller
+  // translator.
   runtime?: HarnessRuntime;
+  // The Harness this row's Agent binds, overriding what `runtime` implies. A row
+  // needs it when the runtime has more than one image: claude compiles against both
+  // the release claude-harness and the fleet-published claude-runtime, and only the
+  // latter carries the pending-turn machinery. Name, not type — see
+  // `harnesses[]` in apps/control-plane/src/onboarding/tenant-values.ts.
+  harness?: string;
+  // Present when the harness image behind this row can pause a turn on a human, and
+  // which of the two kinds of pause it is. Absent means the run never asks: it
+  // auto-approves every tool call, which is what all but claude ships today.
+  hitl?: HitlMode;
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
   experimental?: boolean;
@@ -142,6 +185,21 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     if (m.experimental !== undefined && typeof m.experimental !== 'boolean') {
       throw new Error(`FLEET_MODELS entry experimental must be a boolean: ${JSON.stringify(m)}`);
     }
+    if (m.hitl !== undefined && !HITL_MODES.includes(m.hitl)) {
+      throw new Error(`FLEET_MODELS entry hitl must be ${HITL_MODES.join('|')}: ${JSON.stringify(m)}`);
+    }
+    if (m.hitl !== undefined && !HITL_CAPABLE_RUNTIMES.includes(m.runtime ?? 'kagent')) {
+      throw new Error(
+        `FLEET_MODELS entry declares hitl on runtime ${JSON.stringify(m.runtime ?? 'kagent')}, which cannot pause: ` +
+          `only ${HITL_CAPABLE_RUNTIMES.join(' and ')} read the approval list. Drop "hitl" or move the row. ${JSON.stringify(m)}`,
+      );
+    }
+    // A harness is a Kubernetes object name, and the chart's referential check is what
+    // catches a wrong one — after onboarding has already mutated the tenant. Same shape
+    // the id above is held to, so the two never disagree about what is legal.
+    if (m.harness !== undefined && !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(m.harness)) {
+      throw new Error(`FLEET_MODELS entry harness must be a lowercase dashed name: ${JSON.stringify(m)}`);
+    }
   }
   if (!out.some((m) => m.default)) out[0] = { ...out[0]!, default: true };
   return out;
@@ -181,9 +239,34 @@ export const DEEPAGENT_CATALOG_ENTRY: ModelCatalogEntry = {
 
 export const DEEPSEEK_CATALOG_ENTRY: ModelCatalogEntry = {
   id: 'deepseek',
-  label: 'DeepSeek Chat (DeepSeek runtime)',
-  model: 'openrouter/deepseek/deepseek-chat',
+  label: 'Nemotron 550B (DeepSeek runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
   runtime: 'deepseek',
+  experimental: true,
+};
+
+// The two that follow are the remaining published runtime images. They are BYO in
+// the same shape as deepagent/deepseek — an OpenAI-compatible CLI dialing the
+// tenant's LiteLLM with an inert key the EgressPolicy replaces — and opencode is the
+// third to settle a turn: its Go config decodes the ADK bundle
+// (`go/harness/opencode/config`), and the digest pinned in `deploy/bff/configmap.yaml`
+// is the rebuild that carries it. A tenant's `message:stream` turn came back COMPLETED
+// with this row's own Nemotron id answering, which was the whole gate.
+//
+// gemini carries `experimental` — rendered, never waited on, absent from the chat
+// picker — until a turn returns through it.
+export const OPENCODE_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'opencode',
+  label: 'Nemotron 550B (OpenCode runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'opencode',
+};
+
+export const GEMINI_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'gemini',
+  label: 'Nemotron 550B (Gemini CLI runtime)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'gemini',
   experimental: true,
 };
 
@@ -191,11 +274,27 @@ export const BYO_CATALOG_ENTRIES: Readonly<Record<ByoRuntime, ModelCatalogEntry>
   qoder: QODER_CATALOG_ENTRY,
   deepagent: DEEPAGENT_CATALOG_ENTRY,
   deepseek: DEEPSEEK_CATALOG_ENTRY,
+  opencode: OPENCODE_CATALOG_ENTRY,
+  gemini: GEMINI_CATALOG_ENTRY,
 };
 
 // Append order is stable so two deployments rendering the same images produce
 // byte-identical values documents.
-export const BYO_RUNTIMES: readonly ByoRuntime[] = ['qoder', 'deepagent', 'deepseek'];
+export const BYO_RUNTIMES: readonly ByoRuntime[] = [
+  'qoder',
+  'deepagent',
+  'deepseek',
+  'opencode',
+  'gemini',
+];
+
+// Whether a BYO runtime dials the tenant's LiteLLM. Every one of them does except
+// qoder, which dials Qoder's own endpoint with a minted job token — so this is the
+// single source for "needs the litellm EgressPolicy" rather than a per-runtime list
+// the renderer has to remember to extend.
+export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
+  return runtime !== 'qoder';
+}
 
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is
 // rejected at apply time, after onboarding has already mutated the tenant.
@@ -214,6 +313,40 @@ export function withByoCatalog(
     out = [...out, { ...BYO_CATALOG_ENTRIES[runtime] }];
   }
   return out;
+}
+
+// The one row that can pause a turn today. It binds the release's own `claude` Harness, which
+// is what the installed kagent controller runs: that harness image carries the pending-turn
+// journal (`claude-pending`, `deferred_tool_use`, `requireApproval` in its binary) and its
+// Claude CLI equals the `expected_claude_version` the controller writes into the bootstrap
+// descriptor.
+//
+// `custom-claude` — this repo's claude-runtime image, newer than the release — is therefore
+// NOT the harness this row can use. The controller's bootstrap wins over the image's own
+// pin, and a CLI that does not equal it makes the runtime exit at boot: the actor never
+// serves /readyz and the Agent loops in ActorTemplateRetrying. Bind this row to
+// `custom-claude` (an explicit FLEET_MODELS row) only on a cluster whose kagent pins the
+// same Claude release the image installs.
+//
+// `hitl: 'durable'` is the journal claim, not a UI claim: the park survives a killed actor
+// because the request lives in `<durable>/adapter/claude-pending.json`, and the resume
+// replays `claude --resume <sessionID>`.
+export const CLAUDE_HITL_CATALOG_ENTRY: ModelCatalogEntry = {
+  id: 'claude-hitl',
+  label: 'Nemotron 550B (Claude runtime, approvals on)',
+  model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  runtime: 'claude',
+  hitl: 'durable',
+};
+
+// Appends the approvals row unless FLEET_MODELS already carries that id — an explicit row
+// still wins, so an operator can relabel it, retire it, or move it onto `custom-claude`.
+// It needs no image gate: the row rides the `claude` Harness the renderer emits for the row
+// itself. What it does need is a kagent release whose claude harness carries the pending-turn
+// journal; on an older one the row renders and every turn answers without ever pausing.
+export function withClaudeHitlCatalog(catalog: ModelCatalogEntry[]): ModelCatalogEntry[] {
+  if (catalog.some((m) => m.id === CLAUDE_HITL_CATALOG_ENTRY.id)) return catalog;
+  return [...catalog, { ...CLAUDE_HITL_CATALOG_ENTRY }];
 }
 
 // The catalog one org was provisioned from. `ids` is a restriction and not a

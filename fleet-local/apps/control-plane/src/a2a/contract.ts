@@ -185,6 +185,13 @@ function neverStarted(input: StreamEndInput): boolean {
 export interface Settlement {
   outcome: Outcome;
   reason: string | null;
+  /**
+   * On an 'awaiting_input' settle: the deadline written to the session row, which is
+   * when the platform answers for the human. Absent on every other outcome, and on a
+   * pause whose row could not be written — the UI then shows no countdown rather than
+   * inventing one.
+   */
+  expiresAt?: string;
 }
 
 // Decide what a finished turn was, in one place, so the session row and the UI

@@ -28,6 +28,14 @@ data:
   DEFAULT_PROJECT_BUDGET_CREDITS: "2000"
   DEFAULT_BUDGET_DURATION: 30d
   SWEEPER_INTERVAL_SECONDS: "60"
+  # How long an approval prompt stays somebody's decision before it becomes the
+  # platform's problem (src/hitl/timeout.ts). On expiry the sweep posts a DENIAL for a
+  # tool_approval_request and CANCELS an ask_user_request — it never approves, because an
+  # unattended auto-approve is the thing the pause exists to prevent. The same instant
+  # rides to the browser as the interrupt's `expiresAt`, so the countdown it shows and the
+  # deadline the BFF sweeps on are one clock. Bump it for a human-paced demo; 0 or a
+  # non-number falls back to 15.
+  FLEET_HITL_TIMEOUT_MIN: "15"
   # claude-mem (fleet-local, OPTIONAL, local-only): the single switch for
   # cross-session memory. When set, onboarding renders one claude-mem RemoteMCPServer
   # bound on every harness/template (recall), and the hook-bearing harness (qoder today;
@@ -88,12 +96,17 @@ data:
   # tests until the in-cluster canary turn closes it.
   # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
   QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:8dbd52327b868dd90e114712f68c26bc91c05e1f0eba1dbc8b11409746538500"
-  # deepagent/deepseek are the other two `byo` mounts: same image+command shape, but
-  # they are OpenAI-compatible CLIs, so they dial the tenant's LiteLLM with an inert
-  # key and the `litellm` EgressPolicy substitutes the tenant's virtual key on that
-  # one in-cluster origin. Setting a digest appends the catalog entry and renders the
-  # harness, so an empty value is what keeps a runtime from being offered with no image
-  # behind it; these two are pinned. deepagent has canaried a turn in-cluster, so its row is
+  # deepagent/deepseek are `byo` mounts on the same shape as qoder: image+command on a Harness
+  # with no CRD key of its own. They are OpenAI-compatible CLIs, so they dial the tenant's
+  # LiteLLM with an inert key and the `litellm` EgressPolicy substitutes the tenant's virtual
+  # key on that one in-cluster origin. Setting a digest appends the catalog entry and renders
+  # the harness, so an empty value is what keeps a runtime from being offered with no image
+  # behind it; these two are pinned, and the five below them are too.
+  # Not listed above and not needed here: withByoCatalog appends both rows carrying the
+  # same openrouter Nemotron id the claude/codex rows use, so every harness in the picker
+  # runs Nemotron except qoder — the sole row that must keep a Qoder-native id. Override a
+  # BYO row by writing it explicitly below only if you also keep its image pin set.
+  # deepagent has canaried a turn in-cluster, so its row is
   # un-flagged in packages/shared — onboarding waits on it and the chat picker offers it. deepseek
   # stays `"experimental": true` because no published image can settle a turn through it yet, which
   # is the case the flag exists for. The rule is unchanged: render but do not wait until a tenant
@@ -137,6 +150,35 @@ data:
   DEEPAGENT_MODEL_BASE_URL_ENV: OPENAI_BASE_URL
   DEEPSEEK_MODEL_KEY_ENV: OPENAI_API_KEY
   DEEPSEEK_MODEL_BASE_URL_ENV: OPENAI_BASE_URL
+  # opencode and gemini are the remaining `byo` mounts. Both dial the
+  # tenant's LiteLLM with the inert key, so the `litellm` and `otel` EgressPolicies come from
+  # byoDialsTenantLitellm() in packages/shared rather than from a list of names anywhere here.
+  #
+  # No adapter command and no env names below: config.ts derives both from the runtime name
+  # (the ENTRYPOINT of go/harness/<runtime>/Dockerfile is /usr/local/bin/<runtime>-runtime, and
+  # a LiteLLM-dialing CLI reads the OPENAI_* pair). Set <RUNTIME>_ADAPTER_COMMAND,
+  # <RUNTIME>_MODEL_KEY_ENV or <RUNTIME>_MODEL_BASE_URL_ENV only where a build disagrees.
+  #
+  # What each of these digests can actually do, since only the image decides whether a row can
+  # turn. Every row here is `"experimental": true` in packages/shared — onboarding renders them,
+  # never waits on them, and the chat picker hides them — except the ones noted as settled:
+  #   opencode — decodes the ADK bundle and generates the provider config
+  #     (go/harness/opencode/{config,internal}). fd5c17e2 is the `rebuild: all` dispatch of that
+  #     Go code (branch ref, 2026-12-04); the main-built 5e99c2d9 before it failed at config
+  #     load with `json: unknown field "runtime"`, which is what the digest pin decides.
+  #     A tenant turn now COMPLEtes with this row's own Nemotron id, so the row is offered.
+  #     (An earlier attempt died on OpenRouter's free-models-per-day cap — account-wide, so
+  #     every Nemotron row in every tenant — which is a LiteLLM credential, not a harness
+  #     gate: rotate secret/litellm-fleet-secrets OPENROUTER_API_KEY and restart the proxy.)
+  #   gemini — a published build of a working CLI whose adapter reads the ADK bundle, but whose
+  #     row cannot settle a turn yet: the CLI dials the GenAI route, and the tenant's passthrough
+  #     only matches single-segment model groups. pi, kilo and goose were dropped: each had a
+  #     measured fix (goose needs --provider openai; pi needs a models.json plus --provider fleet;
+  #     kilo needs kilo.json under KILO_CONFIG with KILO_DISABLE_PROJECT_CONFIG=1, since a
+  #     repo-local kilo.json otherwise redirects the endpoint), but the tenant setup each row added
+  #     cost more than the coverage did.
+  OPENCODE_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/opencode-runtime@sha256:482e449c4742ee99e5d5f073f00febacfdd17697669a786fbcf23343ff1d7af1"
+  GEMINI_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:5e03f208d863a82d917e3f8a47a6617484bf4fa2db3490b68cc958f12fe5ea5a"
   # The image ENTRYPOINT, and the Secret key the tenant's Qoder token lives under.
   # The latter is an env name WE author (it is the EgressPolicy's secretRef key and
   # the BYOK envKey we configure the CLI with) — qodercli has no built-in

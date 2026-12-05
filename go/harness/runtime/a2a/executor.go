@@ -21,6 +21,7 @@ import (
 
 	apia2a "github.com/niravshah2705/symphony/go/api/a2a"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/hitl"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
 )
@@ -116,10 +117,14 @@ type executionSink struct {
 	capture        *tracing.TextCapture
 	captureLimit   int
 	textArtifactID a2atype.ArtifactID
-	lastPosition   time.Time
-	owner          spanOwner
-	tools          map[string]pendingTool
-	ended          *endedTools
+	// thoughtArtifactID is the open reasoning run. It is a second run rather
+	// than the text one because a reader separates the two by the part's marker,
+	// and an answer delta appended to a thought container would read as answer.
+	thoughtArtifactID a2atype.ArtifactID
+	lastPosition      time.Time
+	owner             spanOwner
+	tools             map[string]pendingTool
+	ended             *endedTools
 	// compiled names the model when the driver reports none.
 	compiled tracing.RuntimeTelemetry
 	// inferenceCalls and toolCalls count the agent's own calls in this segment.
@@ -489,6 +494,11 @@ func (s *executionSink) TextDelta(event runtime.TextDelta) error {
 	if event.Text == "" {
 		return nil
 	}
+	// The answer begins where the thinking ended. Only the text delta reaches the
+	// capture: the segment's measured output is what the caller is charged for and
+	// what a replayed task must be able to restate, neither of which is true of a
+	// scratchpad.
+	s.thoughtArtifactID = ""
 	// Capture keeps only the first bounded slice of this segment's text. Every
 	// delta still reaches the caller in full.
 	s.capture.Append(event.Text)
@@ -499,6 +509,29 @@ func (s *executionSink) TextDelta(event runtime.TextDelta) error {
 		apia2a.SetTimelinePosition(update.Artifact, s.nextTimelinePosition())
 	} else {
 		update = a2atype.NewArtifactUpdateEvent(s.reqCtx, s.textArtifactID, a2atype.NewTextPart(event.Text))
+	}
+	if !s.yield(update, nil) {
+		return errYieldStopped
+	}
+	return nil
+}
+
+// ReasoningDelta streams a thinking block as a thought-marked text part inside
+// its own artifact run. Nothing here enters the answer: the capture stays
+// untouched, and the artifact's parts carry kagent.dev/a2a/thought so a reader
+// that splits answer from reasoning puts every fragment in the second bucket.
+func (s *executionSink) ReasoningDelta(event runtime.ReasoningDelta) error {
+	if event.Text == "" {
+		return nil
+	}
+	s.textArtifactID = ""
+	var update *a2atype.TaskArtifactUpdateEvent
+	if s.thoughtArtifactID == "" {
+		update = a2atype.NewArtifactEvent(s.reqCtx, apia2a.NewThoughtPart(event.Text))
+		s.thoughtArtifactID = update.Artifact.ID
+		apia2a.SetTimelinePosition(update.Artifact, s.nextTimelinePosition())
+	} else {
+		update = a2atype.NewArtifactUpdateEvent(s.reqCtx, s.thoughtArtifactID, apia2a.NewThoughtPart(event.Text))
 	}
 	if !s.yield(update, nil) {
 		return errYieldStopped
@@ -532,6 +565,7 @@ func (s *executionSink) emitToolArtifact(part *a2atype.Part) error {
 	// that run and is an agent-produced artifact of its own, matching the Go ADK's
 	// OutputArtifactPerEvent representation.
 	s.textArtifactID = ""
+	s.thoughtArtifactID = ""
 	update := a2atype.NewArtifactEvent(s.reqCtx, part)
 	update.LastChunk = true
 	apia2a.SetTimelinePosition(update.Artifact, s.nextTimelinePosition())
@@ -596,8 +630,12 @@ func inputRequiredMessage(reqCtx *a2asrv.ExecutorContext, request runtime.InputR
 		}
 		message := taskMessage(reqCtx, request.Hint)
 		if err := apia2a.AttachHITL(message, apia2a.ToolApprovalRequest{
-			Type:  apia2a.HITLTypeToolApprovalRequest,
-			Tools: []apia2a.HITLTool{{ID: request.ID, CallID: request.CallID, Name: request.Name, Args: request.Args}},
+			Type: apia2a.HITLTypeToolApprovalRequest,
+			// Args are bounded and redacted here, at the one place a pause becomes public:
+			// this message is persisted as task history, replayed by every GetTask, and
+			// rendered by the browser, so an unbounded argument is a durable artifact and a
+			// credential in it is a disclosure nobody approved.
+			Tools: []apia2a.HITLTool{{ID: request.ID, CallID: request.CallID, Name: request.Name, Args: hitl.Args(request.Args, hitl.DefaultArgsLimit)}},
 		}); err != nil {
 			return nil, err
 		}
