@@ -182,6 +182,6 @@ export function buildToolApprovalMessages(
     button('abandon_btn', 'abandon_label', EVENT_HITL_ABANDON),
   );
 
-  const surfaceSuffix = single && tools.length > 0 ? `-${tools[0].id}` : '';
-  return [createSurface(`hitl-approval-${interruptId}${surfaceSuffix}`, components, { decisions })];
+  const first = tools[0];
+  return [createSurface(`hitl-approval-${interruptId}${single && first ? `-${first.id}` : ''}`, components, { decisions })];
 }
