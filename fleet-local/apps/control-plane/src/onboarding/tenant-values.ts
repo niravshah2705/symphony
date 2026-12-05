@@ -46,6 +46,16 @@ export const WEBFETCH_MCP = {
   url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp',
 };
 
+// a2ui-tools (fleet-local/deploy/a2ui-tools): the shared A2UI v1.0 surface
+// generator — webfetch's shape again (streamable-HTTP, same-namespace CR bound on
+// every template) because a plugin's mcp.json binds only on the kagent engine,
+// while these two tools must reach codex and claude too.
+export const A2UI_TOOLS_MCP = {
+  name: 'a2ui-tools',
+  description: 'A2UI v1.0 interactive choice and confirmation surfaces',
+  url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
+};
+
 // P7: claude-harness release for the installed controller contract; the Harness
 // CRD rejects tag references, so this is pinned to the manifest-list digest.
 export const CLAUDE_HARNESS_IMAGE =
@@ -426,7 +436,7 @@ export function buildTenantValues(input: TenantValuesInput) {
       // path that sends none is a 400.
       ...(hasQoder || hasByoLitellm ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
     ],
-    mcp: [WEBFETCH_MCP, ...(memoryMcp ? [memoryMcp] : [])],
+    mcp: [WEBFETCH_MCP, A2UI_TOOLS_MCP, ...(memoryMcp ? [memoryMcp] : [])],
     templates: catalog.map((m) => ({
       name: `${m.id}-coding`,
       modelConfig: m.id,
@@ -438,10 +448,11 @@ export function buildTenantValues(input: TenantValuesInput) {
       // that asks but marks nothing would never ask. webfetch is the marked one because
       // it is the only server whose call leaves the workspace; claude-mem is not, because
       // recall runs on every turn and a prompt per read is how approvals get turned off.
-      // A row with no `hitl` sends bare names, so its render is unchanged.
+      // a2ui-tools is not either: it renders a surface and pauses by contract, it does not
+      // act. A row with no `hitl` sends bare names, so its render is unchanged.
       mcp: m.hitl
-        ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
-        : [WEBFETCH_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
+        ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
+        : [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,

@@ -308,11 +308,11 @@ test('an approvals row gates its tool binding and rides the runtime claude harne
   assert.equal(v.agents.find((a) => a.name === 'claude-hitl-worker')?.harness, 'claude');
   assert.deepEqual(
     v.templates.find((t) => t.name === 'claude-hitl-coding')?.mcp,
-    [{ name: 'webfetch', requireApproval: true }],
+    [{ name: 'webfetch', requireApproval: true }, 'a2ui-tools'],
   );
   // Every other row keeps the ungated spelling, so an existing tenant's document does not
   // move when the approvals row is added beside it.
-  assert.deepEqual(v.templates.find((t) => t.name === 'mock-coding')?.mcp, ['webfetch']);
+  assert.deepEqual(v.templates.find((t) => t.name === 'mock-coding')?.mcp, ['webfetch', 'a2ui-tools']);
 });
 
 // `harness` overrides what the runtime implies, so an operator can move the row onto the
@@ -354,9 +354,12 @@ test('the other runtimes render exactly as before', () => {
 // binding. This is the disable-check the plan asks for on the render side.
 test('no claude-mem server or binding renders when the URL is empty', () => {
   const v = input({ cfg: cfg({ claudeMemUrl: '' }) });
-  assert.deepEqual(v.mcp, [{ name: 'webfetch', description: 'Web page fetch (public internet only)', url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp' }]);
+  assert.deepEqual(v.mcp, [
+    { name: 'webfetch', description: 'Web page fetch (public internet only)', url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp' },
+    { name: 'a2ui-tools', description: 'A2UI v1.0 interactive choice and confirmation surfaces', url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp' },
+  ]);
   for (const t of v.templates) {
-    assert.deepEqual(t.mcp, ['webfetch'], `template ${t.name} must not bind claude-mem`);
+    assert.deepEqual(t.mcp, ['webfetch', 'a2ui-tools'], `template ${t.name} must not bind claude-mem`);
   }
 });
 
@@ -381,7 +384,7 @@ test('a claude-mem URL binds the server on every template', () => {
   assert.equal(header.value, undefined, 'no literal header value in a manifest');
   assert.ok(v.templates.length > 0, 'expected templates to assert against');
   for (const t of v.templates) {
-    assert.deepEqual(t.mcp, ['webfetch', 'claude-mem'], `template ${t.name} must bind claude-mem`);
+    assert.deepEqual(t.mcp, ['webfetch', 'a2ui-tools', 'claude-mem'], `template ${t.name} must bind claude-mem`);
   }
 });
 
