@@ -253,17 +253,6 @@ variable "lmstudio_proxy_upstream" {
   }
 }
 
-variable "openswe_proxy_upstream" {
-  type        = string
-  description = "Trusted operator-configured OpenSWE LangGraph origin used only by egress proxy containers. Empty disables OpenSWE in proxied cloud runtimes."
-  default     = ""
-
-  validation {
-    condition     = trimspace(var.openswe_proxy_upstream) == "" || can(regex("^https?://[^/?#@[:space:]]+(?::[0-9]{1,5})?/?$", trimspace(var.openswe_proxy_upstream)))
-    error_message = "openswe_proxy_upstream must be empty or a path-free HTTP(S) origin without credentials, query, or fragment."
-  }
-}
-
 variable "agentgateway_proxy_upstream" {
   type        = string
   description = "Trusted operator-configured agentgateway origin used only by egress proxy containers (the in-cluster L7 front for LLM, MCP and A2A; for example http://agentgateway-gateway.substrate.svc.cluster.local:9900). Browser/request settings can never select this target. Empty leaves the /agentgw route dark — it fails closed rather than defaulting onto a gateway key."
@@ -813,14 +802,6 @@ variable "billing_job_dry_run" {
   type        = bool
   description = "Run the auto-recharge Job's selection and validation but charge nothing. The pre-flight switch for a first deploy; flip to false once the summary looks right."
   default     = false
-}
-
-# --- Optional default repo for the OpenSWE backend ----------------------------
-
-variable "coder_repo_url" {
-  type        = string
-  description = "Optional default repo the OpenSWE backend clones (CODER_REPO_URL, read by packages/shared-core/src/config.js). Usually set per-project instead; leave empty to rely on per-project config."
-  default     = ""
 }
 
 # --- Secrets ------------------------------------------------------------------

@@ -240,7 +240,7 @@ test('OMLX upstream comes only from trusted env and may be anonymous', async () 
   );
 });
 
-test('Ollama, LM Studio, and OpenSWE targets come only from trusted proxy environment', async () => {
+test('Ollama and LM Studio targets come only from trusted proxy environment', async () => {
   assert.deepEqual(
     await credentials.resolveRoute(EGRESS_ROUTES.ollama, {
       env: { OLLAMA_PROXY_UPSTREAM: 'http://ollama.internal:11434/' },
@@ -253,27 +253,9 @@ test('Ollama, LM Studio, and OpenSWE targets come only from trusted proxy enviro
     }),
     { upstream: 'http://lmstudio.internal:1234', headers: {} },
   );
-  assert.deepEqual(
-    await credentials.resolveRoute(EGRESS_ROUTES.openSwe, {
-      env: { OPENSWE_PROXY_UPSTREAM: 'https://openswe.internal/' },
-    }),
-    { upstream: 'https://openswe.internal', headers: {} },
-  );
   await assert.rejects(
     () => credentials.resolveRoute(EGRESS_ROUTES.ollama, {
       env: { OLLAMA_PROXY_UPSTREAM: 'http://user:pass@ollama.internal:11434' },
-    }),
-    (error) => error instanceof credentials.FailClosed,
-  );
-  await assert.rejects(
-    () => credentials.resolveRoute(EGRESS_ROUTES.openSwe, {
-      env: { OPENSWE_PROXY_UPSTREAM: 'https://user:pass@openswe.internal' },
-    }),
-    (error) => error instanceof credentials.FailClosed,
-  );
-  await assert.rejects(
-    () => credentials.resolveRoute(EGRESS_ROUTES.openSwe, {
-      env: { OPENSWE_PROXY_UPSTREAM: 'https://openswe.internal?target=https://evil.test' },
     }),
     (error) => error instanceof credentials.FailClosed,
   );

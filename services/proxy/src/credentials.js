@@ -201,12 +201,11 @@ async function resolveUpstream(route, opts = {}) {
     const env = opts.env || process.env;
     return normalizeOmlxUpstream(env.OMLX_PROXY_UPSTREAM);
   }
-  if (route.target === 'ollama' || route.target === 'lmstudio' || route.target === 'openswe' || route.target === 'litellm' || route.target === 'agentgateway') {
+  if (route.target === 'ollama' || route.target === 'lmstudio' || route.target === 'litellm' || route.target === 'agentgateway') {
     const env = opts.env || process.env;
     const name = {
       ollama: 'OLLAMA_PROXY_UPSTREAM',
       lmstudio: 'LMSTUDIO_PROXY_UPSTREAM',
-      openswe: 'OPENSWE_PROXY_UPSTREAM',
       litellm: 'LITELLM_PROXY_UPSTREAM',
       agentgateway: 'AGENTGATEWAY_PROXY_UPSTREAM',
     }[route.target];

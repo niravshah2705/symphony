@@ -116,7 +116,7 @@ const EGRESS_ROUTES = Object.freeze({
   // LiteLLM proxy (self-hosted LLM gateway + request tracing). A `target` route
   // rather than a static `upstream` so its origin is trusted deployment config
   // read through normalizeTrustedUpstream on the proxy (same idiom as ollama /
-  // lmstudio / openswe) — that validation is what keeps this from becoming an
+  // lmstudio) — that validation is what keeps this from becoming an
   // SSRF pivot, since LiteLLM itself fans out to the internet. The bearer key is
   // a per-org LiteLLM virtual key: `apiKey` resolves it from the org's vault via
   // fetchOrgSecrets(PROXY_ORG_ID) and fails closed when absent, so spend on the
@@ -134,9 +134,6 @@ const EGRESS_ROUTES = Object.freeze({
   // unaffected: this deployment puts the gateway *in front of* LiteLLM, so the
   // physical target of LITELLM_PROXY_UPSTREAM moves and no route or mode does.
   agentgateway: Object.freeze({ prefix: '/agentgw', target: 'agentgateway', auth: 'apiKey', scheme: 'bearer', secretKey: 'fleetGatewayApiKey' }),
-  // OpenSWE is a separate LangGraph server. Its real origin is trusted
-  // sidecar-only deployment config; the coder sees only this fixed route.
-  openSwe: Object.freeze({ prefix: '/openswe', target: 'openswe', auth: 'none' }),
   openrouter: Object.freeze({ prefix: '/openrouter', upstream: 'https://openrouter.ai/api/v1', auth: 'apiKey', scheme: 'bearer', secretKey: 'openrouterApiKey' }),
 });
 

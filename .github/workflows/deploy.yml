@@ -697,7 +697,6 @@ jobs:
             -var="omlx_proxy_upstream=${{ vars.OMLX_PROXY_UPSTREAM }}"
             -var="ollama_proxy_upstream=${{ vars.OLLAMA_PROXY_UPSTREAM }}"
             -var="lmstudio_proxy_upstream=${{ vars.LMSTUDIO_PROXY_UPSTREAM }}"
-            -var="openswe_proxy_upstream=${{ vars.OPENSWE_PROXY_UPSTREAM }}"
             -var="email_smtp_host=${{ vars.EMAIL_SMTP_HOST }}"
             -var="email_smtp_port=${{ vars.EMAIL_SMTP_PORT || '587' }}"
             -var="email_smtp_secure=${{ vars.EMAIL_SMTP_SECURE || 'false' }}"

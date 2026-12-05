@@ -36,7 +36,6 @@ console.log(JSON.stringify({
   omlx: CONFIG.OMLX.defaultHost,
   ollama: CONFIG.OLLAMA.defaultHost,
   lmstudio: CONFIG.LMSTUDIO.defaultHost,
-  openswe: CONFIG.CODER.openswe.url,
   search: CONFIG.DUCKDUCKGO_HTML_ORIGIN,
   ipwho: CONFIG.IPWHO_ORIGIN,
   codexToken: CONFIG.OAUTH.tokenUrl,
@@ -58,19 +57,10 @@ test('direct mode (no EGRESS_PROXY_URL) keeps real upstreams — backward compat
   assert.equal(cfg.sdkProxy, false);
   assert.equal(cfg.ollama, 'http://localhost:11434');
   assert.equal(cfg.lmstudio, 'http://localhost:1234');
-  assert.equal(cfg.openswe, 'http://localhost:2024');
   assert.equal(cfg.search, 'https://html.duckduckgo.com');
   assert.equal(cfg.ipwho, 'https://ipwho.is');
   assert.equal(cfg.codexToken, 'https://auth.openai.com/oauth/token');
   assert.equal(cfg.claudeToken, 'https://console.anthropic.com/v1/oauth/token');
-});
-
-test('direct development preserves a trusted OPENSWE_URL override', () => {
-  const cfg = JSON.parse(evalWith({
-    EGRESS_PROXY_URL: '',
-    OPENSWE_URL: 'http://127.0.0.1:2121',
-  }, DUMP));
-  assert.equal(cfg.openswe, 'http://127.0.0.1:2121');
 });
 
 test('proxy mode retargets every provider base at the sidecar prefixes', () => {
@@ -90,7 +80,6 @@ test('proxy mode retargets every provider base at the sidecar prefixes', () => {
   assert.equal(cfg.omlx, 'http://127.0.0.1:4030/omlx');
   assert.equal(cfg.ollama, 'http://127.0.0.1:4030/ollama');
   assert.equal(cfg.lmstudio, 'http://127.0.0.1:4030/lmstudio');
-  assert.equal(cfg.openswe, 'http://127.0.0.1:4030/openswe');
   assert.equal(cfg.search, 'http://127.0.0.1:4030/duckduckgo-html');
   assert.equal(cfg.ipwho, 'http://127.0.0.1:4030/ipwho');
   assert.equal(cfg.codexToken, 'http://127.0.0.1:4030/codex-oauth-token');
@@ -137,16 +126,14 @@ const claude=require('./src/agent/claude-oauth');
   ]);
 });
 
-test('explicit per-provider and OpenSWE env overrides cannot bypass proxy mode', () => {
+test('explicit per-provider env overrides cannot bypass proxy mode', () => {
   const cfg = JSON.parse(
     evalWith({
       EGRESS_PROXY_URL: 'http://127.0.0.1:4030',
       CLAUDE_ANTHROPIC_BASE_URL: 'https://direct.example',
-      OPENSWE_URL: 'https://openswe-direct.example',
     }, DUMP)
   );
   assert.equal(cfg.claude, 'http://127.0.0.1:4030/anthropic');
-  assert.equal(cfg.openswe, 'http://127.0.0.1:4030/openswe');
   // Others still route through the proxy.
   assert.equal(cfg.linear, 'http://127.0.0.1:4030/linear');
 });

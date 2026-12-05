@@ -44,7 +44,6 @@ substitutions:
   _OMLX_PROXY_UPSTREAM: ""
   _OLLAMA_PROXY_UPSTREAM: ""
   _LMSTUDIO_PROXY_UPSTREAM: ""
-  _OPENSWE_PROXY_UPSTREAM: ""
   # Empty derives the URL of the GCS object published by this pipeline.
   # Set an explicit HTTPS URL when a custom domain/CDN fronts the SPA.
   _EMAIL_PUBLIC_APP_URL: ""
@@ -382,7 +381,6 @@ steps:
           -var="omlx_proxy_upstream=${_OMLX_PROXY_UPSTREAM}" \
           -var="ollama_proxy_upstream=${_OLLAMA_PROXY_UPSTREAM}" \
           -var="lmstudio_proxy_upstream=${_LMSTUDIO_PROXY_UPSTREAM}" \
-          -var="openswe_proxy_upstream=${_OPENSWE_PROXY_UPSTREAM}" \
           -var="email_smtp_host=${_EMAIL_SMTP_HOST}" \
           -var="email_smtp_port=${_EMAIL_SMTP_PORT}" \
           -var="email_smtp_secure=${_EMAIL_SMTP_SECURE}" \

@@ -121,9 +121,6 @@ locals {
     trimspace(var.lmstudio_proxy_upstream) != "" ? {
       LMSTUDIO_PROXY_UPSTREAM = trimspace(var.lmstudio_proxy_upstream)
     } : {},
-    trimspace(var.openswe_proxy_upstream) != "" ? {
-      OPENSWE_PROXY_UPSTREAM = trimspace(var.openswe_proxy_upstream)
-    } : {},
     # Self-hosted LiteLLM gateway (litellm.tf). The real origin lives ONLY here on
     # the sidecar — an agent container must not learn it, because model-generated
     # code in the coder could otherwise drive an arbitrary target through the

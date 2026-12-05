@@ -33,7 +33,6 @@ services:
       OMLX_PROXY_UPSTREAM: "${OMLX_PROXY_UPSTREAM:-}"
       OLLAMA_PROXY_UPSTREAM: "${OLLAMA_PROXY_UPSTREAM:-}"
       LMSTUDIO_PROXY_UPSTREAM: "${LMSTUDIO_PROXY_UPSTREAM:-}"
-      OPENSWE_PROXY_UPSTREAM: "${OPENSWE_PROXY_UPSTREAM:-}"
     healthcheck:
       # node:alpine has no curl; use a tiny inline Node probe.
       test:

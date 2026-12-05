@@ -597,9 +597,6 @@ const CODER = Object.freeze({
   shellTimeoutSec: Number(process.env.CODER_SHELL_TIMEOUT_SEC) || 600,
   // PR label the agent stamps on its pull requests.
   prLabel: process.env.CODER_PR_LABEL || 'techmavins',
-  // Execution backend: 'local' (framework deepagents sandbox, default) or 'openswe'
-  // (dispatch to a running Open SWE LangGraph server — see agent/openswe.js).
-  backend: (process.env.CODER_BACKEND || 'local').toLowerCase() === 'openswe' ? 'openswe' : 'local',
   // The issue label the coder board monitor picks up (Step 3: AI-labeled tasks).
   taskLabel: process.env.CODER_TASK_LABEL || 'AI',
   // T-shirt sizes the planner assigns per issue (smallest → largest).
@@ -615,18 +612,6 @@ const CODER = Object.freeze({
   modelLabelGroup: process.env.CODER_MODEL_LABEL_GROUP || 'Models',
   // Only this size runs on the local agent; all others run hosted.
   localSize: process.env.CODER_LOCAL_SIZE || 'XS',
-  // Open SWE integration (used only when backend === 'openswe').
-  openswe: Object.freeze({
-    // In trusted direct development this is the OpenSWE LangGraph server. In
-    // proxy mode the explicit origin cannot bypass the sidecar allowlist.
-    url: proxied('/openswe', process.env.OPENSWE_URL, 'http://localhost:2024'),
-    // The graph/assistant id to run (Open SWE's coding graph).
-    assistant: process.env.OPENSWE_ASSISTANT || 'agent',
-    // GitHub repo the coding agent operates on, "owner/name" (defaults to the coder repo).
-    repo: process.env.OPENSWE_REPO || '',
-    // Max seconds to wait for a run to finish before returning (poll timeout).
-    runTimeoutSec: Number(process.env.OPENSWE_RUN_TIMEOUT_SEC) || 1800,
-  }),
 });
 
 /**

@@ -484,23 +484,6 @@ test('proxy artifact retention preserves a multi-revision broker rollback window
   assert.match(artifactRegistry, /keep_count\s*=\s*var\.artifact_retention_count/);
 });
 
-test('OpenSWE upstream is trusted proxy-only deployment configuration', () => {
-  const cloudRun = read('deploy/gcp/terraform/cloud_run.tf');
-  const variables = read('deploy/gcp/terraform/variables.tf');
-  const block = variableBlock(variables, 'openswe_proxy_upstream');
-  assert.match(block, /default\s*=\s*""/);
-  assert.match(block, /without credentials, query, or fragment/);
-
-  const egressEnvStart = cloudRun.indexOf('egress_env =');
-  const proxyEnvStart = cloudRun.indexOf('proxy_plain_env =', egressEnvStart);
-  assert.ok(egressEnvStart >= 0 && proxyEnvStart > egressEnvStart);
-  assert.doesNotMatch(cloudRun.slice(egressEnvStart, proxyEnvStart), /OPENSWE_(?:URL|PROXY_UPSTREAM)/);
-  assert.match(
-    cloudRun.slice(proxyEnvStart),
-    /OPENSWE_PROXY_UPSTREAM\s*=\s*trimspace\(var\.openswe_proxy_upstream\)/,
-  );
-});
-
 test('orchestrator image packages every workspace its own dependency list declares', () => {
   // #283 moved the retired planner's HTTP surface into
   // services/orchestrator/src/agent-surface.js and added @software-factory/shared to the

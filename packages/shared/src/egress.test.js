@@ -72,7 +72,6 @@ test('matchRoute: anonymous and trusted operator activity has fixed proxy routes
   assert.equal(matchRoute('/ipwho/8.8.8.8?fields=country_code').route, EGRESS_ROUTES.ipwho);
   assert.equal(matchRoute('/ollama/api/tags').route, EGRESS_ROUTES.ollama);
   assert.equal(matchRoute('/lmstudio/v1/models').route, EGRESS_ROUTES.lmstudio);
-  assert.equal(matchRoute('/openswe/threads').route, EGRESS_ROUTES.openSwe);
   assert.equal(matchRoute('/codex-oauth-token').route, EGRESS_ROUTES.codexOauthToken);
   assert.equal(matchRoute('/claude-oauth-token').route, EGRESS_ROUTES.claudeOauthToken);
   assert.equal(matchRoute('/codex-oauth-token/other'), null);

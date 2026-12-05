@@ -73,7 +73,6 @@ SETTINGS_OPERATOR_INVOKER="${SETTINGS_OPERATOR_INVOKER:-}"
 OMLX_PROXY_UPSTREAM="${OMLX_PROXY_UPSTREAM:-}"
 OLLAMA_PROXY_UPSTREAM="${OLLAMA_PROXY_UPSTREAM:-}"
 LMSTUDIO_PROXY_UPSTREAM="${LMSTUDIO_PROXY_UPSTREAM:-}"
-OPENSWE_PROXY_UPSTREAM="${OPENSWE_PROXY_UPSTREAM:-}"
 # Agent tracing partition + optional origin (both non-secret; the key pair is
 # mounted on the settings service only). Empty base URL keeps cloud.langfuse.com.
 LANGFUSE_ENVIRONMENT="${LANGFUSE_ENVIRONMENT:-prod}"
@@ -144,7 +143,6 @@ TFVARS=(
   -var="omlx_proxy_upstream=${OMLX_PROXY_UPSTREAM}"
   -var="ollama_proxy_upstream=${OLLAMA_PROXY_UPSTREAM}"
   -var="lmstudio_proxy_upstream=${LMSTUDIO_PROXY_UPSTREAM}"
-  -var="openswe_proxy_upstream=${OPENSWE_PROXY_UPSTREAM}"
   -var="langfuse_environment=${LANGFUSE_ENVIRONMENT}"
   -var="langfuse_base_url=${LANGFUSE_BASE_URL}"
   -var="marketing_custom_domain=${MARKETING_CUSTOM_DOMAIN}"

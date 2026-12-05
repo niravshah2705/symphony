@@ -205,20 +205,15 @@ unavailable; local non-production tests do not use it unless explicitly requeste
 
 ### 5.2 Code-writer (works an AI-labeled Linear ticket into a PR)
 - **Files:** `workflows/coding.workflow.js` + `skills/` (linear, commit, push,
-  pull, land), `coder.js` (one attempt; picks the execution backend),
-  `coder-orchestrator.js` (board monitor), `workspace.js` (isolated git clone),
-  `openswe.js` (Open SWE backend adapter).
+  pull, land), `coder.js` (one attempt), `coder-orchestrator.js` (board
+  monitor), `workspace.js` (isolated git clone).
 - **Flow:** the monitor polls active-state tickets **carrying the `AI` label** and
   **not blocked by an unfinished dependency**, and dispatches up to `maxConcurrent`
-  in parallel. Each ticket runs on the selected backend:
-  - `CODER_BACKEND=local` (default) — framework coding workflow: a deepagents agent
-    on a LocalShellBackend rooted at an isolated clone (the local sandbox). Keeps a
-    single **"## Workpad"** Linear comment and drives the ticket to a PR.
-  - `CODER_BACKEND=openswe` — dispatches to a running **Open SWE** LangGraph server
-    (see [OPENSWE_SETUP.md](./OPENSWE_SETUP.md)); Open SWE runs the coding loop in
-    its (optionally local) sandbox and opens the PR.
+  in parallel. Each ticket runs the framework coding workflow: a deepagents agent
+  on a LocalShellBackend rooted at an isolated clone (the local sandbox). Keeps a
+  single **"## Workpad"** Linear comment and drives the ticket to a PR.
 - **Config:** `CODER_*` env vars in `packages/shared/src/config.js` — `CODER_REPO_URL`,
-  `CODER_WORKSPACE_ROOT`, `CODER_TASK_LABEL` (default `AI`), `CODER_BACKEND`.
+  `CODER_WORKSPACE_ROOT`, `CODER_TASK_LABEL` (default `AI`).
 - **Trigger it:**
   - one ticket → `POST /api/coder/run` with `{ "issueId": "..." }`
   - start/stop the board monitor → `POST /api/coder/monitor` with `{ "action": "start" | "stop" }`
@@ -246,7 +241,7 @@ packages/shared/              @software-factory/shared — ONE copy of all busin
       tools.js mcp.js safe-read.js   tool registry (web_search, linear_graphql) + optional MCP
       skills/                   SKILL.md dirs: software-planning, web-research, linear, commit, push, pull, land
       plan.js schema.js apply.js scheduler.js search.js   ← software-design planner
-      coder.js coder-orchestrator.js workspace.js openswe.js  ← code-writer (+ Open SWE)
+      coder.js coder-orchestrator.js workspace.js   ← code-writer
       llm.js llm-presets.json model-presets.js model-discovery.js lmstudio-context.js  ← LLM router + catalog
       oauth.js pkce.js claude-oauth.js trace-annotations.js
       *.test.js                 the whole test suite (node --test finds it here)

@@ -38,6 +38,7 @@ Everything here had **zero** references outside its own file (and its own test).
 | `SWAGGER_INDEX.md`, `SWAGGER_QUICK_REFERENCE.md`, `SWAGGER_DEPLOYMENT_CHECKLIST.md` (root) | 892 lines that only cross-linked each other; no inbound link from `README.md`, `AGENTS.md`/`CLAUDE.md` or `docs/`. The canonical Swagger docs live in `docs/SWAGGER_*.md`. |
 | `dreamy-launching-emerson.md`, `deep-agent-llm.png` (root) | Zero references; generated plan scratch and an orphan image. |
 | `integrations/openswe/__pycache__/*.pyc` | Committed build artifact. `.gitignore` now has `__pycache__/` + `*.pyc` so it cannot return. |
+| The OpenSWE coder path (2026-12): `packages/shared/src/agent/openswe.js`, `runCoder`/`runPlannedCoder` + `assertOpenSweRepositoryProvider` (`agent/coder.js`), `CONFIG.CODER.backend`/`openswe`, the `/openswe` egress route + `OPENSWE_PROXY_UPSTREAM` plumbing (proxy, start-all, compose, cloudbuild, deploy.sh/deploy.yml, `openswe_proxy_upstream`/orphan `coder_repo_url` Terraform vars), `integrations/openswe/`, `docs/OPENSWE_SETUP.md` | `coding-stage.js` imports `runPlannedCoderLocal` directly, so the wrappers were unreachable and no route to `runOpenSwe` existed; the coder has a single (local) backend now. |
 | CLM + Laya **deployments** (2026-12): `services/clm-inference` Cloud Run + SA (`clm_inference.tf`), `laya-inference` Cloud Run + SA (`laya_inference.tf`), both `Dockerfile.*-inference`, their `deploy.sh`/`deploy.yml` build+tag wiring, and `publish-laya-models.yml`. The laya-models GCS bucket (`laya_models.tf`) is **retained** | `LAYA_INFERENCE_URL`/`CLM_INFERENCE_URL` were never set in any container env, so every skill-router call failed open to passthrough — the deployed services had zero inbound traffic. Code side (`skill-router/*-client.js`, `coverage-service` annotation, `services/clm-inference/`) intentionally kept; it reports `not_configured`. The bucket stays Terraform-managed because it holds the published checkpoint bundles: deleting `laya_models.tf` with the bucket still in state plans a destroy that GCS refuses on a non-empty bucket with `force_destroy = false`, which fails the entire infra apply. |
 
 Total: ~2,300 lines of application code and ~1.9 MB of files.
@@ -66,29 +67,22 @@ consumer cannot be excluded by grep alone. It is trivially restorable from
   references, but both are self-documenting dry-run/`--apply` operator tools —
   the unreferenced-by-design category. Kept; only delete if the underlying
   `aifail` / billing-source flow is itself retired.
-- **`scripts/flexprice-spike/`, `scripts/models-label-group.js`,
-  `integrations/openswe/local_docker_sandbox.py`.** Wired to npm scripts, README
-  instructions, or `docs/OPENSWE_SETUP.md` respectively.
+- **`scripts/flexprice-spike/`, `scripts/models-label-group.js`.** Wired to npm scripts and README
+  instructions respectively. (`integrations/openswe/` was listed here too; it was
+  deleted 2026-12 with the OpenSWE coder path — see *Removed*.)
 
 ## Still open
 
 Tracked in Linear (see the linked follow-up issue), in rough order of value:
 
-1. **The OpenSWE coder path — code says dead, infra says live.** `runCoder`
-   (`packages/shared/src/agent/coder.js`) and `runPlannedCoder` have no non-test
-   caller: `services/orchestrator/src/coding-stage.js` imports `runPlannedCoderLocal`
-   directly. Both were the *only* routes to `runOpenSwe`, so
-   `packages/shared/src/agent/openswe.js` is unreachable — yet `cloud_run.tf`,
-   `deploy/gcp/deploy.sh` and `cloudbuild.yaml` still deploy OpenSWE. Decide which
-   side is wrong before deleting either.
-2. **The CLM/Laya skill-router *code*.** The deployments are gone (see
+1. **The CLM/Laya skill-router *code*.** The deployments are gone (see
    *Removed*); the client code (`skill-router/clm-client.js`,
    `laya-client.js`, `langchain-adapter.js` — a rename wrapper over the two) and
    the `coverage-service` laya annotation remain as dead-but-harmless
    fail-open paths. Candidate: ~600 lines incl. tests and the
    `layaApplied`/`layaReason` UI note, once the router default backend is
    settled on passthrough/local.
-3. **~250 lines of never-imported exports** in live modules — e.g.
+2. **~250 lines of never-imported exports** in live modules — e.g.
    `probeRepositoryAvailability` / `isRepositoryAvailabilityError`
    (`packages/shared/src/agent/availability.js`), `resolveEffectiveSettings`
    (`settings-client.js`, referenced only by a comment in `plan.js`),
@@ -98,11 +92,11 @@ Tracked in Linear (see the linked follow-up issue), in rough order of value:
    (`services/billing/src/payment-providers.js`), `redactPan`
    (`services/identity-verification/src/identity.js`). Pruning these shrinks public
    surface without changing behaviour.
-4. **Four internal POST routes with no caller** — `POST /internal/pipeline/results/:stage`,
+3. **Four internal POST routes with no caller** — `POST /internal/pipeline/results/:stage`,
    `POST /internal/pipeline/results` (`services/orchestrator/src/app.js`),
    `POST /internal/pipeline/stage/:stage` (`pipeline-stage.js`). Terraform only wires
    the `/pubsub/pipeline-stage*` variants.
-5. **Duplicated helpers:** `packages/shared-core/src/agent/oauth.js` re-implements
+4. **Duplicated helpers:** `packages/shared-core/src/agent/oauth.js` re-implements
    `base64url` / verifier+challenge / state that `pkce.js` already provides, and its
    login flow mirrors `claude-oauth.js` with the same export names.
 

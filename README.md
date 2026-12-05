@@ -282,11 +282,6 @@ answers `410`; dispatch moved to the durable pipeline above.
 Progress is reported to the server logs (`data/app.log`) and to the ticket's
 `## Workpad` comment in Linear.
 
-`CODER_BACKEND=openswe` is a legacy GitHub-only adapter configured on the OpenSWE
-side (`OPENSWE_REPO`/`CODER_REPO_URL`); it does not use the local repository broker
-or the selected repository setting. A GitLab selection therefore fails closed.
-Use the default local backend for brokered GitHub/GitLab operation.
-
 ## Security notes
 
 <p align="center">
@@ -358,7 +353,7 @@ packages/shared/
       analytics.js diagnostics.js workflow-patterns.js  ← operations
       workflows/          planning.workflow.js · coding.workflow.js (declarative)
       schema.js plan.js apply.js scheduler.js search.js   ← planner
-      coder.js workspace.js repository-broker.js openswe.js  ← code-writer
+      coder.js workspace.js repository-broker.js  ← code-writer
       tools.js mcp.js safe-read.js   built-in tools (web_search, linear_graphql) + optional MCP
       llm.js llm-presets.json model-presets.js model-discovery.js lmstudio-context.js  ← LLM router + catalog
       oauth.js pkce.js claude-oauth.js trace-annotations.js
