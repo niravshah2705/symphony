@@ -170,7 +170,7 @@ harnesses:
         value: http://litellm.litellm.svc.cluster.local:4000/v1
   - name: gemini
     type: byo
-    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:fbcdc0f3b4d508d7d7ab3b953190e9e6c1f7d9fccc283fce484bc6f1dfad2019
+    image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:a344b2d5b52833380e95e66120bcd9a71d88c552882bc08a1310062554e14a82
     command:
       - /usr/local/bin/gemini-runtime
     env:
