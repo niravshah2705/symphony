@@ -52,6 +52,37 @@ in-cluster Secrets / `deploy/flexprice/.env`, never printed).
 | 10 | GCP identity + auth docs | `setup/s10-gcp-identity.sh` | **Hosted GKE only** — binds the `fleet-system/fleet-bff` k8s SA to a dedicated GCP SA (`fleet-bff-firestore`) via Workload Identity so the BFF's Firestore Admin SDK (the Credentials-tab BYOK consumer) can read + burn `secret_shares` in the platform project, with a narrow `firestore.documents.get`+`.delete` custom role. No key file is mounted (GKE mints the token); it sets `fleet-bff-config.SECRETS_FIRESTORE_PROJECT` and restarts the BFF. On a **kind** context it detects the non-GKE `providerID` and no-ops (the encrypted consume path is inert; the tab's status read still works off k8s Secrets). Inputs via env: `FLEET_GCP_PROJECT` (+ `FLEET_CLUSTER_PROJECT` if the DB and cluster differ); run it after step 9. See [`AUTH-CONFIGURATION.md`](./AUTH-CONFIGURATION.md) §7. The step also carries the auth documentation: [`AUTH-CONFIGURATION.md`](./AUTH-CONFIGURATION.md) — every hop, header, claim and guard of the Google-OAuth → trusted-proxy → actor chain. |
 | 11 | e2e gate | `setup/s11-verify.sh` | `verify-e2e.sh` (12-point gate) + the headless wake recipe below. |
 
+## Re-running a step after a code change (local redeploy)
+
+The step list above is a **bootstrap** path. Once the cluster exists, the cheapest
+converging action depends on which half of the stack moved; measured on the
+`kind-flexprice-local` node (Apple silicon, single worker):
+
+| You changed | Run | Wall clock | Why that shape |
+| --- | --- | --- | --- |
+| A LiteLLM callback (`deploy/litellm/*.py`, `../../deploy/billing/credit-rates.yaml`) | `scripts/30-litellm.sh --callbacks-only` | **~80 s** | Re-applies `litellm-callback` and bounces the proxy: no helm upgrade, so no `litellm-migrations` Job and one boot instead of two. |
+| The helm half (`deploy/litellm/values-*.yaml`) | `scripts/30-litellm.sh` | ~2 min | `--reuse-values -f values-patch.yaml`, one rollout. |
+| Step-3 config as a whole (fresh cluster, or `values-base.yaml`) | `scripts/setup/s03-litellm.sh` | **~4.5 min** | It upgrades twice on purpose: `values-base.yaml` (full set) then `values-patch.yaml --reuse-values`, because base otherwise drops the langfuse half — and each `--wait` pays a full proxy boot, plus the ~4 min `litellm-migrations` Job. That double boot is why the base run costs what it costs, not a stall. |
+| BFF code (`apps/`, `packages/`) | `scripts/50-bff-spa.sh` | ~4 min | `docker build` of `deploy/bff/Dockerfile` (≈883 MB image) + `kind load docker-image`, which streams the whole tarball into the node because the image is not present there. |
+| BFF config only (`deploy/bff/{configmap,secret}.yaml`) | `kubectl apply -f … && kubectl -n fleet-system rollout restart deploy/fleet-bff` | **~20 s** | No rebuild: the image is unchanged, only what it reads. |
+
+**There is no image-registry fast path on this cluster.** `kind-registry` exists as a
+container on the `kind` network, but the node's containerd is not configured for it —
+`/etc/containerd/config.toml` has no `registry:5000`/`localhost:5000` endpoint, no
+`config_path`, and there is no `/etc/containerd/certs.d` — and `setup/s01-kind.sh` never
+passes a `containerdConfigPatches` block. So `docker push` to it would not make the image
+schedulable, and `kind load` remains the only transfer. Wiring it up is a step-1 change
+(cluster recreate), not a script tweak.
+
+**The trap in the first row is the reason that flag exists.** litellm-helm renders
+`checksum/config` on the pod template, but it hashes `configmap-litellm.yaml` only
+(`litellm-helm 1.109.1`, `templates/deployment.yaml:30`). `litellm-callback` is built
+outside the chart by both `scripts/30-litellm.sh` and `setup/s03-litellm.sh`, so a
+Python-only edit re-applied through either of them renders a byte-identical Deployment:
+helm exits successfully, kubelet refreshes the file under `/callbacks`, and the proxy keeps
+running the modules it imported at boot. The edit looks applied and is not. A restart is
+the only thing that makes a callback change take effect.
+
 ## Tenant naming: three modes
 
 An organisation is named by its **uuid**, never by a typed slug: `orgs.slug = orgs.id`,
