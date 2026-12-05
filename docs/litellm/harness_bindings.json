@@ -1,0 +1,142 @@
+{
+  "schema": "symphony.harness-bindings.v1",
+  "generated": "2026-12-05",
+  "source_catalog": "providers_tool_capable.json",
+  "notes": "One bound provider family per harness. primary = coding/planning model. Decision/routing models are curated separately in decision_models.json from the full LiteLLM catalog. Model ids are verbatim LiteLLM ids.",
+  "harnesses": [
+    {
+      "harness": "claude",
+      "binding": "Anthropic bound",
+      "image": "ghcr.io/niravshah2705/symphony/claude-runtime",
+      "current_version": "2.1.334",
+      "status": "current",
+      "origin_country": "US",
+      "provider_prefixes": [
+        "anthropic (bare claude-*)",
+        "bedrock",
+        "vertex_ai"
+      ],
+      "primary": "claude-sonnet-5",
+      "cost_per_M": {
+        "primary": "3/15 (sonnet-5: 2/10)"
+      }
+    },
+    {
+      "harness": "codex",
+      "binding": "OpenAI bound",
+      "image": "ghcr.io/niravshah2705/symphony/codex-runtime",
+      "current_version": "0.173.0",
+      "status": "current",
+      "origin_country": "US",
+      "provider_prefixes": [
+        "openai (bare gpt-*/chatgpt/)",
+        "azure"
+      ],
+      "primary": "gpt-5.2",
+      "cost_per_M": {
+        "primary": "1.25/10"
+      }
+    },
+    {
+      "harness": "gemini",
+      "binding": "Google bound",
+      "image": "ghcr.io/niravshah2705/symphony/gemini-runtime",
+      "current_version": "0.71.1",
+      "status": "current",
+      "origin_country": "US",
+      "provider_prefixes": [
+        "gemini",
+        "vertex_ai"
+      ],
+      "primary": "gemini/gemini-3.5-flash",
+      "cost_per_M": {}
+    },
+    {
+      "harness": "antigravity",
+      "binding": "Google bound",
+      "image": "(not yet in go/harness)",
+      "current_version": null,
+      "status": "coming_soon",
+      "origin_country": "US",
+      "provider_prefixes": [
+        "gemini",
+        "vertex_ai"
+      ],
+      "primary": "gemini/gemini-3.6-flash",
+      "note": "repo preset 'antigravity' exists in llm-presets.json + harness-catalog (planning stage only); stays direct, not proxied"
+    },
+    {
+      "harness": "qoder",
+      "binding": "Qwen model, native",
+      "image": "ghcr.io/niravshah2705/symphony/qoder-runtime",
+      "current_version": "1.1.97",
+      "status": "coming_soon",
+      "origin_country": "CHINA",
+      "provider_prefixes": [
+        "qoder backend (native)",
+        "qwencloud (BYO equivalent)"
+      ],
+      "primary": "qwencloud/qwen-coder",
+      "cost_per_M": {
+        "primary": "0.3/1.5"
+      },
+      "note": "native subscription backend takes no LiteLLM key; qwencloud/qwen-coder listed as the closest BYO model family"
+    },
+    {
+      "harness": "deepseek",
+      "binding": "DeepSeek models",
+      "image": "ghcr.io/niravshah2705/symphony/deepseek-runtime",
+      "current_version": "0.2.3-alpha.3",
+      "status": "current",
+      "origin_country": "CHINA",
+      "provider_prefixes": [
+        "deepseek",
+        "together_ai",
+        "fireworks_ai"
+      ],
+      "primary": "deepseek/deepseek-coder",
+      "cost_per_M": {
+        "primary": "0.14/0.28"
+      }
+    },
+    {
+      "harness": "opencode",
+      "binding": "Qwen",
+      "image": "ghcr.io/niravshah2705/symphony/opencode-runtime",
+      "current_version": "1.19.6",
+      "status": "current",
+      "origin_country": "CHINA (model origin; CLI is US/Spain)",
+      "provider_prefixes": [
+        "qwencloud",
+        "dashscope"
+      ],
+      "primary": "qwencloud/qwen-coder",
+      "cost_per_M": {
+        "primary": "0.3/1.5"
+      },
+      "note": "dashscope/* = CN endpoint, qwencloud/* = intl endpoint — pick per data residency"
+    },
+    {
+      "harness": "deepagent",
+      "binding": "Qwen",
+      "image": "ghcr.io/niravshah2705/symphony/deepagent-runtime",
+      "current_version": "0.2.9",
+      "status": "current",
+      "origin_country": "CHINA (model origin)",
+      "provider_prefixes": [
+        "qwencloud",
+        "dashscope"
+      ],
+      "primary": "qwencloud/qwen-coder",
+      "cost_per_M": {
+        "primary": "0.3/1.5"
+      },
+      "note": "provider-agnostic via resolveLlm; Qwen/OpenAI-compatible endpoint works with base-URL override"
+    }
+  ],
+  "dropped_harnesses": [
+    "pi",
+    "kilo",
+    "goose"
+  ]
+}
