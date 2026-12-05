@@ -23,10 +23,6 @@ locals {
   # publish workflow (derived the same way) — no repo-var dependency for the name.
   skills_bucket_name = var.skills_bucket_name != "" ? var.skills_bucket_name : "${var.project_id}-aifleet-skills"
 
-  # Laya checkpoint registry (laya_models.tf) — same derived-default-with-
-  # override convention; the publish-laya-models CI workflow derives the same name.
-  laya_models_bucket_name = var.laya_models_bucket_name != "" ? var.laya_models_bucket_name : "${var.project_id}-aifleet-laya-models"
-
   # Chat attachments bucket (gcs_attachments.tf) — same derived-default-with-
   # override convention as the skills bucket above.
   attachments_bucket_name = var.attachments_bucket_name != "" ? var.attachments_bucket_name : "${var.project_id}-aifleet-attachments"
@@ -49,8 +45,6 @@ locals {
   identity_tag     = var.identity_image_tag != "" ? var.identity_image_tag : var.image_tag
   billing_tag      = var.billing_image_tag != "" ? var.billing_image_tag : var.image_tag
   proxy_tag        = var.proxy_image_tag != "" ? var.proxy_image_tag : var.image_tag
-  laya_tag         = var.laya_image_tag != "" ? var.laya_image_tag : var.image_tag
-  clm_tag          = var.clm_image_tag != "" ? var.clm_image_tag : var.image_tag
 
   gateway_image      = "${local.image_base}/${var.gateway_service_name}:${local.gateway_tag}"
   orchestrator_image = "${local.image_base}/${var.orchestrator_service_name}:${local.orchestrator_tag}"
@@ -60,8 +54,6 @@ locals {
   identity_image     = "${local.image_base}/${var.identity_service_name}:${local.identity_tag}"
   billing_image      = "${local.image_base}/${var.billing_service_name}:${local.billing_tag}"
   proxy_image        = "${local.image_base}/${var.proxy_service_name}:${local.proxy_tag}"
-  laya_image         = "${local.image_base}/${var.laya_service_name}:${local.laya_tag}"
-  clm_image          = "${local.image_base}/${var.clm_service_name}:${local.clm_tag}"
 
   # Cloud Run's deterministic per-project URL:
   #   https://<service>-<project_number>.<region>.run.app
@@ -79,8 +71,6 @@ locals {
   email_url        = "https://${var.email_service_name}-${local.run_url_suffix}"
   identity_url     = "https://${var.identity_service_name}-${local.run_url_suffix}"
   billing_url      = "https://${var.billing_service_name}-${local.run_url_suffix}"
-  laya_url         = "https://${var.laya_service_name}-${local.run_url_suffix}"
-  clm_url          = "https://${var.clm_service_name}-${local.run_url_suffix}"
 
   # Pub/Sub's Google-managed service agent — needs publisher on the dead-letter
   # topic, subscriber on the source subscriptions, and token-creator on the push
@@ -168,7 +158,7 @@ locals {
   litellm_image       = "${local.image_base}/litellm:${local.litellm_tag}"
   litellm_db_image    = "${local.image_base}/litellm-db:${local.litellm_db_tag}"
   litellm_redis_image = "${local.image_base}/litellm-redis:${local.litellm_redis_tag}"
-  # Deterministic run.app URL (same trick as clm_url) so this value can be published
+  # Deterministic run.app URL (same trick as the other service URLs) so this value can be published
   # into local.proxy_plain_env without a self-reference cycle on the service's own .uri.
   litellm_url = var.litellm_enabled ? (
     var.litellm_base_url != "" ? var.litellm_base_url : "https://${var.litellm_service_name}-${local.run_url_suffix}"

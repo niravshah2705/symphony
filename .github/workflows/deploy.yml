@@ -119,8 +119,6 @@ jobs:
             email:    ['services/email/**', 'deploy/gcp/Dockerfile.email']
             identity: ['services/identity-verification/**', 'deploy/gcp/Dockerfile.identity-verification']
             billing:  ['services/billing/**', 'deploy/gcp/Dockerfile.billing']
-            laya:     ['deploy/gcp/Dockerfile.laya-inference', 'deploy/gcp/terraform/laya_inference.tf', 'deploy/gcp/terraform/laya_models.tf']
-            clm:      ['services/clm-inference/**',  'deploy/gcp/Dockerfile.clm-inference']
             # LiteLLM gateway: the app image is a digest-pinned upstream overlay,
             # so a config or entrypoint change must republish it. deploy/litellm/**
             # covers config.yaml + entrypoint-db.sh; terraform/litellm.tf moves with
@@ -145,8 +143,6 @@ jobs:
           EMAIL: ${{ steps.filter.outputs.email }}
           IDENTITY: ${{ steps.filter.outputs.identity }}
           BILLING: ${{ steps.filter.outputs.billing }}
-          LAYA: ${{ steps.filter.outputs.laya }}
-          CLM: ${{ steps.filter.outputs.clm }}
           LITELLM: ${{ steps.filter.outputs.litellm }}
           GKE: ${{ steps.filter.outputs.gke }}
           GKE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.gke_reconcile }}
@@ -170,9 +166,6 @@ jobs:
           if [ "$all" = "true" ] || [ "$EMAIL"   = "true" ]; then push email   email-service deploy/gcp/Dockerfile.email   . ; fi
           if [ "$all" = "true" ] || [ "$IDENTITY" = "true" ]; then push identity identity-verification deploy/gcp/Dockerfile.identity-verification . ; fi
           if [ "$all" = "true" ] || [ "$BILLING"  = "true" ]; then push billing billing deploy/gcp/Dockerfile.billing . ; fi
-          # Dedicated inference microservices (Python apps).
-          if [ "$FORCE_ALL" = "true" ] || [ "$all" = "true" ] || [ "$LAYA" = "true" ] || [ "$INFRA" = "true" ]; then push laya laya-inference deploy/gcp/Dockerfile.laya-inference . ; fi
-          if [ "$FORCE_ALL" = "true" ] || [ "$all" = "true" ] || [ "$CLM"  = "true" ] || [ "$INFRA" = "true" ]; then push clm clm-inference deploy/gcp/Dockerfile.clm-inference . ; fi
           # LiteLLM gateway images. These three always move together: they share
           # one tag (the SHA that built them) and terraform rolls all three from
           # that single value, so the app/Postgres/Redis trio on one ephemeral
@@ -439,8 +432,6 @@ jobs:
             write_tag email resolve email email-service
             write_tag identity resolve identity identity-verification
             write_tag billing resolve billing billing
-            write_tag laya resolve laya laya-inference
-            write_tag clm resolve clm clm-inference
             # ONE tag for all three LiteLLM images. The plan step always builds them
             # as a unit, and litellm.tf mounts them on a single ephemeral instance, so
             # app/Postgres/Redis must never come from three different runs. When the
@@ -693,8 +684,6 @@ jobs:
             -var="google_one_tap_client_id=${{ vars.GOOGLE_ONE_TAP_CLIENT_ID }}"
             -var="skills_bucket_name=${{ vars.SKILLS_BUCKET }}"
             -var="skills_version=${{ vars.SKILLS_VERSION || 'v1' }}"
-            -var="laya_models_bucket_name=${{ vars.LAYA_MODELS_BUCKET }}"
-            -var="laya_model_version=${{ vars.LAYA_MODEL_VERSION || 'v1' }}"
             -var="provisioning_enabled=${{ vars.PROVISIONING_ENABLED || 'false' }}"
             -var="pipeline_orchestrator_enabled=${{ vars.PIPELINE_ORCHESTRATOR_ENABLED || 'false' }}"
             # Off by default: the gateway (3 containers + 4 secrets) only exists when
@@ -799,8 +788,6 @@ jobs:
           [ -n "${{ steps.tags.outputs.email }}" ] && apply_args+=(-var="email_image_tag=${{ steps.tags.outputs.email }}") || true
           [ -n "${{ steps.tags.outputs.identity }}" ] && apply_args+=(-var="identity_image_tag=${{ steps.tags.outputs.identity }}") || true
           [ -n "${{ steps.tags.outputs.billing }}" ] && apply_args+=(-var="billing_image_tag=${{ steps.tags.outputs.billing }}") || true
-          [ -n "${{ steps.tags.outputs.laya }}" ] && apply_args+=(-var="laya_image_tag=${{ steps.tags.outputs.laya }}") || true
-          [ -n "${{ steps.tags.outputs.clm }}" ] && apply_args+=(-var="clm_image_tag=${{ steps.tags.outputs.clm }}") || true
           # One resolved tag drives all three LiteLLM containers (see the tags step).
           [ -n "${{ steps.tags.outputs.litellm }}" ] && apply_args+=(
             -var="litellm_image_tag=${{ steps.tags.outputs.litellm }}"
