@@ -116,9 +116,22 @@ export function buildAskUserMessages(request: HitlAskUserRequest, interruptId: s
  * Tool approval: per tool, its name and args plus an Approve/Deny chip picker
  * writing to /decisions/tN. Submit sends the whole decision map; "Deny all"
  * is an event the card handler expands into deny-for-every-tool itself.
+ *
+ * `singleDecision` compiles the map for one call at a time, which is what the
+ * harness executor accepts: a resume carrying more than one approval decision is
+ * refused (go/harness/runtime/a2a/executor.go), so a form that collects a set and
+ * sends it together looks usable and then fails on the wire. With the flag there is
+ * nothing left to deny in bulk, so no "Deny all" button, and the surface is named
+ * after the call it presents — a re-render for the next queued call must be a new
+ * surface, not a second `createSurface` for an id the processor already holds.
  */
-export function buildToolApprovalMessages(request: HitlToolApprovalRequest, interruptId: string): A2uiWireMessage[] {
+export function buildToolApprovalMessages(
+  request: HitlToolApprovalRequest,
+  interruptId: string,
+  opts: { singleDecision?: boolean } = {},
+): A2uiWireMessage[] {
   const tools = request.nested?.tools ?? request.tools ?? [];
+  const single = opts.singleDecision === true;
   const components: ComponentNode[] = [];
   const children: string[] = [];
   const decisions: Record<string, string[]> = {};
@@ -159,14 +172,16 @@ export function buildToolApprovalMessages(request: HitlToolApprovalRequest, inte
   children.push('actions_row');
   components.push(
     { id: 'root', component: 'Column', children },
-    { id: 'actions_row', component: 'Row', children: ['send_btn', 'denyall_btn', 'abandon_btn'] },
-    text('send_label', 'Send decisions'),
+    { id: 'actions_row', component: 'Row', children: single ? ['send_btn', 'abandon_btn'] : ['send_btn', 'denyall_btn', 'abandon_btn'] },
+    text('send_label', single ? 'Send decision' : 'Send decisions'),
     button('send_btn', 'send_label', EVENT_APPROVAL_SUBMIT, { decisions: { '@path': '/decisions' } }, 'primary'),
-    text('denyall_label', 'Deny all'),
-    button('denyall_btn', 'denyall_label', EVENT_APPROVAL_DENY_ALL),
+    ...(single
+      ? []
+      : [text('denyall_label', 'Deny all'), button('denyall_btn', 'denyall_label', EVENT_APPROVAL_DENY_ALL)]),
     text('abandon_label', 'Abandon task'),
     button('abandon_btn', 'abandon_label', EVENT_HITL_ABANDON),
   );
 
-  return [createSurface(`hitl-approval-${interruptId}`, components, { decisions })];
+  const first = tools[0];
+  return [createSurface(`hitl-approval-${interruptId}${single && first ? `-${first.id}` : ''}`, components, { decisions })];
 }

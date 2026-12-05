@@ -190,3 +190,93 @@ func TestExecuteRejectsWithoutATaskHandleStaysAnError(t *testing.T) {
 		t.Errorf("the runner ran %d times for a request with no message", runner.calls)
 	}
 }
+
+// thinkingRunner reports the shape a reasoning CLI produces: two thinking
+// fragments, the answer, more thinking after a tool-like interruption, and the
+// rest of the answer.
+type thinkingRunner struct{}
+
+func (thinkingRunner) Run(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
+	if err := sink.ReasoningDelta(runtime.ReasoningDelta{Text: "first thought. "}); err != nil {
+		return runtime.Outcome{}, err
+	}
+	if err := sink.ReasoningDelta(runtime.ReasoningDelta{Text: "then a second."}); err != nil {
+		return runtime.Outcome{}, err
+	}
+	if err := sink.TextDelta(runtime.TextDelta{Text: "the answer"}); err != nil {
+		return runtime.Outcome{}, err
+	}
+	if err := sink.ReasoningDelta(runtime.ReasoningDelta{Text: "a later thought"}); err != nil {
+		return runtime.Outcome{}, err
+	}
+	if err := sink.TextDelta(runtime.TextDelta{Text: " and its tail"}); err != nil {
+		return runtime.Outcome{}, err
+	}
+	return runtime.Outcome{}, nil
+}
+
+// A thinking block is the model's scratchpad, and the only thing that tells a
+// reader it is not the answer is the marker on its part. An unmarked thought
+// would be shown as what the agent said, and a thought that ends up in the
+// answer run would split one reply across two containers, so both the marker and
+// the run boundary are the contract this asserts.
+func TestReasoningDeltaPublishesMarkedThoughtsAndKeepsTheAnswerApart(t *testing.T) {
+	executor, err := New(thinkingRunner{}, stubContinuation{}, tracing.RuntimeTelemetry{})
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	var updates []*a2atype.TaskArtifactUpdateEvent
+	for event, err := range executor.Execute(context.Background(), request(a2atype.NewTextPart("say something"))) {
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if update, ok := event.(*a2atype.TaskArtifactUpdateEvent); ok {
+			updates = append(updates, update)
+		}
+	}
+	if len(updates) != 5 {
+		t.Fatalf("published %d artifact events, want one per delta", len(updates))
+	}
+
+	// The two thinking fragments are one run: same container, the second appended.
+	thought := updates[0].Artifact
+	if thought.ID != updates[1].Artifact.ID || !updates[1].Append || updates[0].Append {
+		t.Fatalf("thought run is not one appended container: %q then %q (append %v, %v)",
+			thought.ID, updates[1].Artifact.ID, updates[0].Append, updates[1].Append)
+	}
+	for index, want := range []string{"first thought. ", "then a second."} {
+		part := updates[index].Artifact.Parts[0]
+		if !apia2a.IsThought(part) {
+			t.Errorf("thought %d carries no thought marker, so a reader shows it as the answer", index)
+		}
+		if part.Text() != want {
+			t.Errorf("thought %d = %q, want %q", index, part.Text(), want)
+		}
+	}
+
+	// The answer is a container of its own, unmarked, and it does not open with the
+	// thinking that preceded it.
+	answer := updates[2].Artifact
+	if answer.ID == thought.ID {
+		t.Error("the answer was appended to the thought container")
+	}
+	if apia2a.IsThought(answer.Parts[0]) {
+		t.Error("the answer part carries the thought marker")
+	}
+	if answer.Parts[0].Text() != "the answer" {
+		t.Errorf("answer = %q", answer.Parts[0].Text())
+	}
+
+	// Thinking after the answer opens a second thought run, and the text that
+	// follows it opens a second answer run rather than landing in either earlier one.
+	if updates[3].Artifact.ID == thought.ID || !apia2a.IsThought(updates[3].Artifact.Parts[0]) {
+		t.Errorf("later thought = %+v, want a new marked container", updates[3].Artifact.ID)
+	}
+	tail := updates[4].Artifact
+	if tail.ID == answer.ID || apia2a.IsThought(tail.Parts[0]) {
+		t.Errorf("answer tail reuses a closed container: %q", tail.ID)
+	}
+	if tail.Parts[0].Text() != " and its tail" {
+		t.Errorf("answer tail = %q", tail.Parts[0].Text())
+	}
+}

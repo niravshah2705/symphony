@@ -4,10 +4,13 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +34,10 @@ type Driver struct {
 	runtime     config.Config
 	workspace   string
 	environment []string
+	// live is the attended turn waiting for a person, if any. One parked process is the whole
+	// state: it holds the CLI session, and it is what a decision answers.
+	mu   sync.Mutex
+	live *liveTurn
 }
 
 // New returns a driver bound to the compiled configuration and Actor paths.
@@ -55,23 +62,40 @@ func (d *Driver) Validate(ctx context.Context) error {
 	return nil
 }
 
-// Args renders the CLI invocation for one turn. The prompt travels on stdin so
-// large compiled instructions stay out of argv.
+// Args renders the CLI invocation for one turn.
 //
 // qodercli speaks the Claude Code stream vocabulary on both sides, which its own headless
-// bridge uses the same way: print mode, stream-JSON in and out, partial messages included so
-// text and tool calls arrive as they are produced rather than only in the final snapshot.
-// Permissions bypass is required because a headless run has no one to answer a prompt: left at
-// the default mode, every tool the agent reaches for comes back declined.
+// bridge uses the same way: print mode, stream-JSON out, partial messages included so text and
+// tool calls arrive as they are produced rather than only in the final snapshot.
+//
+// The unattended form passes the prompt on stdin and bypasses every permission, because a headless
+// run has no one to answer a prompt: left at the default mode, every tool the agent reaches for
+// comes back declined. The attended form is the opposite, and its flags are what the pinned CLI
+// was measured to need. Asking is a rule rather than a mode — --permission-mode default alone asks
+// for nothing, while an ask rule parks exactly the tools named — and the CLI refuses
+// --input-format stream-json alongside --permission-prompt-tool stdio, so the prompt becomes a
+// positional argument and stdin carries only the answers. --settings takes inline JSON: the flag
+// loader treats a value that starts and ends with braces as a document and otherwise as a path.
 func (d *Driver) Args() []string {
-	args := make([]string, 0, len(d.runtime.ExtraArgs)+8)
-	args = append(args,
-		"--print",
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--include-partial-messages",
-		"--permission-mode", "bypass_permissions",
-	)
+	args := make([]string, 0, len(d.runtime.ExtraArgs)+10)
+	args = append(args, "--print", "--output-format", "stream-json", "--include-partial-messages")
+	if d.runtime.Asking() {
+		settings, err := json.Marshal(map[string]any{
+			"permissions": map[string]any{"ask": d.askRules()},
+		})
+		if err != nil {
+			// A list of strings cannot fail to marshal; a config that reached this point already
+			// validated it.
+			settings = []byte("{}")
+		}
+		args = append(args,
+			"--permission-mode", "default",
+			"--permission-prompt-tool", "stdio",
+			"--settings", string(settings),
+		)
+	} else {
+		args = append(args, "--input-format", "stream-json", "--permission-mode", "bypass_permissions")
+	}
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
 		args = append(args, "--model", model)
@@ -82,14 +106,27 @@ func (d *Driver) Args() []string {
 	return args
 }
 
+// askRules is the gate list: what the harness configured, plus the CLI's own question tool. An
+// attended turn that auto-approved AskUserQuestion would have the model answer its own question,
+// which is the one thing the pause exists to prevent.
+func (d *Driver) askRules() []string {
+	rules := make([]string, 0, len(d.runtime.AskTools)+1)
+	rules = append(rules, d.runtime.AskTools...)
+	if !slices.Contains(rules, askUserTool) {
+		rules = append(rules, askUserTool)
+	}
+	return rules
+}
+
 // SupportsAttachments says the driver puts an attached file in the workspace the CLI reads,
 // so the agent can open it. Without this the executor describes the file in the prompt
 // instead, and the answer says what it could not see.
 func (d *Driver) SupportsAttachments() bool { return true }
 
 // Run launches the CLI, streams its answer, tool calls, and model calls, and returns a terminal
-// Outcome. The stream is the source of truth: an exit status only explains a run whose stream
-// never settled, so a turn that ended with a result event is not re-reported as a failure.
+// Outcome, or a PendingTurn when an attended turn parks for a person. The stream is the source of
+// truth: an exit status only explains a run whose stream never settled, so a turn that ended with
+// a result event is not re-reported as a failure.
 func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
 	prompt, err := attachments.Prepare(d.workspace, turn)
 	if err != nil {
@@ -105,11 +142,19 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	if err := sink.SessionStarted(runtime.SessionStarted{ContinuationID: continuationID}); err != nil {
 		return runtime.Outcome{}, err
 	}
+	if d.runtime.Asking() {
+		return d.runAttended(ctx, prompt, continuationID, sink)
+	}
+	return d.runUnattended(ctx, prompt, continuationID, sink)
+}
+
+// runUnattended is the one-shot form: the prompt closes stdin, which is what tells the CLI the
+// turn is over, as a prompt argument would.
+func (d *Driver) runUnattended(ctx context.Context, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
 	message, err := agentstream.UserMessage(prompt)
 	if err != nil {
 		return runtime.Outcome{}, err
 	}
-
 	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
@@ -130,7 +175,6 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	}
 	go func() {
 		_, _ = stdin.Write(message)
-		// Ending the input is what tells the CLI the turn is over, as a prompt argument would.
 		_ = stdin.Close()
 	}()
 
@@ -161,5 +205,93 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	}
 }
 
-// Close is a no-op; the driver owns no persistent resources between turns.
-func (d *Driver) Close() error { return nil }
+// runAttended starts the process that can stop and ask. Its context is deliberately not the
+// caller's: a parked turn waits for a person, who may answer from another request long after the
+// one that started this process returned. Ending the process is reap's job, and Close is the
+// backstop for a park nobody answers.
+func (d *Driver) runAttended(ctx context.Context, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
+	if len(prompt) > maxAskPromptBytes {
+		return runtime.Outcome{}, fmt.Errorf("qoder attended prompt is %d bytes, over the %d byte limit of a positional argument", len(prompt), maxAskPromptBytes)
+	}
+	if err := d.reserve(); err != nil {
+		return runtime.Outcome{}, err
+	}
+	cmd := exec.Command(d.runtime.Executable, append(d.Args(), prompt)...)
+	utils.ConfigureProcessGroup(cmd)
+	cmd.Dir = d.workspace
+	cmd.Env = d.environment
+	collect := &agentstream.Collector{Dialect: "qoder", Sink: agentstream.OwnSessionSink{EventSink: sink}}
+	// The parser is built before the process starts, so a stream that cannot be configured never
+	// launches a CLI at all.
+	stream, err := agentstream.NewClaudeStream(agentstream.Input{
+		Dialect:       "qoder",
+		MaxEventBytes: d.runtime.MaxEventBytes,
+	}, collect.Emit)
+	if err != nil {
+		d.release(nil)
+		return runtime.Outcome{}, err
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		d.release(nil)
+		return runtime.Outcome{}, fmt.Errorf("open qoder stdin: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		d.release(nil)
+		return runtime.Outcome{}, fmt.Errorf("open qoder stdout: %w", err)
+	}
+	stderr := utils.NewBoundedBuffer(d.runtime.MaxStderrBytes)
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		d.release(nil)
+		return runtime.Outcome{}, fmt.Errorf("start qoder: %w", err)
+	}
+	turn := &liveTurn{
+		driver: d, cmd: cmd, stdin: stdin, stderr: stderr, stream: stream, collect: collect,
+		lines: agentstream.NewLineReader(stdout, d.runtime.MaxEventBytes, "qoder"),
+	}
+	d.mu.Lock()
+	d.live = turn
+	d.mu.Unlock()
+	return turn.next(ctx, sink)
+}
+
+// reserve refuses a second concurrent turn while one is parked: the parked process holds the CLI
+// session, and a second one would answer the wrong request.
+func (d *Driver) reserve() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.live != nil {
+		return errors.New("qoder turn is still waiting for a person")
+	}
+	return nil
+}
+
+// release drops the driver's reference to a parked turn. It runs from reap, so the turn cannot be
+// resumed twice no matter which path ended it.
+func (d *Driver) release(turn *liveTurn) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if turn == nil || d.live == turn {
+		d.live = nil
+	}
+}
+
+// Close ends a turn a person never came back to. The executor also cancels a parked turn it is
+// abandoning, so this is the backstop for a harness process that exits with one still open.
+func (d *Driver) Close() error {
+	d.mu.Lock()
+	turn := d.live
+	d.live = nil
+	d.mu.Unlock()
+	if turn == nil {
+		return nil
+	}
+	_ = turn.Cancel(context.Background(), noModelCalls{})
+	return nil
+}
+
+type noModelCalls struct{}
+
+func (noModelCalls) ModelCall(runtime.ModelCall) {}

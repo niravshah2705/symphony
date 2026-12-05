@@ -16,7 +16,15 @@
 
 # The runtimes that reach the cluster as a kagent `byo` Harness on a fleet-published image:
 # BYO_RUNTIMES in packages/shared/src/index.ts. Override only to match a code change.
-BYO_RUNTIMES=${BYO_RUNTIMES:-'["qoder","deepagent","deepseek"]'}
+BYO_RUNTIMES=${BYO_RUNTIMES:-'["qoder","deepagent","deepseek","opencode","gemini"]'}
+
+# The BYO runtimes that do NOT dial the tenant LiteLLM. Every one of them does except qoder,
+# which reaches its own vendor endpoint with a minted job token — so this is the mirror of
+# byoDialsTenantLitellm() in packages/shared/src/index.ts, and it is the shorter half of that
+# rule precisely so a new LiteLLM-dialing runtime needs no edit here. The test derives the
+# expected list from the code predicate, so this mirror cannot drift quietly: a wrong copy
+# prunes a litellm EgressPolicy an agent still needs, and the chart preflight refuses it.
+BYO_VENDOR_RUNTIMES=${BYO_VENDOR_RUNTIMES:-'["qoder"]'}
 
 # org_catalog <catalog-json> <comma-separated-ids>
 #
@@ -54,7 +62,7 @@ org_byo() {
   jq -c --argjson byo "$byo" '[ .[] | select((.runtime // "kagent") as $r | ($byo | index($r)) != null) ]' <<<"$org"
 }
 
-# catalog_owned <deployment-catalog-json> <org-catalog-json> [byo-runtimes-json]
+# catalog_owned <deployment-catalog-json> <org-catalog-json> [byo-runtimes-json] [vendor-runtimes-json]
 #
 # The object names this sync run owns, per values list. A name it owns is replaced by the
 # derived document, or pruned when the document no longer has it (that is how a declined
@@ -63,26 +71,35 @@ org_byo() {
 # t32-qoder-harness.sh, and a script that re-derived them would replace a working byo
 # Harness with an `app`-harness agent that cannot authenticate.
 catalog_owned() {
-  local all=$1 org=$2 byo=${3:-$BYO_RUNTIMES}
-  jq -cn --argjson all "$all" --argjson org "$org" --argjson byo "$byo" '
+  local all=$1 org=$2 byo=${3:-$BYO_RUNTIMES} vendor=${4:-$BYO_VENDOR_RUNTIMES}
+  jq -cn --argjson all "$all" --argjson org "$org" --argjson byo "$byo" --argjson vendor "$vendor" '
     ($org | map(.id)) as $sel
+    # Each byo row as {id, runtime}, and the same for the rows this org declined. The grant
+    # conditions below key on the RUNTIME and never on an id: an operator-override row
+    # ("my-opencode") carries the runtime with a different id, and a row whose id happens to
+    # match a runtime is not the same claim. Id-keyed conditions prune a policy the agent
+    # still needs, and the chart refuses an agent whose egress list names nothing.
+    | [ $org[] | select((.runtime // "kagent") as $r | ($byo | index($r)) != null)
+        | {id: .id, runtime: (.runtime // "kagent")} ] as $selByo
     | [ $all[] | .id as $id | (.runtime // "kagent") as $r
         | select( (($byo | index($r)) == null) or (($sel | index($id)) == null) ) | $id ] as $owned
     | [ $all[] | .id as $id | (.runtime // "kagent") as $r
-        | select( (($byo | index($r)) != null) and (($sel | index($id)) == null) ) | $id ] as $declByo
+        | select((($byo | index($r)) != null) and (($sel | index($id)) == null))
+        | {id: $id, runtime: $r} ] as $declByo
+    | [ $declByo[].runtime ] as $declRuntimes
     | { models:    $owned,
         templates: ($owned | map(. + "-coding")),
         agents:    ($owned | map(. + "-worker")),
         # app/claude/codex are derived from the org catalog every run, so they are owned
-        # even when no row of that runtime survives: that is the pruning path.
-        harnesses: (["app","claude","codex"] + $declByo),
-        # "litellm" is the BYO LiteLLM substitution; it is only dropped once no selected
-        # row still dials LiteLLM through a byo image. "otel" is the telemetry grant, and
-        # tenant-values.ts emits it for ANY byo row, qoder included, so its condition is
-        # wider than the litellm one.
-        egress:    ($declByo
-                    + (if (($sel | index("deepagent")) or ($sel | index("deepseek"))) then [] else ["litellm"] end)
-                    + (if (($sel | index("qoder")) or ($sel | index("deepagent")) or ($sel | index("deepseek"))) then [] else ["otel"] end)),
+        # even when no row of that runtime survives: that is the pruning path. A byo harness
+        # is owned only once its row is declined, and it is named after its runtime.
+        harnesses: (["app","claude","codex"] + ($declRuntimes | unique)),
+        # A policy the org no longer has a row for is pruned; one it still has is left as the
+        # release has it, because the Secret substitution is not this script to rebuild.
+        egress:    (($declRuntimes | map(select(. as $r | ($vendor | index($r)) != null)) | unique)
+                    + (if ([ $selByo[] | .runtime as $r | select(($vendor | index($r)) == null) ] | length) > 0
+                       then [] else ["litellm"] end)
+                    + (if ($selByo | length) > 0 then [] else ["otel"] end)),
         mcp:       ["webfetch"] }'
 }
 

@@ -36,7 +36,21 @@ spec:
   {{- end }}
   {{- $tools := $template.tools | default list }}
   {{- range $m := $template.mcp | default list }}
-  {{- $tools = append $tools (dict "mcp" (dict "server" (dict "kind" "RemoteMCPServer" "name" (include "kagent-tenant.objectName" (dict "root" $ "kind" "mcp" "name" $m))))) }}
+  {{- /* A binding is either a bare RemoteMCPServer name or {name, requireApproval}.
+         requireApproval is a sibling of server on the CRD (spec.tools[].mcp), and it is
+         what makes a harness pause before each call of that server's tools; a name-only
+         entry renders exactly as before, so nothing that did not ask starts asking. */}}
+  {{- $name := $m }}
+  {{- $approval := false }}
+  {{- if not (kindIs "string" $m) }}
+  {{- $name = $m.name }}
+  {{- $approval = $m.requireApproval | default false }}
+  {{- end }}
+  {{- $binding := dict "server" (dict "kind" "RemoteMCPServer" "name" (include "kagent-tenant.objectName" (dict "root" $ "kind" "mcp" "name" $name))) }}
+  {{- if $approval }}
+  {{- $binding = merge (dict "requireApproval" true) $binding }}
+  {{- end }}
+  {{- $tools = append $tools (dict "mcp" $binding) }}
   {{- end }}
   {{- with $tools }}
   tools:

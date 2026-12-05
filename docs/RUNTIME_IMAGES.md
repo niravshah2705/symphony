@@ -12,30 +12,45 @@ own `deploy/gcp/Dockerfile.coder` or the GCP Artifact Registry pipeline — that
 intentional. Integrating them behind `substratePlannerImage` /
 `harness-catalog.json` is a separate effort.
 
-> **Experimental, published-but-not-in-cluster.** Six additional harness scaffolds —
-> `opencode`, `gemini`, `pi`, `qoder`, `kilo`, `goose` — now have a single `current: true` row each in
+> **Experimental, published and mounted.** Three additional harness scaffolds —
+> `opencode`, `gemini`, `qoder` — now have a single `current: true` row each in
 > `go/harness/runtime-images.csv`, so `build-runtime-images.yml` resolves, preflights and publishes their
 > images, and `scripts/verify-runtime-images.sh` knows their upstream feeds (`resolve_url`). Each pins a
-> real, resolvable CLI release (opencode-ai, @google/gemini-cli, @earendil-works/pi-coding-agent,
-> @qoder-ai/qodercli, @kilocode/cli, goose) and asserts it at runtime (`StrictVersion: true`). What they
-> still do **not** have is the in-cluster path: no upstream kagent CRD `spec.<runtime>` key and no controller
-> translator, and their drivers are bounded stdout→TextDelta passthroughs. So the images build and run
-> standalone, and — except through the `byo` door below — the fleet cannot dispatch a turn to them
-> through kagent yet. `qoder` additionally fails closed under the egress proxy (see
-> `docs/HARNESS_CAPABILITY_MATRIX.md`).
+> real, resolvable CLI release (opencode-ai, @google/gemini-cli, @qoder-ai/qodercli) and asserts it at
+> runtime (`StrictVersion: true`). What none of them has is the upstream half of the path: no kagent CRD
+> `spec.<runtime>` key, and no controller translator to compile one. So they reach the cluster through the
+> `byo` door below, and each is gated by two independent things — whether its own `config` package can read
+> an ADK bundle, and whether the digest fleet-local pins was built from a commit that carries that reader.
 >
-> **Three of them share a generic door.** `qoder-runtime`, `deepagent-runtime` and
-> `deepseek-runtime` read either configuration author: the compiler's strict document, or
-> the ADK document a kagent `byo` Harness hands an unmanaged runtime
-> (`harness/<runtime>/config.Load`). So each can be mounted in-cluster as a `byo` Harness
-> with `workload.image` + `workload.command`, without waiting for a `spec.<runtime>` CRD
-> key or a controller translator. On that path `strict_version` is off — a BYO bundle
-> cannot assert the image's CLI pin — and no translator exists, so nothing validates the
-> Agent↔Harness wiring for it. `fleet-local` renders all three that way (catalog runtimes
-> `qoder`, `deepagent`, `deepseek`); the latter two are `experimental` because no tenant
-> has canaried a turn through them yet, and because they are OpenAI-compatible CLIs they
-> dial the tenant's LiteLLM with the virtual key substituted by an `EgressPolicy` rather
-> than a credential anyone compiles.
+> **Seven runtimes share a generic door.** `qoder-runtime`, `deepagent-runtime`, `deepseek-runtime`,
+> `opencode-runtime` and `gemini-runtime` — plus the two kagent-owned claude/codex images fleet-local pins
+> — are mounted in-cluster as a kagent `byo` Harness with `workload.image` + `workload.command`, without
+> waiting for a `spec.<runtime>` CRD key or a controller translator. On that path `strict_version` is off — a
+> BYO bundle cannot assert the image's CLI pin — and no translator exists, so nothing validates the
+> Agent↔Harness wiring for it. `fleet-local` renders the BYO half from one list (`BYO_RUNTIMES` in
+> `fleet-local/packages/shared/src/index.ts`). Three of them settle a turn today, `qoder`,
+> `deepagent` and `opencode`; the rest are `experimental` in the catalog because no tenant has
+> canaried a turn through them. Whether
+> one boots at all is its `config.Load`: all of them compile `config.FromADK`, so an ADK bundle
+> projects into the runtime's own config instead of failing at decode — `json: unknown field
+> "runtime"` was the `gemini`, `pi`, `kilo` and `goose` symptom until their readers landed, and a pin
+> built from an earlier commit still carries that failure. As OpenAI-compatible CLIs, every
+> one of them except `qoder` dials the tenant's LiteLLM with the virtual key substituted by an
+> `EgressPolicy` rather than a credential anyone compiles; `qoder` instead dials its own vendor cloud with
+> a minted job token (that switch is `byoDialsTenantLitellm()` — one function, mirrored by
+> `BYO_VENDOR_RUNTIMES` in `fleet-local/scripts/fixes/_catalog.sh`).
+>
+> **`pi`, `kilo` and `goose` were removed (2026-12-05).** Each had a measured provider fix, verified against
+> its pinned CLI in the published image and a local OpenAI-compatible stub: `goose` needs `--provider openai`
+> (with no provider it prints `error: No provider configured.` on stdout, which the stream parser then reads
+> as its first event); `pi` needs a `models.json` under `PI_CODING_AGENT_DIR` plus `--provider fleet`, because
+> `OPENROUTER_BASE_URL` is ignored and the left half of the bundle's model id is read as a built-in provider;
+> `kilo` needs `kilo.json` under `KILO_CONFIG` **with** `KILO_DISABLE_PROJECT_CONFIG=1`, since a repo-local
+> `kilo.json` wins over the generated one and can redirect the endpoint and its substituted credential. What
+> they did not have was a tenant that needed them: three more Harness/ModelConfig/Agent triplets per tenant,
+> all `experimental`, against a setup path that was getting slower. The knowledge is in the bullets above and
+> the provider env names in `config.OwnsEnvironment` of the sibling packages; the code is in git history if a
+> row is ever wanted again.
 
 ## Layout
 
@@ -62,15 +77,12 @@ intentional. Integrating them behind `substratePlannerImage` /
 | deepseek | `ghcr.io/niravshah2705/symphony/deepseek-runtime` | npm `@deepseek-ai/dsh` (global install; glibc base for native deps) |
 | opencode | `ghcr.io/niravshah2705/symphony/opencode-runtime` | npm `opencode-ai` (global install; node:22-slim base) |
 | gemini | `ghcr.io/niravshah2705/symphony/gemini-runtime` | npm `@google/gemini-cli` (global install; node:22-slim base) |
-| pi | `ghcr.io/niravshah2705/symphony/pi-runtime` | npm `@earendil-works/pi-coding-agent` (global install; node:22-slim base) |
 | qoder | `ghcr.io/niravshah2705/symphony/qoder-runtime` | npm `@qoder-ai/qodercli` (global install; provides the `qodercli` bin) + the claude-mem hook client (`/opt/claude-mem/scripts`, bun, `/data/.qoder/hooks/hooks.json`) — see [HARNESS_CAPABILITY_MATRIX.md §6](./HARNESS_CAPABILITY_MATRIX.md#6-cross-session-memory-claude-mem-per-harness) |
-| kilo | `ghcr.io/niravshah2705/symphony/kilo-runtime` | npm `@kilocode/cli` (global install; node:22-slim base) |
-| goose | `ghcr.io/niravshah2705/symphony/goose-runtime` | `aaif-goose/goose` release tarball, per-arch `goose-<arch>-unknown-linux-gnu.tar.gz` (ubuntu base) |
 
-The convention is **`current` + 1 old row** per runtime: one `current: true` row (the `:latest` build) plus
-the single previous release held as `current: false` for rollback. This manifest follows that for `claude`,
-`codex`, `deepseek`, `gemini`, `pi`, `qoder`, `kilo`, and `goose`; `opencode` and `deepagent` currently ship
-a single `current` row (no retained older release).
+The manifest carries **one `current: true` row per runtime and no retained older release** (2026-12-05).
+The `current` + 1 old row shape was dropped: the demoted rows existed to be repinned for rollback, and every
+rollback so far was a repin to a digest, not to a version tag — so an unpublished older row was a build CI
+had to keep resolving and nothing could use.
 
 `current` is a *tagging* flag, so a rotation moves two rows: the new current row
 (builds `:<version>` + `:latest`) and the demoted one (its `current` flipped to
@@ -99,6 +111,12 @@ Two consequences worth knowing:
   `workflow_dispatch` with `rebuild: all`. The buildx cache is scoped per runtime
   (`scope=runtime-<name>`), so that run reuses the compiled adapter layer rather
   than starting cold, and a version rotation reuses it too.
+- **A `workflow_dispatch` builds the source of the ref you select.** That is the
+  only way to publish an image carrying Go code that is not on `main` yet: dispatch
+  `rebuild: all` with `runtime=<name>` on the branch, re-pin the digest it publishes
+  in `fleet-local/deploy/bff/configmap.yaml`, then merge. Dispatching on `main`
+  *before* the merge instead builds the adapter that is not landed yet, and the
+  pinned digest quietly lacks it.
 
 ## Rotating versions (the normal workflow)
 
@@ -107,7 +125,8 @@ Two consequences worth knowing:
      to retain it as the one previous release),
    - keep at most one `current: false` row (the last release); drop any older ones,
    - for **claude/codex**, fill `amd64_sha256` / `arm64_sha256` (see below). For
-     deepagent/deepseek the checksum columns stay empty (uv/npm resolve integrity).
+     deepagent/deepseek and the six scaffolds the checksum columns stay empty
+     (uv/npm resolve integrity, and their Dockerfiles take no such build arg).
 2. Run the preflight:
    ```bash
    scripts/verify-runtime-images.sh           # checks every version still resolves
@@ -160,22 +179,41 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
 - **Every other runtime maps its CLI's own event protocol.** `claude`/`qoder` use
   Claude Code stream-JSON, and `codex` uses App Server JSON-RPC; the rest use
   their CLI's documented JSONL: `gemini --output-format stream-json`,
-  `pi --mode json`, `opencode`/`kilo run --format json`,
-  `goose run --output-format stream-json`, `dsh --profile headless --json`.
+  `opencode run --format json`, `dsh --profile headless --json`.
   The parsers live in one place, `go/harness/internal/agentstream`, so a runtime
   produces `execute_tool` spans and token usage instead of an undifferentiated
-  block of text. Each dialect's limits are stated there: gemini and goose report
-  tokens once per run (usage, not a chat span), opencode/kilo and dsh never name
-  the model on the stream, and opencode/kilo write no terminal event, so the end
+  block of text. Each dialect's limits are stated there: gemini reports
+  tokens once per run (usage, not a chat span), opencode and dsh never name
+  the model on the stream, and opencode writes no terminal event, so the end
   of the stream settles the turn.
+- **Thinking is a separate event, never folded into the answer.** A dialect that
+  sees the CLI report a thinking block emits `EventReasoning`, which the shared
+  executor streams as its own artifact run of text parts marked
+  `kagent.dev/a2a/thought` — the marker the BFF and the SPA's "Thinking…" row
+  read. `dsh`'s `thinking` and opencode's `reasoning` part carry text today;
+  the claude dialect and the codex
+  driver report thinking only as a token count, and gemini reports neither. opencode
+  additionally has to be asked: `run --thinking` is what projects the
+  block into the stream, and without it a turn still counts reasoning tokens on
+  `step_finish` while emitting no reasoning event, so the driver passes it. A
+  driver that suppresses the answer's text cannot pick up thinking by accident,
+  because the two arrive on different sink methods.
 - **Unattended tool approval is deliberate and widened on purpose.** These runs are
   headless inside the gVisor sandbox, with no one to answer a tool prompt, so the
   driver passes `--permission-mode bypass_permissions` (qoder),
-  `--approval-mode yolo` (gemini), `--auto` (opencode/kilo),
-  `GOOSE_MODE=auto` (goose), and `--permission-mode danger-full-access` (dsh).
+  `--approval-mode yolo` (gemini), `--auto` (opencode),
+  and `--permission-mode danger-full-access` (dsh).
   Without one of these, every tool the agent reaches for is declined rather than
   executed. The claude harness makes the same choice with
   `--dangerously-skip-permissions`.
+- **`qoder` is the one runtime that can be attended, and none is.** `ask_tools` in its bootstrap document
+  switches the turn from bypass mode to `--permission-prompt-tool stdio`, and the driver answers the
+  CLI's `control_request` from the A2A client's approval or `AskUserQuestion` answer. The pause lives
+  in the CLI process, so it is not a `runtime.PendingTurn` park and a mid-ask Actor restart loses the
+  turn. No upstream compiler emits `ask_tools`, and `parseModelCatalog` refuses a `hitl` claim on any
+  `byo` row (`HITL_CAPABLE_RUNTIMES` is `claude` and `codex`), so every deployed `byo` run is
+  unattended **by design**: approvals ship on the two rows whose harness reads the protected-server
+  list out of its own binding.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

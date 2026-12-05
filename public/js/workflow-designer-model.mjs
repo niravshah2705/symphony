@@ -34,7 +34,7 @@ export const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
 // No MODEL_FAMILIES array here on purpose: the vocabulary is
 // packages/shared-core/src/agent/registry/model-families.json, which the gateway
 // serves with the global component catalog and the designer reads from there.
-export const HARNESS_OPTIONS = Object.freeze(['claude-code', 'codex', 'deepagent', 'opencode', 'gemini-cli', 'pi', 'qoder', 'kilo', 'goose', 'openspec', 'github-actions', 'otel']);
+export const HARNESS_OPTIONS = Object.freeze(['claude-code', 'codex', 'deepagent', 'opencode', 'gemini-cli', 'qoder', 'openspec', 'github-actions', 'otel']);
 export const GATE_CARD_MAX = 6;
 export const GATE_ITEM_MAX = 3;
 export const PERSONAS = Object.freeze(['product-designer', 'builder', 'sre', 'org-admin']);

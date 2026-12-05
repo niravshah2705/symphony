@@ -14,7 +14,7 @@
 # agent-<id>-worker) without a single hardcoded name.
 #
 # The DEPLOYMENT catalog is read back from the pod, not from cm/fleet-bff-config:
-# withByoCatalog appends the BYO rows that a pinned DEEP*_RUNTIME_IMAGE brings, and FLEET_MODELS
+# withByoCatalog appends the BYO rows that a pinned <RUNTIME>_RUNTIME_IMAGE brings, and FLEET_MODELS
 # is only that function's input. scripts/fixes/_catalog.sh (the bash mirror of selectCatalog)
 # then narrows it per org, because orgs.agent_ids is a restriction and the merge must know which
 # NAMES this run owns before it can carry everything else over. A global derivation would re-add
@@ -30,8 +30,8 @@
 #   selected byo row       -> left exactly as the release has it. The render request carries
 #                             excludeByo, so no byo harness, egress substitution or Secret key
 #                             reference is emitted here even though buildTenantValues could
-#                             build them: qoder/deepagent/deepseek belong to
-#                             t32-qoder-harness.sh and to steps/workflow.ts, and re-stamping a
+#                             build them: a byo row belongs to steps/workflow.ts
+#                             (qoder's image and PAT seed also to t32-qoder-harness.sh), and re-stamping a
 #                             running byo Harness from a sync run is how it loses a PAT seed.
 #                             Consequence, learned the hard way: `kubectl patch harness …  image`
 #                             is NOT a way to re-pin a live tenant. The next run of this script
@@ -50,6 +50,8 @@
 #   3) wait for every selected, non-experimental Agent Ready (substrate golden build per
 #      new agent)
 #   4) projects.agent_name -> the org's default model's agent (chat default)
+#   5) onboarding_runs(step='agent').result_json.agentNames += the Agents this release now
+#      runs, so the picker and the facade can see the rows this run added
 # No credential is printed; the master key is read from the BFF pod env in-pod.
 set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
@@ -201,12 +203,47 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   #    pulls a snapshot). Experimental rows are rendered but never waited on — exactly what
   #    steps/agent.ts does — and a declined row has no Agent to wait for.
   for m in $(jq -r '[ .[] | select(.experimental != true) ] | .[].id' <<<"$OCATALOG"); do
-    k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$(tenant_agent "$m")" --timeout=600s
+    agent=$(tenant_agent "$m")
+    # A BYO row the release already had is kept verbatim, so the org catalog can name a row
+    # this release never rendered. That is a skip, not a failure — but only NotFound is: a
+    # wait that expires means the Agent exists and cannot boot, which is what this step is
+    # for, so it must still end the run.
+    if ! k -n "$ns" get "agents.api.kagent.dev/$agent" >/dev/null 2>&1; then
+      echo "  note: no $agent in this release (row kept as the release has it) — nothing to wait for"
+      continue
+    fi
+    k -n "$ns" wait --for=condition=Ready "agents.api.kagent.dev/$agent" --timeout=600s
   done
 
   # 4) chat default follows the org's default model, or its first selected row.
   default_agent=$(tenant_agent "$DEF")
   fp "update projects set agent_name='$default_agent' where id='$projId';" >/dev/null </dev/null
   echo "projects.agent_name -> $default_agent"
+
+  # 5) tell the onboarding record which agents this release now runs.
+  #    availability.ts reads onboarding_runs(step='agent').result_json.agentNames and never
+  #    `kubectl get agents`, so a row this sync rendered but did not record stays invisible in
+  #    the picker and is refused by name at the facade with model_unavailable. An org with no
+  #    agent record is left alone: availability then falls back to the platform catalog, which
+  #    is what a tenant provisioned without onboarding needs. Names are restricted to the
+  #    object-name charset because the list is interpolated into the statement.
+  record=$(fp "select coalesce(string_agg(e,','),'') from (select jsonb_array_elements_text(result_json->'agentNames') as e from onboarding_runs where org_id='$orgId' and step='agent' and jsonb_typeof(result_json->'agentNames')='array') x;")
+  if [ -n "$record" ]; then
+    want=""
+    for m in $(jq -r '[ .[] | select(.experimental != true) ] | .[].id' <<<"$OCATALOG"); do
+      agent=$(tenant_agent "$m")
+      # `if` and not `&&`: this is the last command of the loop body, and under
+      # set -e a missing Agent would otherwise end the run instead of being skipped.
+      if k -n "$ns" get "agents.api.kagent.dev/$agent" >/dev/null 2>&1; then
+        want="$want $agent"
+      fi
+    done
+    union=$({ tr ',' '\n' <<<"$record"; printf '%s\n' $want; } | awk 'NF && /^[A-Za-z0-9._-]+$/ && !seen[$0]++')
+    json=$(jq -R . <<<"$union" | jq -sc .)
+    fp "update onboarding_runs set result_json = jsonb_set(result_json, '{agentNames}', '$json'::jsonb), updated_at = now() where org_id='$orgId' and step='agent';" >/dev/null </dev/null
+    echo "  agent record now lists $(grep -c . <<<"$union") agents (was $(tr ',' '\n' <<<"$record" | grep -c .))"
+  else
+    echo "  no agent step record for this org — availability stays on the platform catalog"
+  fi
 done <<<"$rows"
 echo "T26 OK — per-model agents live; pick the model in the chat dropdown"

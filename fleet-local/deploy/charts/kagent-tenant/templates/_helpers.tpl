@@ -190,8 +190,15 @@ key, so it may be substituted onto this origin and nowhere else.
   {{- fail (printf "templates[%q].modelConfig %q names no entry in models" $t.name $t.modelConfig) }}
 {{- end }}
 {{- range $r := $t.mcp | default list }}
-{{- if not (hasKey $mcps $r) }}
-  {{- fail (printf "templates[%q].mcp %q names no entry in mcp" $t.name $r) }}
+{{- $mcpName := $r }}
+{{- if not (kindIs "string" $r) }}
+{{- if not $r.name }}
+  {{- fail (printf "templates[%q].mcp entry has no name (an entry is either a bare mcp name or {name, requireApproval})" $t.name) }}
+{{- end }}
+{{- $mcpName = $r.name }}
+{{- end }}
+{{- if not (hasKey $mcps $mcpName) }}
+  {{- fail (printf "templates[%q].mcp %q names no entry in mcp" $t.name $mcpName) }}
 {{- end }}
 {{- end }}
 {{- end }}

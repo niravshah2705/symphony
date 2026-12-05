@@ -53,6 +53,12 @@ export interface TurnEnd {
   state?: string;
   taskId?: string;
   contextId?: string;
+  /**
+   * When a pause stops waiting for the human, from the session row the pause was
+   * written to. Carried to the card so the countdown the user sees and the deadline the
+   * BFF sweeps against are the same instant, not two guesses.
+   */
+  expiresAt?: string;
 }
 
 export interface TurnEncoder {
@@ -292,7 +298,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       return out;
     },
 
-    end({ settlement, state, taskId, contextId }: TurnEnd): AgUiEvent[] {
+    end({ settlement, state, taskId, contextId, expiresAt }: TurnEnd): AgUiEvent[] {
       if (closed) return [];
       const closing = closeAll();
       const outcome = settlement.outcome;
@@ -309,6 +315,10 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
           // Never say the question twice: it already reached the transcript as
           // message text when the agent put it in a part we streamed.
           ...(textSpoken || !statusMessage ? {} : { message: statusMessage }),
+          // AG-UI's own field, and the client library enforces it: a response
+          // submitted after `expiresAt` is rejected before it reaches the wire
+          // (AgUiThreadController), which is the same deadline the BFF sweeps on.
+          ...(expiresAt ? { expiresAt } : {}),
           // The structured request (which tools await approval, which questions
           // await answers) so the UI can render a decision card, not a textbox.
           ...(hitl ? { metadata: { hitl } } : {}),

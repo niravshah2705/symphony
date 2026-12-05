@@ -168,22 +168,40 @@ it and logs in without calling `/api/v1/jobToken/exchange` at all, which is the 
 gateway substitute the value. `src/config.ts` names the env; `_helpers.tpl` rejects a literal that
 carries a real `jt-`/`jrt-`/`pt-` token.
 
-**`deepagent` and `deepseek` mount on the same `byo` door, and reach LiteLLM instead of a vendor.**
-Set `DEEPAGENT_RUNTIME_IMAGE` / `DEEPSEEK_RUNTIME_IMAGE` (both empty by default, both
-`@sha256`-pinned) and `src/config.ts` appends the catalog entry; `tenant-values.ts` then renders a `byo`
-Harness per runtime with `workload.command` = `DEEP{AGENT,SEEK}_ADAPTER_COMMAND`, plus one shared
-**`litellm`** `EgressPolicy`: the ADK document carries a model id and headers but **no key**, and no
-translator compiles one for a `byo` image, so the Actor is handed the inert `kagent-egress-placeholder`
-in `DEEP*_MODEL_KEY_ENV` (default `OPENAI_API_KEY`) and the LiteLLM root in
-`DEEP*_MODEL_BASE_URL_ENV` (default `OPENAI_BASE_URL`), and the gateway substitutes the tenant's own
-virtual key — Secret key `key` — on the exact in-cluster origin (`new URL(LITELLM_URL).origin`). `_helpers.tpl`
-allows `key` on that origin alone, so the same Secret key can never be handed to a third-party host;
-`values.yaml`'s credential-name list passes the inert value through and rejects any real one.
-`deepagent` settled a turn through exactly this path on the live cluster, so its catalog row is
-offered like any other. `deepseek` stays `"experimental": true` on an image gate rather than a turn
-gate: a build whose argv stops at `--profile headless` boots, streams, and fails
-`MISSING_CREDENTIAL` for the provider route that profile ships with, so nothing dials the LiteLLM
-origin until a published image carries the profile patch.
+**Every other BYO runtime mounts on the same `byo` door and reaches LiteLLM instead of a vendor.**
+`BYO_RUNTIMES` in `packages/shared` is the list — `qoder, deepagent, deepseek, opencode, gemini` —
+and `byoDialsTenantLitellm(runtime)` is the one predicate saying which of them dial the
+tenant LiteLLM (all but `qoder`). Set `<RUNTIME>_RUNTIME_IMAGE` (empty by default, **must** be
+`@sha256`-pinned) and `src/config.ts` appends the catalog entry and derives the rest of that runtime's
+spec — `command` from `<RUNTIME>_ADAPTER_COMMAND` (default `/usr/local/bin/<runtime>-runtime`, the image
+ENTRYPOINT) and the env names from `<RUNTIME>_MODEL_KEY_ENV` / `<RUNTIME>_MODEL_BASE_URL_ENV` (defaults
+`OPENAI_API_KEY` / `OPENAI_BASE_URL`); `tenant-values.ts` renders the `byo` Harness from the same table,
+so a new runtime is a CSV row plus a digest pin and nothing is spelled per-name anywhere. Override a
+derived name only where a build disagrees.
+
+One shared **`litellm`** `EgressPolicy` serves them all: the ADK document carries a model id and headers
+but **no key**, and no translator compiles one for a `byo` image, so the Actor is handed the inert
+`kagent-egress-placeholder` in the key env and the LiteLLM root in the base-URL env, and the gateway
+substitutes the tenant's own virtual key — Secret key `key` — on the exact in-cluster origin
+(`new URL(LITELLM_URL).origin`). `_helpers.tpl` allows `key` on that origin alone, so the same Secret key
+can never be handed to a third-party host; `values.yaml`'s credential-name list passes the inert value
+through and rejects any real one.
+
+What then differs per runtime is whether its image can read the bundle, and that is what the
+`experimental` flag records:
+- `deepagent` settled a turn through exactly this path on the live cluster, so its row is offered like any other.
+- `deepseek` is gated on its image, not on a turn: a build whose argv stops at `--profile headless` boots,
+  streams, and fails `MISSING_CREDENTIAL` for the provider route that profile ships with, so nothing dials
+  the LiteLLM origin until a published image carries the profile patch.
+- `opencode` settled a turn through exactly this path: its digest is the `rebuild: all` dispatch of the
+  branch that added the ADK reader (`go/harness/internal/adkconfig` + `config.Load`), and a tenant's
+  `message:stream` came back `COMPLETED` with the model's own answer for the row's Nemotron id.
+- `gemini` reads the bundle and dials the tenant LiteLLM's **GenAI** route (`/v1beta/models/<name>`), which
+  only matches a model group with a single name segment. The row's `openrouter/nvidia/…:free` id has three,
+  so the request lands on an admin route: `experimental` until the tenant has a single-segment alias.
+- `pi`, `kilo` and `goose` were removed on 2026-12-05 — each had a measured provider fix (recorded in
+  [`docs/RUNTIME_IMAGES.md`](../../docs/RUNTIME_IMAGES.md)), and the Harness/ModelConfig/Agent triplet each
+  row added per tenant cost more setup time than the coverage was worth.
 
 Two keys live in the tenant Secret and only one of them is long-lived. The operator seeds
 **`QODER_PAT`** (`scripts/fixes/t32-qoder-harness.sh`, Secret → stdin, never argv). The control plane —
@@ -226,7 +244,8 @@ error rather than a silent skip. It seeds `QODER_PAT` from `QODER_TOKEN` and ask
 ## Per-org agent selection
 
 The create dialog lists the catalog as **checkboxes** (`apps/spa/src/agentChoices.ts`: `qoder`,
-`claude`, `nemotron-codex`, `nemotron-claude`, `nemotron`, `deepagent`, `deepseek`, `mock`), all
+`claude`, `claude-hitl`, `nemotron-codex`, `nemotron-claude`, `nemotron`, `deepagent`, `deepseek`,
+`opencode`, `gemini`, `mock`), all
 ticked, and the answer is stored once on the org row:
 `orgs.agent_ids text[] NOT NULL DEFAULT '{}'`. **It is a restriction, not a snapshot** — `{}` means
 "the whole catalog", so an all-ticked create stores nothing and a model added to `FLEET_MODELS` later

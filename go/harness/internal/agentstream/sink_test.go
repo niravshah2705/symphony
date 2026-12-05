@@ -14,6 +14,7 @@ import (
 // collector records what a driver would publish for one stream.
 type collector struct {
 	text    strings.Builder
+	thought strings.Builder
 	calls   []runtime.ToolCall
 	results []runtime.ToolResult
 	models  []runtime.ModelCall
@@ -24,6 +25,11 @@ func (c *collector) SessionStarted(e runtime.SessionStarted) error {
 	c.session = e.ContinuationID
 	return nil
 }
+func (c *collector) ReasoningDelta(e runtime.ReasoningDelta) error {
+	c.thought.WriteString(e.Text)
+	return nil
+}
+
 func (c *collector) TextDelta(e runtime.TextDelta) error { c.text.WriteString(e.Text); return nil }
 func (c *collector) ToolCall(e runtime.ToolCall) error   { c.calls = append(c.calls, e); return nil }
 func (c *collector) ToolResult(e runtime.ToolResult) error {

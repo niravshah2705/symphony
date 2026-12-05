@@ -5,14 +5,17 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   BYO_RUNTIMES,
+  byoDialsTenantLitellm,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
+  OPENCODE_CATALOG_ENTRY,
   QODER_CATALOG_ENTRY,
   selectCatalog,
+  type ByoRuntime,
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
-import { buildTenantValues, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
+import { buildTenantValues, type ByoRuntimeSpec, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
 import { resolveNaming } from '../src/onboarding/names.ts';
 
 // t26 rebuilds a tenant release from the outside, in bash and jq, from two things the
@@ -26,33 +29,54 @@ const HELPERS = join(import.meta.dirname, '../../../scripts/fixes/_catalog.sh');
 const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
 const digest = (c: string) => `ghcr.io/niravshah2705/symphony/x@sha256:${c.repeat(64)}`;
 
+// The BYO table a deployment carries. Only the runtimes with an image are configured; the
+// rest are empty, which is the state the renderer drops a row on. deepseek names its own
+// env pair, as it does in the live ConfigMap.
+const byoConfig = (): Record<ByoRuntime, ByoRuntimeSpec> => {
+  const images: Partial<Record<ByoRuntime, string>> = {
+    qoder: digest('a'),
+    deepagent: digest('c'),
+    deepseek: digest('d'),
+    opencode: digest('e'),
+  };
+  return Object.fromEntries(
+    BYO_RUNTIMES.map((runtime) => {
+      const litellm = byoDialsTenantLitellm(runtime);
+      return [
+        runtime,
+        {
+          image: images[runtime] ?? '',
+          command: `/usr/local/bin/${runtime}-runtime`,
+          modelKeyEnv: litellm ? (runtime === 'deepseek' ? 'DEEPSEEK_API_KEY' : 'OPENAI_API_KEY') : '',
+          modelBaseUrlEnv: litellm ? (runtime === 'deepseek' ? 'DEEPSEEK_BASE_URL' : 'OPENAI_BASE_URL') : '',
+        },
+      ];
+    }),
+  ) as Record<ByoRuntime, ByoRuntimeSpec>;
+};
+
 const cfg: TenantValuesConfig = {
   snapshotRoot: 's3://ate-snapshots',
   litellmUrl: 'http://litellm.litellm.svc.cluster.local:4000',
-  qoderRuntimeImage: digest('a'),
-  qoderAdapterCommand: '/usr/local/bin/qoder-runtime',
+  byo: byoConfig(),
   qoderApiKeyEnv: 'QODER_API_KEY',
   qoderBearerOrigins: ['https://openapi.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   customClaudeImage: digest('b'),
-  deepagentRuntimeImage: digest('c'),
-  deepagentAdapterCommand: '/usr/local/bin/deepagent-runtime',
-  deepagentModelKeyEnv: 'OPENAI_API_KEY',
-  deepagentModelBaseUrlEnv: 'OPENAI_BASE_URL',
-  deepseekRuntimeImage: digest('d'),
-  deepseekAdapterCommand: '/usr/local/bin/deepseek-runtime',
-  deepseekModelKeyEnv: 'DEEPSEEK_API_KEY',
-  deepseekModelBaseUrlEnv: 'DEEPSEEK_BASE_URL',
 };
 
 // The deployment catalog: the five FLEET_MODELS rows plus every BYO entry the BFF appends
 // when its image is configured (withByoCatalog). This is what `cm/fleet-bff-config` holds.
+// opencode is the fourth because the grant conditions in catalog_owned must be exercised
+// against a runtime the helper was written before — the three originals share an id with
+// their runtime, which is what let an id test pass where a runtime test was meant.
 const fullCatalog: ModelCatalogEntry[] = [
   ...DEFAULT_MODEL_CATALOG,
   { ...QODER_CATALOG_ENTRY },
   { ...DEEPAGENT_CATALOG_ENTRY },
   { ...DEEPSEEK_CATALOG_ENTRY },
+  { ...OPENCODE_CATALOG_ENTRY },
 ];
 
 const naming = resolveNaming({ orgId: UUID, orgSlug: UUID });
@@ -82,6 +106,16 @@ test('the catalog helper exists and is sourced, not executed', () => {
 // to avoid.
 test('the helper mounts the same byo runtimes as the code', () => {
   assert.deepEqual(JSON.parse(bash('printf %s "$BYO_RUNTIMES"', {})), [...BYO_RUNTIMES]);
+});
+
+// The other half of the egress split: which of those runtimes dial the tenant LiteLLM. The
+// helper mirrors it as the exceptions — the runtimes that do not — because that is the set
+// that stays empty when a new OpenAI-compatible CLI is added. Deriving the expectation from
+// byoDialsTenantLitellm() is the point: a helper whose copy is wrong prunes the litellm
+// policy from a tenant that still needs it, and the chart preflight fails at apply.
+test('the helper names the same vendor-dialing exceptions as the code predicate', () => {
+  const vendor = JSON.parse(bash('printf %s "$BYO_VENDOR_RUNTIMES"', {})) as string[];
+  assert.deepEqual(vendor, BYO_RUNTIMES.filter((runtime) => !byoDialsTenantLitellm(runtime)));
 });
 
 // The four rules of selectCatalog, each one a way a hand-written filter gets it wrong.
@@ -126,7 +160,7 @@ const rendered = (ids: readonly string[]) =>
     cfg,
   });
 
-for (const ids of [[], ['mock', 'claude', 'qoder'], ['mock', 'claude'], ['qoder', 'deepseek']]) {
+for (const ids of [[], ['mock', 'claude', 'qoder'], ['mock', 'claude'], ['qoder', 'deepseek'], ['opencode']]) {
   test(`catalog_owned + catalog_merge reproduce the renderer for ${ids.join(',') || 'the whole catalog'}`, () => {
     const installed = doc([]); // the release as onboarding rendered it from the full catalog
     const want = doc(ids);
@@ -151,3 +185,54 @@ for (const ids of [[], ['mock', 'claude', 'qoder'], ['mock', 'claude'], ['qoder'
     assert.deepEqual(merged.tenant, want.tenant);
   });
 }
+
+// The condition the id literals used to carry, stated as the rule it is meant to be: a
+// tenant that selects only a runtime the helper has never heard of still keeps both grants,
+// and one that selects only the vendor-dialing runtime keeps `qoder` and loses `litellm`.
+// Pruning either from a live tenant is a chart preflight failure at the next apply, and
+// pruning litellm from a LiteLLM-dialing agent is a turn that dies on an inert key.
+test('a selection of one new litellm-dialing runtime keeps both grants', () => {
+  const owned = JSON.parse(
+    bash('catalog_owned "$ALL" "$ORG"', {
+      ALL: JSON.stringify(fullCatalog),
+      ORG: JSON.stringify(selectCatalog(fullCatalog, ['opencode'])),
+    }),
+  ) as { egress: string[]; harnesses: string[] };
+  assert.equal(owned.egress.includes('litellm'), false, 'litellm was pruned from an agent that dials it');
+  assert.equal(owned.egress.includes('otel'), false, 'otel was pruned from a byo agent');
+  assert.equal(owned.harnesses.includes('opencode'), false, 'the selected byo harness must not be re-derived');
+});
+
+// The grant each condition is really about: declining the vendor-dialing row prunes its
+// policy by RUNTIME (qoder is both the harness name and the policy name), while the two
+// grants the surviving LiteLLM row still needs are left as the release has them. Pruning
+// `litellm` here is a chart preflight failure at the next apply; leaving `qoder` behind is an
+// orphaned credential substitution on a vendor origin nobody calls.
+test('declining the vendor-dialing row prunes its policy and keeps the LiteLLM grants', () => {
+  const owned = JSON.parse(
+    bash('catalog_owned "$ALL" "$ORG"', {
+      ALL: JSON.stringify(fullCatalog),
+      ORG: JSON.stringify(selectCatalog(fullCatalog, ['mock', 'deepagent'])),
+    }),
+  ) as { egress: string[]; harnesses: string[] };
+  assert.ok(owned.egress.includes('qoder'), 'the qoder policy must be owned once no row dials it');
+  assert.equal(owned.egress.includes('litellm'), false, 'deepagent still dials the tenant LiteLLM');
+  assert.equal(owned.egress.includes('otel'), false, 'a byo row is still selected, so the collector grant stays');
+  assert.ok(owned.harnesses.includes('qoder'), 'the declined qoder harness is pruned');
+});
+
+// An operator override row: the id is theirs, the runtime is the catalog's. This is the case
+// an id-literal condition gets backwards — it would prune the litellm policy this agent dials
+// through, because no selected id is spelled "deepagent".
+test('an override row with a custom id keeps its runtime grants', () => {
+  const catalog = [
+    ...DEFAULT_MODEL_CATALOG,
+    { id: 'my-opencode', label: 'My OpenCode', model: OPENCODE_CATALOG_ENTRY.model, runtime: 'opencode' as const },
+  ];
+  const owned = JSON.parse(
+    bash('catalog_owned "$ALL" "$ORG"', { ALL: JSON.stringify(catalog), ORG: JSON.stringify(catalog) }),
+  ) as { egress: string[]; harnesses: string[] };
+  assert.equal(owned.egress.includes('litellm'), false, 'a runtime the org selected must not be pruned by id');
+  assert.equal(owned.egress.includes('otel'), false);
+  assert.equal(owned.harnesses.includes('opencode'), false);
+});

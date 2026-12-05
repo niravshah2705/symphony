@@ -103,8 +103,9 @@ function ChatSurface(props: ChatSurfaceProps) {
             >
               {models.length === 0 ? <option value={model}>mock-gpt</option> : null}
               {models.map((m) => (
-                <option key={m.id} value={m.id}>
+                <option key={m.id} value={m.id} title={m.hitl ? 'This agent pauses for your approval before it uses an outside tool.' : undefined}>
                   {m.label}
+                  {m.hitl ? ' · asks before acting' : ''}
                 </option>
               ))}
             </select>

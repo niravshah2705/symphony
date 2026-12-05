@@ -1,5 +1,6 @@
 // Package agentstream turns an agent CLI's machine-readable stdout stream into
-// the shared Harness runtime events that carry tool calls and model calls.
+// the shared Harness runtime events that carry tool calls, reasoning, and model
+// calls.
 //
 // Each dialect is one file: ParseClaude reads the Claude Code stream-json
 // vocabulary, which the CLIs derived from it also speak, and ParseGemini,
@@ -16,11 +17,14 @@ type EventKind string
 const (
 	EventSessionStarted EventKind = "session_started"
 	EventTextDelta      EventKind = "text_delta"
-	EventToolActivity   EventKind = "tool_activity"
-	EventCompleted      EventKind = "completed"
-	EventFailed         EventKind = "failed"
-	EventModelCall      EventKind = "model_call"
-	EventDeferred       EventKind = "deferred"
+	// EventReasoning is a thinking block: text the CLI reports as the model's own
+	// reasoning. It is never folded into EventTextDelta, which is the answer.
+	EventReasoning    EventKind = "reasoning"
+	EventToolActivity EventKind = "tool_activity"
+	EventCompleted    EventKind = "completed"
+	EventFailed       EventKind = "failed"
+	EventModelCall    EventKind = "model_call"
+	EventDeferred     EventKind = "deferred"
 )
 
 // Event is the normalized stream vocabulary a driver consumes. Vendor parsing

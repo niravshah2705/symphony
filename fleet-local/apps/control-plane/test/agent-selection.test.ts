@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BYO_RUNTIMES,
+  byoDialsTenantLitellm,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
+  OPENCODE_CATALOG_ENTRY,
   QODER_CATALOG_ENTRY,
   selectCatalog,
+  type ByoRuntime,
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
-import { buildTenantValues, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
+import { buildTenantValues, type ByoRuntimeSpec, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
 import { resolveNaming } from '../src/onboarding/names.ts';
 import { readyAgentNames, agentStep } from '../src/onboarding/steps/agent.ts';
 import { defaultAgentName } from '../src/onboarding/steps/attach.ts';
@@ -28,24 +32,39 @@ import { withFakeCluster } from './fake-cluster.ts';
 const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
 const digest = (c: string) => `ghcr.io/niravshah2705/symphony/x@sha256:${c.repeat(64)}`;
 
+// The BYO table this deployment is configured with: the three proven runtimes have an
+// image, the rest do not, which is the state a row is dropped on.
+const byoConfig = (): Record<ByoRuntime, ByoRuntimeSpec> => {
+  const images: Partial<Record<ByoRuntime, string>> = {
+    qoder: digest('a'),
+    deepagent: digest('c'),
+    deepseek: digest('d'),
+  };
+  return Object.fromEntries(
+    BYO_RUNTIMES.map((runtime) => {
+      const litellm = byoDialsTenantLitellm(runtime);
+      return [
+        runtime,
+        {
+          image: images[runtime] ?? '',
+          command: `/usr/local/bin/${runtime}-runtime`,
+          modelKeyEnv: litellm ? (runtime === 'deepseek' ? 'DEEPSEEK_API_KEY' : 'OPENAI_API_KEY') : '',
+          modelBaseUrlEnv: litellm ? (runtime === 'deepseek' ? 'DEEPSEEK_BASE_URL' : 'OPENAI_BASE_URL') : '',
+        },
+      ];
+    }),
+  ) as Record<ByoRuntime, ByoRuntimeSpec>;
+};
+
 const cfg: TenantValuesConfig = {
   snapshotRoot: 's3://ate-snapshots',
   litellmUrl: 'http://litellm.litellm.svc.cluster.local:4000',
-  qoderRuntimeImage: digest('a'),
-  qoderAdapterCommand: '/usr/local/bin/qoder-runtime',
+  byo: byoConfig(),
   qoderApiKeyEnv: 'QODER_API_KEY',
   qoderBearerOrigins: ['https://openapi.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   customClaudeImage: '',
-  deepagentRuntimeImage: digest('c'),
-  deepagentAdapterCommand: '/usr/local/bin/deepagent-runtime',
-  deepagentModelKeyEnv: 'OPENAI_API_KEY',
-  deepagentModelBaseUrlEnv: 'OPENAI_BASE_URL',
-  deepseekRuntimeImage: digest('d'),
-  deepseekAdapterCommand: '/usr/local/bin/deepseek-runtime',
-  deepseekModelKeyEnv: 'DEEPSEEK_API_KEY',
-  deepseekModelBaseUrlEnv: 'DEEPSEEK_BASE_URL',
 };
 
 const fullCatalog: ModelCatalogEntry[] = [
@@ -53,6 +72,7 @@ const fullCatalog: ModelCatalogEntry[] = [
   { ...QODER_CATALOG_ENTRY },
   { ...DEEPAGENT_CATALOG_ENTRY },
   { ...DEEPSEEK_CATALOG_ENTRY },
+  { ...OPENCODE_CATALOG_ENTRY },
 ];
 
 test('a declined row loses its model, template, agent and egress grant together', () => {
@@ -157,7 +177,13 @@ test('the picker offers exactly the selected, proven rows', () => {
     chatModels(selectCatalog(fullCatalog, ['mock', 'deepagent'])).map((m) => m.id),
     ['mock', 'deepagent'],
   );
-  assert.deepEqual(chatModels(selectCatalog(fullCatalog, [])).map((m) => m.id).length, fullCatalog.length - 1);
+  // Named, not counted. `fullCatalog.length - 1` held while exactly one row was gated, and
+  // it would still "pass" if a second proven row went experimental while a gated one came
+  // back — the assertion has to say which rows the picker hides and which it shows.
+  assert.deepEqual(
+    chatModels(selectCatalog(fullCatalog, [])).map((m) => m.id).sort(),
+    [...DEFAULT_MODEL_CATALOG.map((m) => m.id), 'qoder', 'deepagent', 'opencode'].sort(),
+  );
 });
 
 // The A2A card resolves the same default the attach step wrote. Both read org.agent_ids,

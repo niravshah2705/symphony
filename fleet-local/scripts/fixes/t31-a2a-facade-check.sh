@@ -414,8 +414,8 @@ if [ "$FAILS" = 0 ]; then
   echo "t31: all facade gates passed."
   echo "MANUAL (browser, one session, 3 turns): a normal answer streams; an expired"
   echo "provider key shows its own 401 text inline with Retry (NOT '(no output)');"
-  echo "a turn >60s does not 502; a requireApproval tool pauses as input-required"
-  echo "and bills no think-time."
+  echo "a turn >60s does not 502. The requireApproval pause and its unmetered think-time are"
+  echo "asserted by t34-hitl-check.sh (gates 2-6), not here."
   exit 0
 fi
 echo "t31: $FAILS gate(s) failed."

@@ -297,6 +297,67 @@ func ParseClaude(ctx context.Context, r io.Reader, in Input, emit func(Event) er
 	return nil
 }
 
+// ClaudeStream parses a Claude Code transcript one line at a time, for a driver that has to stop
+// inside the stream and continue it later. ParseClaude and Pump own the whole reader and cannot
+// pause, which is what a mid-run answer needs: the CLI parks the process on a control frame, and
+// the parser's state — open model calls, tool bookkeeping, usage totals — has to survive the
+// answer rather than start over from the transcript head. Pair it with NewLineReader, which is the
+// same idea on the byte side.
+type ClaudeStream struct {
+	p       *parser
+	emit    func(Event) error
+	dialect string
+	// arrived is the moment the current line came off the pipe; the parser reads its clock from
+	// here so a span is timed by arrival, as in ParseClaude.
+	arrived time.Time
+	failed  bool
+}
+
+func NewClaudeStream(in Input, emit func(Event) error) (*ClaudeStream, error) {
+	if in.MaxEventBytes <= 0 {
+		return nil, fmt.Errorf("max event bytes must be positive")
+	}
+	dialect := cmp.Or(in.Dialect, "claude")
+	s := &ClaudeStream{dialect: dialect}
+	s.p = newParser(dialect, func() time.Time { return s.arrived })
+	s.p.startUsage = in.StartUsage
+	if in.Seed != nil {
+		s.p.tools[in.Seed.ID] = in.Seed.Name
+		s.p.emittedToolCalls[in.Seed.ID] = struct{}{}
+	}
+	s.emit = s.p.countEmitted(emit)
+	return s, nil
+}
+
+// ReadLine parses one transcript line. arrived is the moment the caller read it, which is what
+// times a span for a CLI whose events carry no timestamps. Once ReadLine returns an error the
+// stream is over: do not call Finish after it.
+func (s *ClaudeStream) ReadLine(ctx context.Context, line []byte, arrived time.Time) error {
+	if s.failed {
+		return fmt.Errorf("%s stream already failed", s.dialect)
+	}
+	s.arrived = arrived
+	if err := s.p.parseLine(ctx, line, s.emit); err != nil {
+		s.failed = true
+		return errors.Join(err, s.p.flushCalls(s.emit))
+	}
+	return nil
+}
+
+// Finish flushes what the transcript left open and reports whether it reached a terminal result.
+func (s *ClaudeStream) Finish() error {
+	if s.failed {
+		return nil
+	}
+	if err := s.p.flushCalls(s.emit); err != nil {
+		return err
+	}
+	if !s.p.terminal {
+		return fmt.Errorf("%s process exited without a terminal result event", s.dialect)
+	}
+	return nil
+}
+
 func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) error) error {
 	var envelope struct {
 		Type      string          `json:"type"`

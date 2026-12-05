@@ -18,6 +18,7 @@ type recordingSink struct {
 	session  string
 	sessions int
 	text     strings.Builder
+	thought  strings.Builder
 	calls    []runtime.ToolCall
 	results  []runtime.ToolResult
 	models   []runtime.ModelCall
@@ -28,6 +29,14 @@ func (s *recordingSink) SessionStarted(e runtime.SessionStarted) error {
 	s.sessions++
 	return nil
 }
+
+// ReasoningDelta records thinking apart from the answer, so a test can assert
+// the two never merge.
+func (s *recordingSink) ReasoningDelta(e runtime.ReasoningDelta) error {
+	s.thought.WriteString(e.Text)
+	return nil
+}
+
 func (s *recordingSink) TextDelta(e runtime.TextDelta) error { s.text.WriteString(e.Text); return nil }
 func (s *recordingSink) ToolCall(e runtime.ToolCall) error {
 	s.calls = append(s.calls, e)
