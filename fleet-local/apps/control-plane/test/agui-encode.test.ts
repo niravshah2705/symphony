@@ -391,6 +391,39 @@ test('the surface is read from the response envelope too, and only when well-for
   assert.equal(a2uiEvents(streamed(toolResultFrame('u6'))).length, 0);
 });
 
+test('a surface tool call whose result lost its _meta still yields the args', () => {
+  const args = { prompt: 'Which environment?', options: [{ id: 'staging', label: 'Staging' }, { id: 'prod', label: 'Production' }] };
+  const events = ended(
+    [
+      toolCallFrame('u7', 'render_choices', args),
+      // Exactly what kagent's A2A conversion forwards: the summary text only.
+      { view: 'artifact-update', toolCalls: [{ kind: 'function_response', id: 'u7', name: 'render_choices', response: { output: 'Rendered 2 choices to the user. Wait for their selection.' } }] },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const surfaces = a2uiEvents(events);
+  assert.equal(surfaces.length, 1);
+  assert.deepEqual(surfaces[0]?.value, { toolCallId: 'u7', toolName: 'render_choices', args });
+
+  // A non-surface tool never takes the args path, and the _meta path wins when
+  // both are available (no doubled card).
+  const other = ended(
+    [toolCallFrame('u8', 'bash', { cmd: 'ls' }), toolResultFrame('u8', 'bash')],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  assert.equal(a2uiEvents(other).length, 0);
+  const both = ended(
+    [
+      toolCallFrame('u9', 'render_choices', args),
+      { view: 'artifact-update', toolCalls: [{ kind: 'function_response', id: 'u9', name: 'render_choices', response: { summary: 'rendered' }, meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } } }] },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const metaFirst = a2uiEvents(both);
+  assert.equal(metaFirst.length, 1);
+  assert.deepEqual((metaFirst[0]?.value as { messages?: unknown }).messages, A2UI_MESSAGES);
+});
+
 test('a HITL request payload rides out on the interrupt metadata', () => {
   const hitl = { type: 'tool_approval_request', tools: [{ id: 'call-1', call_id: 'call-1', name: 'bash' }] };
   const events = ended(

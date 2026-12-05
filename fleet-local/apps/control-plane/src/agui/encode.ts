@@ -79,6 +79,9 @@ const FAILURE_STATES = new Set(['failed', 'cancelled', 'rejected']);
 // arbitrary JSON objects is not a surface and must not reach the renderer.
 const A2UI_MESSAGE_KEYS = ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface'];
 const A2UI_MAX_MESSAGES = 64;
+// The MCP server's surface tools; an args-carrying call to one of these is a
+// surface even when the harness strips the result's _meta.
+const A2UI_TOOL_NAMES = new Set(['render_choices', 'render_confirmation']);
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -137,6 +140,8 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   // messageId may not be reopened once ended.
   const callIds = new Set<string>();
   const resultIds = new Set<string>();
+  // tool call id -> the call as it arrived, for the args-based surface fallback.
+  const a2uiCallArgs = new Map<string, { name: string; args: unknown }>();
 
   // Files ride the same replay as tools, so each one is emitted once. An inline
   // image and the URI of the image it was uploaded from are different objects,
@@ -247,8 +252,17 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
 
   const a2uiSurfaceFor = (activity: NonNullable<WireFrame['toolCalls']>[number]): AgUiEvent[] => {
     const messages = a2uiMessagesFor(activity);
-    if (!messages) return [];
-    return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: activity.name, messages } }];
+    if (messages) return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: activity.name, messages } }];
+    // The live kagent A2A conversion drops the MCP `_meta` (verified 2026-12 on
+    // the cluster: the function_response part carries only `response.output`).
+    // The function_call part DOES keep the full args, and the a2ui-tools payloads
+    // are a pure function of them — exactly how the HITL cards build their
+    // surfaces — so hand the args to the SPA and let its builders reconstruct.
+    const call = a2uiCallArgs.get(activity.id);
+    if (call && A2UI_TOOL_NAMES.has(call.name)) {
+      return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: call.name, args: call.args } }];
+    }
+    return [];
   };
 
   // One function_call / function_response part as the AG-UI sequence. A result
@@ -260,6 +274,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
     if (activity.kind === 'function_call') {
       if (callIds.has(activity.id)) return [];
       callIds.add(activity.id);
+      a2uiCallArgs.set(activity.id, { name: activity.name, args: activity.args });
       out.push({ type: EventType.TOOL_CALL_START, toolCallId: activity.id, toolCallName: activity.name });
       out.push({ type: EventType.TOOL_CALL_ARGS, toolCallId: activity.id, delta: JSON.stringify(activity.args ?? {}) });
       out.push({ type: EventType.TOOL_CALL_END, toolCallId: activity.id });

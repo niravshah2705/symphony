@@ -41,7 +41,9 @@ export const UI_CUSTOM_EVENT = 'fleet.dev/ui';
 // `_meta.a2ui` block (the a2ui-tools server). TOOL_CALL_RESULT reaches the UI as
 // text only — the assistant-ui tool part never sees the result's `_meta` — so the
 // surface travels on this event instead. `value` is `{toolCallId, toolName,
-// messages}`, `messages` being the v1.0 envelope list (createSurface first).
+// messages}` when the harness forwarded the block, or `{toolCallId, toolName,
+// args}` (the function_call's arguments) when it stripped it — kagent does strip,
+// verified live 2026-12 — and the SPA rebuilds the surface via a2ui/toolSurface.ts.
 export const A2UI_CUSTOM_EVENT = 'fleet.dev/a2ui';
 
 export interface UiSpec {

@@ -12,6 +12,7 @@ import type { FC } from 'react';
 import { useAui } from '@assistant-ui/react';
 import type { DataMessagePartProps } from '@assistant-ui/react';
 import { A2uiHitl } from './A2uiHitl';
+import { surfaceMessagesFromArgs } from './toolSurface';
 import type { A2uiWireMessage } from './hitlSurface';
 
 // Byte-identical to A2UI_CUSTOM_EVENT in packages/shared/src/agui.ts (the SPA
@@ -24,14 +25,20 @@ const A2UI_MAX_MESSAGES = 64;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// Validate the {toolCallId, toolName, messages} value the encoder promised. The
-// browser-side MessageProcessor would reject a malformed message with an error
-// surface anyway; dropping the part quietly instead keeps a broken tool result
-// from looking like a rendering bug in the app.
+// Validate the encoder's payload. Two shapes: {toolCallId, toolName, messages}
+// when the harness forwarded the MCP _meta, or {toolCallId, toolName, args}
+// when it stripped the block and the surface is rebuilt from the function_call
+// (see toolSurface.ts). Anything else renders nothing, never a guess. The
+// browser-side MessageProcessor would reject a malformed message anyway;
+// dropping the part quietly keeps a broken tool result from reading as a
+// rendering bug in the app.
 function readSurface(data: unknown): { toolName: string; messages: A2uiWireMessage[] } | undefined {
   if (!isRecord(data)) return undefined;
-  const { messages, toolName } = data;
+  const { messages, toolName, args, toolCallId } = data;
   if (typeof toolName !== 'string') return undefined;
+  if (typeof toolCallId === 'string' && messages === undefined && args !== undefined) {
+    return { toolName, messages: surfaceMessagesFromArgs(toolName, args, toolCallId) ?? [] };
+  }
   if (!Array.isArray(messages) || messages.length === 0 || messages.length > A2UI_MAX_MESSAGES) return undefined;
   if (!messages.every((message) => isRecord(message) && A2UI_MESSAGE_KEYS.some((key) => key in message))) return undefined;
   return { toolName, messages: messages as A2uiWireMessage[] };
@@ -42,7 +49,7 @@ export const A2uiToolSurface: FC<DataMessagePartProps> = ({ data }) => {
   const [sent, setSent] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
   const surface = readSurface(data);
-  if (!surface) return null;
+  if (!surface || surface.messages.length === 0) return null;
   const { toolName, messages } = surface;
 
   // One action ends the surface: the agent asked once, the human answered once.
