@@ -12,6 +12,14 @@ const SECRETS_APP_ORIGIN = 'https://secrets.archagentix.com';
 
 type Provider = 'qoder' | 'openrouter';
 type Source = 'tenant' | 'platform' | 'none';
+type Mode = 'pasted' | 'workspace' | 'none';
+
+interface Status {
+  source: Source;
+  wired: boolean;
+  mode?: Mode;
+  mintable?: boolean;
+}
 
 const LABELS: Record<Provider, { name: string; hint: string }> = {
   qoder: {
@@ -24,11 +32,21 @@ const LABELS: Record<Provider, { name: string; hint: string }> = {
   },
 };
 
-const SOURCE_TEXT: Record<Source, string> = {
-  tenant: 'Your key (BYOK) — in use',
-  platform: 'Using the platform key (common)',
-  none: 'Not configured',
-};
+// "in use" is reserved for a route the proxy actually takes. A stored key that nothing resolves
+// is saved, not live — saying otherwise sends owners to their own account settings to debug a
+// platform routing gap. `mode` distinguishes WHOSE key is live, because a minted workspace key
+// bills the org's own OpenRouter account exactly like a pasted one: the label has to say which
+// account the usage screen will show.
+function statusText({ source, wired, mode }: Status): string {
+  if (source === 'tenant') {
+    if (!wired) return 'Your key saved — not wired yet';
+    return mode === 'workspace'
+      ? 'Platform-minted key on your OpenRouter workspace — in use'
+      : 'Your key (BYOK) — in use';
+  }
+  if (source === 'platform') return 'Using the platform key (common)';
+  return 'Not configured';
+}
 
 // Resolve null if the pop-up is closed without a handoff; never resolve a share
 // whose provider does not match the one we asked for.
@@ -71,7 +89,10 @@ function collectSecureToken(provider: Provider): Promise<{ shareId: string; keyM
 }
 
 export function Credentials({ org }: { org: Org }) {
-  const [sources, setSources] = useState<Record<Provider, Source>>({ qoder: 'none', openrouter: 'none' });
+  const [status, setStatus] = useState<Record<Provider, Status>>({
+    qoder: { source: 'none', wired: false },
+    openrouter: { source: 'none', wired: false },
+  });
   const [busy, setBusy] = useState<Provider | null>(null);
   const [error, setError] = useState('');
   const mounted = useRef(true);
@@ -80,9 +101,12 @@ export function Credentials({ org }: { org: Org }) {
     try {
       const { credentials } = await api.getSecureCredentials(org.id);
       if (!mounted.current) return;
-      const next: Record<Provider, Source> = { qoder: 'none', openrouter: 'none' };
-      for (const c of credentials) next[c.provider] = c.source;
-      setSources(next);
+      const next: Record<Provider, Status> = {
+        qoder: { source: 'none', wired: false },
+        openrouter: { source: 'none', wired: false },
+      };
+      for (const c of credentials) next[c.provider] = { source: c.source, wired: c.wired, mode: c.mode, mintable: c.mintable };
+      setStatus(next);
     } catch (err) {
       if (mounted.current) setError(err instanceof Error ? err.message : String(err));
     }
@@ -97,13 +121,31 @@ export function Credentials({ org }: { org: Org }) {
     };
   }, [refresh]);
 
+  // Two ways an org gets its own OpenRouter route: paste a key the org already holds, or have
+  // the platform create a workspace under its organization account and mint one scoped key into
+  // it. The minted key's plaintext never comes back to this window — it goes from OpenRouter
+  // straight into the proxy's credential store.
   async function add(provider: Provider) {
     setError('');
     const share = await collectSecureToken(provider);
     if (!share) return;
     setBusy(provider);
     try {
-      await api.setSecureCredential(org.id, provider, share.shareId, share.keyMaterial);
+      await api.setSecureCredential(org.id, { provider, mode: 'byok', shareId: share.shareId, keyMaterial: share.keyMaterial });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function mint() {
+    setError('');
+    setBusy('openrouter');
+    try {
+      const res = await api.setSecureCredential(org.id, { provider: 'openrouter', mode: 'workspace' });
+      if (!res.configured) setError(res.detail ?? 'the workspace key was minted but not routed — ask an operator to re-run the wiring');
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -127,16 +169,25 @@ export function Credentials({ org }: { org: Org }) {
               <strong>{LABELS[provider].name}</strong>
               <div className="muted small">{LABELS[provider].hint}</div>
               <div className="small" style={{ marginTop: 6 }}>
-                {SOURCE_TEXT[sources[provider]]}
+                {statusText(status[provider])}
               </div>
+              {provider === 'openrouter' && !status[provider].mintable ? (
+                <div className="muted small" style={{ marginTop: 4 }}>
+                  Pasting your own key is the only option on this deployment: the platform holds no OpenRouter
+                  management key, so it cannot mint one for you.
+                </div>
+              ) : null}
             </div>
-            <button
-              className="primary"
-              disabled={busy !== null}
-              onClick={() => void add(provider)}
-            >
-              {busy === provider ? 'Working…' : sources[provider] === 'tenant' ? 'Replace key' : 'Add securely'}
-            </button>
+            <div className="row" style={{ gap: 8 }}>
+              {provider === 'openrouter' && status[provider].mintable ? (
+                <button disabled={busy !== null} onClick={() => void mint()}>
+                  {busy === 'openrouter' && status[provider].mode !== 'pasted' ? 'Working…' : 'Mint a workspace key'}
+                </button>
+              ) : null}
+              <button className="primary" disabled={busy !== null} onClick={() => void add(provider)}>
+                {busy === provider ? 'Working…' : status[provider].source === 'tenant' ? 'Replace key' : 'Add securely'}
+              </button>
+            </div>
           </div>
         </div>
       ))}

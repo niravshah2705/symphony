@@ -35,6 +35,13 @@ export interface RenderRequest {
    */
   excludeByo?: boolean;
   /**
+   * Whether THIS org's own OpenRouter credential is wired in the proxy. The caller reads it
+   * (`GET /model/info` for the `<orgToken>/openrouter/*` row), because this tool is synchronous
+   * and cluster-blind by design. Absent renders the pre-BYOK shape — a sync script that forgets
+   * to pass it gets today's document, never a half-wired one.
+   */
+  openRouterByok?: boolean;
+  /**
    * Print the deployment catalog this process runs with instead of rendering a document.
    * That is the list *after* `withByoCatalog`, so it carries the BYO rows a pinned image
    * brings; `cm/fleet-bff-config .data.FLEET_MODELS` is only its input. A sync script's
@@ -71,6 +78,7 @@ export function renderTenantValues(request: RenderRequest) {
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,
+      openRouterByok: request.openRouterByok === true,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,

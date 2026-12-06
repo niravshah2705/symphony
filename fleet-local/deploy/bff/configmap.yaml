@@ -211,6 +211,19 @@ data:
   # under the lifetime (each tick is one Secret list, not one per tenant).
   QODER_TOKEN_SKEW_SECONDS: "21600"
   QODER_TOKEN_INTERVAL_SECONDS: "300"
+  # --- per-tenant OpenRouter BYOK -------------------------------------------------
+  # No switch lives here any more, and that is the design: an organisation's own OpenRouter key
+  # is resolved inside the LiteLLM proxy (a credential plus one `<orgToken>/openrouter/*`
+  # deployment), so the tenant render is unchanged by whether a key was pasted and there is no
+  # deployment-wide flag to turn on. Enrolment is per org — the Credentials tab, or
+  # scripts/fixes/t36-openrouter-byok.sh for tenants that pasted before it existed.
+  # The consequence worth knowing: the run still transits the proxy, so Langfuse tracing, the
+  # project/key budgets and the Flexprice `ai.usage` row all survive; only the upstream bill
+  # moves to the org's OpenRouter account.
+  # The management key that mints a per-org workspace key is NOT mounted here and NOT in the
+  # proxy's environmentSecrets: the runtime provisioner clones every container, so a key mounted
+  # on the proxy is a key any model-generated code can read. It stays in its own Secret
+  # (secret/litellm-fleet-admin) that the BFF reads directly, only when minting.
   # GCP project hosting the secrets.archagentix.com `secret_shares` collection the
   # Credentials tab consumes (BYOK intake). Empty on kind = the tab stays inert
   # (source=none). On hosted GKE, scripts/setup/s10-gcp-identity.sh patches the real

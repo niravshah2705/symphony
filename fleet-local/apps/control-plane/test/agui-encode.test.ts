@@ -519,9 +519,21 @@ test("a failed turn reports the controller's own words on RUN_ERROR, not in the 
   });
   const last = events.at(-1);
   assert.equal(last?.type, 'RUN_ERROR');
-  assert.equal(last?.message, 'OpenAI API error: 401 Unauthorized');
+  assert.ok(last?.message?.startsWith('OpenAI API error: 401 Unauthorized'), 'the provider\'s words lead');
+  assert.ok(last?.message?.includes('Credentials'), 'a refused credential says whose key to go look at');
   assert.equal(last?.code, 'failed');
   assert.equal(events.some((e) => e.type === 'TEXT_MESSAGE_CONTENT'), false);
+});
+
+// The advice is for a credential, and only a credential. Appending it to a transient failure
+// would send the user to a Settings tab that has nothing to do with their problem.
+test('a turn that failed for any other reason carries no credential advice', () => {
+  for (const reason of ['agent exited with code 1', 'rate limit exceeded', undefined]) {
+    const events = ended([status('failed', reason ?? '')], { settlement: settle('failed', reason), state: 'failed' });
+    const message = events.at(-1)?.message ?? '';
+    assert.equal(message.includes('Credentials'), false, `${reason} is not a credential problem`);
+    assert.equal(message.startsWith(reason ?? 'the turn ended'), true);
+  }
 });
 
 test('a platform fault settles as upstream_error and still ends the run', () => {

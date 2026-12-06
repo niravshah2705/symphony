@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { patchSecret } from '../src/clients/k8s.ts';
+import { patchSecret, secretPruneKeys } from '../src/clients/k8s.ts';
 
 // Regression for the way patchSecret used to write the merge patch:
 // `--patch-file /dev/stdin`. kubectl *opens* that path, and Node's child stdio is a
@@ -90,4 +90,29 @@ exit 1`,
   assert.equal(mode, '600', 'the patch holds a credential: it must not be readable by others in the pod');
   assert.equal(readFileSync(`${probe}.content`, 'utf8'), JSON.stringify({ data: { QODER_API_KEY: SECRET } }));
   assert.throws(() => statSync(file), 'the temp patch file is unlinked in finally, on the failure path too');
+});
+
+// The BYOK migration's last step: the tenant's pasted OpenRouter key moves into the proxy's
+// credential store, and the Secret copy is then a second place holding one credential. Deleting
+// it must not be a whole-object apply (that silently drops the tenant's LiteLLM virtual key, which
+// is why patchSecret exists) and must not be a no-op patch when there is nothing to prune.
+test('secretPruneKeys nulls only the named keys, through the same file path', async (t) => {
+  const { argv, probe, error } = await withFakeKubectl(
+    t,
+    // Counts every kubectl invocation, so the empty-prune assertion below is about the call not
+    // happening rather than about a patch body that happens to look right.
+    (p) => `printf 'x\\n' >> '${p}.calls'
+while [ $# -gt 0 ]; do
+  if [ "$1" = --patch-file ]; then shift; head -c 200 "$1" > '${p}.body' || exit 3; fi
+  shift
+done`,
+    async () => {
+      await secretPruneKeys('litellm-test-default', 'org-test', ['OPENROUTER_API_KEY']);
+      await secretPruneKeys('litellm-test-default', 'org-test', []);
+    },
+  );
+  assert.ok(error === undefined, 'secretPruneKeys must succeed against a readable patch file');
+  assert.deepEqual(JSON.parse(readFileSync(`${probe}.body`, 'utf8')), { data: { OPENROUTER_API_KEY: null } });
+  assert.equal(readFileSync(`${probe}.calls`, 'utf8').trim().split('\n').length, 1, 'an empty prune writes nothing to the cluster');
+  assert.match(argv.join(' '), /patch secret litellm-test-default -n org-test --type merge/);
 });

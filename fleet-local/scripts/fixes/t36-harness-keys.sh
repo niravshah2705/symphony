@@ -100,7 +100,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
     const existing = JSON.parse(readFileSync(0, "utf8")).existing;
     const { config } = await import("/app/apps/control-plane/dist/config.js");
     const { ensureHarnessKeys } = await import("/app/apps/control-plane/dist/onboarding/steps/key.js");
-    const { litellmModelList } = await import("/app/apps/control-plane/dist/onboarding/names.js");
+    const { byokKeyGrants } = await import("/app/apps/control-plane/dist/onboarding/names.js");
     const H = { Authorization: "Bearer " + process.env.LITELLM_MASTER_KEY };
     let budget = { max_budget: config.defaultProjectBudgetCredits, budget_duration: config.budgetDuration };
     const bare = existing.key ? Buffer.from(existing.key, "base64").toString("utf8") : "";
@@ -119,7 +119,9 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
       orgId, projectId, namespace, secretName,
       runtimes: JSON.parse(runtimesJson),
       budget,
-      models: litellmModelList(config.modelCatalog),
+            // byokKeyGrants, not litellmModelList: an org whose OpenRouter key is wired must be granted
+      // its own <orgToken>/openrouter/* pattern too, or the key minted here cannot dial it.
+      models: byokKeyGrants(orgId, config.modelCatalog),
       existingData: existing,
       secretExists: true,
     });

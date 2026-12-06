@@ -7,6 +7,7 @@ import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { byokStatus, hasManagementKey, isOpenRouterWired, wireOpenRouter } from '../onboarding/byok.ts';
 import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
 import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
 import { reconcile } from '../costs/reconcile.ts';
@@ -38,11 +39,15 @@ function refused(reply: FastifyReply, status: number, error: string) {
 
 // --- secure-token collection (app.fleet.dev → secrets.archagentix.com) ---
 
+// Which Secret key holds the provider's credential, for the providers that still live in a
+// per-tenant Secret. OpenRouter is absent on purpose: its key lives in the LiteLLM proxy's own
+// credential store, because a Secret key has no reader once the Actor dials LiteLLM — the router
+// is the component that has to hold it, and it is the component that can.
 const CREDENTIAL_PROVIDERS = {
   qoder: () => config.qoderCredentialSecretKey,
-  openrouter: () => config.openrouterCredentialSecretKey,
 } as const;
-type CredentialProvider = keyof typeof CREDENTIAL_PROVIDERS;
+// The tab's two providers, only one of which still keeps its credential in a Secret.
+type CredentialProvider = keyof typeof CREDENTIAL_PROVIDERS | 'openrouter';
 
 interface OrgSecretRef {
   name: string;
@@ -62,23 +67,57 @@ async function orgTenantSecrets(orgId: string): Promise<OrgSecretRef[]> {
     .filter((s) => s.name !== '' && s.namespace !== '');
 }
 
+// What a gateway can actually substitute for each provider. This is NOT the stored
+// key name: the qoder PAT is read only by the BFF's rotation loop, and what reaches
+// the vendor is the derived job token beside it.
+const CREDENTIAL_SUBSTITUTED_KEY = {
+  qoder: () => config.qoderApiKeyEnv,
+} as const;
+
+// Is anything READing this org's credential? `credentialSource` answers only whether
+// a byte was written, and a stored-but-unreferenced key does nothing. For qoder the
+// reader is the EgressPolicy that substitutes it at the gateway (label-matched, so this
+// needs no name derivation). For OpenRouter the reader is a proxy row: the deployment
+// that carries the org's prefix names the credential, and nothing else ever consults it.
+async function credentialWired(provider: CredentialProvider, orgId: string): Promise<boolean> {
+  if (provider === 'openrouter') return isOpenRouterWired(orgId);
+  const key = CREDENTIAL_SUBSTITUTED_KEY[provider]();
+  const policies = await listJson<{ spec?: { destinations?: { authentication?: { secretKeyRef?: { key?: string } } }[] } }>(
+    'egresspolicies.api.kagent.dev',
+    `fleet.local/org-id=${orgId}`,
+  );
+  return policies.some((p) => p.spec?.destinations?.some((d) => d.authentication?.secretKeyRef?.key === key));
+}
+
 // The credential is in effect from the org's own Secret (BYOK) if ANY project
 // Secret carries the key; otherwise from the shared platform Secret; otherwise not
 // configured. Only presence is reported — a value is never read back to a browser.
+// 'tenant' means this org's own credential — whether it was pasted or minted into its own
+// OpenRouter workspace is a separate answer (`mode` below) because only a minted key has a
+// workspace and a hash for the platform to revoke.
 async function credentialSource(provider: CredentialProvider, orgId: string): Promise<'tenant' | 'platform' | 'none'> {
+  if (provider === 'openrouter') {
+    return (await byokStatus({ orgId })).source === 'none' ? platformSource('OPENROUTER_API_KEY') : 'tenant';
+  }
   const key = CREDENTIAL_PROVIDERS[provider]();
   const secrets = await orgTenantSecrets(orgId);
   for (const ref of secrets) {
     const secret = await getJson<{ data?: Record<string, string> }>('secret', ref.name, ref.namespace);
     if (secret?.data?.[key]) return 'tenant';
   }
+  return platformSource(key);
+}
+
+// Does the shared platform Secret carry this key? That is the fallback the org's traffic is
+// actually billed to when it has no credential of its own, so the status page can say
+// "platform key" instead of "not configured".
+async function platformSource(key: string): Promise<'platform' | 'none'> {
   const shared = await getJson<{ data?: Record<string, string> }>(
     'secret',
     config.platformSecretName,
     config.platformSecretNamespace,
   );
-  if (shared?.data?.[key]) return 'platform';
-  return 'none';
+  return shared?.data?.[key] ? 'platform' : 'none';
 }
 
 export async function orgRoutes(app: FastifyInstance): Promise<void> {
@@ -282,49 +321,125 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     return { traces: res.data ?? [] };
   });
 
-  // Owner-only credential status. Masked: {provider → 'tenant'|'platform'|'none'},
-  // never the value or a derived hint.
+  // Owner-only credential status. Masked: {provider → source, wired}, never the
+  // value or a derived hint. `source` is where the bytes live; `wired` is whether a
+  // gateway rule reads them — the two are not the same thing, and only `wired` means
+  // the org's own credential is on the model call path.
   app.get('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request) => {
     const { orgId } = request.params as { orgId: string };
     const { user } = await orgContext(request, orgId);
     await assertOwner(orgId, user.id);
     const providers = Object.keys(CREDENTIAL_PROVIDERS) as CredentialProvider[];
     const credentials = await Promise.all(
-      providers.map(async (provider) => ({ provider, source: await credentialSource(provider, orgId) })),
+      providers.map(async (provider) => ({
+        provider,
+        source: await credentialSource(provider, orgId),
+        wired: await credentialWired(provider, orgId),
+        // For OpenRouter: whose key, and whether the platform can mint one. `mintable` is what
+        // decides whether the UI offers "use the platform's billing" as a choice at all —
+        // offering it without an org-scoped management key would fail on the click.
+        ...(provider === 'openrouter'
+          ? {
+              mode: (await byokStatus({ orgId })).source,
+              // Whether "let the platform mint one" is even offerable: without an org-scoped
+              // management key that choice fails on the click, so the tab must not show it.
+              mintable: await hasManagementKey(),
+            }
+          : {}),
+      })),
     );
     return { credentials };
   });
 
-  // Owner-only secure collection. The browser encrypts a one-time share at
-  // secrets.archagentix.com and hands back {shareId, keyMaterial} over postMessage;
-  // here we read + decrypt + burn that single share and write the recovered value
-  // into the org's own tenant Secret(s), which override the shared platform key.
+  // Owner-only credential enrolment, in two shapes per provider:
+  //
+  //   qoder     the value is collected client-side-encrypted at secrets.archagentix.com and
+  //             written into the org's tenant Secret, which the rotation loop reads.
+  //   openrouter the value goes into the LiteLLM proxy's credential store and an org-prefixed
+  //             deployment is created for it, so the run still transits the proxy; or, with
+  //             mode "workspace" and no share at all, the platform mints a scoped key into a
+  //             per-org OpenRouter workspace and bills the org's own account.
+  //
+  // The OpenRouter path never stores a vendor key in a Secret: nothing on the new call path
+  // reads one, and a credential with no reader is a liability with a rotation problem attached.
   app.post('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request, reply) => {
     const { orgId } = request.params as { orgId: string };
-    const { user } = await orgContext(request, orgId);
+    const { user, org } = await orgContext(request, orgId);
     await assertOwner(orgId, user.id);
 
-    const body = (request.body ?? {}) as { provider?: string; shareId?: string; keyMaterial?: string };
+    const body = (request.body ?? {}) as { provider?: string; mode?: string; shareId?: string; keyMaterial?: string };
     const provider = body.provider as CredentialProvider;
+    if (!provider) return refused(reply, 400, 'provider must be "qoder" or "openrouter"');
+    const mode = body.mode === 'workspace' ? 'workspace' : 'byok';
+
+    const projects = await listProjects(orgId);
+    if (provider === 'openrouter') {
+      if (projects.length === 0) {
+        return refused(reply, 409, 'onboard the organisation first — there is no tenant release or virtual key to wire');
+      }
+      let pastedKey = '';
+      if (mode === 'byok') {
+        if (!body.shareId || !body.keyMaterial) return refused(reply, 400, 'shareId and keyMaterial are required, or send mode "workspace"');
+        let plaintext: string;
+        try {
+          plaintext = await consumeShare(body.shareId, body.keyMaterial);
+        } catch (err) {
+          // consumeShare messages are value-free by construction (dead link, wrong key,
+          // passphrase-protected, oversize); surfacing them cannot leak the secret.
+          return refused(reply, 422, err instanceof Error ? err.message : String(err));
+        }
+        // Trim is load-bearing, not hygiene: the value becomes `Authorization: Bearer <key>`
+        // on the upstream call, and a pasted trailing newline is a control character inside a
+        // header — aiohttp rejects the whole request ("Forbidden control character detected in
+        // headers"), which reads as a bad key rather than a bad paste. T-24.
+        pastedKey = plaintext.trim();
+        if (pastedKey === '') return refused(reply, 422, 'the collected value is empty or whitespace only');
+      } else if (!(await hasManagementKey())) {
+        return refused(reply, 409, `the platform cannot mint a workspace key: secret/${config.openRouterManagementSecretName} in "${config.platformSecretNamespace}" holds no ${config.openRouterManagementSecretKey}`);
+      }
+      const outcome = await wireOpenRouter({
+        orgId,
+        orgName: org.name || org.slug,
+        orgSlug: org.slug,
+        dedicatedPool: org.dedicated_pool,
+        agentIds: org.agent_ids,
+        projects: projects.map((p) => ({ projectId: p.id, projectSlug: p.slug, agentNamespace: p.agent_namespace })),
+        pastedKey,
+      });
+      if (outcome.outcome === 'failed') {
+        return refused(reply, 502, `the key was not accepted or could not be routed: ${outcome.detail}`);
+      }
+      // `wired` is the proxy's answer, never this handler's claim: a credential that is stored
+      // but whose deployment or grants did not land is "saved, not wired yet", and the owner
+      // needs that distinction because only the second case bills the platform.
+      const wired = await isOpenRouterWired(orgId);
+      if (!wired || outcome.outcome === 'unowned') app.log.warn({ orgId, outcome: outcome.outcome, detail: outcome.detail }, 'openrouter credential wired incompletely');
+      return {
+        provider,
+        mode: outcome.source ?? (mode === 'workspace' ? 'workspace' : 'pasted'),
+        configured: wired,
+        source: wired ? 'tenant' : await credentialSource(provider, orgId),
+        wired,
+        detail: outcome.detail,
+      };
+    }
+
     if (!CREDENTIAL_PROVIDERS[provider]) return refused(reply, 400, 'provider must be "qoder" or "openrouter"');
     if (!body.shareId || !body.keyMaterial) return refused(reply, 400, 'shareId and keyMaterial are required');
-
     const secrets = await orgTenantSecrets(orgId);
     if (secrets.length === 0) {
       return refused(reply, 409, 'onboard the organisation first — there is no tenant Secret to store the credential in');
     }
-
     let plaintext: string;
     try {
       plaintext = await consumeShare(body.shareId, body.keyMaterial);
     } catch (err) {
-      // consumeShare messages are value-free by construction (dead link, wrong key,
-      // passphrase-protected, oversize); surfacing them cannot leak the secret.
       return refused(reply, 422, err instanceof Error ? err.message : String(err));
     }
-
     const key = CREDENTIAL_PROVIDERS[provider]();
-    const value = Buffer.from(plaintext, 'utf8').toString('base64');
+    const trimmed = plaintext.trim();
+    if (trimmed === '') return refused(reply, 422, 'the collected value is empty or whitespace only');
+    const value = Buffer.from(trimmed, 'utf8').toString('base64');
     try {
       // patchSecret writes data via a 0600 temp file, so the value never enters
       // argv or a log line; it also merge-patches, leaving the LiteLLM `key` intact.
@@ -332,6 +447,6 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       return refused(reply, 502, `the app accepted the key but could not store it in the cluster: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return { provider, configured: true, source: 'tenant' };
+    return { provider, configured: true, source: 'tenant', wired: await credentialWired(provider, orgId) };
   });
 }

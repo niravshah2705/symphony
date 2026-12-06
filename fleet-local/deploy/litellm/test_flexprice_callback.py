@@ -185,6 +185,37 @@ class CreditsTest(unittest.TestCase):
         self.assertEqual(props["rate_match"], "Default")
         self.assertEqual(props["token_credits"], "5220")  # defaults mirror the claude row
 
+    def test_a_byok_prefixed_name_prices_and_meters_as_the_catalog_row(self):
+        # A tenant with its own OpenRouter key asks LiteLLM for "<token>/openrouter/<author>/
+        # <model>"; the router strips the token before the vendor call but logs the requested
+        # name as model_group. Without catalog_model the card has no such key, so the run falls
+        # to the provider default and the same model appears in FlexPrice under two labels.
+        props = fc._to_event(make_slp(
+            model_group="482f3225/openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            response_cost=0.0,
+        ))["properties"]
+        self.assertEqual(props["model"], "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free")
+        self.assertEqual(props["rate_match"], "Card")
+        # The card prices this route at an explicit zero, and _card_is_free saw the stripped
+        # name — so a gateway zero is an AGREEMENT here, not the divergence ZeroSpend reports.
+        self.assertEqual(props["token_credits"], "0")
+        self.assertEqual(props["upstream_model"], "openrouter/anthropic/claude-sonnet-4.6")
+
+    def test_a_byok_prefix_on_a_priced_row_moves_no_money(self):
+        plain = fc._to_event(make_slp())["properties"]
+        prefixed = fc._to_event(make_slp(model_group="482f3225/claude-sonnet-5"))["properties"]
+        self.assertEqual(prefixed["token_credits"], plain["token_credits"])
+        self.assertEqual(prefixed["rate_match"], plain["rate_match"])
+        self.assertEqual(prefixed["model"], plain["model"])
+
+    def test_catalog_model_only_moves_a_tenant_token(self):
+        self.assertEqual(fc.catalog_model("482f3225/openrouter/a/b"), "openrouter/a/b")
+        # Every name that is not a BYOK request passes through, including a model that merely
+        # looks short: the card and the meter are keyed by these strings as written.
+        for name in ("openrouter/a/b", "gpt-4o", "mock-gpt", "12345/openrouter/a",
+                     "ABCDEFGH/openrouter/a", "482f3225", "", None):
+            self.assertEqual(fc.catalog_model(name), (name or "").strip())
+
     def test_scale_1_emits_whole_credits(self):
         saved = fc.CREDIT_SCALE
         fc.CREDIT_SCALE = 1

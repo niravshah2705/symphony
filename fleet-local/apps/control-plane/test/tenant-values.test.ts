@@ -72,6 +72,8 @@ const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   qoderBearerOrigins: ['https://openapi.qoder.sh', 'https://center.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
+  // Off by default: every existing assertion renders the pre-BYOK document.
+  openRouterByok: false,
   customClaudeImage: claudeDigest,
   claudeMemUrl: '',
   ...over,
@@ -595,4 +597,103 @@ test('an empty or unparseable memory URL renders no capture wiring at all', () =
   assert.equal(bad.egress.find((e) => e.name === 'claude-mem'), undefined);
   assert.ok(bad.mcp.some((m) => m.name === 'claude-mem'), 'recall keeps binding the configured URL');
   assert.deepEqual(MEMORY_ENV.filter((key) => key in envOf(bad, 'qoder')), []);
+});
+
+// --- per-tenant OpenRouter BYOK: the org prefix rides on the MODEL NAME ---------------
+//
+// The credential lives in LiteLLM's own store, so the render's only job is to ask for the
+// org's prefixed deployment. Everything else on the call path — the endpoint, the tenant
+// virtual key, the `litellm` grant — is exactly the document an unwired tenant renders.
+// These assertions are that claim, because losing it is how tracing and metering silently
+// disappear from a tenant's billing.
+
+// orgToken('org-uuid') is the uuid fragment naming this org's pattern.
+const OR_PREFIX = 'orguuid/openrouter/*';
+const orCfg = (over: Partial<TenantValuesConfig> = {}) => cfg({ openRouterByok: true, ...over });
+const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+
+// The claim these rows test is "the prefix is the ONLY delta", so the honest way to state it is a
+// comparison against the same render with the flag off — not literals for fields another concern
+// (the per-runtime key family) is free to rename.
+const without = (o: Record<string, unknown> | undefined, key: string) =>
+  Object.fromEntries(Object.entries(o ?? {}).filter(([k]) => k !== key));
+
+test('a wired tenant asks LiteLLM for its own prefixed deployment', () => {
+  const off = input({ catalog: byoCatalog, cfg: cfg() });
+  const v = input({ catalog: byoCatalog, cfg: orCfg() });
+  const model = v.models.find((m) => m.name === 'deepagent');
+  assert.equal(model?.model, `orguuid/${NEMOTRON}`);
+  // And nothing else moves on the row: same endpoint, same tenant key reference.
+  assert.deepEqual(without(model, 'model'), without(off.models.find((m) => m.name === 'deepagent'), 'model'));
+  assert.equal(v.litellm.baseUrl, 'http://litellm.litellm.svc.cluster.local:4000/v1');
+  assert.equal(JSON.stringify(v).includes('openrouter.ai'), false, 'the vendor origin must not enter the release');
+  assert.equal(JSON.stringify(v).includes('sk-or-'), false);
+});
+
+test('no openrouter egress policy is ever rendered, and litellm keeps its caller', () => {
+  const v = input({ catalog: byoCatalog, cfg: orCfg() });
+  assert.equal(v.egress.find((e) => e.name === 'openrouter'), undefined);
+  // The proxy grant is the per-runtime one: wired or not, the deepagent worker still dials the
+  // tenant LiteLLM, which is what keeps the trace and the ai.usage row on the path.
+  assert.equal(v.agents.find((a) => a.name === 'deepagent-worker')?.egress.join(','), 'litellm-deepagent,otel');
+  const env = v.harnesses.find((h) => h.name === 'deepagent')?.env ?? [];
+  assert.deepEqual(env.filter((e) => e.name.startsWith('OPENAI_')), [
+    { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },
+    { name: 'OPENAI_BASE_URL', value: 'http://litellm.litellm.svc.cluster.local:4000/v1' },
+  ]);
+});
+
+test('unwired renders byte-identical to the document that predates the feature', () => {
+  const before = input({ catalog: byoCatalog, cfg: cfg() });
+  assert.deepEqual(input({ catalog: byoCatalog, cfg: orCfg({ openRouterByok: false }) }), before);
+  assert.equal(before.models.find((m) => m.name === 'deepagent')?.model, NEMOTRON);
+});
+
+test('a shared-mode tenant prefixes with its uuid token, not its slug', () => {
+  const v = buildTenantValues({
+    orgId: UUID,
+    naming: namings.shared,
+    projectId: 'proj-uuid',
+    catalog: byoCatalog,
+    cfg: orCfg(),
+  });
+  // The token is 8 hex of the immutable uuid: a rename must not be able to strand a
+  // deployment that the release still asks for.
+  assert.equal(v.models.find((m) => m.name === 'deepagent')?.model, `60c90971/${NEMOTRON}`);
+  assert.equal(v.namespace, 'tenant-common');
+  assert.notEqual(v.namespace, OR_PREFIX.split('/')[0]);
+});
+
+test('only byo rows prefix: a kagent-bound row keeps the alias the controller translates', () => {
+  // claude/codex/app read the ModelConfig model through kagent's own translation, and the
+  // sidecar returns that id as the metering label — prefixing it would rename the usage row
+  // Flexprice bills against. Wiring those harnesses means translating in the sidecar.
+  const v = input({ catalog: [...DEFAULT_MODEL_CATALOG, QODER_CATALOG_ENTRY], cfg: orCfg() });
+  for (const id of ['nemotron', 'nemotron-claude', 'nemotron-codex']) {
+    assert.equal(v.models.find((m) => m.name === id)?.model, NEMOTRON, `${id} was prefixed`);
+  }
+});
+
+test('qoder keeps its own endpoint and its own model name, alias or not', () => {
+  const v = input({
+    catalog: [{ ...QODER_CATALOG_ENTRY, model: NEMOTRON }],
+    cfg: orCfg(),
+  });
+  const model = v.models.find((m) => m.name === 'qoder');
+  assert.equal(model?.model, NEMOTRON);
+  assert.equal(model?.baseUrl, 'https://api.qoder.sh');
+  assert.equal(model?.apiKeySecretKey, 'QODER_API_KEY');
+});
+
+test('one runtime can hold a prefixed row and a plain one: the endpoint is shared, the name is not', () => {
+  // The direct-dial design could not express this (one Harness, one base URL), and it was the
+  // reason a mixed runtime stayed entirely on the platform key.
+  const v = input({
+    catalog: [QODER_CATALOG_ENTRY, DEEPAGENT_CATALOG_ENTRY, { ...DEEPAGENT_CATALOG_ENTRY, id: 'deepagent-gpt', model: 'gpt-4o' }],
+    cfg: orCfg(),
+  });
+  assert.equal(v.models.find((m) => m.name === 'deepagent')?.model, `orguuid/${NEMOTRON}`);
+  assert.equal(v.models.find((m) => m.name === 'deepagent-gpt')?.model, 'gpt-4o');
+  assert.equal(v.harnesses.find((h) => h.name === 'deepagent')?.env.find((e) => e.name === 'OPENAI_BASE_URL')?.value,
+    'http://litellm.litellm.svc.cluster.local:4000/v1');
 });

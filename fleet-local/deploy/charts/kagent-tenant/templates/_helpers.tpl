@@ -215,7 +215,7 @@ so they may be substituted onto this origin and nowhere else.
   {{- fail (printf "harnesses[%q].image %q must be pinned by @sha256 digest — the Harness CRD rejects tags" $h.name $h.image) }}
 {{- end }}
 {{- range $e := $h.env | default list }}
-{{- if and (has $e.name (list "QODER_API_KEY" "QODER_PAT" "QODER_REFRESH_TOKEN" "ANTHROPIC_API_KEY" "OPENAI_API_KEY" "CODEX_API_KEY" "LITELLM_API_KEY" "DEEPSEEK_API_KEY")) (ne $e.value "kagent-egress-placeholder") (not $h.allowLiteralKey) }}
+{{- if and (has $e.name (list "QODER_API_KEY" "QODER_PAT" "QODER_REFRESH_TOKEN" "ANTHROPIC_API_KEY" "OPENAI_API_KEY" "OPENROUTER_API_KEY" "CODEX_API_KEY" "LITELLM_API_KEY" "DEEPSEEK_API_KEY")) (ne $e.value "kagent-egress-placeholder") (not $h.allowLiteralKey) }}
   {{- fail (printf "harnesses[%q].env sets %q with a literal value — Harness spec.env has no valueFrom, so this writes the credential into the release (visible to helm get values, kubectl get -o yaml, and every Actor snapshot). Supply it via ModelConfig.apiKeySecret/apiKeySecretKey instead; set allowLiteralKey: true to acknowledge the plaintext deliberately." $h.name $e.name) }}
 {{- end }}
 {{- if and (eq $e.name "QODER_JOB_TOKEN") (regexMatch "(jt-|jrt-|pt-)[A-Za-z0-9]" $e.value) }}

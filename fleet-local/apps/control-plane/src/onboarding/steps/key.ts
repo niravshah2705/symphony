@@ -1,7 +1,7 @@
 import { config } from '../../config.ts';
 import { litellm } from '../../clients/litellm.ts';
 import { applyManifest, getJson, patchSecret } from '../../clients/k8s.ts';
-import { keyAlias, litellmSecretKey, litellmHarnessKey, litellmModelList } from '../names.ts';
+import { byokKeyGrants, keyAlias, litellmSecretKey, litellmHarnessKey } from '../names.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import { litellmKeyedRuntimes } from '@fleet-local/shared';
 import type { StepExecutor } from '../machine.ts';
@@ -125,7 +125,10 @@ export const keyStep: StepExecutor = async (ctx) => {
     const generated = await litellm.generateKey({
       key_alias: keyAlias(ctx.orgId, projectId),
       team_id: projectId,
-      models: litellmModelList(config.modelCatalog),
+      // The catalog plus the org's own OpenRouter pattern (see ensureHarnessKeys below):
+      // byokKeyGrants adds the pattern only when the catalog carries an openrouter row, so
+      // an org on a vendor-alias catalog gets exactly the list it got before BYOK existed.
+      models: byokKeyGrants(ctx.orgId, config.modelCatalog),
       max_budget: config.defaultProjectBudgetCredits,
       budget_duration: config.budgetDuration,
       metadata: { fleet_org: ctx.orgId, fleet_project: projectId },
@@ -153,7 +156,11 @@ export const keyStep: StepExecutor = async (ctx) => {
     secretName: n.secret,
     runtimes,
     budget: { max_budget: config.defaultProjectBudgetCredits, budget_duration: config.budgetDuration },
-    models: litellmModelList(config.modelCatalog),
+    // Every key this tenant authenticates with carries the org's own OpenRouter pattern, not
+    // just the bare wildcard: grants are matched against the model a request ASKS FOR, so a
+    // per-runtime key without `<orgToken>/openrouter/*` cannot reach the deployment holding the
+    // org's key — onboarding would mint an agent that fails its first turn as a model error.
+    models: byokKeyGrants(ctx.orgId, config.modelCatalog),
     existingData: data,
     secretExists: true, // the branch above guarantees it
   });

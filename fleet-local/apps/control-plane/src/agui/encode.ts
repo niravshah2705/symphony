@@ -38,7 +38,7 @@ import {
   uiSpecFor,
   type UiSpec,
 } from '@fleet-local/shared';
-import { truncate, type Settlement } from '../a2a/contract.ts';
+import { providerCredentialAdvice, truncate, type Settlement } from '../a2a/contract.ts';
 import type { WireFile, WireFrame, WireTextGroup } from '../a2a/translate.ts';
 
 export interface RunIdentity {
@@ -411,10 +411,11 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
         return [...closing, ...sourcesEvent(), ...uiEvent(), ...finishWith({ type: 'success' }, result)];
       }
 
-      // failed / rejected / upstream_error / no_events: the reason is the payload.
+      // failed / rejected / upstream_error / no_events: the reason is the payload, and a
+      // credential refusal gets the one sentence that says whose key to go look at.
       closed = true;
       const message = settlement.reason ?? `the turn ended as ${outcome}`;
-      return [...closing, { type: EventType.RUN_ERROR, message: truncate(message), code: outcome }];
+      return [...closing, { type: EventType.RUN_ERROR, message: `${truncate(message)}${providerCredentialAdvice(settlement.reason)}`, code: outcome }];
     },
 
     fail(message: string, code = 'run_failed'): AgUiEvent[] {

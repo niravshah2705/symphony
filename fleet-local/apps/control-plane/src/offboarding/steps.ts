@@ -16,6 +16,7 @@ import { substratePolicies, type NamespacePolicy } from '../clients/substratePol
 import { flexprice } from '../clients/flexprice.ts';
 import { HttpError } from '../clients/http.ts';
 import { litellm } from '../clients/litellm.ts';
+import { unwireOpenRouter } from '../onboarding/byok.ts';
 import { detachAgents, listProjects } from '../db/projects.ts';
 import { loadStates } from '../db/onboarding.ts';
 import { setOrgStatus } from '../db/orgs.ts';
@@ -170,9 +171,16 @@ export const keyStep: OffboardExecutor = async (ctx) => {
     deleted.push(project.id);
   }
 
+  // The org's own OpenRouter credential goes with the keys that were allowed to use it. Left
+  // behind, it is a live vendor key in the proxy's store that nothing owns: the deployment row
+  // would keep routing an orphan name, and a workspace minted for this org would keep spending
+  // against its account. Reported, never fatal — the same rule as `unresolved` below, because a
+  // vendor call that is down must not wedge the teardown while the compute is still running.
+  const byok = await GONE_IS_FINE(() => unwireOpenRouter(ctx.orgId));
+
   // unresolved is reported, not fatal: the team step below is the backstop, and
   // wedging the teardown over one unreadable key would leave the compute running.
-  return { deleted, unresolved };
+  return { deleted, unresolved, byok };
 };
 
 // The CR kinds one tenant's release owns. helm uninstall removes what the release still

@@ -93,6 +93,19 @@ const RUN_NOT_STARTED = /input was not accepted|session becomes available/i;
 const RUNTIME_REJECTED =
   /^harness runtime (?:accepts|requires)|^task ID and context ID are required$|^A2A request message is required$/i;
 
+// A provider refuses the credential in its own words, and those words are identical whether
+// the credential is the org's own BYOK key or the platform's shared one — so a user reads
+// "401 Unauthorized" and has no idea which of the two to fix. This is the sentence that says
+// what to DO. It is appended to the RUN_ERROR message only: `settlement.reason` stays the raw
+// provider text, because that is what the billing write-off above and the diagnostics read.
+const CREDENTIAL_REFUSED = /unauthorized|invalid api key|authentication|\b401\b|\b402\b|payment required|insufficient (quota|credit|balance)/i;
+
+// The reason is `string | null` on a Settlement, so null is a real input here, not an absent one.
+export function providerCredentialAdvice(reason: string | null | undefined): string {
+  if (reason === undefined || reason === null || reason === '' || !CREDENTIAL_REFUSED.test(reason)) return '';
+  return ' — the model credential was refused, not your prompt. If this organisation uses its own key, re-save it under Credentials and wait for that row to read "in use": a key the model proxy has not routed this organisation through still bills the platform credential. Otherwise the shared platform key needs an operator (a rotated or expired key on the platform side reads exactly the same way).';
+}
+
 export function isPlatformFault(reason: string | undefined): boolean {
   if (reason === undefined || reason === '') return false;
   return (

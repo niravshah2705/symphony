@@ -15,6 +15,7 @@ import {
   HITL_CAPABLE_RUNTIMES,
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
+  isLiteLlmOpenRouterAlias,
   litellmKeyedRuntimes,
   parseModelCatalog,
   withByoCatalog,
@@ -261,6 +262,17 @@ test('withClaudeHitlCatalog appends the approvals row bound to the release claud
   // onto custom-claude.
   const custom = [{ id: 'claude-hitl', label: 'My approvals row', model: 'claude-opus-4', runtime: 'claude' as const }];
   assert.deepEqual(withClaudeHitlCatalog(custom), custom);
+});
+
+test('the openrouter alias test holds on every catalog row', () => {
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'), true);
+  // Not an alias: nothing to prefix, so a BYO render leaves a bare id exactly as it was.
+  assert.equal(isLiteLlmOpenRouterAlias('claude-sonnet-4'), false);
+  assert.equal(isLiteLlmOpenRouterAlias('mock-gpt'), false);
+  assert.equal(isLiteLlmOpenRouterAlias('gpt-4o'), false);
+  // The prefix alone routes nothing; naming it an alias would prefix an empty model id.
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter/'), false);
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter'), false);
 });
 
 // The per-runtime LiteLLM key set (steps/key.ts mints one key per element, metadata

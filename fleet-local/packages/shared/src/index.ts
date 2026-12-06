@@ -297,6 +297,16 @@ export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
   return runtime !== 'qoder';
 }
 
+// The LiteLLM router's provider-prefix form for OpenRouter (deploy/litellm's
+// `openrouter/*` passthrough deployment). It is LiteLLM's routing instruction, not part
+// of what the vendor accepts, and it is the marker of the rows a per-tenant key can
+// route: an org-prefixed BYOK name is only ever `<orgToken>/` in front of one of these.
+export const LITELLM_OPENROUTER_PREFIX = 'openrouter/';
+
+export function isLiteLlmOpenRouterAlias(model: string): boolean {
+  return model.startsWith(LITELLM_OPENROUTER_PREFIX) && model.length > LITELLM_OPENROUTER_PREFIX.length;
+}
+
 // The runtimes that authenticate to the tenant's LiteLLM, so each needs its own
 // virtual key carrying `fleet_harness` metadata. Not byoDialsTenantLitellm: kagent,
 // claude and codex dial LiteLLM through their ModelConfig without being BYO. Qoder is

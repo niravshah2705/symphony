@@ -24,8 +24,12 @@ process.env.FLEET_MODELS = JSON.stringify([
   // into a gated one, and `runtime: 'claude'` is what binds the Harness carrying the journal.
   { id: 'claude-hitl', label: 'Claude (approvals on)', model: 'claude-sonnet-4', runtime: 'claude', hitl: 'durable' },
 ]);
+// The literal-credential ban lives on `type: byo` harnesses, so one has to render. Every
+// assertion above uses excludeByo and is therefore untouched by this pin.
+process.env.DEEPAGENT_RUNTIME_IMAGE = `ghcr.io/niravshah2705/symphony/deepagent-runtime@sha256:${'c'.repeat(64)}`;
 
 const { renderTenantValues } = await import('../src/tools/render-tenant-values.ts');
+const { EGRESS_KEY_PLACEHOLDER } = await import('../src/onboarding/tenant-values.ts');
 
 const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
 const NAMESPACE = 'tenant-common';
@@ -61,6 +65,32 @@ function render(): Map<string, string> {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// One helm render of an arbitrary values document, so a test can assert what the chart
+// REFUSES, not only what it produces. helm reports a `fail` on stderr and exits non-zero.
+function helmRender(values: unknown): string {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-chart-guard-'));
+  try {
+    const file = join(dir, 'values.json');
+    writeFileSync(file, JSON.stringify(values));
+    return execFileSync('helm', ['template', 't34-test', CHART, '-n', NAMESPACE, '-f', file], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const helmError = (values: unknown): string => {
+  try {
+    helmRender(values);
+  } catch (err) {
+    const e = err as { stderr?: string; message: string };
+    return `${e.stderr ?? ''}\n${e.message}`;
+  }
+  throw new Error('the chart rendered a document it was expected to refuse');
+};
 
 // The `tools:` sequence of an AgentTemplate: every line after it until the next sibling
 // key, which is where a `- mcp:` binding lives.
@@ -105,4 +135,25 @@ test('the approvals Agent binds the release claude harness that carries the jour
   // gating lives. Both halves must name the same tenant objects for the pause to exist.
   assert.match(agent, /template:\n\s+ref:\n\s+name: template-claude-hitl-coding-60c90971\b/);
   assert.ok(docs.has('harness-claude-60c90971'), 'the claude Harness must exist for that ref');
+});
+
+// The ban list is the chart's only defence against a credential that outlives the request:
+// Harness spec.env has no valueFrom, so a literal value lands in the release itself, where
+// `helm get values`, `kubectl get harness -o yaml` and every Actor snapshot of that Harness can
+// read it. The inert placeholder is what the renderer legitimately writes, so both halves are
+// asserted: a BYOK tenant's key lives in LiteLLM's credential store, and nothing may move it here.
+test('a literal vendor key on a byo Harness is refused, the placeholder is not', { skip: hasHelm ? false : 'helm binary not installed' }, () => {
+  const withEnv = (value: string) => {
+    const values = renderTenantValues({ orgId: UUID, orgSlug: UUID, projectId: 'proj-1' }) as unknown as {
+      harnesses: { name: string; type: string; env?: { name: string; value: string }[] }[];
+    };
+    const deepagent = values.harnesses.find((h) => h.name === 'deepagent')!;
+    assert.equal(deepagent.type, 'byo', 'the ban list guards the Harness shape that carries credential env');
+    deepagent.env = [...(deepagent.env ?? []), { name: 'OPENROUTER_API_KEY', value }];
+    return values;
+  };
+  assert.ok(helmRender(withEnv(EGRESS_KEY_PLACEHOLDER)).includes('kind: Harness'), 'the placeholder renders');
+  const refused = helmError(withEnv('sk-or-v1-a-literal-key-not-a-real-one'));
+  assert.match(refused, /OPENROUTER_API_KEY/);
+  assert.match(refused, /apiKeySecret/, 'the refusal names the place the key belongs instead');
 });

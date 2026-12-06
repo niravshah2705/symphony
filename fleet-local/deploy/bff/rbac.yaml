@@ -16,6 +16,15 @@
 # ate-system; rbac escalation only for the substrate release) — do not ship
 # cluster-admin. A shared-mode BFF needs get on namespace/workerpool/serviceaccount
 # in tenant-common but no create or delete there.
+#
+# That scoped role must also grant get on secret/litellm-fleet-admin in namespace
+# litellm: the control plane mints each org's per-workspace OpenRouter inference key
+# with that management key and writes the result into LiteLLM's credential store, not
+# into a Secret. It is the one secret read outside an org's own namespace, and it is
+# deliberately NOT mounted on the proxy (deploy/litellm/values-base.yaml) — a role that
+# can read it must still not be able to hand it to a pod running model-generated code.
+# Nothing here grants the BFF read on the per-tenant credential VALUES themselves: those
+# live in the LiteLLM DB, encrypted, and are only reachable through the proxy's masked API.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

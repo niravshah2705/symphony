@@ -1667,6 +1667,119 @@ a 400.
 
 ---
 
+## T-24 "I used BYOK — why isn't it using my key?"
+
+**Symptom:** a tenant pastes its own OpenRouter key into the **Credentials** tab, the tab
+confirms it saved, and the next chat turn still fails with a platform-credential error
+(`OpenAIAuthenticationError`, or OpenRouter's free-models-per-day cap) — the org's own key is
+never presented to the vendor.
+
+**Cause:** storing a credential and routing on it are two different things, and for the whole
+life of the feature only the first existed. `POST /api/orgs/:orgId/secure-credential` wrote one
+byte into the tenant's Secret (`OPENROUTER_API_KEY`) and nothing anywhere *read* it back. Every
+`openrouter/*` catalog row is a LiteLLM **alias**, so the run dialed the tenant's LiteLLM with
+the inert placeholder and LiteLLM dialed OpenRouter with the platform key in
+`secret/litellm-fleet-secrets`. A BYOK tenant kept paying on — and failing on — a credential it
+never supplied. `source: 'tenant'` was answering "is a byte written", which is why the UI could
+honestly say *saved* about a write-only key.
+
+**The reader is the proxy, not the sandbox.** An Actor container env may never hold a vendor key
+(model-generated code reads `process.env`), and a harness that dials openrouter.ai directly loses
+the `flexprice_callback`: no `ai.usage` meter row, no credit-rate entry, no Langfuse trace. That
+direct-dial `EgressPolicy` design was built, reviewed, and is now the rejected approach. What
+replaced it resolves the key **inside LiteLLM**:
+
+```
+byok-<orgToken>                  ← one credential row in the proxy's encrypted store
+<orgToken>/openrouter/*          ← one wildcard deployment naming it (orgToken = 8 hex of the ORG UUID)
+```
+
+The tenant's `ModelConfig` asks for the prefixed name. `PatternMatchRouter.route()` matches with
+`re.match` — anchored — so the platform's `openrouter/*` can never see a prefixed request and no
+other org's deployment can answer one; `set_deployment_model_name()` strips the prefix before the
+upstream call, so the vendor sees `openrouter/<author>/<model>`. No `team_id`, no `access_groups`:
+team scoping was the planned mechanism and **LiteLLM 1.108.14 refuses it on the OSS build**
+("You must be a LiteLLM Enterprise user"), and the shared-alias + access-group fallback let one
+org's literal row answer for them all. Every one of those falsifications is reproduced by
+`deploy/litellm/scripts/byok-probe.py`, which is also the pre-flight for this feature.
+
+**Four things must ALL hold.** `GET /api/orgs/:orgId/secure-credential` reports each one
+separately, and the tab only says "in use" for the last:
+
+| Field | Means | If it is wrong |
+|---|---|---|
+| `mode` | `pasted` / `workspace` / `none` — whose key the prefix resolves to, read from the proxy's `credential_info` | `none` = nothing is wired, whatever the Secret says |
+| `wired` | the `<orgToken>/openrouter/*` deployment exists **and** the credential it names exists | a deployment naming a deleted credential is a route that cannot authenticate — never claim `wired` on one half |
+| `mintable` | `secret/litellm-fleet-admin` in ns `litellm` holds an ORGANIZATION-scoped `OPENROUTER_MANAGEMENT_KEY` | `false` ⇒ the "mint a workspace key" button is not offered, because it would fail on the click. An *inference*-scoped key is refused by the workspace API |
+| `source` | `'tenant'` / `'platform'` / `'none'` — where the bytes came from | kept for qoder, whose path is still an `EgressPolicy` substitution |
+
+**Fix / read it back:** the Credentials POST calls the same `wireOpenRouter()` that
+`scripts/fixes/t36-openrouter-byok.sh` drives, so a mid-life paste wires live tenants without a
+full catalog sync. It stores the credential, creates the deployment, grants each project key the
+org's pattern, then upgrades each release with **only the model names moved** — `helm get values`
+read back and `mergeByokModels` selecting the `model` field out of it, so a canary Harness image,
+a hand-added egress destination, or a model row the tenant never provisioned survive a credential
+paste (t26's lesson, recorded in that script's header):
+
+```bash
+# What the cluster thinks, per org, writing nothing:
+bash scripts/fixes/t36-openrouter-byok.sh --status
+#   {"status":"workspace","wired":true,"mintable":true,"legacy_secret_key":true,
+#    "release":"tenant-common/kagent-60c90971","rows_asking_prefix":"3"}
+# `legacy_secret_key: true` is the old paste still sitting in the tenant Secret; `rows_asking_prefix`
+# being 0 while `wired` is true is the exact bug this page is about — a key that exists and is never used.
+
+# One tenant, or every tenant. Idempotent; it prunes the legacy Secret key only after the proxy
+# confirms the wiring, and MINT=1 asks the platform to create the org's workspace and key.
+ORG_FILTER=<org-slug> MINT=1 bash scripts/fixes/t36-openrouter-byok.sh
+
+# The proxy's own answer (values are masked by the endpoint; never paste the response into a log):
+kubectl -n litellm exec deploy/litellm -- python -c "…GET /credentials/by_name/byok-<orgToken>…"
+kubectl -n litellm port-forward svc/litellm 14000:4000 &
+curl -s -H "Authorization: Bearer $MK" "localhost:14000/model/info?page_size=200" \
+  | jq -r '.data[].model_info.id, .data[].model' | grep -c "^<orgToken>/openrouter"
+```
+
+Outcomes: `wired` (routed), `skipped` (this org's catalog has no `openrouter/*` row, or nobody
+pasted a key and `MINT=1` was not set / no management key exists), `unowned` (the proxy state is
+right but no Helm release matches what this org's rows derive — it refuses rather than writing one
+org's objects under another's decorations), `failed` (which half did not happen: stored-but-
+ungranted and accepted-but-unrouted need different fixes).
+
+**Two adjacent traps:**
+- *A pasted trailing newline reads as a bad key.* The stored value becomes
+  `Authorization: Bearer <key>` on the upstream call, and a newline inside a header makes aiohttp
+  refuse the request ("Forbidden control character detected in headers") — an error that names
+  nothing about the paste. The route trims before storing; if you patch a Secret by hand, use
+  `printf '%s' "$KEY" | base64`, **never** `echo` (T-02 documents the same class).
+- *Which key was refused.* A 401 on a wired BYOK turn is the org's own key — check it at
+  openrouter.ai/settings/keys. A 401 on a `source: platform` turn is `secret/litellm-fleet-secrets`
+  `OPENROUTER_API_KEY` (rotate it and restart the proxy); that read exactly this way when the
+  platform key expired cluster-wide on 2026-12-06. `providerCredentialAdvice()` in
+  `src/a2a/contract.ts` says which of the two to fix, and only for a credential-shaped reason
+  (401/402/`insufficient quota`/…), never for an unrelated crash.
+
+**The billing consequence is the opposite of the rejected design:** a BYO turn still transits the
+proxy, so the Flexprice callback fires, the team budget accrues, and `fleet.actor_compute` is
+metered as before. One thing did break on the way and is fixed in `flexprice_callback.py`: the
+callback keys the rate card on `model_group` — the *requested* name — so a prefixed name misses the
+card and a `:free` route prices at the provider default while the meter row reads `ZeroSpend`.
+`catalog_model()` strips the `^[0-9a-f]{8}/` token before pricing, and
+`deploy/litellm/test_flexprice_callback.py` pins it. Rollback of a wired org is
+`helm rollback <release> -n <namespace>` (one revision per org the script touches); the credential
+row itself is retired by offboarding (`unwireOpenRouter`: deployment → OpenRouter key → workspace →
+credential) or replaced by re-running with a new key.
+
+**Script:** `deploy/litellm/values-base.yaml` (`store_model_in_db`) ·
+`scripts/setup/s03-litellm.sh` (`LITELLM_SALT_KEY`, empty `secret/litellm-fleet-admin`) ·
+`scripts/fixes/t36-openrouter-byok.sh` (`--status`, `ORG_FILTER=<slug>`, `MINT=1`) ·
+`deploy/litellm/scripts/byok-probe.py` (the pre-flight that falsified team scoping) ·
+tests: `apps/control-plane/test/openrouter-byok.test.ts`, `test/render-tenant-values.test.ts`,
+`deploy/litellm/test_flexprice_callback.py`, chart guards in
+`deploy/charts/kagent-tenant/ci/values-invalid.yaml`.
+
+---
+
 ```bash
 # Flexprice admin calls (keys fetched inline, never printed; fresh-cluster
 # shape = litellm-fleet-secrets; the deploy-env literal only exists on old clusters)

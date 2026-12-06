@@ -132,6 +132,28 @@ test('the deployment catalog is what the BYO pins actually produce', async () =>
   ]);
 });
 
+// The tool boundary a sync script drives. `openRouterByok` moves exactly one field — the model
+// name an alias row asks LiteLLM for — so a tenant that never wired a key renders byte-identical
+// to the document from before the feature, and retiring a key lets the next sync restore it.
+test('the OpenRouter flag renames the alias row at the tool boundary and nothing else', () => {
+  const plain = renderTenantValues({ ...shared });
+  assert.deepEqual(renderTenantValues({ ...shared, openRouterByok: false }), plain);
+  const wired = renderTenantValues({ ...shared, openRouterByok: true });
+  const row = (v: { models: { name: string; model: string; baseUrl?: string }[] }, name: string) =>
+    v.models.find((m) => m.name === name)!;
+  assert.equal(row(wired, 'deepagent').model, `60c90971/${row(plain, 'deepagent').model}`);
+  // The endpoint is the proof the run is still metered: still the tenant LiteLLM, so the same
+  // Langfuse trace, the same team budget, and the same Flexprice `ai.usage` row.
+  assert.equal(row(wired, 'deepagent').baseUrl, row(plain, 'deepagent').baseUrl);
+  assert.equal(row(wired, 'mock').model, row(plain, 'mock').model, 'a row that is not an alias stays put');
+  assert.equal(JSON.stringify(wired).includes('openrouter.ai'), false, 'no tenant may dial the vendor');
+  assert.deepEqual(
+    (wired.egress as { name: string }[]).map((e) => e.name),
+    (plain.egress as { name: string }[]).map((e) => e.name),
+    'a wiring adds no egress policy',
+  );
+});
+
 test('a request without an identity field is refused, not rendered', () => {
   assert.throws(() => renderTenantValues({ orgSlug: UUID, projectId: 'p' } as never), /orgId is required/);
   assert.throws(() => renderTenantValues({ ...shared, orgId: '  ' }), /orgId is required/);
