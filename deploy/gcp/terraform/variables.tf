@@ -136,6 +136,33 @@ variable "billing_service_name" {
   default     = "billing"
 }
 
+variable "admin_image_tag" {
+  type        = string
+  description = "Per-service image tag override for the admin console API service."
+  default     = ""
+}
+
+variable "admin_service_name" {
+  type        = string
+  description = "Cloud Run service name for the platform admin console API (admin.archagentix.com backend)."
+  default     = "admin-service"
+}
+
+variable "admin_allowed_emails" {
+  type        = string
+  description = <<-EOT
+    Comma-separated email allowlist for the admin console. The service fails
+    closed: an empty value refuses every admin request (services/admin/src/auth.js).
+  EOT
+  default     = "niravshah2705@gmail.com"
+}
+
+variable "admin_custom_domain" {
+  type        = string
+  description = "Custom domain attached to the Admin Console Hosting site (<project>-admin), served from .github/workflows/deploy-admin.yml. Empty = domain not attached."
+  default     = "admin.archagentix.com"
+}
+
 variable "cashfree_app_id_secret_id" {
   type        = string
   description = "Secret Manager secret id containing the Cashfree App ID."

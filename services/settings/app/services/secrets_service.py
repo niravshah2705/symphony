@@ -25,7 +25,7 @@ from app.core.database import Uow
 from app.core.logging import get_logger
 from app.core.timeutils import utcnow
 from app.crypto.vault import get_vault
-from app.errors import ValidationAppError
+from app.errors import ConflictError, ValidationAppError
 from app.services import secret_share
 from app.models.secrets import (
     CUSTOMER_ONLY_SECRET_KEYS,
@@ -53,6 +53,8 @@ from app.schemas.codex_tokens import (
     CodexTokenStatus,
 )
 from app.schemas.qoder_tokens import (
+    ManagedKeyRotateRequest,
+    ManagedKeyStatus,
     SecureTokenProvider,
     SecureTokenRequest,
     SecureTokenStatus,
@@ -684,6 +686,78 @@ async def delete_secure_token(
         secret_manager.tenant_secret_id(provider, principal.org_id)
     )
     return await secure_token_status(principal.org_id, provider)
+
+
+# ---------------------------------------------------------------------------
+# Managed-key rotation (admin.archagentix.com) — the platform/common-tenant
+# value for a secure-token provider. Same Secret Manager destination the
+# resolver's common fallback reads (``common_secret_id``), so every consume
+# path picks the new value up within the common-tenant TTL; this instance is
+# primed immediately below. Masked in, masked out: the plaintext crosses this
+# module only on its way into Secret Manager and is never returned or logged.
+# ---------------------------------------------------------------------------
+
+# provider -> the managed vault key whose env mount is the last-resort fallback
+# (mirrors _SECURE_TOKEN_KEYS; used only to report source="env" in status).
+_PROVIDER_FALLBACK_ENV_KEYS = {
+    provider: key for key, provider in _SECURE_TOKEN_KEYS.items()
+}
+
+
+async def managed_key_status(provider: str) -> ManagedKeyStatus:
+    """Configured/source/version metadata for the platform key. Never the value."""
+    secret_id = secret_manager.common_secret_id(provider)
+    try:
+        meta = await secret_manager.read_latest_meta(secret_id)
+    except secret_manager.SecretManagerError:
+        meta = None
+    value = await _read_sm_safe(secret_id)
+    if value:
+        return ManagedKeyStatus(
+            provider=provider,  # type: ignore[arg-type]
+            configured=True,
+            source="common",
+            version_name=(meta or {}).get("versionName") or None,
+            created_at=(meta or {}).get("createTime") or None,
+            last4=value[-4:],
+        )
+    if _managed_value(_PROVIDER_FALLBACK_ENV_KEYS.get(provider, "")):
+        return ManagedKeyStatus(
+            provider=provider, configured=True, source="env"  # type: ignore[arg-type]
+        )
+    return ManagedKeyStatus(
+        provider=provider, configured=False, source="none"  # type: ignore[arg-type]
+    )
+
+
+async def rotate_managed_key(
+    provider: str, body: ManagedKeyRotateRequest
+) -> ManagedKeyStatus:
+    """Append a new version of the platform key (optionally compare-and-swap).
+
+    ``expected_version_name`` — when sent — must equal the live latest version,
+    the same intent as ``rotate_codex_tokens``: a stale admin tab cannot clobber
+    a fresher rotation. SM has no native CAS, so read-check-append is the
+    posture (the window is identical to the secure-token write path).
+    """
+    secret_id = secret_manager.common_secret_id(provider)
+    try:
+        meta = await secret_manager.read_latest_meta(secret_id)
+    except secret_manager.SecretManagerError:
+        meta = None
+    expected = (body.expected_version_name or "").strip()
+    if expected:
+        current = (meta or {}).get("versionName") or ""
+        if current != expected:
+            raise ConflictError(
+                "the platform key changed since it was read; refresh the status and retry"
+            )
+    await secret_manager.ensure_secret(secret_id)
+    await secret_manager.add_version(secret_id, body.value)
+    entry = _COMMON_TENANT.get(provider)
+    if entry is not None:
+        entry.update({"at": time.monotonic(), "value": body.value, "loaded": True})
+    return await managed_key_status(provider)
 
 
 def _bundle_json(bundle: CodexTokenBundle) -> str:

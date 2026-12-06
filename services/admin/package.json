@@ -1,0 +1,21 @@
+{
+  "name": "@software-factory/admin",
+  "version": "1.0.0",
+  "description": "Platform admin console API (admin.archagentix.com): org roster, Firebase user control, per-org actor counts, recharge view, managed-key rotation.",
+  "private": true,
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env src/index.js",
+    "dev": "node --watch --env-file-if-exists=../../.env src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@software-factory/shared-core": "*",
+    "express": "^5.2.1",
+    "firebase-admin": "^14.2.0",
+    "google-auth-library": "^11.0.1"
+  }
+}

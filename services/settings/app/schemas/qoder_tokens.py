@@ -58,3 +58,52 @@ class SecureTokenStatus(BaseModel):
     configured: bool
     source: Literal["tenant", "common"] | None = None
     updated_at: str | None = None
+
+
+MAX_MANAGED_KEY_LENGTH = 4096
+
+
+class ManagedKeyStatus(BaseModel):
+    """Masked status of a platform-managed (common-tenant) provider key.
+
+    The value itself never appears: only whether one exists, where the effective
+    value comes from (Secret Manager ``common`` vs the container-env mount
+    ``env``), the SM version name/creation time, and the last 4 characters as a
+    human-match hint. ``version_name`` is the CAS token a rotate call sends back
+    as ``expectedVersionName``.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+
+    provider: SecureTokenProvider
+    configured: bool
+    source: Literal["common", "env", "none"]
+    version_name: str | None = None
+    created_at: str | None = None
+    last4: str | None = None
+
+
+class ManagedKeyRotateRequest(BaseModel):
+    """PUT body: the new platform key value, optionally CAS-guarded.
+
+    ``expected_version_name`` is the ``versionName`` from the last status read;
+    when supplied and it no longer matches the live version, the rotate is
+    refused with 409 instead of silently overwriting another operator's
+    rotation. Omitting it forces the write (break-glass).
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, alias_generator=_camel)
+
+    value: str = Field(min_length=8, max_length=MAX_MANAGED_KEY_LENGTH)
+    expected_version_name: str | None = Field(default=None, max_length=255)
+
+    @field_validator("value")
+    @classmethod
+    def _printable(cls, value: str) -> str:
+        text = value.strip()
+        if _CONTROL_CHARS_RE.search(text):
+            raise ValueError("key value must not contain control characters")
+        if len(text) < 8:
+            raise ValueError("key value is too short")
+        return text
+

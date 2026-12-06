@@ -28,6 +28,28 @@ class OrgResponse(BaseModel):
     updated_at: datetime
 
 
+class AdminOrgRow(BaseModel):
+    """One organization as the platform admin console needs to see it.
+
+    Narrower than ``OrgResponse``: no description, no tags — the admin split is
+    default-vs-normal plus the substrate space, and every extra customer-editable
+    field on an S2S read is one more thing a caller might start trusting.
+    ``substrate_atespace`` is here because the actor-count panel addresses one
+    namespace per org and the org row is the authoritative binding.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    slug: str
+    is_default: bool = False
+    billing_status: str = "active"
+    billing_status_at: datetime | None = None
+    substrate_atespace: str = ""
+    created_at: datetime
+
+
 class BillingAdmin(BaseModel):
     """An active ORG_ADMIN, the only audience for billing alerts.
 

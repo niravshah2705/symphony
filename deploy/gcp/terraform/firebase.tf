@@ -131,6 +131,34 @@ resource "google_firebase_hosting_custom_domain" "secrets" {
   depends_on = [google_firebase_hosting_site.secrets]
 }
 
+# -----------------------------------------------------------------------------
+# Admin console site for admin.archagentix.com — a fourth Hosting site (source
+# tree admin/, target "admin", published by .github/workflows/deploy-admin.yml).
+# Static shell only; every API call goes to the admin-service Cloud Run
+# endpoint (admin_service.tf) with the Firebase ID token as bearer.
+# -----------------------------------------------------------------------------
+resource "google_firebase_hosting_site" "admin" {
+  provider = google-beta
+  project  = var.project_id
+  site_id  = local.admin_site_id
+
+  depends_on = [google_firebase_project.default]
+}
+
+resource "google_firebase_hosting_custom_domain" "admin" {
+  count = length(local.admin_domains)
+
+  provider = google-beta
+
+  project       = var.project_id
+  site_id       = google_firebase_hosting_site.admin.site_id
+  custom_domain = local.admin_domains[count.index]
+
+  wait_dns_verification = false
+
+  depends_on = [google_firebase_hosting_site.admin]
+}
+
 # Identity Platform (Firebase Authentication) project config. Manages the
 # authorized domains that sign-in popups are allowed to run on. The list mirrors
 # the live config (incl. legacy GCS origins from before the Firebase-Hosting move).
@@ -144,7 +172,7 @@ resource "google_identity_platform_config" "default" {
     "${var.project_id}.web.app",
     "storage.googleapis.com",
     "${var.spa_bucket_name}.storage.googleapis.com",
-  ], local.custom_domains, local.marketing_domains, local.secrets_domains)
+  ], local.custom_domains, local.marketing_domains, local.secrets_domains, local.admin_domains)
 
   depends_on = [google_project_service.services]
 }

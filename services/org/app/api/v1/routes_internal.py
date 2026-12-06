@@ -33,7 +33,10 @@ from app.core.timeutils import utcnow
 from app.models.enums import EnvironmentStepStatus
 from app.repositories.organization_membership_repo import OrganizationMembershipRepository
 from app.repositories.org_repo import OrgRepository
+from app.api.deps import page_params
+from app.schemas.common import Page, PageParams
 from app.schemas.org import (
+    AdminOrgRow,
     BillingAdmin,
     BillingContextResponse,
     BillingStatusResponse,
@@ -191,3 +194,20 @@ async def billing_context(
             BillingAdmin(user_id=u.id, email=u.email) for u in admins if u.email.strip()
         ],
     )
+
+
+@router.get("/orgs", response_model=Page[AdminOrgRow])
+async def list_orgs_internal(
+    params: PageParams = Depends(page_params),
+    _: None = Depends(require_internal_token),
+    session: Uow = Depends(get_session),
+):
+    """Paged cross-org roster for the platform admin console (S2S read).
+
+    The super-admin ``GET /api/v1/organizations`` derives its right from a user
+    principal; the admin service authenticates with the shared internal token
+    instead, so the read lives on this surface — same guard, no identity to
+    scope against. Read-only: nothing here mutates an organization.
+    """
+    rows, total = await OrgRepository(session).list(params)
+    return Page(data=rows, meta={"total": total, "page": params.page, "limit": params.limit})
