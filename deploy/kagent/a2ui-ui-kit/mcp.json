@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "a2ui-tools": {
+      "type": "streamable-http",
+      "url": "http://a2ui-tools.kagent.svc.cluster.local:8000/mcp"
+    }
+  }
+}
