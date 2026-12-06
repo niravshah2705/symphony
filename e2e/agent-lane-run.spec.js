@@ -106,7 +106,7 @@ function withSummary(run) {
  * `runs` is what the list route serves — pass [] for a thread that has never run;
  * `startRefusal` answers POST /runs with a stored refusal instead of a 202.
  */
-async function mockLane(page, { mode = 'on', run = withSummary(parkedRun()), runs = undefined, startRefusal = null } = {}) {
+async function mockLane(page, { mode = 'on', run = withSummary(parkedRun()), runs = undefined, startRefusal = null, open = true } = {}) {
   const requests = [];
   const state = { runReads: 0, run, runs: runs === undefined ? [rowSummary(run)] : runs };
 
@@ -173,13 +173,14 @@ async function mockLane(page, { mode = 'on', run = withSummary(parkedRun()), run
   await page.goto('/#/agent', { waitUntil: 'domcontentloaded' });
   await page.locator('[data-rail-toggle]').click();
   await expect(page.locator('.agent-workspace')).toHaveAttribute('data-rail-open', 'true');
-  await page.locator('#agent-lane-tab').click();
+  if (open) await page.locator('#agent-lane-tab').click();
 
   const lane = page.locator('#agent-details-panel');
   const bind = async () => {
     await lane.getByRole('combobox', { name: 'Workflow to run' }).selectOption('wf-lane');
   };
-  return { requests, lane, bind, reads: () => state.runReads, setRun: (next) => { state.run = next; } };
+  const openLane = async () => { await page.locator('#agent-lane-tab').click(); };
+  return { requests, lane, bind, openLane, reads: () => state.runReads, setRun: (next) => { state.run = next; } };
 }
 
 test('a lane this deployment cannot dial says so and offers no Start', async ({ page }) => {
@@ -340,6 +341,21 @@ test('a refused start keeps the plan per-step reasons on screen', async ({ page 
   // The brief is still there: a refusal is feedback about the lane, not a reason to retype it.
   await expect(lane.locator('.lane-brief')).toHaveValue('ship the release');
   expect(requests.some((r) => r.path.endsWith('/decision'))).toBe(false);
+});
+
+test('opening the agent page alone reads nothing about lanes', async ({ page }) => {
+  const { requests, lane, openLane } = await mockLane(page, { open: false });
+
+  // The rail is opt-in, and so is its traffic: a tab nobody opened must not spend a
+  // capability read, a graph list, or a poll — the page boots cold on a scale-to-zero
+  // gateway, and a hidden reader would be the one thing that keeps it warm for nothing.
+  await expect(lane.locator('.rail-intro')).toBeVisible();
+  expect(requests.filter((r) => r.path.includes('/runs'))).toEqual([]);
+  expect(requests.some((r) => r.path === '/api/workflows')).toBe(false);
+
+  await openLane();
+  await expect(lane.getByText('Pick which stored workflow to run. Nothing executes until you press Start.')).toBeVisible();
+  expect(requests.filter((r) => r.path === '/api/workflows/runs/capability').length).toBe(1);
 });
 
 test('a settled lane offers a rerun and stops polling the row', async ({ page }) => {
