@@ -23,6 +23,7 @@ const {
   removeConversation,
   getApprovalGate,
   listApprovalGates,
+  listUsageRecords,
 } = require('@software-factory/shared/store');
 const { getProjectsWithLabels, getAllProjectLabels } = require('@software-factory/shared/linear');
 const { asyncHandler } = require('@software-factory/shared/util');
@@ -48,6 +49,10 @@ const substrateRunner = require('@software-factory/shared/agent/substrate-runner
 const guardrailSpec = require('@software-factory/shared/guardrails/spec');
 const guardrailConsumers = require('@software-factory/shared/guardrails/consumers');
 const billingGate = require('@software-factory/shared/billing/gate');
+const log = require('@software-factory/shared/logger');
+const { resolveDemoChoice, DEMO_ORG_ID, DEMO_PROJECT_ID } = require('@software-factory/shared-core/workflow/demo-choices');
+const { CONFIG: CORE_CONFIG } = require('@software-factory/shared-core/config');
+const { runWithWorkspaceContext } = require('@software-factory/shared/store/workspace-context');
 const {
   requestWorkspaceContext, substrateContext, substrateAccess, listRunningActors,
 } = require('./substrate-access');
@@ -696,6 +701,91 @@ router.post(
         // has to say which one it is looking at.
         credentialWithheld: result.substrate?.credentialSync?.withheld || [],
       },
+    });
+  })
+);
+
+// POST /api/agent/demo/run — the guest demo run, reached only through the
+// gateway's /api/demo/run (internalServiceAuth guards this router). Fixed
+// attribution is the whole design: org 'demo', project 'games-demo', user
+// 'demo-anonymous' — never header-derived, so an anonymous call cannot point
+// the control plane at a tenant. The prompt comes from the server-side choice
+// table (workflow/demo-choices.js), not from the request body.
+//
+// refuseUnfunded is deliberately NOT called here: the demo org has no wallet,
+// and DEMO_BUDGET_CREDITS over the demo org's own usage rows is the cap that
+// stands in for it — a per-org spend ceiling the usage store can actually
+// answer for an unregistered 'demo' org. Do not "fix" this by adding the
+// wallet gate back; it would either always pass (no wallet state) or brick the
+// public demo on an unrelated billing lookup miss.
+router.post(
+  '/demo/run',
+  asyncHandler(async (req, res) => {
+    const organizationId = DEMO_ORG_ID;
+    const projectId = DEMO_PROJECT_ID;
+    return runWithWorkspaceContext({ organizationId, projectId }, async () => {
+      const resolved = resolveDemoChoice(req.body && req.body.choice);
+      const settings = getSettings();
+      if (!(settings.agentPattern === 'substrate' || settings.substrateUrl)) {
+        log.warn('demo_run_refused', { decision: 'demo_substrate_unavailable', orgId: organizationId });
+        return res.status(503).json({ error: 'The demo runtime is not configured here.', code: 'demo_substrate_unavailable' });
+      }
+      const budget = CORE_CONFIG.DEMO.budgetCredits;
+      const windowDays = CORE_CONFIG.DEMO.budgetWindowDays;
+      if (budget > 0) {
+        const since = Date.now() - windowDays * 24 * 60 * 60 * 1000;
+        const spent = (listUsageRecords({ orgId: organizationId }) || [])
+          .reduce((sum, r) => {
+            const value = r && r.createdAt;
+            const at = typeof value === 'number' ? value : Date.parse(String(value || ''));
+            return Number.isFinite(at) && at >= since ? sum + Number(r.costTokenCredits || 0) : sum;
+          }, 0);
+        if (spent >= budget) {
+          log.warn('demo_budget_exhausted', { decision: 'demo_budget_exhausted', orgId: organizationId, spent, budget, windowDays });
+          return res.status(503).json({
+            error: 'The guest demo budget is spent for this window — sign in to run your own agents.',
+            code: 'demo_budget_exhausted',
+          });
+        }
+      }
+      // Managed credentials resolve through the same vault path as every run;
+      // the actor env keeps the sentinel only.
+      const creds = await resolveMissingSecrets(
+        {
+          githubToken: settings.githubToken,
+          openrouterApiKey: settings.openrouterApiKey,
+          substrateApiToken: settings.substrateApiToken,
+        },
+        { organizationId, projectId }
+      );
+      const result = await substrateRunner.runPlanningOnSubstrate({
+        organizationId,
+        projectId,
+        projectName: 'Games Demo',
+        userId: 'demo-anonymous',
+        prompt: resolved.prompt,
+        // The descriptor is the run's fixed rules — this name is the whole
+        // routing decision, matching the card workflowId in workflow/demo.js.
+        workflow: 'games',
+        guardrailSpec: guardrailSpec.normalizeGuardrailSpec(settings.guardrailSpec),
+        secrets: creds,
+        substrateApiToken: creds.substrateApiToken || '',
+        traceContext: { runId: `demo-${Date.now()}` },
+      });
+      const previewBase = CORE_CONFIG.DEMO.previewBase;
+      res.json({
+        ok: true,
+        finalText: result.finalText,
+        model: result.model,
+        choice: resolved.id,
+        previewUrl: previewBase ? `${previewBase.replace(/\/$/, '')}/${resolved.id}` : '',
+        usage: result.usage || null,
+        traceId: result.traceId || null,
+        substrate: {
+          credentialSync: result.substrate?.credentialSync?.state,
+          credentialWithheld: result.substrate?.credentialSync?.withheld || [],
+        },
+      });
     });
   })
 );

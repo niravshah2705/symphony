@@ -527,6 +527,12 @@ export const api = {
   }),
   routeAgentMessage: (payload) =>
     request('/agent/message', { method: 'POST', body: JSON.stringify(payload) }),
+  // Guest demo (routes mounted before the auth gate). The body is a bare
+  // choiceId: the demo prompt is built server-side from the fixed table, and
+  // the orchestrator pins the run to the demo org. Cost is demo-org rows only.
+  runDemoChoice: (choiceId) =>
+    request('/demo/run', { method: 'POST', body: JSON.stringify({ choiceId: String(choiceId || '') }) }),
+  getDemoCost: () => request('/demo/cost'),
   // Agent Substrate (execution substrate) + unified guardrails.
   saveAgentPattern: (payload = {}) =>
     request('/agent/substrate/pattern', { method: 'POST', body: JSON.stringify(payload) }),

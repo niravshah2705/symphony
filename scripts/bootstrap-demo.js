@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Beep demo bootstrap: default namespace + default worker + the demo agent and
-// workflow, prepared for one tenant. Idempotent, `--dry-run` honest, and it never
+// Demo bootstrap: default namespace + default worker + the demo agents and
+// workflows (beep for the signed-in operator, Games Archagentix for the guest
+// demo), prepared for one tenant. Idempotent, `--dry-run` honest, and it never
 // writes or prints a credential.
 //
 // The three things this stands up, and why each is shaped the way it is:
@@ -25,7 +26,9 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const wfStore = require('@software-factory/shared-core/workflow/store');
 const model = require('@software-factory/shared-core/workflow/model');
 const { runWithWorkspaceContext } = require('@software-factory/shared-core/store/workspace-context');
-const { DEFAULT_AGENT_PROFILES, DEFAULT_DEMO_WORKFLOW, BEEP_SYSTEM_PROMPT } = require('@software-factory/shared-core/workflow-defaults');
+const { DEFAULT_AGENT_PROFILES, DEFAULT_DEMO_WORKFLOW, BEEP_SYSTEM_PROMPT, GAMES_AGENT_PROFILE, GAMES_SYSTEM_PROMPT } = require('@software-factory/shared-core/workflow-defaults');
+const wfCards = require('@software-factory/shared-core/workflow/cards');
+const { gamesDemoCard, demoGraph } = require('@software-factory/shared-core/workflow/demo');
 const { resolveSubstrateAtespace, resolveSubstrateWorkerPool } = require('@software-factory/shared-core/agent/substrate');
 const { CONFIG } = require('@software-factory/shared-core/config');
 
@@ -34,6 +37,12 @@ const TEMPLATE_ID = 'beep';
 const DEMO_AGENT_ID = 'beep-demo';
 const DEMO_AGENT_NAME = 'Agent as a Demo Agent';
 const DEMO_WORKFLOW_ID = DEFAULT_DEMO_WORKFLOW.id;
+// The guest demo pair: Games Archagentix runs for anonymous visitors, but its
+// profile, descriptor, and graph are bootstrapped like beep's so `--check`
+// catches the same class of drift (profile prompt != descriptor prompt).
+const GAMES_TEMPLATE_ID = 'games';
+const GAMES_DEMO_AGENT_ID = 'games-archagentix';
+const GAMES_DEMO_WORKFLOW_ID = 'games-demo';
 // The GKE namespace the worker pods run in; matches substrate-recreate.sh's own
 // default so the two scripts cannot stand up pools in different places.
 const WORKER_NAMESPACE_ENV = 'POOL_NS';
@@ -235,8 +244,19 @@ function stepTemplate(report) {
     const { loadWorkflow } = require('@software-factory/shared/agent/framework');
     const wf = loadWorkflow(TEMPLATE_ID);
     if (wf.systemPrompt({}) !== BEEP_SYSTEM_PROMPT) report.fail('beep.workflow.js prompt differs from the profile prompt');
+    // The guest demo pair: the profile is display, the descriptor is what a run
+    // obeys — a divergence means the anonymous card describes rules the agent
+    // never applies.
+    if (GAMES_AGENT_PROFILE.harness !== 'deepagent') {
+      report.fail(`the games demo profile must run on the deepagent harness, found "${GAMES_AGENT_PROFILE.harness}"`);
+    }
+    if (!GAMES_AGENT_PROFILE.systemPrompt || GAMES_AGENT_PROFILE.systemPrompt !== GAMES_SYSTEM_PROMPT) {
+      report.fail('the games profile has drifted from GAMES_SYSTEM_PROMPT');
+    }
+    const gamesWf = loadWorkflow(GAMES_TEMPLATE_ID);
+    if (gamesWf.systemPrompt({}) !== GAMES_SYSTEM_PROMPT) report.fail('games.workflow.js prompt differs from the profile prompt');
   } catch (err) {
-    report.fail(`beep workflow descriptor did not load: ${err.message}`);
+    report.fail(`demo workflow descriptor did not load: ${err.message}`);
   }
   const listed = wfStore.listAgentProfiles().some((p) => p.id === TEMPLATE_ID);
   log(`${PREFIX}   "${TEMPLATE_ID}" in the merged profile read: ${listed ? 'ok' : 'MISSING'}`);
@@ -246,25 +266,42 @@ function stepTemplate(report) {
 }
 
 function stepDemoAgent(report, template) {
-  step(4, 'Demo agent instance');
-  if (!template) { report.skipped('demo agent'); return; }
-  const desired = demoAgentRecord(template);
-  const current = wfStore.getAgentProfile(DEMO_AGENT_ID);
-  if (!agentDrift(current, desired)) {
-    log(`${PREFIX}   ${DEMO_AGENT_NAME}: unchanged`);
-    return;
+  step(4, 'Demo agent instances');
+  if (template) {
+    const desired = demoAgentRecord(template);
+    const current = wfStore.getAgentProfile(DEMO_AGENT_ID);
+    if (!agentDrift(current, desired)) {
+      log(`${PREFIX}   ${DEMO_AGENT_NAME}: unchanged`);
+    } else if (current && CHECK) {
+      report.fail(`${DEMO_AGENT_ID} exists and differs from the template (run without --check to update it)`);
+    } else if (DRY) {
+      log(`${PREFIX}   ${DEMO_AGENT_NAME}: would ${current ? 'update' : 'create'}`);
+    } else {
+      const result = wfStore.upsertAgentProfile(desired, { actor: 'demo-bootstrap' });
+      if (result.error) report.fail(`agent profile: ${result.error}`);
+      else log(`${PREFIX}   ${DEMO_AGENT_NAME}: ${current ? 'updated' : 'created'}`);
+    }
+  } else {
+    report.skipped('beep-demo (no platform template visible)');
   }
-  if (current && CHECK) {
-    report.fail(`${DEMO_AGENT_ID} exists and differs from the template (run without --check to update it)`);
-    return;
+  // The games clone is independent of the beep template: the guest demo must
+  // stand up even where the tenant has no beep template stored. The anonymous
+  // run itself needs neither this record nor the graph (the run path reads the
+  // descriptor), but a tenant that wants to inspect or extend the games lane
+  // gets the same starting point beep gets.
+  const gamesDesired = { ...GAMES_AGENT_PROFILE, id: GAMES_DEMO_AGENT_ID, custom: true };
+  const gamesCurrent = wfStore.getAgentProfile(GAMES_DEMO_AGENT_ID);
+  if (!agentDrift(gamesCurrent, gamesDesired)) {
+    log(`${PREFIX}   ${gamesDesired.name}: unchanged`);
+  } else if (gamesCurrent && CHECK) {
+    report.fail(`${GAMES_DEMO_AGENT_ID} exists and differs from the shipped profile (run without --check to update it)`);
+  } else if (DRY) {
+    log(`${PREFIX}   ${gamesDesired.name}: would ${gamesCurrent ? 'update' : 'create'}`);
+  } else {
+    const gamesResult = wfStore.upsertAgentProfile(gamesDesired, { actor: 'demo-bootstrap' });
+    if (gamesResult.error) report.fail(`games agent profile: ${gamesResult.error}`);
+    else log(`${PREFIX}   ${gamesDesired.name}: ${gamesCurrent ? 'updated' : 'created'}`);
   }
-  if (DRY) {
-    log(`${PREFIX}   ${DEMO_AGENT_NAME}: would create`);
-    return;
-  }
-  const result = wfStore.upsertAgentProfile(desired, { actor: 'demo-bootstrap' });
-  if (result.error) report.fail(`agent profile: ${result.error}`);
-  else log(`${PREFIX}   ${DEMO_AGENT_NAME}: ${current ? 'updated' : 'created'}`);
 }
 
 function stepDemoWorkflow(report) {
@@ -286,6 +323,27 @@ function stepDemoWorkflow(report) {
   const drifted = JSON.stringify(stripVolatile(current)) !== JSON.stringify(stripVolatile(desired));
   log(`${PREFIX}   ${DEFAULT_DEMO_WORKFLOW.name}: ${drifted ? 'drift (local edits kept — not overwritten)' : 'unchanged'}`);
   if (drifted) report.drift(`"${DEFAULT_DEMO_WORKFLOW.name}" differs from the platform default; the stored graph wins`);
+}
+
+function stepGamesWorkflow(report) {
+  step('5b', 'Games demo Workflow');
+  // The guest games lane: the same one-node graph the anonymous surface renders
+  // (workflow/demo.js), stored under the id the card points at. Built from the
+  // card so the bootstrap graph and the public projection cannot drift.
+  const gamesWorkflow = { ...demoGraph(wfCards.cardGraph(gamesDemoCard())), id: GAMES_DEMO_WORKFLOW_ID };
+  const gamesCurrent = wfStore.getWorkflow(GAMES_DEMO_WORKFLOW_ID);
+  if (!gamesCurrent) {
+    if (CHECK) { report.fail(`${GAMES_DEMO_WORKFLOW_ID} is absent`); return; }
+    if (DRY) { log(`${PREFIX}   ${gamesWorkflow.name}: would create`); return; }
+    const result = wfStore.putWorkflow(gamesWorkflow, { expectedRevision: 0, actor: 'demo-bootstrap' });
+    if (result.error) report.fail(`games workflow: ${result.error}`);
+    else log(`${PREFIX}   ${gamesWorkflow.name}: created`);
+    return;
+  }
+  const gamesDesired = model.validateWorkflowGraphV2(gamesWorkflow).workflow;
+  const gamesDrifted = JSON.stringify(stripVolatile(gamesCurrent)) !== JSON.stringify(stripVolatile(gamesDesired));
+  log(`${PREFIX}   ${gamesWorkflow.name}: ${gamesDrifted ? 'drift (local edits kept — not overwritten)' : 'unchanged'}`);
+  if (gamesDrifted) report.drift(`"${GAMES_DEMO_WORKFLOW_ID}" differs from the shipped games card; the stored graph wins`);
 }
 
 function stepPreflight(report) {
@@ -354,6 +412,7 @@ function main() {
     const template = stepTemplate(report);
     stepDemoAgent(report, template);
     stepDemoWorkflow(report);
+    stepGamesWorkflow(report);
     stepPreflight(report);
   };
   try {
@@ -366,7 +425,7 @@ function main() {
   }
 
   step(7, 'Summary');
-  log(`${PREFIX}   agent=${DEMO_AGENT_ID} workflow=${DEMO_WORKFLOW_ID} template=${TEMPLATE_ID}`);
+  log(`${PREFIX}   agent=${DEMO_AGENT_ID}+${GAMES_DEMO_AGENT_ID} workflow=${DEMO_WORKFLOW_ID}+${GAMES_DEMO_WORKFLOW_ID} template=${TEMPLATE_ID}+${GAMES_TEMPLATE_ID}`);
   if (report.skippedList.length) log(`${PREFIX}   skipped: ${report.skippedList.join('; ')}`);
   if (report.warnings.length) log(`${PREFIX}   drift: ${report.warnings.length}`);
   if (report.problems.length) {
@@ -389,4 +448,7 @@ module.exports = {
   DEMO_AGENT_NAME,
   DEMO_WORKFLOW_ID,
   TEMPLATE_ID,
+  GAMES_DEMO_AGENT_ID,
+  GAMES_DEMO_WORKFLOW_ID,
+  GAMES_TEMPLATE_ID,
 };

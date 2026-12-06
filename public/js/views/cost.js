@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { el, clear, loading, toast } from '../dom.js';
 import { formatNumber, formatDate, getLocale } from '../i18n.js';
 import { payRecharge, isSettled, packageLabel } from '../recharge.js';
+import { getAuthenticationState } from '../auth.js';
 
 // Cost monitoring + billing. Per-organization / project / user / task usage with
 // task drill-down, backed by first-party LLM metering (services/gateway billing
@@ -94,7 +95,72 @@ function sourceSeries(summary, source) {
       };
 }
 
+/**
+ * The guest demo cost tab (GET /api/demo/cost). Demo-org rows only — the
+ * server filters by the demo org, so there is nothing tenant-specific to hide
+ * here; the group-by, drill-down, wallet, and recharge surfaces of the real
+ * Cost page are simply not part of this projection.
+ */
+async function renderGuestDemoCost(view) {
+  clear(view).append(loading('Loading demo cost…'));
+  let data;
+  try {
+    data = await api.getDemoCost();
+  } catch (err) {
+    clear(view).append(
+      el('div', { class: 'page-head' }, [el('div', {}, [el('h1', {}, 'Cost'), el('p', { class: 'muted' }, 'Guest demo usage.')])]),
+      el('div', { class: 'empty operational-empty' }, [
+        el('h2', {}, 'Demo cost data is not available yet'),
+        el('p', { class: 'muted' }, (err && err.message) || 'The gateway could not be reached.'),
+      ]),
+    );
+    return;
+  }
+  const totals = (data && data.totals) || {};
+  const perRun = Array.isArray(data && data.perRun) ? data.perRun : [];
+  const rows = perRun.map((r) => el('tr', {}, [
+    el('td', {}, formatDate(r.createdAt)),
+    el('td', {}, r.model || 'unknown'),
+    el('td', {}, formatNumber(r.inputTokens || 0)),
+    el('td', {}, formatNumber(r.outputTokens || 0)),
+    el('td', {}, creditAmount(r.credits || 0)),
+  ]));
+  clear(view).append(
+    el('div', { class: 'page-head operational-head' }, [
+      el('div', {}, [
+        el('h1', {}, 'Cost'),
+        el('p', { class: 'muted' }, `Guest demo spending only — the ${Number(data && data.runs) || 0} Games Archagentix runs in the last ${Number(data && data.windowDays) || 30} days. Sign in for your organization's full cost view.`),
+      ]),
+    ]),
+    el('div', { class: 'metrics-grid' }, [
+      metric('Demo runs', formatNumber(data && data.runs)),
+      metric('Input tokens', formatNumber(totals.inputTokens || 0)),
+      metric('Output tokens', formatNumber(totals.outputTokens || 0)),
+      metric('Credits spent', creditAmount(totals.credits || 0), data && data.budgetCredits ? `Budget: ${formatNumber(data.budgetCredits)} credits / ${formatNumber(data.windowDays)}d` : undefined),
+    ]),
+    rows.length
+      ? el('table', { class: 'table' }, [
+        el('thead', {}, [el('tr', {}, [el('th', {}, 'When'), el('th', {}, 'Model'), el('th', {}, 'In'), el('th', {}, 'Out'), el('th', {}, 'Credits')])]),
+        el('tbody', {}, rows),
+      ])
+      : el('div', { class: 'empty operational-empty' }, [
+        el('h2', {}, 'No demo runs yet'),
+        el('p', { class: 'muted' }, 'Open the Agent workspace and let Games Archagentix build its first game — it will show up here.'),
+      ]),
+    el('p', { class: 'muted' }, [
+      'Only the demo organization\'s own rows are exposed on this page. ',
+      el('a', { href: '#/settings' }, 'Sign in'),
+      ' for per-project, per-user, and per-task cost with billing controls.',
+    ]),
+  );
+}
+
 export async function renderCost(view) {
+  const session = getAuthenticationState();
+  if (!session.authenticated && Boolean(session.publicDemo && session.publicDemo.cost)) {
+    await renderGuestDemoCost(view);
+    return;
+  }
   clear(view).append(loading('Loading cost & billing…'));
   let summary;
   try {

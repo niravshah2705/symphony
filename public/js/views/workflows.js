@@ -393,9 +393,10 @@ export async function renderWorkflows(view) {
   const organization = activeWorkspaceOrganization(workspace);
   const session = getAuthenticationState();
   // No organization and no session is the demo visitor: the gateway answers an
-  // anonymous GET /api/workflows with the frozen platform lane bound to the
-  // claude-code harness in the `demo` namespace, so the canvas renders it read-only
-  // instead of showing an organization picker to someone who has no organization.
+  // anonymous GET /api/workflows with the frozen single-agent demo surface —
+  // Games Archagentix on the deepagent runtime in the `demo` namespace — so the
+  // canvas renders it read-only instead of showing an organization picker to
+  // someone who has no organization.
   const demoView = !organization && !session.authenticated;
   if (!organization && !demoView) {
     clear(view).append(el('section', { class: 'workflow-page workflow-empty-state' }, [
@@ -479,7 +480,7 @@ export async function renderWorkflows(view) {
 
   function readOnlyReason() {
     if (demoView) {
-      return 'Demo workflow, shown read-only. Sign in to compose your own lane; the demo runs the claude-code harness in the demo namespace.';
+      return 'Demo workflow, shown read-only. Sign in to compose your own lane; the demo runs Games Archagentix as a deep agent in the demo namespace.';
     }
     if (!orgCanEdit) return 'Read-only organization view. An organization admin can edit these workflows.';
     if (sync.isProjectLocked()) {
@@ -925,11 +926,15 @@ export async function renderWorkflows(view) {
     const matches = (item) => !query || [item.name, item.description, item.purpose, item.category]
       .filter(Boolean).join(' ').toLowerCase().includes(query);
     // Grants filter this list for convenience only — the gateway is what actually
-    // refuses a save the persona may not make.
+    // refuses a save the persona may not make. In the demo there is nothing to
+    // filter: the served surface IS the whole palette (the one Games
+    // Archagentix profile from packages/shared-core/src/workflow/demo.js), so
+    // the static curated catalog — and its "N agents are hidden" note — never
+    // reaches an anonymous visitor.
     const allowedByPersona = (profile) => !grants || personaAllowsCategory(persona, profile.category, grants);
-    const searchableAgents = getAgentCatalog(state).filter(matches);
-    const agents = searchableAgents.filter(allowedByPersona);
-    const withheld = searchableAgents.length - agents.length;
+    const searchableAgents = (demoView ? (loaded.context.agents || []) : getAgentCatalog(state)).filter(matches);
+    const agents = demoView ? searchableAgents : searchableAgents.filter(allowedByPersona);
+    const withheld = demoView ? 0 : searchableAgents.length - agents.length;
     const contexts = getContextCatalog(state).filter(matches);
     const search = el('input', {
       type: 'search', value: paletteQuery, placeholder: 'Search agents and contexts',
@@ -2260,7 +2265,7 @@ export async function renderWorkflows(view) {
           el('span', { class: 'workflow-prototype-badge' }, 'Does not execute'),
         ]),
         el('p', {}, demoView
-          ? 'Analyze, plan, code, deploy, observe on the claude-code harness — the lane every project starts from, shown read-only. Sign in to compose your own.'
+          ? 'One agent — Games Archagentix — builds a small browser game in the demo repository and ships a playable preview on the deepagent harness, shown read-only. Sign in to compose your own lane.'
           : 'Compose curated and custom agents, execution contexts, and human decisions. Disconnected lanes are valid independent workflows.'),
         summaryHost,
       ]),

@@ -380,9 +380,119 @@ function hydratePublicAgent(scaffold, { blocked = false } = {}) {
       'notice'
     )
   );
+  // The guest demo (Games Archagentix): one card, fixed choices, anonymous run.
+  // Rendered only when the gateway advertises publicDemo.run — the flag decides
+  // what is shown; the POST /api/demo/run handler is the real boundary.
+  if (getAuthenticationState().publicDemo && getAuthenticationState().publicDemo.run) mountGuestDemoChoices(scaffold.stream);
   scaffold.root.removeAttribute('data-i18n-skip');
   scaffold.root.dataset.agentScaffold = 'public';
   setComposerReady(scaffold.root, true);
+}
+
+// ------------------------------------------------------------------ guest demo
+//
+// The view half of routes/demo.js: the card lists exactly the server-side
+// choice table (demoSurface.demoChoices, fetched from the anonymous
+// /api/workflows surface), one click appends exactly one deterministic
+// `[a2ui-action]` message (demo-choice-router.mjs) and fires exactly one
+// POST /api/demo/run. The agent itself builds and deploys; this only shows
+// the question and the playable result.
+
+let demoChoiceRouterPromise = null;
+let guestDemoRunning = false;
+
+function loadDemoChoiceRouter() {
+  if (!demoChoiceRouterPromise) demoChoiceRouterPromise = import('../demo-choice-router.mjs');
+  return demoChoiceRouterPromise;
+}
+
+function guestDemoChoiceCard(choices, onPick) {
+  const card = el('section', { class: 'route-policy-card guest-demo-card', dataset: { panelSection: 'guest-demo' } }, [
+    el('span', { class: 'route-policy-icon', 'aria-hidden': 'true' }, '▶'),
+    el('strong', {}, 'Games Archagentix — watch an agent ship a playable game'),
+    el('p', {}, 'Pick one game. The demo agent builds it in the demo repository, pushes a demo branch, and deploys a live preview you can play — no sign-in. One run at a time, rate-limited per visitor.'),
+    el('div', { class: 'guest-demo-choices' }, choices.map((choice) => {
+      const button = el('button', { type: 'button', class: 'btn guest-demo-choice', dataset: { demoChoice: choice.id } }, [
+        el('strong', {}, choice.label),
+        choice.description ? el('small', {}, choice.description) : null,
+      ]);
+      button.addEventListener('click', () => onPick(choice, card));
+      return button;
+    })),
+  ]);
+  return card;
+}
+
+function guestDemoResultCard(result) {
+  const previewUrl = String((result && result.previewUrl) || '');
+  const summary = String((result && result.finalText) || '').slice(0, 1400)
+    || 'The agent finished, but no preview URL came back. Sign in to inspect the run.';
+  return el('article', { class: 'conversation-message assistant guest-demo-result' }, [
+    el('div', { class: 'message-avatar' }, 'S'),
+    el('div', { class: 'message-copy' }, [
+      el('strong', { class: 'message-title' }, previewUrl ? 'Preview is live' : 'Demo run finished'),
+      el('p', { dataset: { userContent: 'true' } }, summary),
+      previewUrl ? el('div', { class: 'message-links' }, [
+        el('a', { class: 'btn primary', href: previewUrl, target: '_blank', rel: 'noreferrer' }, 'Open preview'),
+        el('details', { class: 'guest-demo-play' }, [
+          el('summary', {}, 'Play here'),
+          el('iframe', {
+            title: 'Demo game preview',
+            src: previewUrl,
+            loading: 'lazy',
+            // Model-generated code, contained: scripts run, but the frame never
+            // gets same-origin or top-navigation rights.
+            sandbox: 'allow-scripts',
+            class: 'guest-demo-frame',
+          }),
+        ]),
+      ]) : null,
+    ]),
+  ]);
+}
+
+async function runGuestDemoChoice(stream, choice, { appendUserMessage = true } = {}) {
+  if (guestDemoRunning) {
+    toast('The guest demo runs one build at a time — wait for the current one.', 'err');
+    return;
+  }
+  guestDemoRunning = true;
+  const router = await loadDemoChoiceRouter();
+  if (appendUserMessage) stream.append(userMessage(router.formatChoiceAction(choice.id)));
+  const pending = assistantMessage(
+    'Games Archagentix is building…',
+    `Scaffolding ${choice.label || 'the picked game'} in the demo repository, pushing the demo branch, and deploying the preview. This takes a minute or two.`,
+  );
+  pending.classList.add('is-pending');
+  stream.append(pending);
+  scrollConversationToEnd();
+  try {
+    const result = await api.runDemoChoice(choice.id);
+    if (!stream.isConnected) return;
+    pending.replaceWith(guestDemoResultCard(result));
+  } catch (error) {
+    if (!stream.isConnected) return;
+    const payloadCode = error && error.payload && error.payload.code;
+    const copy = payloadCode === 'demo_budget_exhausted'
+      ? 'The guest demo budget is spent for this window. Sign in to run your own agents.'
+      : (error && error.message) || 'The demo service did not respond. Your run did not start.';
+    pending.replaceWith(assistantMessage('The demo run did not finish.', copy, [{ label: 'Sign in for the full workspace', href: '#/settings' }], 'error'));
+  } finally {
+    guestDemoRunning = false;
+    scrollConversationToEnd();
+  }
+}
+
+function mountGuestDemoChoices(stream) {
+  api.getWorkflows().then((surface) => {
+    const choices = Array.isArray(surface && surface.demoChoices) ? surface.demoChoices : [];
+    if (!choices.length || !stream.isConnected) return;
+    const card = guestDemoChoiceCard(choices, (choice, cardEl) => {
+      cardEl.remove();
+      void runGuestDemoChoice(stream, choice);
+    });
+    stream.append(card);
+  }).catch(() => { /* the card is an enhancement; documentation search still stands alone */ });
 }
 
 /** Return the pre-rendered Agent shell, or create the same shell for a deep link. */
@@ -1098,6 +1208,27 @@ function buildComposer(stream, railBody, generation = renderGeneration) {
           'notice'
         )
       );
+    }
+
+    // Guest demo replay: the deterministic choice action — typed or restored
+    // from a public (browser-local) transcript — runs the demo instead of the
+    // documentation router. The card click lands here too on re-entry.
+    if (!getAuthenticationState().authenticated && Boolean(getAuthenticationState().publicDemo && getAuthenticationState().publicDemo.run)) {
+      const choiceRouter = await loadDemoChoiceRouter();
+      const action = choiceRouter.parseChoiceAction(outgoing);
+      if (action) {
+        send.textContent = 'Building…';
+        try {
+          await runGuestDemoChoice(stream, { id: action.choiceId }, { appendUserMessage: false });
+        } finally {
+          submitting = false;
+          if (isCurrentComposer()) {
+            send.disabled = false;
+            send.textContent = 'Send';
+          }
+        }
+        return;
+      }
     }
 
     const pending = assistantMessage('Routing your request…', 'Identifying the safest, most useful workspace path and gathering only the details it needs.');

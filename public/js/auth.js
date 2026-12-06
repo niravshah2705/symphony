@@ -25,6 +25,9 @@ let authState = Object.freeze({
   authenticated: false,
   role: 'public',
   permissions: {},
+  // Guest demo capability flags (publicAuthConfig → publicDemo). Anonymous
+  // branches refresh them; they only decide what renders.
+  publicDemo: Object.freeze({ run: false, cost: false }),
   user: null,
   error: '',
   // The End User License Agreement verdict from GET /api/auth/me:
@@ -213,7 +216,7 @@ export async function initializeAuthentication() {
     clearWorkspaceContext();
     // Trusted local dev profile: to-be-released pages stay usable without the
     // header (the deployed firebase path below still requires the opt-in).
-    return setState({ mode: 'disabled', enabled: false, authenticated: true, role: 'admin', permissions: ADMIN_PERMISSIONS, user: null, error: '', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: true });
+    return setState({ mode: 'disabled', enabled: false, authenticated: true, role: 'admin', permissions: ADMIN_PERMISSIONS, publicDemo: demoFlags(configuration), user: null, error: '', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: true });
   }
 
   const publicPermissions = configuration.publicPermissions || FALLBACK_PUBLIC_PERMISSIONS;
@@ -232,7 +235,7 @@ export async function initializeAuthentication() {
     // No signed-in user → public visitor (read-only Agent workspace).
     setAccessTokenProvider(null);
     clearWorkspaceContext();
-    return setState({ mode: 'firebase', enabled: true, authenticated: false, role: 'public', permissions: publicPermissions, user: null, error: '', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: Boolean(configuration.toBeReleasedUiEnabled) });
+    return setState({ mode: 'firebase', enabled: true, authenticated: false, role: 'public', permissions: publicPermissions, publicDemo: demoFlags(configuration), user: null, error: '', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: Boolean(configuration.toBeReleasedUiEnabled) });
   }
 
   let identity;
@@ -243,7 +246,7 @@ export async function initializeAuthentication() {
     setAccessTokenProvider(null);
     clearWorkspaceContext();
     try { await authSdk.signOut(auth); } catch (_) { /* ignore */ }
-    return setState({ mode: 'firebase', enabled: true, authenticated: false, role: 'public', permissions: publicPermissions, user: null, error: error?.message || 'This account is not allowed.', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: Boolean(configuration.toBeReleasedUiEnabled) });
+    return setState({ mode: 'firebase', enabled: true, authenticated: false, role: 'public', permissions: publicPermissions, publicDemo: demoFlags(configuration), user: null, error: error?.message || 'This account is not allowed.', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: Boolean(configuration.toBeReleasedUiEnabled) });
   }
 
   const verdict = eulaVerdict(identity);
@@ -341,6 +344,18 @@ export async function recordEulaChoice(decision) {
   setState({ eula: { accepted: record?.accepted === true, version: record?.version || '', status: record?.status || decision } });
   if (decision === 'accepted') window.location.reload();
   return record;
+}
+
+// Guest demo capability flags from /api/auth/config (publicAuthConfig →
+// publicDemo). They ride on the session state (publicDemo) so permissions.js
+// and the views read one object with no import cycle; the gateway's
+// routes/demo.js handlers are the actual boundary.
+function demoFlags(config) {
+  if (!config || !config.enabled) return Object.freeze({ run: true, cost: true });
+  return Object.freeze({
+    run: Boolean(config.publicDemo && config.publicDemo.run),
+    cost: Boolean(config.publicDemo && config.publicDemo.cost),
+  });
 }
 
 export function expireAuthentication(message = '') {

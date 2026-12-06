@@ -925,6 +925,16 @@ export function createInitialState(deps = {}) {
   };
 }
 
+// Profiles the server published for the active surface (the demo ships its own
+// Games agent, deliberately outside the curated copy above). A module registry
+// rather than a per-call dep: every re-normalization here — viewport saves, node
+// edits, upserts — must keep knowing them, or a node silently vanishes after the
+// first canvas write. Unknown profiles stay hidden, as before.
+let serverProfileIds = new Set();
+export function setServerProfileIds(ids) {
+  serverProfileIds = new Set((Array.isArray(ids) ? ids : []).map((id) => String(id)).filter(Boolean));
+}
+
 function normalizeStateWithRecovery(raw, deps = {}) {
   if (!isRecord(raw) || ![WORKFLOW_SCHEMA_VERSION, WORKFLOW_SCHEMA_VERSION_V2].includes(raw.schemaVersion)) {
     return { state: createInitialState(), recovered: true };
@@ -933,6 +943,7 @@ function normalizeStateWithRecovery(raw, deps = {}) {
   const builtInContextIds = new Set(BUILT_IN_CONTEXT_CATALOG.map((item) => item.id));
   const customAgents = [];
   const agentIds = new Set(curatedAgentIds);
+  for (const extra of serverProfileIds) agentIds.add(extra);
   for (const rawAgent of (Array.isArray(raw.customAgents) ? raw.customAgents : []).slice(0, MAX_CUSTOM_PROFILES)) {
     const result = normalizeCustomAgent(rawAgent);
     if (!result.value || agentIds.has(result.value.id)) continue;
@@ -1117,6 +1128,7 @@ export function cloneWorkflow(source, overrides = {}, deps = {}) {
 export function upsertWorkflow(state, input, deps = {}) {
   const safeState = normalizeState(state, deps);
   const agentIds = new Set(getAgentCatalog(safeState).map((item) => item.id));
+  for (const extra of serverProfileIds) agentIds.add(extra);
   const contextIds = new Set(getContextCatalog(safeState).map((item) => item.id));
   const workflow = normalizeWorkflowInternal(input, {
     deps,

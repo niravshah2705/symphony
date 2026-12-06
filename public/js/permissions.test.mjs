@@ -105,3 +105,20 @@ test('session-aware route checks preserve unrelated permission requirements', ()
   assert.equal(canAccessRoute(workspaceOperator, 'calls'), true, 'workspace write remains sufficient');
   assert.equal(canAccessRoute(workspaceOperator, 'business'), false, 'a missing planning grant remains denied');
 });
+
+test('the guest demo cost tab follows the publicDemo.capability on the session', () => {
+  const guestWithCost = Object.freeze({ ...publicSession, publicDemo: Object.freeze({ run: true, cost: true }) });
+  assert.equal(canAccessRoute(guestWithCost, 'cost'), true);
+  assert.equal(menuRouteVisible(guestWithCost, 'cost'), true, 'the capability flag is the release opt-in for this tab');
+  assert.equal(toBeReleasedBlocked(guestWithCost, 'cost'), false);
+  // The flag opens Cost and nothing else on the public surface.
+  assert.equal(menuRouteVisible(guestWithCost, 'analytics'), false);
+  assert.equal(canAccessRoute(guestWithCost, 'usage'), false);
+  // Without the flag (or with cost off), the anonymous visitor keeps the old answer.
+  assert.equal(menuRouteVisible(publicSession, 'cost'), false);
+  const guestRunOnly = Object.freeze({ ...publicSession, publicDemo: Object.freeze({ run: true, cost: false }) });
+  assert.equal(menuRouteVisible(guestRunOnly, 'cost'), false);
+  // Signed-in sessions never take the guest path: they need the real insights grant.
+  const signedInNoInsights = Object.freeze({ authenticated: true, role: 'viewer', permissions: { workspace: 'read' }, publicDemo: { run: false, cost: true } });
+  assert.equal(canAccessRoute(signedInNoInsights, 'cost'), false);
+});

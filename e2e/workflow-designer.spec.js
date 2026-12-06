@@ -8,9 +8,10 @@ const { DEFAULT_GATE_TEMPLATE, DEFAULT_GLOBAL_WORKFLOWS } = require('../packages
 
 // The signed-out read is served by the same function the gateway's
 // `publicWorkflowsHandler` calls, so the demo case proves the designer against the
-// shipping payload — an anonymous visitor gets a claude harness on every step and no
-// tenant graphs, and a hand-written stand-in could drift from that without the test
-// noticing. An empty data dir keeps the store read (stored global lanes) out of it.
+// shipping payload — an anonymous visitor gets the ONE code-built Games card on
+// the deepagent harness, and a hand-written stand-in could drift from that
+// without the test noticing. An empty data dir keeps the store read (stored
+// global lanes) out of it.
 process.env.SOFTWARE_FACTORY_DATA_DIR = process.env.SOFTWARE_FACTORY_DATA_DIR
   || require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'e2e-workflow-demo-'));
 const { demoSurface } = require('../packages/shared-core/src/workflow/demo.js');
@@ -366,6 +367,7 @@ async function installDesignerStubs(page, {
         // workspace, and the demo projection in place of a tenant's workflows.
         publicPermissions: { workspace: 'read' },
         publicWorkflows: 'demo',
+        publicDemo: { run: true, cost: true },
       });
     }
     if (pathname === '/api/auth/me') {
@@ -1240,7 +1242,7 @@ test('the locked default project refuses every edit, on its own graphs too', asy
   expectWorkflowReadsOnly(recording);
 });
 
-test('a signed-out visitor reads the card gallery and gets no editor at all', async ({ page }) => {
+test('a signed-out visitor reads the single Games demo card and gets no editor at all', async ({ page }) => {
   const recording = await installDesignerStubs(page, {
     authenticated: false,
     globals: [FULL_LIFECYCLE_LANE()],
@@ -1251,9 +1253,10 @@ test('a signed-out visitor reads the card gallery and gets no editor at all', as
 
   await openDesigner(page);
 
-  // The anonymous surface is the stored card gallery, not the platform lane: the
-  // full-lifecycle graph passed to the stub must never render.
-  await expect(page.locator('.workflow-card-gallery .workflow-card')).toHaveCount(6);
+  // The anonymous surface is the ONE code-built Games card: neither the stored
+  // gallery nor the full-lifecycle lane passed to the stub may render here.
+  await expect(page.locator('.workflow-card-gallery .workflow-card')).toHaveCount(1);
+  await expect(page.locator('.workflow-card')).toContainText('Games Archagentix');
   await expect(page.locator('.workflow-card', { hasText: 'Full lifecycle' })).toHaveCount(0);
   await expect(page.locator('.workflow-scope-badge')).toContainText('Demo');
   // The banner is read by class, not by role: a guest session also carries the
@@ -1261,21 +1264,20 @@ test('a signed-out visitor reads the card gallery and gets no editor at all', as
   const lockNote = page.locator('.workflow-readonly-banner');
   await expect(lockNote).toContainText('Demo workflow, shown read-only');
   await expect(lockNote).toContainText('demo namespace');
-  // The first card opens as a single-harness graph, rewritten onto the claude actor.
+  // The graph is the single node on the harness the demo actually runs on.
   await expect(page.locator('.workflow-node')).toHaveCount(1);
-  await expect(page.locator('.workflow-node[data-node-id="ideation"]')).toContainText('claude-code');
-  // Clicking a gallery card swaps the rendered graph to that card's single node.
-  await page.locator('.workflow-card', { hasText: 'Planner Agent' }).click();
-  await expect(page.locator('.workflow-card.active')).toContainText('Planner Agent');
-  await expect(page.locator('.workflow-node')).toHaveCount(1);
-  await expect(page.locator('.workflow-node[data-node-id="planning"]')).toContainText('claude-code');
+  await expect(page.locator('.workflow-node[data-node-id="games"]')).toContainText('deepagent');
+  // The palette serves the ONE profile: nothing is withheld, so the old
+  // "agents outside the builder persona are hidden" note must be gone.
+  await expect(page.getByText(/outside the builder persona/)).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New blank', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New custom agent', exact: true })).toBeDisabled();
   // Publishing a runtime is a role grant, not a graph edit, and an anonymous visitor
-  // holds no role at all.
-  await selectCanvasNode(page, 'Planner Agent', { nodeId: 'planning' });
-  await expect(page.getByRole('button', { name: 'Publish this node to kagent' })).toBeDisabled();
+  // holds no role at all. The demo node runs on the substrate backend, so this is the
+  // profile-publish label, not the kagent one.
+  await selectCanvasNode(page, 'Games Archagentix', { nodeId: 'games' });
+  await expect(page.getByRole('button', { name: 'Publish this profile to substrate' })).toBeDisabled();
   // The cluster is never read for a session that cannot see it.
   expect(recording.capabilitiesReads).toEqual([]);
 

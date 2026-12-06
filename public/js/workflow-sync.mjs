@@ -236,6 +236,10 @@ export function createWorkflowSync({ client, model, storage = null, organization
       throw error;
     }
 
+    const serverAgents = payload.agents || [];
+    // Server-published profiles (the demo's Games agent) become known to the
+    // canvas model for every later re-normalization, not just this read.
+    model.setServerProfileIds(serverAgents.map((profile) => profile && profile.id).filter(Boolean));
     context = {
       persona: payload.persona || null,
       grants: payload.grants || null,
@@ -243,7 +247,7 @@ export function createWorkflowSync({ client, model, storage = null, organization
       gateTemplate: payload.gateTemplate || null,
       canAdminDefaults: Boolean(payload.canAdminDefaults),
       namespace: payload.namespace || null,
-      agents: payload.agents || [],
+      agents: serverAgents,
       // Anonymous gallery (workflow/cards.js): default-type cards only; empty
       // for every authenticated payload.
       cards: payload.cards || [],

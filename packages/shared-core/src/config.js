@@ -581,6 +581,20 @@ const CODER = Object.freeze({
  */
 const DEMO = Object.freeze({
   repo: String(process.env.DEMO_GITHUB_REPO || '').trim(),
+  // Where a games-demo deploy becomes playable. The Actions workflow in the
+  // demo repo publishes under GitHub Pages, so the URL is derivable from the
+  // repo pointer (owner.github.io/name); DEMO_PREVIEW_BASE overrides it for a
+  // custom domain or project path. Non-secret, like `repo`.
+  previewBase: String(process.env.DEMO_PREVIEW_BASE || '').trim()
+    || (() => {
+      const match = /^([^/\s]+)\/([^/\s]+)$/.exec(String(process.env.DEMO_GITHUB_REPO || '').trim());
+      return match ? `https://${match[1]}.github.io/${match[2]}` : '';
+    })(),
+  // Guest-run credit cap over the trailing window; 0/unset means the budget
+  // gate is open (runs still meter, they are just not capped here). The
+  // usage-store sum is authoritative across gateway instances.
+  budgetCredits: Number(process.env.DEMO_BUDGET_CREDITS || 0) || 0,
+  budgetWindowDays: Number(process.env.DEMO_BUDGET_WINDOW_DAYS || 30) || 30,
 });
 
 /**

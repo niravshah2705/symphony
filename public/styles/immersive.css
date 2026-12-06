@@ -221,6 +221,15 @@
 .route-policy-card strong { display: block; font-size: 12px; }
 .route-policy-card p, .route-ready-copy { margin: 5px 0 0; color: var(--muted); font-family: var(--font-sans); font-size: 11px; line-height: 1.55; }
 
+.guest-demo-card { display: grid; gap: 6px; margin-top: 12px; }
+.guest-demo-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 6px; }
+.guest-demo-choice { display: grid; justify-items: start; gap: 3px; padding: 10px 12px; text-align: left; }
+.guest-demo-choice strong { display: block; font-size: 12px; }
+.guest-demo-choice small { color: var(--muted); font-size: 10px; line-height: 1.45; }
+.guest-demo-play { margin-top: 10px; }
+.guest-demo-play summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.guest-demo-frame { width: 100%; max-width: 560px; height: 380px; margin-top: 8px; border: 1px solid var(--border); border-radius: 10px; background: #000; }
+
 .knowledge-source-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 13px 0; border-bottom: 1px solid var(--border); }
 .knowledge-source-grid > div { display: grid; justify-items: center; gap: 2px; border-right: 1px solid var(--border); }
 .knowledge-source-grid > div:last-child { border-right: 0; }
