@@ -4,7 +4,7 @@ const log = require('@software-factory/shared-core/logger');
 const { createAdminApp } = require('./app');
 const { parseAllowlist } = require('./auth');
 
-const PORT = Number(process.env.PORT) || 8090;
+const PORT = Number(process.env.ADMIN_SERVICE_PORT) || Number(process.env.PORT) || 8090;
 
 function main() {
   const allowlist = parseAllowlist(process.env.ADMIN_ALLOWED_EMAILS);

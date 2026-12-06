@@ -29,9 +29,12 @@ const deployAdminYml = read('.github', 'workflows', 'deploy-admin.yml');
 test('admin service is publicly reachable but app-gated, with the documented env', () => {
   assert.match(adminTf, /ingress\s*=\s*"INGRESS_TRAFFIC_ALL"/);
   assert.match(adminTf, /resource "google_cloud_run_v2_service_iam_member" "public_reaches_admin"[\s\S]*?member\s*=\s*"allUsers"/);
-  for (const name of ['ADMIN_ALLOWED_EMAILS', 'ADMIN_UI_ORIGIN', 'ORG_URL', 'SETTINGS_URL', 'BILLING_URL', 'PORT']) {
+  // "PORT" is a Cloud Run reserved env name (declaring it fails service creation
+  // with a 400), so the port travels under the service-prefixed name.
+  for (const name of ['ADMIN_SERVICE_PORT', 'ADMIN_ALLOWED_EMAILS', 'ADMIN_UI_ORIGIN', 'ORG_URL', 'SETTINGS_URL', 'BILLING_URL']) {
     assert.ok(adminTf.includes(`${name} `) || adminTf.includes(`${name} =`), `admin env missing ${name}`);
   }
+  assert.ok(!/(^|[{,\s])PORT\s*=/.test(adminTf), 'admin_service.tf must not declare the reserved PORT env');
   // The internal token is the whole S2S authorization: same count-gating as
   // billing (no secret => no env => upstreams fail closed).
   assert.match(adminTf, /google_secret_manager_secret\.internal_api_token\[\*\]\.secret_id/);
