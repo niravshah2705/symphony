@@ -60,7 +60,7 @@ test('normalizeStore seeds and coerces the anonymous gallery collections', () =>
 });
 
 test('workflow collections shard per-record like the other collection keys', () => {
-  for (const key of ['workflows', 'agents', 'personaGrants', 'globalWorkflows', 'workflowBindings', 'workflowCards', 'atespaceAgents']) {
+  for (const key of ['workflows', 'agents', 'personaGrants', 'globalWorkflows', 'workflowBindings', 'workflowCards', 'atespaceAgents', 'workflowRuns']) {
     assert.ok(store.STORE_COLLECTION_KEYS.includes(key), `${key} must be a collection key`);
   }
   assert.ok(store.STORE_MAIN_KEYS.includes('userProfiles'));
@@ -71,6 +71,24 @@ test('workflow collections shard per-record like the other collection keys', () 
   assert.ok(store.STORE_MAIN_KEYS.includes('globalWorkflowsSeededAt'));
   assert.ok(store.STORE_MAIN_KEYS.includes('workflowCardsSeededAt'));
   assert.ok(store.STORE_MAIN_KEYS.includes('atespaceAgentsSeededAt'));
+});
+
+// A key listed in neither list is written to a document the backend never reads
+// back (prod-only data loss, green in file-backend tests); a key listed in both
+// is written twice and whichever mirror last wins decides what a read returns.
+// Neither is visible from any test that only exercises one of the two backends,
+// so the partition is asserted structurally instead.
+test('every persisted collection is a main key xor a collection key', () => {
+  const keys = Object.keys(store.normalizeStore({}));
+  assert.ok(keys.length > 20, 'normalizeStore must enumerate the whole store shape');
+  for (const key of keys) {
+    const main = store.STORE_MAIN_KEYS.includes(key);
+    const collection = store.STORE_COLLECTION_KEYS.includes(key);
+    assert.notEqual(main, collection, `${key} must be in exactly one of STORE_MAIN_KEYS / STORE_COLLECTION_KEYS (main=${main} collection=${collection})`);
+  }
+  for (const key of [...store.STORE_MAIN_KEYS, ...store.STORE_COLLECTION_KEYS]) {
+    assert.ok(keys.includes(key), `${key} is a routed key that normalizeStore does not produce`);
+  }
 });
 
 test('the global graph and project binding collections round-trip', () => {

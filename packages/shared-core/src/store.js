@@ -336,6 +336,9 @@ const DEFAULT_STORE = Object.freeze({
   // whether it is locked, and the node-level overrides. Lives in the org-rooted
   // tenant store because a project id is only meaningful inside its organization.
   workflowBindings: [],
+  // One doc per lane execution (workflow/runs.js): the linkage between a graph
+  // and the kagent A2A task ids that carried it, never the transcript itself.
+  workflowRuns: [],
   // When the tenant's graph collection was first filled. Null means "never",
   // so seeding a tenant that deleted every graph is what this timestamp
   // prevents; see `seedTenantFromDefaults` in workflow/store.js.
@@ -471,6 +474,7 @@ function normalizeStore(parsed) {
     personaGrants: Array.isArray(source.personaGrants) ? source.personaGrants : [],
     globalWorkflows: Array.isArray(source.globalWorkflows) ? source.globalWorkflows : [],
     workflowBindings: Array.isArray(source.workflowBindings) ? source.workflowBindings : [],
+    workflowRuns: Array.isArray(source.workflowRuns) ? source.workflowRuns : [],
     userProfiles: normalizeUserProfiles(source.userProfiles),
     workflowGraphsSeededAt: typeof source.workflowGraphsSeededAt === 'string' ? source.workflowGraphsSeededAt : null,
     globalWorkflowsSeededAt: typeof source.globalWorkflowsSeededAt === 'string' ? source.globalWorkflowsSeededAt : null,
@@ -531,6 +535,10 @@ const STORE_COLLECTION_KEYS = [
   // and one binding doc per project. Both are per-record for the same reason as
   // above: a graph or an override set must never grow a shared document.
   'globalWorkflows', 'workflowBindings',
+  // Lane executions (workflow/runs.js): one doc per run, because a run row grows
+  // with every node attempt and a project's history is append-only — sharing one
+  // document would both approach the 1 MB limit and clobber concurrent runs.
+  'workflowRuns',
   // Anonymous gallery: one doc per workflow card / atespace-agent display record
   // (legacy root only — workflow/cards.js, agent/atespace-store.js).
   'workflowCards', 'atespaceAgents',
