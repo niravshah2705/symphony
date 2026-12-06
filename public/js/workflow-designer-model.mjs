@@ -950,12 +950,18 @@ function normalizeStateWithRecovery(raw, deps = {}) {
   const curatedAgentIds = new Set(CURATED_AGENT_CATALOG.map((item) => item.id));
   const builtInContextIds = new Set(BUILT_IN_CONTEXT_CATALOG.map((item) => item.id));
   const customAgents = [];
-  const agentIds = new Set(curatedAgentIds);
-  for (const extra of serverProfileIds) agentIds.add(extra);
+  // A custom row is dropped when its id is a platform default the designer already
+  // holds as a constant. `serverProfileIds` is NOT in this set: the server reports a
+  // tenant's own custom agents too, and treating that as a collision would erase the
+  // authorship the component sync just read back. It only feeds node resolution below.
+  const takenAgentIds = new Set(curatedAgentIds);
+  const allowedAgentIds = new Set(curatedAgentIds);
+  for (const extra of serverProfileIds) allowedAgentIds.add(extra);
   for (const rawAgent of (Array.isArray(raw.customAgents) ? raw.customAgents : []).slice(0, MAX_CUSTOM_PROFILES)) {
     const result = normalizeCustomAgent(rawAgent);
-    if (!result.value || agentIds.has(result.value.id)) continue;
-    agentIds.add(result.value.id);
+    if (!result.value || takenAgentIds.has(result.value.id)) continue;
+    takenAgentIds.add(result.value.id);
+    allowedAgentIds.add(result.value.id);
     customAgents.push(result.value);
   }
   const customContexts = [];
@@ -973,7 +979,7 @@ function normalizeStateWithRecovery(raw, deps = {}) {
     for (const rawWorkflow of rawWorkflows.slice(0, MAX_WORKFLOWS)) {
       const workflow = normalizeWorkflowInternal(rawWorkflow, {
         deps,
-        allowedAgentIds: agentIds,
+        allowedAgentIds,
         allowedContextIds: contextIds,
       });
       if (!workflow || workflowIds.has(workflow.id)) continue;
