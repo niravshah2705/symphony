@@ -36,6 +36,10 @@ const ICON_PATHS = Object.freeze({
   pause: '<path d="M9 5v14M15 5v14"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  // Workflow canvas: the bounds of a lane. Deliberately not `play`/`stop` —
+  // those are run controls, and an end marker is a destination, not an abort.
+  'node-start': '<circle cx="12" cy="12" r="8"/><path d="m10.3 8.7 5 3.3-5 3.3V8.7Z"/>',
+  'node-end': '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.6"/>',
 });
 
 // Filled brand/marker glyphs for provider / harness / tool pickers. These are

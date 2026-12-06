@@ -17,6 +17,35 @@
 
 export const WORKFLOW_SYNC_SOURCES = Object.freeze(['server', 'imported', 'seed', 'offline']);
 
+/**
+ * The canvas's components are stored by `kind` because the two live in different
+ * collections with different rules: an agent profile can be a tenant COPY of a
+ * platform component (delete it and the default returns), while a context has no
+ * platform original. Keying the debt and the signature maps by `kind:id` keeps one
+ * ledger for both without the id namespaces colliding.
+ */
+function componentKey(kind, id) {
+  return `${kind}:${id}`;
+}
+
+/**
+ * What counts as an edit to a component. `updatedBy`/`updatedAt`/`schemaVersion`/
+ * `revision` move on every write, so a signature that included them would make each
+ * flush look like a change and re-PUT every profile forever. The canvas-normalized
+ * profile is what gets hashed on both sides: the server document carries a runtime
+ * binding the designer cannot see, and the route preserves whatever a save omits.
+ */
+function componentSignature(profile) {
+  const { updatedBy, updatedAt, schemaVersion, revision, ...rest } = profile || {};
+  return JSON.stringify(rest);
+}
+
+// Which read-list feeds which canvas collection, and what the routes call the kind.
+const COMPONENT_LISTS = Object.freeze([
+  ['agents', 'customAgents', 'agent'],
+  ['contexts', 'customContexts', 'context'],
+]);
+
 function isOfflineError(error) {
   // A network failure has no HTTP status. Anything with a status reached the
   // gateway, so the session is online and the response is a real answer.
@@ -39,6 +68,9 @@ export function createWorkflowSync({ client, model, storage = null, organization
   const signatures = new Map();
   const onServer = new Set();
   const removed = new Set();
+  const componentSignatures = new Map();
+  const componentsOnServer = new Set();
+  const componentsRemoved = new Set();
   // Graphs the server said are not writable here: a platform lane (`locked`, `scope:
   // 'global'`) and, in the locked default project, every graph in it. The canvas gates
   // its controls on this and a flush must never queue one — a 403 mid-flush would stop
@@ -49,7 +81,8 @@ export function createWorkflowSync({ client, model, storage = null, organization
   let seededExamples = false;
   let context = {
     persona: null, grants: null, personas: [], gateTemplate: null,
-    canAdminDefaults: false, namespace: null, agents: [], loaded: false,
+    canAdminDefaults: false, namespace: null, agents: [], contexts: [], loaded: false,
+    crs: [], materializedAt: null,
   };
 
   /**
@@ -91,46 +124,80 @@ export function createWorkflowSync({ client, model, storage = null, organization
   }
 
   function readDebt() {
-    const empty = { dirty: [], deleted: [] };
-    if (!storage || !debtKey()) return empty;
+    if (!storage || !debtKey()) return { dirty: [], deleted: [], components: { dirty: [], deleted: [] } };
     try {
       const raw = storage.getItem(debtKey());
       const parsed = raw ? JSON.parse(raw) : null;
-      if (!parsed || typeof parsed !== 'object') return empty;
+      if (!parsed || typeof parsed !== 'object') return { dirty: [], deleted: [], components: { dirty: [], deleted: [] } };
       const ids = (value) => (Array.isArray(value) ? value.filter((id) => typeof id === 'string') : []);
-      return { dirty: ids(parsed.dirty), deleted: ids(parsed.deleted) };
+      const components = parsed.components && typeof parsed.components === 'object' ? parsed.components : {};
+      // Both halves of the closure are seeded from the marker, so a component push
+      // cannot rewrite the graph debt it does not know about, and vice versa.
+      pendingGraphDebt = { dirty: ids(parsed.dirty), deleted: ids(parsed.deleted) };
+      componentDebt = { dirty: ids(components.dirty), deleted: ids(components.deleted) };
+      return { ...pendingGraphDebt, components: { ...componentDebt } };
     } catch (_) {
-      return empty;
+      return { dirty: [], deleted: [], components: { dirty: [], deleted: [] } };
     }
   }
 
+  /**
+   * Both halves of the marker live in one key, and each loop only ever knows its
+   * own half. `writeDebt` is the graphs' voice and `setComponentDebt` the
+   * components', so neither can drop what the other still owes by rewriting the
+   * entry with its own fields alone.
+   */
+  let pendingGraphDebt = { dirty: [], deleted: [] };
+  let componentDebt = { dirty: [], deleted: [] };
+
   function writeDebt({ dirty, deleted }) {
+    pendingGraphDebt = { dirty: [...dirty], deleted: [...deleted] };
     if (!storage || !debtKey()) return;
     try {
-      if (dirty.length || deleted.length) storage.setItem(debtKey(), JSON.stringify({ dirty, deleted }));
+      const owed = pendingGraphDebt.dirty.length || pendingGraphDebt.deleted.length
+        || componentDebt.dirty.length || componentDebt.deleted.length;
+      if (owed) storage.setItem(debtKey(), JSON.stringify({ ...pendingGraphDebt, components: { ...componentDebt } }));
       else storage.removeItem(debtKey());
     } catch (_) {
       // The draft is the durable copy; losing the marker costs a redundant push.
     }
   }
 
+  function setComponentDebt(next) {
+    componentDebt = { dirty: [...((next && next.dirty) || [])], deleted: [...((next && next.deleted) || [])] };
+    writeDebt(pendingGraphDebt);
+  }
+
   function recordRevisions(payload) {
     revisions.clear();
     onServer.clear();
     removed.clear();
+    componentsOnServer.clear();
+    componentsRemoved.clear();
     for (const workflow of payload.workflows || []) {
       if (!workflow || !workflow.id) continue;
       onServer.add(workflow.id);
       if (Number.isInteger(workflow.revision)) revisions.set(workflow.id, workflow.revision);
     }
+    for (const [listKey, , kind] of COMPONENT_LISTS) {
+      for (const profile of payload[listKey] || []) {
+        // Only a tenant row is a component this browser may write. A platform default
+        // arrives in the same list as the merged view of a browser constant, and a PUT
+        // of one would create the row that constant claims to override — from fields
+        // the platform document does not even carry.
+        if (!profile || !profile.id || profile.custom !== true) continue;
+        const key = componentKey(kind, profile.id);
+        componentsOnServer.add(key);
+      }
+    }
   }
 
   /**
-   * Which graphs the server already holds verbatim. Without it a flush would PUT
-   * every graph on every keystroke — and merely switching the active workflow,
-   * which changes no graph at all, would write the whole collection. The
-   * signature is taken from the canvas state rather than the server payload so
-   * both sides of the comparison are normalized the same way.
+   * Which graphs and components the server already holds verbatim. Without it a
+   * flush would PUT everything on every keystroke — and merely switching the active
+   * workflow, which changes nothing at all, would write the whole collection. The
+   * signature is taken from the canvas state rather than the server payload so both
+   * sides of the comparison are normalized the same way.
    */
   function contentSignature(workflow) {
     const { revision, ...rest } = workflow || {};
@@ -139,8 +206,14 @@ export function createWorkflowSync({ client, model, storage = null, organization
 
   function recordContent(state) {
     signatures.clear();
+    componentSignatures.clear();
     for (const workflow of (state && state.workflows) || []) {
       if (workflow && workflow.id) signatures.set(workflow.id, contentSignature(workflow));
+    }
+    for (const [, stateKey, kind] of COMPONENT_LISTS) {
+      for (const profile of (state && state[stateKey]) || []) {
+        if (profile && profile.id) componentSignatures.set(componentKey(kind, profile.id), componentSignature(profile));
+      }
     }
   }
 
@@ -158,6 +231,10 @@ export function createWorkflowSync({ client, model, storage = null, organization
         locked.add(workflow.id);
       }
     }
+    // A component has no client-side lock. A platform default is filtered out as a
+    // tenant row (`custom !== true`) and a locked lane's own profile is refused by the
+    // route, so the server decides those two — and in the locked default project the
+    // canvas cannot edit anything in the first place.
   }
 
   /**
@@ -180,8 +257,34 @@ export function createWorkflowSync({ client, model, storage = null, organization
     return [...hidden];
   }
 
+  /**
+   * The tenant's own components: what the server saved, with this browser's
+   * unpushed edits winning for the ids it owes and its pending deletions removed.
+   * A platform default is not here — it has no tenant document, and the canvas
+   * carries its copy as a constant.
+   */
+  function customComponents(payload, draft, debt = null) {
+    const owed = new Set((debt && debt.components.dirty) || []);
+    const gone = new Set((debt && debt.components.deleted) || []);
+    const out = {};
+    for (const [listKey, stateKey, kind] of COMPONENT_LISTS) {
+      const local = (draft && Array.isArray(draft[stateKey]) ? draft[stateKey] : []).filter((profile) => profile && profile.id);
+      const rows = (payload[listKey] || []).filter((profile) => profile && profile.id && profile.custom === true);
+      const list = rows
+        .filter((row) => !gone.has(componentKey(kind, row.id)))
+        .map((row) => (owed.has(componentKey(kind, row.id)) ? local.find((profile) => profile.id === row.id) || row : row));
+      const kept = new Set(list.map((row) => row.id));
+      for (const profile of local) {
+        if (gone.has(componentKey(kind, profile.id)) || kept.has(profile.id)) continue;
+        list.push(profile);
+      }
+      out[stateKey] = list;
+    }
+    return out;
+  }
+
   /** Build canvas state from a server payload, falling back to the local draft. */
-  function stateFrom(payload, draft, { schemaVersion = 2 } = {}) {
+  function stateFrom(payload, draft, { schemaVersion = 2, components = null } = {}) {
     const built = model.normalizeState({
       schemaVersion,
       activeWorkflowId: payload.activeWorkflowId
@@ -189,8 +292,8 @@ export function createWorkflowSync({ client, model, storage = null, organization
         || (payload.workflows && payload.workflows[0] && payload.workflows[0].id)
         || '',
       workflows: payload.workflows || [],
-      customAgents: (draft && draft.customAgents) || [],
-      customContexts: (draft && draft.customContexts) || [],
+      customAgents: components ? components.customAgents : ((draft && draft.customAgents) || []),
+      customContexts: components ? components.customContexts : ((draft && draft.customContexts) || []),
     });
     return built && built.state ? built.state : built;
   }
@@ -200,8 +303,9 @@ export function createWorkflowSync({ client, model, storage = null, organization
    * created but never pushed, and deletions the server has not seen. Anything
    * not in the debt keeps the server's copy, so a teammate's newer work wins.
    */
-  function mergeDebt(serverState, draft, debt) {
-    if (!debt.dirty.length && !debt.deleted.length) return serverState;
+  function mergeDebt(serverState, draft, debt, components) {
+    const owesComponents = debt.components.dirty.length || debt.components.deleted.length;
+    if (!debt.dirty.length && !debt.deleted.length && !owesComponents) return serverState;
     const deleted = new Set(debt.deleted);
     const owed = new Set(debt.dirty);
     const byId = new Map(((draft && draft.workflows) || []).map((graph) => [graph.id, graph]));
@@ -212,7 +316,118 @@ export function createWorkflowSync({ client, model, storage = null, organization
       if (deleted.has(id) || !byId.has(id)) continue;
       if (!graphs.some((graph) => graph.id === id)) graphs.push(byId.get(id));
     }
-    return stateFrom({ workflows: graphs }, draft);
+    return stateFrom({ workflows: graphs }, draft, { components });
+  }
+
+  /**
+   * Push the canvas's agent and context profiles, then the pending deletions.
+   *
+   * This runs before the graph loop for one reason: a step whose profile the catalog
+   * does not have is dropped when the canvas re-reads the state, so a graph that
+   * arrives first describes a lane the next reload shortens. And the card body is
+   * what gets PUT — never the server document it came from. The route keeps the
+   * runtime binding a field the request omits, so an edit here cannot undo a
+   * materialization, and the designer has no way to write a credential into a profile
+   * by keeping it in a local copy of the document.
+   *
+   * A component the gateway refuses is recorded and left alone rather than aborting
+   * the flush: the graphs behind it are still the operator's own work, and one locked
+   * profile in a shared default project must not make the whole canvas unsavable.
+   */
+  async function flushComponents(state, outstanding) {
+    const problems = [];
+    for (const [, stateKey, kind] of COMPONENT_LISTS) {
+      const save = kind === 'agent' ? client.putWorkflowAgent : client.putWorkflowContext;
+      const drop = kind === 'agent' ? client.deleteWorkflowAgent : client.deleteWorkflowContext;
+      if (typeof save !== 'function' || typeof drop !== 'function') continue;
+      const prefix = `${kind}:`;
+      const bare = (key) => key.slice(prefix.length);
+      const profiles = ((state && state[stateKey]) || []).filter((profile) => profile && profile.id);
+      const present = new Set(profiles.map((profile) => profile.id));
+      // The marker's half for this kind, plus anything the canvas holds that the
+      // server does not have verbatim. A profile deleted since it was marked dirty is
+      // not dirty any more: the deletion below is the request that describes it.
+      const dirty = new Set(
+        (outstanding.components.dirty || [])
+          .filter((key) => key.startsWith(prefix) && present.has(bare(key))),
+      );
+      for (const profile of profiles) {
+        const key = componentKey(kind, profile.id);
+        // No client-side lock here, unlike a graph: the gateway refuses a write to a
+        // profile a locked lane references, and a platform default has no tenant row to
+        // overwrite. A refusal arrives as `problems` below, not as a skipped request.
+        if (!componentsOnServer.has(key) || componentSignatures.get(key) !== componentSignature(profile)) dirty.add(key);
+      }
+      const deletions = [...new Set([...componentsRemoved, ...(outstanding.components.deleted || [])])].filter(
+        (key) => key.startsWith(prefix) && !present.has(bare(key)),
+      );
+      let owed = { dirty: [...dirty], deleted: deletions };
+      const owe = () => setComponentDebt(owed);
+      owe();
+      for (const key of deletions) {
+        try {
+          await drop(bare(key));
+          componentsOnServer.delete(key);
+          componentSignatures.delete(key);
+        } catch (error) {
+          if (isOfflineError(error)) return { offline: true, problems };
+          problems.push({ kind, id: bare(key), error });
+        }
+        owed = { dirty: [...dirty], deleted: owed.deleted.filter((pending) => pending !== key) };
+        owe();
+      }
+      for (const profile of profiles) {
+        const key = componentKey(kind, profile.id);
+        if (!dirty.has(key)) continue;
+        const signature = componentSignature(profile);
+        try {
+          await save(profile.id, profile);
+        } catch (error) {
+          if (isOfflineError(error)) return { offline: true, problems };
+          // The write was answered, so this profile is not owed work: re-trying a
+          // refusal on every keystroke would only spam the audit log. The caller
+          // reports it, and the next load reconciles against the server copy.
+          problems.push({ kind, id: profile.id, error });
+        }
+        componentsOnServer.add(key);
+        componentSignatures.set(key, signature);
+        dirty.delete(key);
+        owed = { dirty: [...dirty], deleted: owed.deleted };
+        owe();
+      }
+      componentsRemoved.forEach((pending) => {
+        if (pending.startsWith(prefix) && !deletions.includes(pending)) componentsRemoved.delete(pending);
+      });
+    }
+    setComponentDebt({ dirty: [], deleted: [] });
+    componentsRemoved.clear();
+    return { problems };
+  }
+
+  /**
+   * A component the operator deleted in the canvas, remembered until the server
+   * agrees. Only a row the server confirmed is owed a DELETE: a profile created and
+   * removed in the same session never reached it, and sending the request anyway would
+   * answer 404 on every save after.
+   */
+  function forgetComponent(kind, id) {
+    const key = componentKey(kind, id);
+    if (componentsOnServer.has(key)) componentsRemoved.add(key);
+    componentSignatures.delete(key);
+    return true;
+  }
+
+  /**
+   * Take the project's placement row from a materialize response into the read
+   * context, so the panel that lists what the namespace holds is accurate the
+   * moment the write succeeds rather than after a reload. Only these two fields:
+   * `locked` and `namespace` come from the same row but are the server's verdict on
+   * the whole read, and a partial overwrite of those would misreport editability.
+   */
+  function recordMaterialized(binding) {
+    if (!binding || typeof binding !== 'object') return;
+    context.crs = Array.isArray(binding.crs) ? binding.crs : context.crs;
+    context.materializedAt = binding.materializedAt || context.materializedAt;
   }
 
   async function load() {
@@ -251,6 +466,9 @@ export function createWorkflowSync({ client, model, storage = null, organization
       // Anonymous gallery (workflow/cards.js): default-type cards only; empty
       // for every authenticated payload.
       cards: payload.cards || [],
+      contexts: payload.contexts || [],
+      crs: Array.isArray(payload.crs) ? payload.crs : [],
+      materializedAt: payload.materializedAt || null,
       loaded: true,
     };
     recordLocks(payload);
@@ -279,25 +497,35 @@ export function createWorkflowSync({ client, model, storage = null, organization
       // migration read is either a tenant that stopped seeding (the marker is
       // already set and its graphs were deleted) or an import the server
       // refused. Use the built-in examples rather than showing a blank canvas.
-      recordRevisions({ workflows: [] });
+      recordRevisions({ workflows: [], agents: payload.agents, contexts: payload.contexts });
+      // A tenant can hold components with no graphs: every lane deleted but the
+      // profiles kept. Seeding the examples must not hide them, or the next save
+      // would treat them as new authorship and the person loses their own list.
+      const authored = customComponents(payload, null);
       const seeded = model.createInitialState();
+      seeded.customAgents = authored.customAgents;
+      seeded.customContexts = authored.customContexts;
       recordContent(seeded);
       seededExamples = true;
       return { state: seeded, source: 'seed', context: { ...context } };
     }
 
-    recordRevisions({ workflows });
+    recordRevisions({ workflows, agents: payload.agents, contexts: payload.contexts });
     seededExamples = false;
-    const serverState = stateFrom({ workflows }, draft);
+    // The signatures that decide what counts as an edit come from the SERVER's copy,
+    // so a local edit the last flush never sent stays dirty through this load.
+    const serverState = stateFrom({ workflows }, draft, { components: customComponents(payload, null) });
     const hiddenProfiles = findHiddenSteps(workflows, serverState);
     recordContent(serverState);
-    const state = mergeDebt(serverState, draft, debt);
+    const state = mergeDebt(serverState, draft, debt, customComponents(payload, draft, debt));
     offline = false;
     writeDraft(state);
     // An interrupted save resumes here rather than being rolled back by the load
     // that follows it. The push is revision-checked, so a teammate who saved
     // first turns this into a conflict instead of being overwritten.
-    if ((debt.dirty.length || debt.deleted.length) && canWrite) {
+    const owesAnything = debt.dirty.length || debt.deleted.length
+      || debt.components.dirty.length || debt.components.deleted.length;
+    if (owesAnything && canWrite) {
       return { state, source, sync: await flush(state), hiddenProfiles, context: { ...context } };
     }
     return { state, source, hiddenProfiles, context: { ...context } };
@@ -317,7 +545,15 @@ export function createWorkflowSync({ client, model, storage = null, organization
     if (!canWrite) return { status: 'readonly', draftWarning, context: { ...context } };
     if (offline) return { status: 'offline', draftWarning, context: { ...context } };
 
+    let componentProblems = [];
     try {
+      const outstanding = readDebt();
+      const components = await flushComponents(state, outstanding);
+      componentProblems = components.problems;
+      if (components.offline) {
+        offline = true;
+        return { status: 'offline', draftWarning, componentProblems: components.problems, context: { ...context } };
+      }
       if (seededExamples) {
         // The canvas is showing built-in examples this tenant does not have.
         // Adopt them with one transactional import rather than creating each
@@ -327,18 +563,17 @@ export function createWorkflowSync({ client, model, storage = null, organization
         if (!list.length) {
           return { status: 'error', error: new Error('The workflow could not be saved.'), draftWarning, context: { ...context } };
         }
-        recordRevisions({ workflows: list });
+        recordRevisions({ workflows: list, agents: context.agents, contexts: context.contexts });
         recordContent(state);
         seededExamples = false;
         if (adopted.skipped) {
           return { status: 'conflict', serverWorkflows: list, draftWarning, context: { ...context } };
         }
-        return { status: 'saved', workflows: list, draftWarning, context: { ...context } };
+        return { status: 'saved', workflows: list, draftWarning, componentProblems: components.problems, context: { ...context } };
       }
       // A delete is only sent if the graph is still absent at push time: undoing
       // a deletion, or re-creating the same id, must not delete the new content.
       const present = new Set((state.workflows || []).map((workflow) => workflow.id));
-      const outstanding = readDebt();
       // A locked graph is never owed, never deleted, never created. The debt keys are
       // per-organization, so a lane that became read-only after an earlier edit stops
       // pushing rather than failing the whole flush.
@@ -388,7 +623,7 @@ export function createWorkflowSync({ client, model, storage = null, organization
       return { status: 'error', error, draftWarning, context: { ...context } };
     }
 
-    return { status: 'saved', draftWarning, context: { ...context } };
+    return { status: 'saved', draftWarning, componentProblems, context: { ...context } };
   }
 
   function forget(id) {
@@ -406,6 +641,8 @@ export function createWorkflowSync({ client, model, storage = null, organization
     load,
     flush,
     forget,
+    forgetComponent,
+    recordMaterialized,
     isOffline: () => offline,
     setOnline: () => { offline = false; },
     revisionOf,

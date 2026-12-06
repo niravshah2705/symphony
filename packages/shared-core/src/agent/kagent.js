@@ -258,17 +258,83 @@ function createKagentClient(config = CONFIG.KAGENT, requestImpl = null) {
     throw new Error(`kagent delete ${kind}/${name} failed: ${res.status}`);
   }
 
+  /**
+   * Which versions of the API group the cluster actually serves.
+   *
+   * The reason this is a separate read rather than an error parsed out of a
+   * failed `list`: a 404 and a wrong-version 200 look identical from a
+   * collection fetch (both throw) and mean opposite things to an operator. One
+   * says kagent is not installed here, the other says it is installed at a
+   * version this code renders CRs for badly — and only the second is fixed by
+   * upgrading. Never throws: a caller asking what is deployed should still get
+   * an answer when nothing is.
+   */
+  async function discoverApiVersions() {
+    const shape = { group: cfg.group, expected: cfg.version, served: [], storage: '' };
+    let res;
+    try {
+      res = await request('GET', `/apis/${cfg.group}`);
+    } catch (error) {
+      return { ok: false, code: 'kagent_api_unreadable', ...shape, error: String(error.message || error).slice(0, 200) };
+    }
+    if (res.status === 404) return { ok: false, code: 'kagent_crd_missing', ...shape };
+    if (res.status !== 200) {
+      return { ok: false, code: 'kagent_api_unreadable', ...shape, error: `${res.status} ${String(res.text || '').slice(0, 160)}` };
+    }
+    const versions = Array.isArray(res.body && res.body.versions) ? res.body.versions : [];
+    const served = versions.map((row) => String((row && row.version) || '')).filter(Boolean);
+    const storage = (versions.find((row) => row && row.storage) || {}).version || '';
+    const found = { ...shape, served, storage };
+    if (!served.includes(cfg.version)) return { ok: false, code: 'kagent_version_mismatch', ...found };
+    return { ok: true, ...found };
+  }
+
+  /**
+   * Everything in the namespace that a designed binding can point at, and
+   * everything the render path assumes already exists.
+   *
+   * All six kinds, not the four the inspector's dropdowns need: an Agent name
+   * that is already taken and an EgressPolicy that a node references but the
+   * namespace does not have are both cluster facts a publish discovers too late,
+   * and the preflight report reads them from here.
+   */
   async function capabilities() {
-    const [harnesses, modelConfigs, remoteMcpServers, agentTemplates] = await Promise.all([
-      list('harness'), list('modelConfig'), list('remoteMcpServer'), list('agentTemplate'),
+    // Explicit payload keys: the naive plural would answer `harnesss`, and the
+    // browser reads these names as the shape of the response.
+    const reads = [
+      { kind: 'harness', key: 'harnesses' },
+      { kind: 'modelConfig', key: 'modelConfigs' },
+      { kind: 'remoteMcpServer', key: 'remoteMcpServers' },
+      { kind: 'agentTemplate', key: 'agentTemplates' },
+      { kind: 'agent', key: 'agents' },
+      { kind: 'egressPolicy', key: 'egressPolicies' },
+    ];
+    const settled = await Promise.all([
+      ...reads.map((row) => list(row.kind).then((items) => ({ ...row, items }), (error) => ({ ...row, error }))),
+      discoverApiVersions(),
     ]);
-    return {
-      namespace: cfg.namespace,
-      harnesses: harnesses.map((item) => item.metadata.name),
-      modelConfigs: modelConfigs.map((item) => item.metadata.name),
-      remoteMcpServers: remoteMcpServers.map((item) => item.metadata.name),
-      agentTemplates: agentTemplates.map((item) => item.metadata.name),
-    };
+    const api = settled[settled.length - 1];
+    const names = (items) => items.map((item) => (item && item.metadata && item.metadata.name) || '').filter(Boolean);
+    const out = { namespace: cfg.namespace, api };
+    const problems = [];
+    for (const row of settled.slice(0, reads.length)) {
+      if (row.error) {
+        // One kind missing from an older release must not blank the other five:
+        // the list is reported empty *and* unreadable, which are different facts
+        // to an operator deciding whether to type a name into a dropdown.
+        out[row.key] = [];
+        problems.push({ kind: row.kind, error: String(row.error.message || row.error).slice(0, 200) });
+        continue;
+      }
+      out[row.key] = names(row.items);
+    }
+    if (problems.length === reads.length) {
+      // Nothing answered at all: that is an unreadable cluster, and the caller
+      // needs a failure it can show rather than six empty dropdowns.
+      throw new Error(problems[0].error);
+    }
+    if (problems.length) out.problems = problems;
+    return out;
   }
 
   /** Publish one designed agent profile: validate, render, apply. */
@@ -314,7 +380,7 @@ function createKagentClient(config = CONFIG.KAGENT, requestImpl = null) {
     }
   }
 
-  return { enabled, list, get, apply, remove, capabilities, publishProfile, unpublishProfile, status, render: renderAgentCrd };
+  return { enabled, list, get, apply, remove, capabilities, discoverApiVersions, publishProfile, unpublishProfile, status, render: renderAgentCrd };
 }
 
 const shared = createKagentClient();

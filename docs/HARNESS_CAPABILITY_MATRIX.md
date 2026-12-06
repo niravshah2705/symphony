@@ -30,11 +30,25 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | Qoder | `qoder` | `stream-mapped` + `scaffold-experimental` | `go/harness/qoder` (new) |
 
 Design-time selectable harness names live in `HARNESS_OPTIONS`
-(`packages/shared-core/src/workflow/model.js:13`, mirrored in
+(`packages/shared-core/src/workflow/model.js:25`, mirrored in
 `public/js/workflow-designer-model.mjs:34`, pinned by
 `public/js/workflow-designer-model.parity.test.mjs`). The SDK/artifact pipeline catalog is a
 separate vocabulary in `packages/shared-core/src/agent/harness-catalog.json` (see PR-2 note at the
 bottom).
+
+A stored node's `harness` is not limited to that list: a name the cluster reported from
+`GET /api/workflows/kagent/capabilities` is kept when it is a valid Kubernetes name, so a
+tenant-authored Harness is bindable without a code change here. What the list *does* decide is
+which of the CRD's four engine keys (`kagent|codex|claude|byo`) a designer name renders on —
+`HARNESS_ENGINES` in `packages/shared-core/src/workflow/materialize.js` maps `claude-code`,
+`codex` and `kagent`, and everything else falls back to the `kagent` engine key. The five
+generic runtimes therefore render as an ordinary kagent Harness here even though this table
+says their in-cluster door is `byo`: a `byo` Harness is only valid with a pinned
+`spec.workload.image`, and `renderRuntimeCrss` deliberately never writes an image tag (§5.1 of
+[`WORKFLOWS_APPLICATION_FLOW.md`](./WORKFLOWS_APPLICATION_FLOW.md)). `harnessEngineInfo` answers
+`mapped: false` for those rows and `POST /api/workflows/:id/preflight` raises
+`harnessEngineUnmapped`, so the mismatch is visible in the designer instead of becoming a
+`Ready=False` Agent in a namespace.
 
 ## 1. Capability matrix
 

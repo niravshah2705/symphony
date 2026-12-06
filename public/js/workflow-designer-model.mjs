@@ -28,8 +28,15 @@ export const AGENT_MODEL_PREFERENCES = Object.freeze([
 // packages/shared-core/src/workflow/model.js — workflow-designer-model.parity.test.mjs pins them.
 export const WORKFLOW_SCHEMA_VERSION_V2 = 2;
 export const WORKFLOW_SCHEMA_VERSION_V3 = 3;
-export const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate']);
+export const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate', 'start', 'end']);
 export const WORKFLOW_NODE_BACKENDS = Object.freeze(['substrate', 'kagent']);
+// Kinds that never reference a component: no refId is required, and none is kept.
+export const NODE_KINDS_WITHOUT_REF = Object.freeze(['approval', 'gate', 'start', 'end']);
+export const NODE_KIND_DEFAULT_NAMES = Object.freeze({
+  approval: 'Human approval',
+  start: 'Start',
+  end: 'End',
+});
 export const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
 // No MODEL_FAMILIES array here on purpose: the vocabulary is
 // packages/shared-core/src/agent/registry/model-families.json, which the gateway
@@ -751,8 +758,9 @@ function normalizeNode(input, { usedIds = new Set(), deps = {}, allowedAgentIds,
   const id = stableId(input.id) || nextId('node', usedIds, deps);
   if (usedIds.has(id)) return null;
   const kind = input.kind;
-  const refId = kind === 'approval' || kind === 'gate' ? null : stableId(input.refId);
-  if (kind !== 'approval' && kind !== 'gate' && !refId) return null;
+  const withoutRef = NODE_KINDS_WITHOUT_REF.includes(kind);
+  const refId = withoutRef ? null : stableId(input.refId);
+  if (!withoutRef && !refId) return null;
   if (kind === 'agent' && allowedAgentIds && !allowedAgentIds.has(refId)) return null;
   if (kind === 'environment' && allowedContextIds && !allowedContextIds.has(refId)) return null;
   if (unsafeText(input.name) || unsafeText(input.description)) return null;
@@ -760,7 +768,7 @@ function normalizeNode(input, { usedIds = new Set(), deps = {}, allowedAgentIds,
     id,
     kind,
     refId,
-    name: plainText(input.name, 120) || (kind === 'approval' ? 'Human approval' : 'Untitled step'),
+    name: plainText(input.name, 120) || NODE_KIND_DEFAULT_NAMES[kind] || 'Untitled step',
     description: plainText(input.description, 600),
     x: finiteNumber(input.x),
     y: finiteNumber(input.y),

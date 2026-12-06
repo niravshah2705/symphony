@@ -89,6 +89,10 @@ const NODE_WIDTH = 310;
 const GATE_NODE_WIDTH = 150;
 const NODE_ANCHOR_Y = 58;
 const GATE_NODE_ANCHOR_Y = 29;
+// Start and End are lane markers rather than steps: a compact pill, so the lane
+// reads as begin → work → done instead of three cards of identical weight.
+const MARKER_NODE_WIDTH = 178;
+const MARKER_NODE_ANCHOR_Y = 28;
 const GRID_SIZE = 20;
 const MIN_ZOOM = 0.3;
 const MAX_ZOOM = 1.4;
@@ -236,6 +240,8 @@ function nodeLabel(node, state) {
   if (node.name) return node.name;
   if (node.kind === 'agent') return findAgentProfile(node.refId, state)?.name || 'Agent';
   if (node.kind === 'environment') return findContextProfile(node.refId, state)?.name || 'Context';
+  if (node.kind === 'start') return 'Start';
+  if (node.kind === 'end') return 'End';
   return 'Human approval';
 }
 
@@ -247,6 +253,8 @@ function nodeDescription(node, state) {
   }
   if (node.kind === 'environment') return findContextProfile(node.refId, state)?.description || 'Execution context';
   if (node.kind === 'gate') return gateSummaryText(node.gateConfig?.cards);
+  if (node.kind === 'start') return 'Where this lane begins: the request that opens it.';
+  if (node.kind === 'end') return 'Where this lane is done: what it hands back.';
   return Array.isArray(node.reviewCriteria) && node.reviewCriteria.length
     ? node.reviewCriteria.join(' · ')
     : 'Review evidence before downstream work continues.';
@@ -262,12 +270,20 @@ function gateBadge(node) {
     : `${verdict.met}/${verdict.total} cards met`;
 }
 
+function isMarkerNode(node) {
+  return Boolean(node) && (node.kind === 'start' || node.kind === 'end');
+}
+
 function nodeWidth(node) {
-  return node && node.kind === 'gate' ? GATE_NODE_WIDTH : NODE_WIDTH;
+  if (!node) return NODE_WIDTH;
+  if (node.kind === 'gate') return GATE_NODE_WIDTH;
+  return isMarkerNode(node) ? MARKER_NODE_WIDTH : NODE_WIDTH;
 }
 
 function nodeAnchorY(node) {
-  return node && node.kind === 'gate' ? GATE_NODE_ANCHOR_Y : NODE_ANCHOR_Y;
+  if (!node) return NODE_ANCHOR_Y;
+  if (node.kind === 'gate') return GATE_NODE_ANCHOR_Y;
+  return isMarkerNode(node) ? MARKER_NODE_ANCHOR_Y : NODE_ANCHOR_Y;
 }
 
 /** What the gate actually scores — the caption lists the cards, not a restate of the verdict. */
@@ -283,6 +299,8 @@ function nodeKindLabel(node, state) {
   if (node.kind === 'approval') return 'Human gate';
   if (node.kind === 'gate') return 'Decision gate';
   if (node.kind === 'environment') return 'Environment';
+  if (node.kind === 'start') return 'Start';
+  if (node.kind === 'end') return 'End';
   return findAgentProfile(node.refId, state)?.category || 'Agent';
 }
 
@@ -290,6 +308,8 @@ function nodeIconName(node) {
   if (node.kind === 'approval') return 'check';
   if (node.kind === 'gate') return 'board';
   if (node.kind === 'environment') return 'sliders';
+  if (node.kind === 'start') return 'node-start';
+  if (node.kind === 'end') return 'node-end';
   return 'spark';
 }
 
@@ -320,6 +340,8 @@ function nodeStatusChip(node, summary) {
   }
   if (node.kind === 'approval') return node.requiredRole || 'Human gate';
   if (node.kind === 'environment') return 'Context';
+  if (node.kind === 'start') return 'Entry';
+  if (node.kind === 'end') return 'Exit';
   const spec = node.kagentSpec || {};
   return node.refId || spec.modelConfig || node.systemPrompt ? 'Configured' : 'Needs config';
 }
@@ -532,6 +554,16 @@ export async function renderWorkflows(view) {
     syncedWithServer = result.status === 'saved' || syncedWithServer;
     if (result.status === 'saved') {
       dirty = false;
+      // A component the server refused is not a failed save — the graphs went out — but
+      // it is a profile whose server copy now differs from this canvas, and the next
+      // reload will show that difference. Say so instead of claiming a clean save.
+      const refused = (result.componentProblems || []).length;
+      if (refused) {
+        const what = refused === 1 ? 'component' : 'components';
+        setSaveStatus(`Saved · ${refused} ${what} not accepted by the server`, 'error');
+        if (saveButton) saveButton.textContent = 'Saved';
+        return;
+      }
       setSaveStatus(`Saved · in database${persona ? ` · ${persona}` : ''}`, 'ok');
       if (saveButton) saveButton.textContent = 'Saved';
       return;
@@ -829,6 +861,16 @@ export async function renderWorkflows(view) {
         description: 'Advance this lane only when every assessment card reaches its threshold.',
         gateConfig: gateConfigFrom(gateTemplate), gateRef: gateTemplate?.id || '',
       };
+    } else if (kind === 'start') {
+      input = {
+        kind: 'start', x: suggested.x, y: suggested.y, name: 'Start',
+        description: 'Where this lane begins: the request that opens it.',
+      };
+    } else if (kind === 'end') {
+      input = {
+        kind: 'end', x: suggested.x, y: suggested.y, name: 'End',
+        description: 'Where this lane is done: what it hands back.',
+      };
     } else {
       input = {
         kind: 'approval', x: suggested.x, y: suggested.y, name: 'Human approval',
@@ -889,7 +931,14 @@ export async function renderWorkflows(view) {
       class: 'workflow-palette-item', draggable: canEdit ? 'true' : 'false',
       dataset: { paletteKind: kind, paletteId: id },
     }, [
-      el('span', { class: `workflow-palette-icon workflow-palette-icon--${kind}` }, icon(kind === 'environment' ? 'sliders' : kind === 'gate' ? 'board' : 'spark', { size: 16 })),
+      el('span', { class: `workflow-palette-icon workflow-palette-icon--${kind}` }, icon(
+        kind === 'environment' ? 'sliders'
+          : kind === 'gate' ? 'board'
+            : kind === 'approval' ? 'check'
+              : kind === 'start' ? 'node-start'
+                : kind === 'end' ? 'node-end' : 'spark',
+        { size: 16 },
+      )),
       el('div', { class: 'workflow-palette-copy' }, [
         el('strong', {}, name),
         el('small', {}, description || 'Available organization resource'),
@@ -966,7 +1015,15 @@ export async function renderWorkflows(view) {
         withheld ? el('p', { class: 'muted workflow-palette-note' }, `${withheld} agent${withheld === 1 ? '' : 's'} outside the ${persona || 'default'} persona ${withheld === 1 ? 'is' : 'are'} hidden; the organization can grant them.`) : null,
         paletteSection('Agents', agents.map((profile) => paletteItem({ kind: 'agent', ...profile, custom: profile.source === 'custom' || state.customAgents.some((item) => item.id === profile.id) }))),
         paletteSection('Execution contexts', contexts.map((context) => paletteItem({ kind: 'environment', ...context, category: 'Context', custom: context.source === 'custom' || state.customContexts.some((item) => item.id === context.id) }))),
-        paletteSection('Control', query && !'human approval role gate review decision criteria threshold card pass rate'.includes(query) ? [] : [
+        paletteSection('Control', query && !'human approval role gate review decision criteria threshold card pass rate start end begin finish entry exit lane marker'.includes(query) ? [] : [
+          paletteItem({
+            kind: 'start', id: '', name: 'Start', category: 'Control',
+            description: 'Where the lane begins — the request that opens it.',
+          }),
+          paletteItem({
+            kind: 'end', id: '', name: 'End', category: 'Control',
+            description: 'Where the lane is done — what it hands back.',
+          }),
           paletteItem({
             kind: 'approval', id: '', name: 'Human approval', category: 'Control',
             description: 'Pause a designed lane for a role-based approve or reject decision.',
@@ -1194,7 +1251,9 @@ export async function renderWorkflows(view) {
           }, 'Click to configure') : null,
         ]),
       ]) : null,
-      node.kind === 'gate' ? null : el('div', { class: 'workflow-node-header' }, [
+      // Start and End bound the lane instead of doing work in it, so they render
+      // as the compact marker pill: one row of icon, name and status.
+      node.kind === 'gate' ? null : el('div', { class: `workflow-node-header${isMarkerNode(node) ? ' workflow-node-marker' : ''}` }, [
         el('span', { class: 'workflow-node-icon' }, icon(nodeIconName(node), { size: 16 })),
         el('div', { class: 'workflow-node-copy' }, [
           el('span', { class: 'workflow-node-kind' }, nodeKindLabel(node, state)),
@@ -1202,7 +1261,7 @@ export async function renderWorkflows(view) {
         ]),
         el('span', { class: 'workflow-node-status' }, nodeStatusChip(node, summary)),
       ]),
-      node.kind === 'gate' ? null : el('p', { class: 'workflow-node-body' }, nodeDescription(node, state)),
+      node.kind === 'gate' ? null : el('p', { class: `workflow-node-body${isMarkerNode(node) ? ' workflow-node-marker-body' : ''}` }, nodeDescription(node, state)),
       node.kind === 'agent' ? el('div', { class: 'workflow-node-spec' }, agentCardSections(node)) : null,
       // The graph refuses cycles, so a lane that returns to an earlier step
       // cannot be drawn as an edge. Where an approval gate names where rejected
@@ -1213,7 +1272,7 @@ export async function renderWorkflows(view) {
           icon('history', { size: 12 }), el('span', {}, node.rejectionHandling),
         ])
         : null,
-      el('footer', { class: 'workflow-node-footer' }, [
+      isMarkerNode(node) ? null : el('footer', { class: 'workflow-node-footer' }, [
         node.kind === 'approval' ? el('span', {}, node.requiredRole || 'Human reviewer') : null,
         node.kind === 'gate' ? el('span', {}, gateBadge(node)) : null,
         node.kind === 'environment' ? el('span', {}, 'Execution context') : null,
@@ -1422,9 +1481,207 @@ export async function renderWorkflows(view) {
           el('h3', {}, 'Graph rules'),
           el('p', { class: 'muted' }, 'Multiple roots and disconnected lanes are valid. Connections must remain acyclic.'),
         ]),
+        kagentReadinessSection(workflow),
         deleteButton,
       ]),
     ];
+  }
+
+  const PREFLIGHT_LEVELS = ['error', 'warning', 'info'];
+  const PREFLIGHT_LABELS = {
+    error: 'Blocks the publish',
+    warning: 'Will publish, worth reading',
+    info: 'Notes',
+  };
+
+  /**
+   * One rendered object against the binding row. The two hash sources are the same
+   * `nodeFingerprint` materialize skips a node on, so this is the cluster's own
+   * answer to "would this write change anything" — and without a hash on one side it
+   * says only that the name exists, rather than guessing that it is current.
+   */
+  function placementState(row) {
+    const held = (sync.context().crs || []).find((item) => item && item.name === row.name);
+    if (!held) return { key: 'absent', label: 'not created' };
+    if (!row.hash || !held.hash) return { key: 'held', label: 'created' };
+    return row.hash === held.hash
+      ? { key: 'same', label: 'unchanged' }
+      : { key: 'drift', label: 'changed since' };
+  }
+
+  function preflightReport(rawReport) {
+    // A body that is not a report — a route that answered with an object the
+    // gateway never returns — is shown as a failure rather than thrown over,
+    // because the panel sits in an inspector the operator still needs to use.
+    const report = rawReport && Array.isArray(rawReport.issues) && Array.isArray(rawReport.wouldWrite) ? rawReport : null;
+    if (!report) {
+      return el('p', { class: 'workflow-preflight-verdict workflow-preflight-verdict--error' }, 'The check answered without a report.');
+    }
+    const crs = report.wouldWrite.length;
+    const blockers = report.issues.filter((issue) => issue.level === 'error');
+    const rows = (level) => report.issues.filter((issue) => issue.level === level);
+    const engines = report.harnessEngines || [];
+    const pool = report.workerPool || {};
+    const body = el('div', { class: 'workflow-preflight-report', dataset: { verdict: report.ok ? 'ready' : 'blocked' } }, [
+      el('p', { class: 'workflow-preflight-verdict' }, [
+        icon(report.ok ? 'check' : 'alert', { size: 14 }),
+        report.ok
+          ? `Ready to materialize ${crs} object${crs === 1 ? '' : 's'} in ${report.namespace}.`
+          : `${blockers.length} thing${blockers.length === 1 ? '' : 's'} must be fixed before this lane runs.`,
+      ]),
+      el('p', { class: 'muted workflow-preflight-crd' }, report.crds && report.crds.read
+        ? `api.kagent.dev serving ${(report.crds.served || []).join(', ') || 'nothing'} · CRs written as ${report.crds.expected}`
+        : 'The cluster was not read, so no name below is confirmed to exist.'),
+      ...PREFLIGHT_LEVELS.filter((level) => rows(level).length).map((level) => el('div', { class: `workflow-preflight-group workflow-preflight-group--${level}` }, [
+        el('h4', {}, PREFLIGHT_LABELS[level]),
+        el('ul', {}, rows(level).map((issue) => el('li', {}, [
+          el('code', {}, issue.code),
+          ' ',
+          issue.message,
+          issue.node ? el('small', { class: 'muted' }, ` · ${issue.node}`) : null,
+        ]))),
+      ])),
+      // The object list is the part an operator pastes into a review: it says the
+      // names that will exist, not that "something was created".
+      el('details', { class: 'workflow-preflight-crs' }, [
+        el('summary', {}, `${crs} kagent object${crs === 1 ? '' : 's'} in ${report.namespace}`),
+        el('table', {}, [
+          el('thead', {}, el('tr', {}, [
+            el('th', {}, 'Kind'), el('th', {}, 'Name'), el('th', {}, 'Step'), el('th', {}, 'In the namespace'),
+          ])),
+          el('tbody', {}, report.wouldWrite.map((row) => el('tr', {}, [
+            el('td', {}, row.kind),
+            el('td', {}, el('code', {}, row.name)),
+            el('td', {}, row.node || '—'),
+            el('td', { dataset: { state: placementState(row).key } }, placementState(row).label),
+          ]))),
+        ]),
+      ]),
+      engines.length ? el('p', { class: 'muted' }, [
+        'Engines: ',
+        engines.map((row) => `${row.harness}→${row.engine}${row.mapped ? '' : ' (fallback)'}`).join(', '),
+        ` · WorkerPool ${pool.name || 'default'}${pool.known === false ? ' (missing)' : ''}`,
+      ]) : null,
+    ]);
+    return body;
+  }
+
+  /**
+   * The lane as the namespace holds it, from the project's binding row. Deliberately
+   * apart from the preflight table: preflight is what this canvas *would* write, this
+   * is what a finalise *did* write, and the two differ the moment someone edits a
+   * card without re-running it. Saying so here is what keeps "published" from reading
+   * as "up to date".
+   */
+  function placementReport(workflow) {
+    const rows = (sync.context().crs || []).filter((row) => row && row.name);
+    const where = sync.context().namespace || 'the kagent namespace';
+    if (!rows.length) {
+      return el('p', { class: 'workflow-placement workflow-placement--none' },
+        `Nothing has been created in ${where} for this project yet. Preflight renders the objects; finalise writes them.`);
+    }
+    const when = sync.context().materializedAt;
+    return el('div', { class: 'workflow-placement' }, [
+      el('p', { class: 'workflow-placement-title' }, [
+        icon('check', { size: 14 }),
+        `${rows.length} object${rows.length === 1 ? '' : 's'} in ${where}${when ? ` · ${when.slice(0, 10)}` : ''}`,
+      ]),
+      el('table', {}, [
+        el('thead', {}, el('tr', {}, [el('th', {}, 'Kind'), el('th', {}, 'Name'), el('th', {}, 'Step')])),
+        el('tbody', {}, rows.map((row) => el('tr', {}, [
+          el('td', {}, String(row.kind || 'agent')),
+          el('td', {}, el('code', {}, row.name)),
+          el('td', {}, row.node || '—'),
+        ]))),
+      ]),
+      el('p', { class: 'muted' }, 'These are the objects a finalise wrote. Editing a card here changes the design, not the namespace, until finalise runs again.'),
+    ]);
+  }
+
+  /** What one `POST /:id/materialize` did, in the same terms the operator drew. */
+  function materializeReport(outcome) {
+    const applied = (outcome && outcome.applied) || [];
+    const skipped = (outcome && outcome.skipped) || [];
+    const warnings = (outcome && outcome.warnings) || [];
+    return el('div', { class: 'workflow-preflight-report', dataset: { verdict: warnings.length ? 'blocked' : 'ready' } }, [
+      el('p', { class: 'workflow-preflight-verdict' }, [
+        icon('check', { size: 14 }),
+        `${applied.filter((row) => row.created).length} created · ${applied.filter((row) => !row.created).length} updated`
+        + `${skipped.length ? ` · ${skipped.length} unchanged` : ''} in ${outcome.namespace || 'the kagent namespace'}`,
+      ]),
+      applied.length ? el('ul', { class: 'workflow-placement-lines' }, applied.map((row) => el('li', {}, [
+        el('code', {}, `${row.kind || 'agent'}/${row.name}`),
+        row.node ? ` · ${row.node}` : '',
+      ]))) : null,
+      warnings.length ? el('ul', { class: 'workflow-placement-lines' }, warnings.map((row) => el('li', {}, `${row.message}${row.node ? ` · ${row.node}` : ''}`))) : null,
+    ]);
+  }
+
+  /**
+   * The lane-level answer to "will this run?". Preflight is a read: it renders the
+   * CRs and checks every name they reference against the namespace, and changes
+   * nothing, so it is offered on a locked project too — the read-only default
+   * project is exactly the caller that needs to know which Harness is missing.
+   *
+   * It saves first because the gateway preflights the STORED graph, not this
+   * canvas; a report on an unsaved draft would describe a lane nobody wrote down.
+   *
+   * Finalise is the write that read describes. Like publish it is gated on the ROLE
+   * rather than the graph's editability, because placing a lane changes no graph.
+   */
+  function kagentReadinessSection(workflow) {
+    const host = el('div', { class: 'workflow-preflight-result', role: 'status' }, '');
+    const placement = el('div', {}, placementReport(workflow));
+    const button = el('button', { type: 'button', class: 'btn' }, 'Check against the cluster (preflight)');
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      clear(host).append(el('p', { class: 'muted' }, 'Saving the draft, then reading the namespace…'));
+      try {
+        await saveNow();
+        const report = await api.preflightWorkflow(workflow.id);
+        clear(host).append(preflightReport(report));
+      } catch (error) {
+        clear(host).append(el('p', { class: 'workflow-preflight-verdict workflow-preflight-verdict--error' }, `The check failed: ${(error && error.message) || 'no response'}`));
+      } finally {
+        // Re-armed unconditionally: on a read-only lane the save is refused by
+        // design, and preflight is precisely the check that lane still needs.
+        button.disabled = false;
+      }
+    });
+    const live = currentWorkflow().nodes.some((node) => node.backend === 'kagent');
+    const finalise = el('button', {
+      type: 'button', class: 'btn primary', disabled: !orgCanEdit,
+      title: live
+        ? 'Render this lane and create its objects in the kagent namespace'
+        : 'No kagent-backed step is on this lane, so this would create nothing',
+    }, 'Finalise & create in kagent');
+    finalise.addEventListener('click', () => {
+      finalise.disabled = true;
+      clear(host).append(el('p', { class: 'muted' }, 'Saving the graph, then creating the objects…'));
+      (async () => {
+        try {
+          await saveNow();
+          const outcome = await api.materializeWorkflow(workflow.id, {});
+          sync.recordMaterialized(outcome.binding);
+          clear(placement).append(placementReport(workflow));
+          clear(host).append(materializeReport(outcome));
+          toast(`Finalised ${workflow.name} in ${outcome.namespace || 'kagent'}.`, 'ok');
+        } catch (error) {
+          clear(host).append(el('p', {
+            class: 'workflow-preflight-verdict workflow-preflight-verdict--error',
+          }, `Nothing was created: ${(error && error.message) || 'the control plane did not answer'}`));
+        } finally {
+          finalise.disabled = !orgCanEdit;
+        }
+      })();
+    });
+    return el('section', { class: 'workflow-inspector-section' }, [
+      el('h3', {}, 'kagent readiness'),
+      el('p', { class: 'muted' }, 'Renders this lane as the CRs materialize would write, and reports which referenced objects the namespace does not have. Nothing is created.'),
+      el('div', { class: 'workflow-preflight-actions' }, [button, finalise]),
+      host,
+      placement,
+    ]);
   }
 
   /**
@@ -1672,6 +1929,26 @@ export async function renderWorkflows(view) {
         : 'Server names appear once the namespace has been read.'));
     }
 
+    // An EgressPolicy is a reference the Agent CR carries without creating, so a
+    // name that is not in the namespace is a policy that silently never applies —
+    // the one failure mode the cluster does not report back as an error.
+    const egressList = el('div', { class: 'workflow-check-list' });
+    const egressChoices = workflowCaps.egressPolicyChoices(caps);
+    const boundPolicies = () => (Array.isArray(specOf().egressPolicyRefs) ? specOf().egressPolicyRefs : []);
+    for (const item of egressChoices) {
+      const box = el('input', { type: 'checkbox', disabled: !canEdit });
+      box.checked = boundPolicies().includes(item.value);
+      box.addEventListener('change', () => patchSpec({
+        egressPolicyRefs: box.checked ? [...boundPolicies(), item.value] : boundPolicies().filter((name) => name !== item.value),
+      }));
+      egressList.append(el('label', { class: 'workflow-check' }, [box, el('span', {}, item.value)]));
+    }
+    if (!egressChoices.length) {
+      egressList.append(el('p', { class: 'muted' }, caps && caps.enabled
+        ? 'This namespace has no EgressPolicy, so the Agent runs on the cluster default.'
+        : 'Policy names appear once the namespace has been read.'));
+    }
+
     const publishResult = el('div', { class: 'workflow-publish-result', role: 'status' }, '');
     // Publishing is gated on the ROLE, not the graph's editability: the locked default
     // project still has to place its Agents, and the gateway keeps that path open for
@@ -1806,9 +2083,11 @@ export async function renderWorkflows(view) {
       sections.push(el('section', { class: 'workflow-inspector-section' }, [
         el('h3', {}, 'Cluster bindings'),
         el('p', { class: 'workflow-kagent-caps' }, workflowCaps.capabilitiesSummary(caps)),
+        workflowCaps.clusterReadProblem(caps) ? el('p', { class: 'workflow-kagent-caps workflow-kagent-caps--problem' }, workflowCaps.clusterReadProblem(caps)) : null,
         caps && caps.enabled ? null : reread,
         field('ModelConfig', modelConfig),
         field('Remote MCP servers', mcpList),
+        field('Egress policies', egressList),
         el('p', { class: 'muted' }, 'Names here are the ones this namespace holds. A name typed anywhere else saves, and then fails to resolve when the Agent is applied.'),
       ]));
       sections.push(el('section', { class: 'workflow-inspector-section' }, [
@@ -1884,6 +2163,14 @@ export async function renderWorkflows(view) {
       body.push(field('Approver role', role), field('Review criteria', criteria), field('Approval instructions', instructions), field('On rejection', rejection));
     } else if (node.kind === 'gate') {
       body.push(...gateInspectorSection(node));
+    } else if (node.kind === 'start' || node.kind === 'end') {
+      body.push(el('section', { class: 'workflow-inspector-section' }, [
+        el('h3', {}, node.kind === 'start' ? 'Lane entry' : 'Lane exit'),
+        el('p', {}, node.kind === 'start'
+          ? 'Marks where this lane is entered.'
+          : 'Marks where this lane is considered done.'),
+        el('small', { class: 'muted' }, 'A marker carries no agent, prompt or runtime, so nothing is created in kagent for it.'),
+      ]));
     } else {
       const profile = node.kind === 'agent' ? findAgentProfile(node.refId, state) : findContextProfile(node.refId, state);
       body.push(el('section', { class: 'workflow-inspector-section' }, [
@@ -2140,6 +2427,9 @@ export async function renderWorkflows(view) {
         onConfirm: () => {
           const result = isAgent ? deleteCustomAgent(state, selected.id) : deleteCustomContext(state, selected.id);
           if (!result.ok) return toast(result.error || 'Remove referencing nodes before deleting this profile.', 'err');
+          // Before acceptState: the local delete happens first, so without this marker the
+          // next load would take the server row back and the profile would come un-deleted.
+          sync.forgetComponent(isAgent ? 'agent' : 'context', selected.id);
           selected = { kind: 'workflow', id: state.activeWorkflowId };
           acceptState(result.state, { palette: true, canvas: true, inspector: true });
         },

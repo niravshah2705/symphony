@@ -110,6 +110,35 @@ test('POST + PUT enforce the optimistic revision with a 409 carrying the server 
   } finally { server.close(); }
 });
 
+test('a saved lane keeps its start and end bounds through the store', async () => {
+  const { app } = buildApp();
+  const { server, url } = await start(app);
+  try {
+    const created = await call(url, 'POST', '/api/workflows', {
+      body: graph({
+        id: 'gw-bounded',
+        nodes: [
+          { id: 's', kind: 'start', x: 0, y: 0 },
+          { id: 'n1', kind: 'agent', refId: 'coding', name: 'Coding', x: 200, y: 0 },
+          { id: 'e', kind: 'end', x: 400, y: 0 },
+        ],
+        edges: [{ id: 'l1', source: 's', target: 'n1' }, { id: 'l2', source: 'n1', target: 'e' }],
+      }),
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.nodes.map((node) => node.kind), ['start', 'agent', 'end']);
+    assert.deepEqual(created.body.nodes.filter((node) => node.kind !== 'agent').map((node) => node.refId), [null, null]);
+    // The write accepting a kind is only half of it: an unlisted store key or a
+    // read-side re-normalization drops it silently, so the bounds must survive a GET.
+    const read = await call(url, 'GET', '/api/workflows');
+    const lane = read.body.workflows.find((workflow) => workflow.id === 'gw-bounded');
+    assert.deepEqual(lane.nodes.map((node) => node.id), ['s', 'n1', 'e']);
+    assert.deepEqual(lane.edges.map((edge) => `${edge.source}->${edge.target}`), ['s->n1', 'n1->e']);
+    // These tests share one store, so the graph is left where it was found.
+    assert.equal((await call(url, 'DELETE', '/api/workflows/gw-bounded')).status, 200);
+  } finally { server.close(); }
+});
+
 test('persona gating is enforced server-side, not just in the palette', async () => {
   const { app, state } = buildApp();
   const { server, url } = await start(app);
@@ -256,13 +285,36 @@ test('a credential-shaped kagent env row never reaches a stored agent profile, o
 });
 
 test('kagent capabilities report disabled and publish refuses with 503 until configured', async () => {
-  const { app } = buildApp();
+  // A project is part of the context because a preflight needs it: a project id is
+  // what names the objects, and without one the report says so instead of listing
+  // an empty CR set.
+  const { app } = buildApp({ context: { organizationId: 'org-1', projectId: 'proj-disabled', isDefaultProject: false } });
   const { server, url } = await start(app);
   try {
     const caps = await call(url, 'GET', '/api/workflows/kagent/capabilities');
     assert.equal(caps.status, 200);
     assert.equal(caps.body.enabled, false);
     assert.equal(caps.body.reason, 'kagent_not_configured');
+    // The disabled answer carries every key the enabled answer can, or a field that
+    // reads one of them sees `undefined` here and `[]` there.
+    assert.deepEqual(Object.keys(caps.body).sort(), [
+      'agentTemplates', 'agents', 'api', 'egressPolicies', 'enabled', 'error', 'harnesses',
+      'modelConfigs', 'reason', 'remoteMcpServers',
+    ].filter((key) => key !== 'error').sort());
+
+    // Preflight is the read-only half, so it answers without a cluster: the CR set
+    // is a fact about the graph, and the reference checks degrade to unverified.
+    await call(url, 'POST', '/api/workflows', {
+      body: graph({ id: 'preflight-flow', nodes: [{ id: 'n1', kind: 'agent', refId: 'coding', name: 'Coding', x: 0, y: 0, backend: 'kagent', harness: 'qoder' }] }),
+    });
+    const pre = await call(url, 'POST', '/api/workflows/preflight-flow/preflight', { body: {} });
+    assert.equal(pre.status, 200);
+    assert.equal(pre.body.cluster.read, false);
+    assert.ok(pre.body.issues.some((row) => row.code === 'clusterNotRead'));
+    assert.deepEqual(pre.body.harnessEngines, [{ harness: 'qoder', engine: 'kagent', mapped: false }]);
+    assert.equal(pre.body.wouldWrite.filter((row) => row.kind === 'Agent').length, 1);
+    const missing = await call(url, 'POST', '/api/workflows/no-such-lane/preflight', { body: {} });
+    assert.equal(missing.status, 404);
 
     await call(url, 'PUT', '/api/workflows/agents/k-coding', {
       body: { name: 'K Coding', category: 'Coding', backend: 'kagent', kagent: { modelConfig: { name: 'default-model-config' } } },
@@ -434,6 +486,50 @@ test('a live kagent adapter receives publishes and surfaces capabilities', async
   } finally { server.close(); }
 });
 
+test('preflight reads the cluster and writes nothing', async () => {
+  const client = fakeKagentClient();
+  const names = { namespace: 'fleet-agents', harnesses: [], modelConfigs: [], agentTemplates: [], agents: [], workerPools: ['kagent-default'], remoteMcpServers: ['kagent-tool-server'], egressPolicies: [], api: { ok: true, group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha3'], storage: 'v1alpha3' } };
+  let readCaps = 0;
+  client.capabilities = async () => { readCaps += 1; return names; };
+  const { app } = buildApp({ identity: IDENTITIES.admin, kagentAdapter: client, context: { organizationId: 'org-1', projectId: 'proj-pre', isDefaultProject: false } });
+  const { server, url } = await start(app);
+  try {
+    await call(url, 'POST', '/api/workflows', {
+      body: graph({
+        id: 'gw-preflight',
+        nodes: [{
+          id: 'n1', kind: 'agent', refId: 'coding', name: 'Coding', x: 0, y: 0, backend: 'kagent', harness: 'claude-code',
+          systemPrompt: 'Ship it.',
+          kagentSpec: { tools: [{ kind: 'mcp', server: 'kagent-tool-server', tools: ['search'] }], egressPolicyRefs: ['deny-cluster-egress'] },
+        }],
+      }),
+    });
+    const pre = await call(url, 'POST', '/api/workflows/gw-preflight/preflight', { body: {} });
+    assert.equal(pre.status, 200);
+    assert.equal(readCaps, 1, 'the report reads the namespace once');
+    assert.equal(client.applied.length, 0, 'a preflight that applies a CR is a materialize with extra steps');
+    assert.equal(pre.body.ok, false, 'the node references an EgressPolicy this namespace does not have');
+    assert.deepEqual(pre.body.issues.filter((row) => row.level === 'error').map((row) => row.code), ['egressPolicyMissing']);
+    assert.deepEqual(pre.body.references.remoteMcpServers, [{ name: 'kagent-tool-server', present: true, nodes: ['n1'] }]);
+    assert.equal(pre.body.workerPool.known, true);
+    // Every object goes to one namespace, and it is the placement the write would
+    // use — the cluster's own capabilities namespace is reported separately.
+    assert.equal(pre.body.cluster.namespace, 'fleet-agents');
+    assert.ok(pre.body.namespace);
+    assert.equal(pre.body.wouldWrite.every((row) => row.namespace === pre.body.namespace), true);
+
+    // With the policy present the same graph is clean, and `?readCluster=false`
+    // skips the read entirely for a caller that only wants the CR list.
+    names.egressPolicies = ['deny-cluster-egress'];
+    const clean = await call(url, 'POST', '/api/workflows/gw-preflight/preflight', { body: {} });
+    assert.equal(clean.body.ok, true, JSON.stringify(clean.body.issues));
+    const local = await call(url, 'POST', '/api/workflows/gw-preflight/preflight', { body: { readCluster: false } });
+    assert.equal(readCaps, 2, 'an explicit no-read must not fetch the namespace');
+    assert.equal(local.body.cluster.read, false);
+    assert.equal(local.body.ok, true, 'the rendering alone is still a valid answer');
+  } finally { server.close(); }
+});
+
 test('platform defaults are readable by members but only writable by global admins', async () => {
   const { app, state } = buildApp();
   const { server, url } = await start(app);
@@ -589,7 +685,11 @@ function fakeKagentClient() {
     applied,
     enabled: () => true,
     render: renderAgentCrd,
-    capabilities: async () => ({ harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [] }),
+    capabilities: async () => ({
+      namespace: 'kagent',
+      harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [], agents: [], egressPolicies: [],
+      api: { ok: true, group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha3'], storage: 'v1alpha3' },
+    }),
     publishProfile: async () => ({ ok: true }),
     apply: async (doc) => { applied.push(doc); return { created: true }; },
   };
@@ -687,6 +787,19 @@ test('the default project cannot modify the workflow through any route', async (
     assert.equal(binding.workflowId, LANE);
     assert.ok(binding.namespace);
     assert.equal(wfStore.getWorkflow('full-lifecycle'), null, 'no per-project copy of the graph was written');
+
+    // What the read now tells the designer, in the same row: the canvas can say which
+    // objects the namespace holds apart from which ones it is drawing.
+    const placed = await call(url, 'GET', '/api/workflows');
+    assert.equal(placed.body.namespace, binding.namespace);
+    assert.equal(placed.body.materializedAt, binding.materializedAt);
+    assert.ok(placed.body.crs.length, 'the materialized set reads back');
+    assert.equal(placed.body.crs.every((row) => row.kind && row.name), true);
+    const rowKeys = new Set(placed.body.crs.flatMap((row) => Object.keys(row)));
+    for (const forbidden of ['apikey', 'token', 'secret', 'kubeconfig', 'password']) {
+      assert.equal([...rowKeys].some((key) => key.toLowerCase().includes(forbidden)), false,
+        `a placement row must stay names and hashes, and carries ${forbidden}`);
+    }
   } finally { server.close(); }
 });
 
@@ -859,5 +972,60 @@ test('a project locked to the shared lane still gets its chat agents', async () 
     assert.equal(lane.status, 200, 'a global lane id resolves through the merged view');
     assert.equal(lane.body.workflowId, LANE);
     assert.deepEqual([lane.body.agents, lane.body.excluded], [[], []]);
+  } finally { server.close(); }
+});
+
+/**
+ * The canvas's components over the gateway. What is being pinned here is that the
+ * read the designer loads from carries them — a graph whose `environment` step
+ * names a context nobody can list is a dropdown with a hole in it — and that the
+ * two refusals a component can earn (still referenced, locked lane) come back with
+ * the status the browser already knows how to show.
+ */
+test('context profiles ride the merged read and answer 400 or 403 when they must', async () => {
+  const context = { organizationId: 'org-ctx', projectId: 'proj-ctx', isDefaultProject: false };
+  const { app } = buildApp({ context });
+  const { server, url } = await start(app);
+  try {
+    const opened = await call(url, 'GET', '/api/workflows');
+    assert.deepEqual(opened.body.contexts, [], 'a tenant that authored nothing reads no contexts');
+
+    const created = await call(url, 'PUT', '/api/workflows/contexts/payments', {
+      body: { name: 'Payments service', description: 'monorepo plus the billing schema' },
+    });
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, {
+      id: 'payments', name: 'Payments service', description: 'monorepo plus the billing schema',
+      custom: true, schemaVersion: 2, updatedBy: 'build@t.test', updatedAt: created.body.updatedAt,
+    });
+
+    const listed = await call(url, 'GET', '/api/workflows/contexts');
+    assert.deepEqual(listed.body.contexts.map((row) => row.id), ['payments']);
+    assert.equal((await call(url, 'GET', '/api/workflows')).body.contexts.length, 1, 'the designer read carries them too');
+
+    const refused = await call(url, 'PUT', '/api/workflows/contexts/bad', { body: { name: '<img src=x onerror=alert(1)>' } });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /secrets, HTML, or executable code/);
+
+    await call(url, 'PUT', '/api/workflows/env-flow', {
+      body: {
+        id: 'env-flow', name: 'Env flow',
+        nodes: [{ id: 'e1', kind: 'environment', refId: 'payments', name: 'Payments', x: 0, y: 0 }],
+        edges: [],
+      },
+    });
+    const inUse = await call(url, 'DELETE', '/api/workflows/contexts/payments');
+    assert.equal(inUse.status, 400, 'a step still names it');
+    assert.match(inUse.body.error, /used by workflow\(s\): env-flow/);
+
+    wfStore.putWorkflowBinding('proj-ctx', { workflowId: 'env-flow', locked: true });
+    const locked = await call(url, 'PUT', '/api/workflows/contexts/payments', { body: { name: 'Rewritten' } });
+    assert.equal(locked.status, 403);
+    assert.equal(locked.body.code, 'workflow_locked');
+    const fresh = await call(url, 'PUT', '/api/workflows/contexts/sandbox', { body: { name: 'Sandbox' } });
+    assert.equal(fresh.status, 200, 'a locked project can still add a component the lane does not name');
+
+    assert.equal((await call(url, 'DELETE', '/api/workflows/contexts/sandbox')).status, 200);
+    assert.equal((await call(url, 'DELETE', '/api/workflows/contexts/gone')).status, 400);
   } finally { server.close(); }
 });

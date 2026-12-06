@@ -312,7 +312,8 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
 ));
 
 // The platform's canonical delivery lane, authored ONCE and shared by every
-// tenant rather than copied per org: Analyze -> Plan -> Code -> Deploy -> Observe.
+// tenant rather than copied per org: Start -> Analyze -> Plan -> Code -> Deploy
+// -> Observe -> End.
 // It is the graph the design called "Full lifecycle - Ideation to Deploy", and it
 // is what the default org's default project is bound to with no ability to edit it.
 // Storage lives in the legacy singleton root (workflow/global-store.js), NOT in a
@@ -321,26 +322,34 @@ const DEFAULT_QUICKSTART_WORKFLOW = deepFreeze(defaultWorkflow(
 //
 // Node `refId`s reuse DEFAULT_AGENT_PROFILES so the lane adds no new agent data.
 // `backend`/`harness`/`modelFamily` are node-level because that is where the runtime
-// binding lives (see renderAgentCrd), and every node here is kagent-backed so the
-// lane maps onto AgentTemplate + Harness + Agent CRs that a tenant can materialize
-// into its own namespace.
+// binding lives (see renderAgentCrd), and every step node here is kagent-backed so
+// the lane maps onto AgentTemplate + Harness + Agent CRs that a tenant can materialize
+// into its own namespace. The Start and End bounds are deliberately outside that:
+// renderWorkflowCrs selects step nodes only, so a marker never becomes a CR.
 const DEFAULT_FULL_LIFECYCLE_WORKFLOW = deepFreeze({
   ...defaultWorkflow(
     'full-lifecycle',
     'Full lifecycle - Ideation to Deploy',
     'The platform workflow: analyze the ask, plan the change, code it, deploy it, observe the result. Locked in the default project; duplicate it in a new project to customize the components.',
     [
-      node('analyze', 'agent', 'requirements', 'Analyze', 40, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
-      node('plan', 'agent', 'planning', 'Plan', 320, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
-      node('code', 'agent', 'coding', 'Code', 600, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
-      node('deploy', 'agent', 'deployment', 'Deploy', 880, 160, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', kagentSpec: kagentBinding('gpt-5') }),
-      node('observe', 'agent', 'monitoring', 'Observe', 1160, 160, { backend: 'kagent', harness: 'deepagent', modelFamily: 'byok', taskTier: 'easy', kagentSpec: kagentBinding('') }),
+      // Start and End are lane bounds, not steps: they carry no refId and no
+      // runtime binding, so materialize skips them and the lane reads as a bounded
+      // path instead of an open chain of five agents.
+      node('start', 'start', null, 'Start', 40, 160, { description: 'The issue or request that opens this lane.' }),
+      node('analyze', 'agent', 'requirements', 'Analyze', 260, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('plan', 'agent', 'planning', 'Plan', 540, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('code', 'agent', 'coding', 'Code', 820, 160, { backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic', taskTier: 'complex', connectors: ['github'], kagentSpec: kagentBinding('claude-sonnet-4-5') }),
+      node('deploy', 'agent', 'deployment', 'Deploy', 1100, 160, { backend: 'kagent', harness: 'codex', modelFamily: 'openai', taskTier: 'medium', kagentSpec: kagentBinding('gpt-5') }),
+      node('observe', 'agent', 'monitoring', 'Observe', 1380, 160, { backend: 'kagent', harness: 'deepagent', modelFamily: 'byok', taskTier: 'easy', kagentSpec: kagentBinding('') }),
+      node('end', 'end', null, 'End', 1600, 160, { description: 'The shipped change, with its observed result.' }),
     ],
     [
+      edge('e0', 'start', 'analyze'),
       edge('e1', 'analyze', 'plan'),
       edge('e2', 'plan', 'code'),
       edge('e3', 'code', 'deploy'),
       edge('e4', 'deploy', 'observe'),
+      edge('e5', 'observe', 'end'),
     ],
   ),
   scope: 'global',

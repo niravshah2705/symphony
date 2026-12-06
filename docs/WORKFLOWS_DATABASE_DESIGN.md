@@ -35,6 +35,7 @@ aifleet_workspace_<key>
 │     (* read from the legacy root by the defaults API, never written here)
 ├── workflows/<workflowId>         one document per graph
 ├── agents/<profileId>             one document per tenant agent-profile override
+├── contexts/<profileId>           one document per tenant context-profile override
 ├── personaGrants/<recordId>       one document per persona override
 ├── workflowBindings/<projectId>   one document per project's lane + component overrides
 └── … (jobs, memories, conversations, approvals, billing …)
@@ -45,7 +46,7 @@ aifleet                            # the legacy root: platform scope, no tenant
 ```
 
 Sharding is deliberate: `STORE_COLLECTION_KEYS` (`workflows`, `agents`,
-`personaGrants`, `workflowBindings`, `globalWorkflows`) become per-record
+`contexts`, `personaGrants`, `workflowBindings`, `globalWorkflows`) become per-record
 sub-collections so no single document
 approaches Firestore's 1 MB limit, and a tenant that adds a hundred graphs never
 grows one document. `STORE_MAIN_KEYS` stays in one document because those keys
@@ -91,12 +92,13 @@ politeness. `outcome` is kept only on an edge leaving an `approval` node.
 
 ### 3.2 Node
 
-`kind` is one of `agent | approval | environment | gate`; anything else drops
-the node. Common fields: `id` (SAFE_ID), `name` (≤120, defaults to
-`Human approval` for an approval and `Untitled step` otherwise), `description`
-(≤600), `x`, `y`. `refId` is nulled for `approval` and `gate` — those reference
-nothing in the agent catalog. A name or description carrying unsafe text drops
-the whole node rather than storing a sanitized surprise.
+`kind` is one of `agent | approval | environment | gate | start | end`; anything
+else drops the node. Common fields: `id` (SAFE_ID), `name` (≤120, defaults to
+`Human approval` for an approval, `Start`/`End` for a lane bound and
+`Untitled step` otherwise), `description` (≤600), `x`, `y`. `refId` is nulled for
+`approval`, `gate`, `start` and `end` — those reference nothing in the agent
+catalog. A name or description carrying unsafe text drops the whole node rather
+than storing a sanitized surprise.
 
 Per-kind extras:
 
@@ -105,6 +107,7 @@ Per-kind extras:
 | `approval` | `requiredRole` (≤120, default `Organization Admin`), `reviewCriteria[]`, `instructions` (≤1000), `rejectionHandling` (≤1000) |
 | `gate` | `gateConfig` (§3.3) — **required**; a gate whose config normalizes to nothing removes the node. Optional `gateRef` records the template it came from |
 | `agent` | `backend` (`substrate`\|`kagent`, default `substrate`), `harness` (one of `claude-code, codex, deepagent, opencode, openspec, github-actions, otel`, else `''`), `modelFamily` (`anthropic, openai, bedrock, vertexai, gemini, byok`, else `''`), `taskTier` (`complex`\|`medium`\|`easy`, default `medium`), `systemPrompt` (≤16000), `connectors[]` (≤20), `kagentSpec` (§3.4) |
+| `start`, `end` | none. A lane bound is not a step: `renderWorkflowCrs` and `chatAgentsForWorkflow` both select `kind === 'agent'`, so a bound never renders a CR and never appears in the chat picker |
 
 The four binding fields live **on the node, not on the profile**: one curated
 agent can run on either backend, and the publish path reads exactly those four
@@ -178,7 +181,7 @@ Rules that are data-shape rules, not policy opinions:
   cluster as secrets. This is the same egress boundary the rest of the platform
   holds; see §7 of [`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md).
 
-### 3.5 Agent profile override (`agents/<id>`)
+### 3.5 Profile overrides (`agents/<id>`, `contexts/<id>`)
 
 Only **genuine tenant edits** create a document here. The read is a merge:
 platform defaults first, tenant copy winning by `id` (`listAgentProfiles`). The
@@ -190,6 +193,32 @@ what keeps the credential-row rule of
 true of the stored document and not only of the rendered CR — `updatedBy`,
 `updatedAt`. A platform-default id cannot be
 deleted — only overridden — so `deleteAgentProfile` answers an error for it.
+
+`contexts/<id>` is the symmetric root for the canvas' execution-context cards:
+`{ id, name, description, custom: true, schemaVersion, updatedBy, updatedAt }`,
+same `SAFE_ID`, same refusal of an id the platform catalog owns, same protected
+check on delete. Contexts are descriptive only, so no credential-bearing field
+exists to drop.
+
+**The designer writes both roots.** A card created on the canvas is a tenant
+document, not a `localStorage` entry, so a profile authored at one desk is
+pickable at another. Two rules make that safe without the browser holding a
+document it cannot validate:
+
+- **A save preserves what it omits.** The canvas only sees the card's own fields,
+  and the graph it belongs to can name a runtime binding it has no form for, so
+  `upsertAgentProfile` / `upsertContextProfile` keep the stored value of any
+  field the request did not send (`keep`, `present`). A card save therefore never
+  blanks `backend`/`harness`/`kagent`/`systemPrompt`; sending a field is what
+  rewrites it, and sending `''` empties it. The merge happens before validation,
+  never after — a value the browser sent has to reach the normalizer and be
+  refused, not quietly rewritten into something acceptable.
+- **Components are last-write-wins.** There is no `revision` on a profile
+  document and no `If-Match` on its route (§5), because the unit being edited is
+  a small card rather than a graph two people are likely to draw at once. The
+  browser's draft cache holds the unsynced copy and re-pushes an unacknowledged
+  component before the graphs that reference it, so an interrupted save cannot
+  leave a node pointing at a profile the server never received.
 
 ### 3.6 `personaGrants/<recordId>`
 
@@ -286,6 +315,12 @@ lane. Two details that are easy to get wrong from the shape alone:
   provisioning one is a cluster-admin act. See §"Object naming" in
   [`WORKFLOWS_APPLICATION_FLOW.md`](./WORKFLOWS_APPLICATION_FLOW.md) and the grant
   in [`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md) §7.
+- `namespace`, `crs` and `materializedAt` are surfaced by `GET /api/workflows`
+  beside `locked`, from this one row. A graph document says what a lane *is*; the
+  binding says what a project was *told to run*, and the designer needs both to
+  avoid reporting an edited-but-never-finalised lane as though the cluster held it.
+  The rows are kind/name/namespace/node/profile/hash, so nothing credential-shaped
+  crosses the read — the same rule §8 states for the documents themselves.
 
 ### 4.3 Workflow cards (`workflowCards`, legacy root)
 
@@ -326,10 +361,18 @@ Consequences worth knowing:
 
 - two tabs editing one graph produce one visible conflict, not a silent loss;
 - an interrupted save is recorded as a **debt** in the browser
-  (`<orgKey>.pending`) and re-sent revision-checked on the next load, so the
+  (`<orgKey>.pending`, which carries a `components` half beside the graph ids)
+  and re-sent revision-checked on the next load, so the
   push resumes instead of being rolled back by the load that follows it;
 - `POST /import` refuses while the tenant has any graphs, which is what makes a
-  two-tab import duplicate-free without needing a cross-document transaction.
+  two-tab import duplicate-free without needing a cross-document transaction;
+- `agents/` and `contexts/` documents have **no `revision` and no `If-Match`**:
+  the concurrency story above is a graph story. A component save is
+  last-write-wins (§3.5), and the browser detects "the server has something I do
+  not" by comparing a signature of the canvas' own fields, not by a revision —
+  bookkeeping fields (`updatedBy`, `updatedAt`, `schemaVersion`, `revision`) are
+  excluded from that signature, or every flush would read as an edit and re-PUT
+  every profile forever.
 
 ## 6. Seeding, migration, reset
 
@@ -392,6 +435,11 @@ Migration is one `POST /api/workflows/import` for the whole set — not one
   is not a second place a key lives.
 - **No run history.** A graph is a design; executions live in `jobs` and the
   billing ledger, not here.
+- **No preflight reports.** `POST /api/workflows/:id/preflight` renders the lane
+  and reads the namespace, and answers a view of a moment: the names it reports
+  may not exist yet, and the ones it confirms may be deleted a minute later. The
+  persisted record of what a project was told to run is `binding.crs[]` (§4.2),
+  which only the materialize step writes.
 - **No per-user canvas state.** `viewport` is per graph and shared with the
   organization by design — the canvas is a team document, and the draft cache in
   the browser is the only private copy.

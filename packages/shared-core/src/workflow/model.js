@@ -7,8 +7,16 @@
 
 const WORKFLOW_SCHEMA_VERSION_V2 = 2;
 const WORKFLOW_SCHEMA_VERSION_V3 = 3;
-const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate']);
+const WORKFLOW_NODE_KINDS_V2 = Object.freeze(['agent', 'approval', 'environment', 'gate', 'start', 'end']);
 const WORKFLOW_NODE_BACKENDS = Object.freeze(['substrate', 'kagent']);
+// Kinds that never reference a component, so they must not keep a refId and must
+// not be required to have one.
+const NODE_KINDS_WITHOUT_REF = Object.freeze(['approval', 'gate', 'start', 'end']);
+const NODE_KIND_DEFAULT_NAMES = Object.freeze({
+  approval: 'Human approval',
+  start: 'Start',
+  end: 'End',
+});
 const TASK_TIERS = Object.freeze(['complex', 'medium', 'easy']);
 // The model-family vocabulary is data, not an array duplicated here and in the
 // browser: registry/model-families.json is the source of truth, served to the
@@ -371,8 +379,8 @@ function normalizeNode(input) {
   const node = {
     id,
     kind: input.kind,
-    refId: input.kind === 'approval' || input.kind === 'gate' ? null : stableId(input.refId) || null,
-    name: plainText(input.name, 120) || (input.kind === 'approval' ? 'Human approval' : 'Untitled step'),
+    refId: NODE_KINDS_WITHOUT_REF.includes(input.kind) ? null : stableId(input.refId) || null,
+    name: plainText(input.name, 120) || NODE_KIND_DEFAULT_NAMES[input.kind] || 'Untitled step',
     description: plainText(input.description, 600),
     x: finiteNumber(input.x),
     y: finiteNumber(input.y),
@@ -629,6 +637,33 @@ function normalizeCategory(value) {
   return CATEGORY_SYNONYMS[text] || text;
 }
 
+/**
+ * The durable shape of a context profile — what an `environment` node names as the
+ * code and services a step works on. The browser's designer builds the same three
+ * fields (`workflow-designer-model.mjs`, `normalizeCustomContext`); nothing wider is
+ * accepted, because a context is a label a person types, not a configuration a
+ * runtime reads.
+ *
+ * `unsafeText` refuses rather than truncating: a profile carrying HTML or a secret is
+ * a profile nobody should be shown in a dropdown, and the graph rule for the same
+ * content is that the node is dropped. Silently stripping it would store something
+ * other than what was submitted.
+ */
+function normalizeContextProfile(input) {
+  if (!isRecord(input)) return { value: null, error: 'Context profile must be an object.' };
+  if (unsafeText(input.name) || unsafeText(input.description)) {
+    return { value: null, error: 'Contexts cannot contain secrets, HTML, or executable code.' };
+  }
+  const id = stableId(input.id);
+  const name = plainText(input.name, 120);
+  if (!id) return { value: null, error: 'Context profile ID is invalid.' };
+  if (!name) return { value: null, error: 'Context name is required.' };
+  return {
+    value: { id, name, description: plainText(input.description, 600), custom: true },
+    error: null,
+  };
+}
+
 function allowedCategoriesForPersona(persona, grants = DEFAULT_PERSONA_GRANTS) {
   if (persona === 'org-admin') return null;
   const list = grants && grants[persona];
@@ -645,6 +680,8 @@ module.exports = {
   WORKFLOW_SCHEMA_VERSION_V2,
   WORKFLOW_SCHEMA_VERSION_V3,
   WORKFLOW_NODE_KINDS_V2,
+  NODE_KINDS_WITHOUT_REF,
+  NODE_KIND_DEFAULT_NAMES,
   WORKFLOW_NODE_BACKENDS,
   TASK_TIERS,
   modelFamilies,
@@ -678,6 +715,7 @@ module.exports = {
   INTENT_CATEGORIES,
   intentsForCategory,
   normalizeCategory,
+  normalizeContextProfile,
   CATEGORY_SYNONYMS,
   pathExists,
   clone,

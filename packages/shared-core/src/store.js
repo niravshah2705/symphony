@@ -314,10 +314,16 @@ const DEFAULT_STORE = Object.freeze({
   // Workflow designer, schema v2 (see docs/WORKFLOWS_DATABASE_DESIGN.md and
   // packages/shared-core/src/workflow/). `workflows` holds the tenant's v2
   // graphs, `agents` the tenant's agent profiles (copies of the platform-global
-  // defaults, editable per org), `personaGrants` the per-org role→category
+  // defaults, editable per org), `contexts` the tenant's context profiles —
+  // what an `environment` node names as the code and services it works on —
+  // `personaGrants` the per-org role→category
   // overrides, `userProfiles` maps Firebase uid → { persona, displayName }.
+  // `agents`/`contexts` are the canvas's component library: a profile created on
+  // one device must be pickable from another, which is why they are collections
+  // rather than a field on the graph that first used them.
   workflows: [],
   agents: [],
+  contexts: [],
   personaGrants: [],
   userProfiles: {},
   // Platform-authored workflow graphs, persisted ONLY in the legacy singleton
@@ -461,6 +467,7 @@ function normalizeStore(parsed) {
     actorSessions: Array.isArray(source.actorSessions) ? source.actorSessions.map(migrateTokenCreditKeys) : [],
     workflows: Array.isArray(source.workflows) ? source.workflows : [],
     agents: Array.isArray(source.agents) ? source.agents : [],
+    contexts: Array.isArray(source.contexts) ? source.contexts : [],
     personaGrants: Array.isArray(source.personaGrants) ? source.personaGrants : [],
     globalWorkflows: Array.isArray(source.globalWorkflows) ? source.globalWorkflows : [],
     workflowBindings: Array.isArray(source.workflowBindings) ? source.workflowBindings : [],
@@ -518,8 +525,8 @@ const STORE_COLLECTION_KEYS = [
   // Discovery question overrides: one doc per question, so an org that adds many
   // custom questions never grows a single Firestore document.
   'globalQuestions',
-  // Workflow designer v2: one doc per graph / agent profile / persona grant.
-  'workflows', 'agents', 'personaGrants',
+  // Workflow designer v2: one doc per graph / agent profile / context profile / persona grant.
+  'workflows', 'agents', 'contexts', 'personaGrants',
   // Platform-authored graphs (legacy root only — see workflow/global-store.js)
   // and one binding doc per project. Both are per-record for the same reason as
   // above: a graph or an override set must never grow a shared document.

@@ -20,6 +20,17 @@ const CANONICAL_WORKFLOW_ID = 'full-lifecycle';
 // structure changes go through a project copy — not an override.
 const BINDING_OVERRIDE_FIELDS = Object.freeze(['harness', 'model', 'modelFamily', 'taskTier', 'systemPrompt', 'connectors']);
 
+/**
+ * The value a caller sent, or the stored one it omitted. A component save from the
+ * designer carries the card's fields only, and a missing one must not read as a
+ * request to clear it. Never sanitize here: an unsafe value has to reach the
+ * validator and be refused, not quietly rewritten.
+ */
+function present(next, fallback) {
+  if (next !== undefined && next !== null && String(next).trim() !== '') return next;
+  return fallback === undefined || fallback === null ? next : fallback;
+}
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -225,6 +236,10 @@ function resetTenantToDefaults({ actor = null, guard = null } = {}) {
     workflowGraphsSeededAt: current.workflowGraphsSeededAt || stamp,
     workflows: fresh.workflows.map((workflow) => ({ ...workflow, revision: (0 | Number(current.workflows.find((w) => w.id === workflow.id)?.revision)) + 1, updatedAt: stamp, updatedBy: actor ? String(actor) : 'reset' })),
     agents: [],
+    // `contexts` deliberately survives a reset. An agent row is a *copy* of a
+    // platform default, so clearing it returns the component to its authored
+    // state; a context profile has no platform original to fall back to, and
+    // deleting the tenant's own designs would be data loss wearing a restore.
     personaGrants: fresh.roleGrants,
   });
   return { workflows: readStore().workflows };
@@ -432,7 +447,7 @@ function lockedProject() {
  * at-rest flag — a platform lane is always locked, and a new project customizes it
  * precisely by editing those profiles in its own namespace.
  */
-function protectedProfileIds(projectId = null, { isDefaultProject = false } = {}) {
+function protectedProfileIds(projectId = null, { isDefaultProject = false, kind = 'agent' } = {}) {
   const ids = new Set();
   if (!projectId) return ids;
   const binding = getWorkflowBinding(projectId);
@@ -441,7 +456,7 @@ function protectedProfileIds(projectId = null, { isDefaultProject = false } = {}
   const workflowId = (binding && binding.workflowId) || CANONICAL_WORKFLOW_ID;
   const graph = getWorkflow(workflowId) || globalStore.getGlobalWorkflow(workflowId);
   for (const node of (graph && graph.nodes) || []) {
-    if (node.kind === 'agent' && node.refId) ids.add(node.refId);
+    if (node.kind === kind && node.refId) ids.add(node.refId);
   }
   return ids;
 }
@@ -544,34 +559,50 @@ function upsertAgentProfile(input, { actor = null, projectId = null, isDefaultPr
   if (normalized && input.backend === 'kagent' && normalized.errors.length) {
     return { error: normalized.errors[0], errors: normalized.errors };
   }
+  // A component save from the designer carries the agent card's fields and nothing
+  // else. The runtime binding the node-publish path writes onto the SAME document —
+  // backend, harness, model, system prompt, kagent spec — is not in that request, and
+  // rebuilding the profile from defaults would quietly undo a materialization on the
+  // next keystroke in a name box. So: what the caller sent, otherwise what is stored.
+  const current = readStore();
+  const existing = current.agents.find((item) => item.id === id) || null;
+  const keep = (field, next) => (Object.prototype.hasOwnProperty.call(input, field)
+    ? next
+    : (existing && existing[field] !== undefined ? existing[field] : next));
   const profile = {
     schemaVersion: 2,
     custom: true,
     id,
     name,
-    category: model.normalizeCategory(input.category),
-    persona: model.PERSONAS.includes(input.persona) ? input.persona : DEFAULT_PERSONA,
+    category: keep('category', model.normalizeCategory(input.category)),
+    persona: keep('persona', model.PERSONAS.includes(input.persona) ? input.persona : DEFAULT_PERSONA),
     purpose: model.plainText(input.purpose, 600),
+    // The designer's own three fields. A canvas-created component POSTs to this
+    // route, and a profile that came back without its description or its skill
+    // names would render as a different agent than the one the person wrote down —
+    // the same round-trip rule `kagent` follows above.
+    description: model.plainText(input.description, 300),
+    skills: Array.isArray(input.skills) ? input.skills.map((v) => model.plainText(v, 64)).filter(Boolean).slice(0, 40) : [],
+    modelPreference: model.plainText(input.modelPreference, 40),
     inputs: Array.isArray(input.inputs) ? input.inputs.map((v) => model.plainText(v, 240)).filter(Boolean).slice(0, 20) : [],
     outputs: Array.isArray(input.outputs) ? input.outputs.map((v) => model.plainText(v, 240)).filter(Boolean).slice(0, 20) : [],
     guardrails: Array.isArray(input.guardrails) ? input.guardrails.map((v) => model.plainText(v, 240)).filter(Boolean).slice(0, 20) : [],
     tools: Array.isArray(input.tools) ? input.tools.map((v) => model.plainText(v, 80)).filter(Boolean).slice(0, 40) : [],
-    backend: model.WORKFLOW_NODE_BACKENDS.includes(input.backend) ? input.backend : 'substrate',
+    backend: keep('backend', model.WORKFLOW_NODE_BACKENDS.includes(input.backend) ? input.backend : 'substrate'),
     // Same rule as the graph node: the dropdown is populated from the cluster
     // and the global runtime-image registry, so any DNS-shaped name is valid.
-    harness: model.HARNESS_OPTIONS.includes(input.harness) ? input.harness
-      : (/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(String(input.harness || '')) ? String(input.harness).slice(0, 63) : ''),
-    modelFamily: model.normalizeModelFamily(input.modelFamily),
-    model: model.plainText(input.model, 128),
-    taskTier: model.TASK_TIERS.includes(input.taskTier) ? input.taskTier : 'medium',
-    connectors: input.connectors || [],
-    systemPrompt: model.plainText(input.systemPrompt, 16000),
-    kagent: normalized ? normalized.spec : null,
-    runtime: model.plainText(input.runtime, 60),
+    harness: keep('harness', model.HARNESS_OPTIONS.includes(input.harness) ? input.harness
+      : (/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(String(input.harness || '')) ? String(input.harness).slice(0, 63) : '')),
+    modelFamily: keep('modelFamily', model.normalizeModelFamily(input.modelFamily)),
+    model: keep('model', model.plainText(input.model, 128)),
+    taskTier: keep('taskTier', model.TASK_TIERS.includes(input.taskTier) ? input.taskTier : 'medium'),
+    connectors: keep('connectors', input.connectors || []),
+    systemPrompt: keep('systemPrompt', model.plainText(input.systemPrompt, 16000)),
+    kagent: keep('kagent', normalized ? normalized.spec : null),
+    runtime: keep('runtime', model.plainText(input.runtime, 60)),
     updatedBy: actor ? String(actor) : null,
     updatedAt: nowIso(),
   };
-  const current = readStore();
   const agents = current.agents.some((item) => item.id === id)
     ? current.agents.map((item) => (item.id === id ? profile : item))
     : [...current.agents, profile];
@@ -593,6 +624,89 @@ function deleteAgentProfile(id) {
     .map((workflow) => workflow.id);
   if (referenced.length) return { ok: false, error: `Agent is used by workflow(s): ${referenced.join(', ')}` };
   writeStore({ ...current, agents: remaining });
+  return { ok: true };
+}
+
+// ------------------------------------------------------------- context profiles
+
+/**
+ * The tenant's own context profiles. Unlike `agents` there is nothing to merge
+ * over: the designer's built-in context list is a browser constant, so a stored
+ * row is always a tenant authorship, and a read that returns it adds to the
+ * catalog rather than overriding one.
+ */
+function listContextProfiles() {
+  return readStore().contexts;
+}
+
+function getContextProfile(id) {
+  const wanted = model.stableId(id);
+  return listContextProfiles().find((profile) => profile.id === wanted) || null;
+}
+
+function upsertContextProfile(input, { actor = null, projectId = null, isDefaultProject = false } = {}) {
+  // The same side door as an agent profile: an `environment` step renders from the
+  // context its `refId` names, so rewriting that id in a locked project would edit
+  // the fixed lane through the component list. Creating a NEW context is always
+  // allowed — that is what a new project customizes.
+  if (protectedProfileIds(projectId, { isDefaultProject, kind: 'environment' }).has(model.stableId(input && input.id))) {
+    return {
+      error: 'This context is used by the locked platform workflow. Duplicate the workflow in a new project to change its components.',
+      code: 'workflow_locked',
+    };
+  }
+  // One merge, then one validation. A canvas save sends the designer's fields and
+  // nothing else, so an unsent field keeps its stored value; an id or a name the
+  // designer clamps shorter than the store does resolves to the same text on either
+  // path, or a write that succeeded would come back as a context nobody authored.
+  const current = readStore();
+  const existing = current.contexts.find((item) => item.id === model.stableId(input && input.id)) || null;
+  // A field the caller sent is rewritten; a field it omitted keeps its stored value.
+  // `present` never sanitizes, so unsafe text still reaches the validator and is
+  // refused rather than quietly rewritten.
+  const id = present(input && input.id, existing && existing.id);
+  const name = present(input && input.name, existing && existing.name);
+  const result = model.normalizeContextProfile({
+    ...(existing || {}),
+    ...(input || {}),
+    id,
+    name,
+    custom: true,
+  });
+  if (!result.value) return { error: result.error };
+  const profile = {
+    ...result.value,
+    schemaVersion: 2,
+    updatedBy: actor ? String(actor) : null,
+    updatedAt: nowIso(),
+  };
+  const contexts = current.contexts.some((item) => item.id === profile.id)
+    ? current.contexts.map((item) => (item.id === profile.id ? profile : item))
+    : [...current.contexts, profile];
+  writeStore({ ...current, contexts });
+  return { ok: true, profile };
+}
+
+/**
+ * Deleting a context is refused while an `environment` step names it, for the same
+ * reason `deleteAgentProfile` refuses: the node's `refId` would survive as a string
+ * pointing at nothing, and the graph would still save — the break shows up as an
+ * empty context dropdown for the next person, which is not traceable to this call.
+ *
+ * The check reads the STORED graphs, so a caller holding an unsaved canvas that
+ * references the profile can still delete it; the browser is the one place that
+ * knows about that canvas, and it guards the reference there.
+ */
+function deleteContextProfile(id) {
+  const wanted = model.stableId(id);
+  const current = readStore();
+  const remaining = current.contexts.filter((item) => item.id !== wanted);
+  if (remaining.length === current.contexts.length) return { ok: false, error: 'Context profile was not found.' };
+  const referenced = current.workflows
+    .filter((workflow) => (workflow.nodes || []).some((node) => node.kind === 'environment' && node.refId === wanted))
+    .map((workflow) => workflow.id);
+  if (referenced.length) return { ok: false, error: `Context is used by workflow(s): ${referenced.join(', ')}` };
+  writeStore({ ...current, contexts: remaining });
   return { ok: true };
 }
 
@@ -919,6 +1033,10 @@ module.exports = {
   getAgentProfile,
   upsertAgentProfile,
   deleteAgentProfile,
+  listContextProfiles,
+  getContextProfile,
+  upsertContextProfile,
+  deleteContextProfile,
   personaGrants,
   getUserPersona,
   setUserPersona,

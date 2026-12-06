@@ -102,9 +102,35 @@ function workflowStorageKey(organizationId) {
  * organization header the browser stamps on every request, and PUT is
  * revision-checked exactly like the gateway's /api/workflows routes.
  */
-function createWorkflowStore(defaults, initial = {}) {
+function createWorkflowStore(defaults, initial = {}, initialComponents = null, materialized = null) {
   const byOrg = new Map(Object.entries(initial).map(([id, graphs]) => [id, graphs.map((g) => ({ ...g }))]));
+  // Tenant-authored components, per organization: the two collections the designer
+  // writes beside the graphs, and the reason a profile made on one device is pickable
+  // from another. Platform defaults stay out — the read merges them from the catalog.
+  const components = new Map();
+  const componentRevisions = new Map();
+  const componentsFor = (orgId) => {
+    if (!components.has(orgId)) {
+      components.set(orgId, initialComponents
+        ? { agents: (initialComponents.agents || []).map((row) => ({ ...row })), contexts: (initialComponents.contexts || []).map((row) => ({ ...row })) }
+        : { agents: [], contexts: [] });
+    }
+    return components.get(orgId);
+  };
   const revisions = new Map();
+  const placements = new Map();
+  const placementFor = (orgId) => {
+    if (!placements.has(orgId)) {
+      placements.set(orgId, materialized
+        ? {
+          namespace: materialized.namespace || 'kagent',
+          crs: (materialized.crs || []).map((row) => ({ ...row })),
+          materializedAt: materialized.materializedAt || null,
+        }
+        : { namespace: null, crs: [], materializedAt: null });
+    }
+    return placements.get(orgId);
+  };
   const revisionFor = (orgId, graph) => {
     const key = `${orgId}:${graph.id}`;
     if (!revisions.has(key)) revisions.set(key, 1);
@@ -121,18 +147,82 @@ function createWorkflowStore(defaults, initial = {}) {
   return {
     list,
     graphs: graphsFor,
+    components: (orgId) => componentsFor(orgId),
+    saveComponent(kind, orgId, id, profile) {
+      const rows = componentsFor(orgId)[kind];
+      const index = rows.findIndex((row) => row.id === id);
+      const key = `${orgId}:${kind}:${id}`;
+      const next = (componentRevisions.get(key) || 0) + 1;
+      componentRevisions.set(key, next);
+      // `custom: true` is the store's answer, not the caller's, and the fields a
+      // designer save omits survive — the same contract the gateway enforces.
+      const stored = { ...(index < 0 ? {} : rows[index]), ...profile, id, custom: true, revision: next };
+      if (index < 0) rows.push(stored);
+      else rows[index] = stored;
+      return stored;
+    },
+    deleteComponent(kind, orgId, id) {
+      const rows = componentsFor(orgId)[kind];
+      const index = rows.findIndex((row) => row.id === id);
+      if (index < 0) return { missing: true };
+      // A step that names the profile would otherwise point at nothing.
+      const referenced = graphsFor(orgId)
+        .filter((graph) => (graph.nodes || []).some((node) => (kind === 'agents' ? node.kind === 'agent' : node.kind === 'environment') && node.refId === id))
+        .map((graph) => graph.id);
+      if (referenced.length) return { referenced };
+      componentsFor(orgId)[kind] = rows.filter((row) => row.id !== id);
+      return { ok: true };
+    },
     read(orgId) {
       // The same shape the gateway returns: no active-workflow id, so the
       // browser's draft decides which graph the canvas opens on.
+      const authored = componentsFor(orgId);
+      const placed = placementFor(orgId);
       return {
         workflows: list(orgId),
-        agents: [],
+        agents: authored.agents,
+        contexts: authored.contexts,
+        namespace: placed.namespace,
+        crs: placed.crs,
+        materializedAt: placed.materializedAt,
         persona: 'builder',
         displayName: 'Workflow Operator',
         grants: null,
         personas: ['builder'],
         gateTemplate: DEFAULT_GATE_TEMPLATE,
         canAdminDefaults: false,
+      };
+    },
+    // What a project's lane was placed as. The gateway keeps this on the binding row,
+    // and the designer reads it back to tell "designed" from "created in the cluster".
+    placement: placementFor,
+    materialize(orgId, graphId, rows) {
+      const current = placementFor(orgId);
+      const next = {
+        namespace: current.namespace,
+        // The gateway replaces this lane's Agent rows and keeps the rest: the objects
+        // a finalise wrote for a step that no longer exists must not survive as if they did.
+        crs: [
+          ...current.crs.filter((row) => row.kind !== 'agent'),
+          ...rows.map((row) => ({ ...row, namespace: current.namespace })),
+        ],
+        materializedAt: '2026-12-06T09:00:00.000Z',
+      };
+      placements.set(orgId, next);
+      return {
+        ok: true,
+        namespace: next.namespace,
+        prefix: 'p1a2b3c4d',
+        graphId,
+        // Only what this call wrote: a Harness that survived from the earlier
+        // finalise is not something the operator just created or updated.
+        applied: rows.map((row) => ({
+          kind: row.kind, name: row.name, namespace: next.namespace, node: row.node,
+          created: !current.crs.some((held) => held.name === row.name),
+        })),
+        skipped: [],
+        warnings: [],
+        binding: next,
       };
     },
     create(orgId, graph) {
@@ -193,11 +283,20 @@ async function installDesignerStubs(page, {
   // is a normal deployment, so that is the default a spec opts out of.
   kagent = { enabled: false, reason: 'kagent_not_configured' },
   publish = null,
+  // Preflight is a read of the namespace, so a spec that only wants the happy
+  // path gets a report with one Agent in it rather than a refusal.
+  preflight = null,
   // The platform-wide component catalog and the LLM preset list. The designer
   // has no fallback vocabulary of its own any more, so a spec that looks at
   // Harness / Model family / Model needs these to answer.
   catalog = {},
   presets = null,
+  // Tenant-authored components the read starts with, so a spec can prove a profile
+  // came from the database rather than from this browser's draft.
+  components = null,
+  // What the project's binding row already holds: the objects a previous finalise
+  // created, which is the half of the readiness panel the canvas cannot derive itself.
+  materialized = null,
 } = {}) {
   const apiMutations = [];
   const workflowApiRequests = [];
@@ -206,10 +305,12 @@ async function installDesignerStubs(page, {
   const workflowReadUrls = [];
   const publishes = [];
   const capabilitiesReads = [];
+  const preflightReads = [];
+  const materializes = [];
   // The gateway seeds platform defaults into a tenant the first time it is
   // read, so the stub starts from the same example graphs the model ships.
   const { createInitialState } = await import('../public/js/workflow-designer-model.mjs');
-  const store = createWorkflowStore(createInitialState().workflows, workflows);
+  const store = createWorkflowStore(createInitialState().workflows, workflows, components, materialized);
 
   /**
    * The merged read, in the shape `GET /api/workflows` answers with: platform lanes
@@ -275,6 +376,40 @@ async function installDesignerStubs(page, {
       }
       return json(route, created.workflow, 201);
     }
+    if (pathname === '/api/workflows/agents' && request.method() === 'GET') {
+      return json(route, { agents: store.components(organizationHeader).agents });
+    }
+    if (pathname === '/api/workflows/contexts' && request.method() === 'GET') {
+      return json(route, { contexts: store.components(organizationHeader).contexts });
+    }
+    const componentWrite = pathname.match(/^\/api\/workflows\/(agents|contexts)\/([^/]+)$/);
+    if (componentWrite) {
+      const kind = componentWrite[1];
+      const id = decodeURIComponent(componentWrite[2]);
+      if (request.method() === 'PUT') {
+        return json(route, store.saveComponent(kind, organizationHeader, id, postedGraph()));
+      }
+      if (request.method() === 'DELETE') {
+        const removed = store.deleteComponent(kind, organizationHeader, id);
+        if (removed.referenced) {
+          return json(route, { error: `Profile is used by workflow(s): ${removed.referenced.join(', ')}` }, 400);
+        }
+        if (removed.missing) return json(route, { error: 'Profile was not found.' }, 400);
+        return json(route, { ok: true, id });
+      }
+    }
+    const materializeRoute = pathname.match(/^\/api\/workflows\/([^/]+)\/materialize$/);
+    if (materializeRoute && request.method() === 'POST') {
+      const [, graphId] = materializeRoute.map(decodeURIComponent);
+      materializes.push({ graphId, body: postedGraph() });
+      if (!kagent.enabled) {
+        return json(route, { error: 'The kagent control plane is not configured.', code: 'kagent_not_configured' }, 503);
+      }
+      const graph = store.graphs(organizationHeader).find((item) => item.id === graphId);
+      const rows = ((graph || {}).nodes || []).filter((node) => node.backend === 'kagent')
+        .map((node) => ({ kind: 'agent', name: `p1a2b3c4d-${node.id}`, node: node.name }));
+      return json(route, store.materialize(organizationHeader, graphId, rows));
+    }
     if (pathname === '/api/workflows/import') {
       return json(route, store.import(organizationHeader, postedGraph().workflows || []));
     }
@@ -315,6 +450,27 @@ async function installDesignerStubs(page, {
           { id: 'claude-opus-4-8', provider: 'claude', model: 'claude-opus-4-8', label: 'Claude Opus' },
           { id: 'huggingface-deepseek-v3', provider: 'huggingface', model: 'deepseek-ai/DeepSeek-V3-0324', label: 'DeepSeek V3' },
         ] : presets,
+      });
+    }
+    const preflightRoute = pathname.match(/^\/api\/workflows\/([^/]+)\/preflight$/);
+    if (preflightRoute && request.method() === 'POST') {
+      const [, graphId] = preflightRoute.map(decodeURIComponent);
+      preflightReads.push({ graphId, body: postedGraph() });
+      if (preflight) return json(route, preflight.body, preflight.status || 200);
+      return json(route, {
+        ok: true,
+        issues: [{ code: 'clusterNotRead', level: 'warning', message: 'kagent is not configured for this deployment, so no cluster name was checked.' }],
+        graphId,
+        namespace: 'kagent',
+        prefix: 'p00000000',
+        crds: { group: 'api.kagent.dev', expected: 'v1alpha3', served: [], storage: '', read: false },
+        cluster: { read: false, namespace: 'kagent', problems: [] },
+        harnessEngines: [],
+        workerPool: { name: 'kagent-default', known: null, blocking: false },
+        references: { harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [], egressPolicies: [] },
+        promptLengths: [],
+        runtime: [],
+        wouldWrite: [{ kind: 'Agent', name: `${graphId}-io-devops`, node: 'io-devops' }],
       });
     }
     const nodePublish = pathname.match(/^\/api\/workflows\/([^/]+)\/nodes\/([^/]+)\/publish$/);
@@ -425,7 +581,7 @@ async function installDesignerStubs(page, {
     return json(route, {});
   });
 
-  return { apiMutations, workflowApiRequests, workflowReadUrls, store, publishes, capabilitiesReads };
+  return { apiMutations, workflowApiRequests, workflowReadUrls, store, publishes, capabilitiesReads, preflightReads, materializes };
 }
 
 async function openDesigner(page, path = '/#/workflows') {
@@ -1009,6 +1165,93 @@ test('a kagent publish answers 503 when the cluster is not configured, and says 
     .toContainText('no runtime configured', 'the refusal is explained, not just echoed as an error code');
 });
 
+/**
+ * Preflight is the read materialize wishes it had: the lane rendered into CRs,
+ * and every name those CRs reference checked against the namespace. The point of
+ * the panel is that an operator sees the block BEFORE the apply, so the report
+ * has to name the missing object and the node that asked for it.
+ */
+test('preflight names what blocks the lane, lists what it would write, and creates nothing', async ({ page }) => {
+  const recording = await installDesignerStubs(page, {
+    materialized: {
+      namespace: 'fleet-agents',
+      crs: [{ kind: 'agent', name: 'p1a2b3c4d-seed-independent-operations-io-devops', node: 'io-devops', hash: 'aa11bb22' }],
+      materializedAt: '2026-11-20T10:00:00.000Z',
+    },
+    preflight: {
+      body: {
+        ok: false,
+        graphId: 'seed-independent-operations',
+        namespace: 'fleet-agents',
+        prefix: 'p1a2b3c4d',
+        crds: { group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha3'], storage: 'v1alpha3', read: true },
+        cluster: { read: true, namespace: 'fleet-agents', problems: [] },
+        harnessEngines: [{ harness: 'qoder', engine: 'kagent', mapped: false }],
+        workerPool: { name: 'kagent-default', known: null, blocking: false },
+        references: { harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [], egressPolicies: [] },
+        promptLengths: [],
+        runtime: [],
+        issues: [
+          { code: 'mcpServerMissing', level: 'error', message: 'No RemoteMCPServer "kagent-tool-server" in the namespace: nothing in this lane creates it.', node: 'io-devops' },
+          { code: 'harnessEngineUnmapped', level: 'warning', message: 'Harness "qoder" renders on the kagent engine: a generic runtime needs a byo Harness with a pinned workload.image.', node: 'io-devops' },
+        ],
+        wouldWrite: [
+          { kind: 'Harness', name: 'p1a2b3c4d-harness-qoder', node: '' },
+          { kind: 'Agent', name: 'p1a2b3c4d-seed-independent-operations-io-devops', node: 'io-devops', hash: 'aa11bb22' },
+        ],
+      },
+    },
+  });
+  await openDesigner(page);
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Independent operations · example' });
+
+  const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
+  const readiness = inspector.locator('.workflow-inspector-section', { hasText: /^kagent readiness/ });
+  await expect(readiness).toContainText('Nothing is created.');
+
+  // The gateway preflights the STORED graph, so an unsaved edit has to go up
+  // first or the report describes a lane nobody wrote down.
+  await inspector.locator('.workflow-field', { hasText: /^Description/ }).locator('textarea').fill('Preflight this lane.');
+  await readiness.getByRole('button', { name: 'Check against the cluster (preflight)' }).click();
+
+  const result = readiness.locator('.workflow-preflight-result');
+  await expect(result.locator('.workflow-preflight-report')).toHaveAttribute('data-verdict', 'blocked');
+  // Each rendered object against the binding row: this lane has never had that Harness
+  // in the namespace, and the Agent carries the hash a finalise would skip on.
+  await expect(result.locator('.workflow-preflight-crs td[data-state="absent"]')).toHaveText('not created');
+  await expect(result.locator('.workflow-preflight-crs td[data-state="same"]')).toHaveText('unchanged');
+  await expect(result).toContainText('1 thing must be fixed before this lane runs.');
+  await expect(result.locator('.workflow-preflight-crd')).toContainText('api.kagent.dev serving v1alpha3');
+  await expect(result.locator('.workflow-preflight-group--error')).toContainText('mcpServerMissing');
+  await expect(result.locator('.workflow-preflight-group--warning')).toContainText('io-devops');
+  await expect(result.locator('.workflow-preflight-group--info')).toHaveCount(0, 'a level with no issues renders no heading');
+  await expect(result.locator('.workflow-preflight-crs tbody tr')).toHaveCount(2);
+  await expect(result.locator('.workflow-preflight-crs')).toContainText('p1a2b3c4d-seed-independent-operations-io-devops');
+  await expect(result.locator('p.muted').last()).toContainText('qoder→kagent (fallback)');
+
+  expect(recording.workflowApiRequests).toContain('PUT /api/workflows/seed-independent-operations');
+  expect(recording.preflightReads.map((row) => row.graphId)).toEqual(['seed-independent-operations']);
+  expect(recording.apiMutations.filter((line) => /materialize|\/nodes\/|\/kagent\//.test(line)), 'a preflight is a read').toEqual([]);
+});
+
+test('preflight on a deployment without kagent says the cluster was not read, in a report that still lists the CRs', async ({ page }) => {
+  await installDesignerStubs(page);
+  await openDesigner(page);
+
+  const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
+  const readiness = inspector.locator('.workflow-inspector-section', { hasText: /^kagent readiness/ });
+  await readiness.getByRole('button', { name: 'Check against the cluster (preflight)' }).click();
+
+  const result = readiness.locator('.workflow-preflight-result');
+  // Not configured is the normal state of a development deployment, so it is a
+  // warning under a ready verdict — the names are simply unconfirmed.
+  await expect(result.locator('.workflow-preflight-report')).toHaveAttribute('data-verdict', 'ready');
+  await expect(result).toContainText('The cluster was not read, so no name below is confirmed to exist.');
+  await expect(result.locator('.workflow-preflight-group--warning')).toContainText('clusterNotRead');
+  await expect(result.locator('.workflow-preflight-crs tbody tr')).toHaveCount(1);
+});
+
 test('a decision gate seeds the platform cards and locks approve until every threshold is met', async ({ page }) => {
   const recording = await installDesignerStubs(page);
   await openDesigner(page);
@@ -1088,6 +1331,48 @@ test('a decision gate seeds the platform cards and locks approve until every thr
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(savedGate().assessed).toBe(6);
+});
+
+test('the palette adds Start and End as lane bounds that persist as bounds', async ({ page }) => {
+  const recording = await installDesignerStubs(page);
+  await openDesigner(page);
+
+  await page.getByRole('button', { name: 'New blank', exact: true }).click();
+  await page.getByRole('button', { name: 'Add Start to workflow' }).click();
+  await page.getByRole('button', { name: 'Add End to workflow' }).click();
+  // The palette branch that builds a node must not fall through to the approval
+  // default: a bound saved as an approval would render a human gate, ask for a
+  // role, and read as a step that pauses the lane.
+  await expect(page.locator('.workflow-node[data-node-kind="approval"]')).toHaveCount(0);
+  const start = page.locator('.workflow-node[data-node-kind="start"]');
+  const end = page.locator('.workflow-node[data-node-kind="end"]');
+  await expect(start).toHaveCount(1);
+  await expect(end).toHaveCount(1);
+
+  const endId = await end.getAttribute('data-node-id');
+  await selectCanvasNode(page, 'End', { nodeId: endId });
+  const dependencies = page.getByRole('complementary', { name: 'Workflow inspector' })
+    .locator('.workflow-inspector-section', { hasText: /^Dependencies/ });
+  await dependencies.locator('select').selectOption({ label: 'Start' });
+  await dependencies.getByRole('button', { name: 'Add dependency' }).click();
+  await expect(page.locator('.workflow-edge-group')).toHaveCount(1);
+
+  // A bound with an edge is part of the lane; without one it is a standalone
+  // card, and the chip says so rather than claiming an entry that leads nowhere.
+  await expect(start.locator('.workflow-node-kind')).toHaveText('Start');
+  await expect(start.locator('.workflow-node-status')).toHaveText('Entry');
+  await expect(end.locator('.workflow-node-status')).toHaveText('Exit');
+
+  await pressSave(page);
+  const saved = () => (recording.store.graphs(PRIMARY_ORG.id).find((graph) => (graph.nodes || [])
+    .some((node) => node.kind === 'start')) || null);
+  await expect.poll(saved).not.toBeNull();
+  const graph = saved();
+  expect(graph.nodes.map((node) => node.kind)).toEqual(['start', 'end']);
+  expect(graph.nodes.map((node) => node.refId), 'a bound references no component').toEqual([null, null]);
+  expect(graph.edges.map((edge) => `${edge.source}->${edge.target}`)).toEqual([
+    `${graph.nodes[0].id}->${graph.nodes[1].id}`,
+  ]);
 });
 
 test('an untitled card is refused by the gate review instead of deleting the gate', async ({ page }) => {
@@ -1282,4 +1567,121 @@ test('a signed-out visitor reads the single Games demo card and gets no editor a
   expect(recording.capabilitiesReads).toEqual([]);
 
   expectWorkflowReadsOnly(recording);
+});
+
+/**
+ * The designer's components used to live only in this browser's localStorage, so a
+ * profile authored at a desk was invisible from a laptop. These are tenant documents
+ * now: the canvas pushes them through the gateway on save, and a browser with no draft
+ * at all still lists them.
+ */
+test('a canvas agent and context persist to the tenant rather than to one browser', async ({ page }) => {
+  const recording = await installDesignerStubs(page);
+  await openDesigner(page);
+
+  await page.getByRole('button', { name: 'New custom agent', exact: true }).click();
+  const agentForm = page.locator('.workflow-profile-form');
+  await profileField(agentForm, 'Name').fill('Payments Reconciler');
+  await profileField(agentForm, 'Description').fill('Matches payouts to invoices.');
+  await profileField(agentForm, 'Purpose').fill('Reconciles the payout ledger and reports the gap.');
+  await agentForm.getByRole('button', { name: 'Create agent', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Add Payments Reconciler to workflow' })).toBeEnabled();
+
+  await page.getByRole('button', { name: 'New context', exact: true }).click();
+  const contextForm = page.locator('.workflow-profile-form');
+  await profileField(contextForm, 'Context name').fill('EU ledger cluster');
+  await profileField(contextForm, 'Description').fill('Where the EU payout tables live.');
+  await contextForm.getByRole('button', { name: 'Create context', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Add EU ledger cluster to workflow' })).toBeEnabled();
+
+  await pressSave(page);
+  const componentWrites = () => recording.apiMutations.filter((line) => /^PUT \/api\/workflows\/(agents|contexts)\//.test(line));
+  await expect.poll(componentWrites).toHaveLength(2);
+  const stored = recording.store.components(PRIMARY_ORG.id);
+  expect(stored.agents).toHaveLength(1);
+  expect(stored.agents[0].name).toBe('Payments Reconciler');
+  expect(stored.contexts[0].name).toBe('EU ledger cluster');
+
+  // The proof it is the database and not the device: erase this browser's draft and the
+  // tenant's own components are still offered, still carrying what was typed in.
+  await page.evaluate((key) => localStorage.removeItem(key), workflowStorageKey(PRIMARY_ORG.id));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('#view')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('.workflow-palette-item', { hasText: 'Payments Reconciler' }))
+    .toContainText('Matches payouts to invoices.');
+  await expect(page.getByRole('button', { name: 'Add EU ledger cluster to workflow' })).toBeVisible();
+  expect(componentWrites(), 'a clean reload of an already-saved component re-PUTs nothing').toHaveLength(2);
+
+  // And a delete is the tenant's, not this tab's: the row leaves the collection.
+  await page.getByRole('button', { name: 'Edit Payments Reconciler', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete agent', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete profile', exact: true }).click();
+  await pressSave(page);
+  await expect.poll(() => recording.store.components(PRIMARY_ORG.id).agents).toEqual([]);
+  expect(recording.apiMutations.filter((line) => line.startsWith('DELETE /api/workflows/agents/')).length).toBe(1);
+});
+
+/**
+ * Preflight says what the lane would be; this says what the namespace holds. They are
+ * different facts — a card edited after a finalise changes the first and not the
+ * second — and the panel has to keep them apart, because "published" is how an
+ * operator reads a stale cluster.
+ */
+test('finalise creates the lane in kagent, and the panel separates what exists from what is drawn', async ({ page }) => {
+  const { createInitialState } = await import('../public/js/workflow-designer-model.mjs');
+  const lane = createInitialState().workflows[0];
+  // One kagent step, so the object count the panel reports is the graph's, not a
+  // coincidence of how many seeded lanes happened to be merged into the read.
+  const step = { ...lane.nodes[0], id: 'kagent-step', backend: 'kagent' };
+  lane.nodes = [step];
+  lane.edges = [];
+  const recording = await installDesignerStubs(page, {
+    globals: [],
+    workflows: { [PRIMARY_ORG.id]: [lane] },
+    kagent: { enabled: true, namespace: 'kagent', harnesses: ['codex'], modelConfigs: ['default-model-config'], remoteMcpServers: [] },
+    materialized: {
+      namespace: 'kagent',
+      crs: [
+        // One object from a step this lane no longer has, and one the lane still needs.
+        { kind: 'agent', name: 'p1a2b3c4d-older-lane-step', node: 'A step that was deleted' },
+        { kind: 'harness', name: 'p1a2b3c4d-codex', node: null },
+      ],
+      materializedAt: '2026-11-20T10:00:00.000Z',
+    },
+  });
+  await openDesigner(page);
+
+  const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
+  const readiness = inspector.locator('.workflow-inspector-section', { hasText: /^kagent readiness/ });
+  await expect(readiness.locator('.workflow-placement')).toContainText('2 objects in kagent · 2026-11-20');
+  await expect(readiness.locator('.workflow-placement')).toContainText('p1a2b3c4d-older-lane-step');
+  await expect(readiness.locator('.workflow-placement')).toContainText('until finalise runs again');
+
+  await page.getByRole('button', { name: 'Finalise & create in kagent', exact: true }).click();
+  await expect.poll(() => recording.materializes.length).toBe(1);
+  await expect(readiness.locator('.workflow-preflight-report')).toContainText('1 created · 0 updated');
+  await expect(readiness.locator('.workflow-placement')).toContainText('2 objects in kagent · 2026-12-06');
+  await expect(readiness.locator('.workflow-placement')).toContainText('p1a2b3c4d-kagent-step');
+  await expect(readiness.locator('.workflow-placement code', { hasText: 'p1a2b3c4d-older-lane-step' }))
+    .toHaveCount(0, 'a step the lane no longer has cannot stay listed as something the namespace runs');
+  expect(recording.store.placement(PRIMARY_ORG.id).crs.map((row) => row.kind)).toEqual(['harness', 'agent']);
+
+  // The lane the write ran on is the saved one: an unsaved canvas would mean the
+  // cluster holds a design nobody wrote down.
+  expect(recording.materializes[0].graphId).toBe(lane.id);
+});
+
+test('finalise on a deployment without kagent says nothing was created', async ({ page }) => {
+  const recording = await installDesignerStubs(page);
+  await openDesigner(page);
+
+  const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
+  const readiness = inspector.locator('.workflow-inspector-section', { hasText: /^kagent readiness/ });
+  await expect(readiness.locator('.workflow-placement--none'))
+    .toContainText('Nothing has been created in the kagent namespace for this project yet.');
+
+  await page.getByRole('button', { name: 'Finalise & create in kagent', exact: true }).click();
+  await expect.poll(() => recording.materializes.length).toBe(1);
+  await expect(readiness.locator('.workflow-preflight-verdict--error')).toContainText('Nothing was created');
+  await expect(readiness.locator('.workflow-placement--none')).toHaveCount(1);
 });

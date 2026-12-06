@@ -26,6 +26,8 @@ test('v2 vocabulary constants match the shared-core model', () => {
     'WORKFLOW_SCHEMA_VERSION_V2',
     'WORKFLOW_SCHEMA_VERSION_V3',
     'WORKFLOW_NODE_KINDS_V2',
+    'NODE_KINDS_WITHOUT_REF',
+    'NODE_KIND_DEFAULT_NAMES',
     'WORKFLOW_NODE_BACKENDS',
     'TASK_TIERS',
     'HARNESS_OPTIONS',

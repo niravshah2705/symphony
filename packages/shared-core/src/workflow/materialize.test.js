@@ -109,6 +109,160 @@ test('a node env row lands on the project Harness instead of a shared one', () =
   assert.equal(JSON.stringify(agent).includes('LOG_LEVEL'), false, 'the Agent no longer carries env the Harness owns');
 });
 
+/** One node wired to every object kind the Agent references but does not create. */
+function referencingGraph(overrides = {}) {
+  return {
+    id: 'refs-lane',
+    name: 'References',
+    nodes: [{
+      id: 'code',
+      kind: 'agent',
+      backend: 'kagent',
+      name: 'Coding',
+      harness: overrides.harness || 'claude-code',
+      systemPrompt: 'Ship it.',
+      kagentSpec: {
+        tools: [
+          { kind: 'mcp', server: 'kagent-tool-server', tools: ['search'] },
+          { kind: 'subAgent', name: 'reviewer', templateRef: 'code-review', description: 'Delegate reviews' },
+        ],
+        egressPolicyRefs: ['deny-cluster-egress'],
+      },
+    }],
+    edges: [],
+  };
+}
+
+test('preflight renders the whole CR set without touching the cluster', () => {
+  const { client, calls } = fakeCluster();
+  const prefix = materialize.projectPrefix(PROJECT);
+  const report = materialize.preflightWorkflow({
+    graph: lane(),
+    projectId: PROJECT,
+    organizationId: ORG,
+    client,
+  });
+  assert.equal(calls.length, 0, 'a preflight that applies anything is a materialize with extra steps');
+  assert.equal(report.cluster.read, false, 'no names were supplied, so nothing is claimed about them');
+  assert.equal(report.namespace, 'tenant-t0123456789ab');
+  assert.deepEqual(report.crds, { group: 'api.kagent.dev', expected: 'v1alpha3', served: [], storage: '', read: false });
+  // The exact objects a materialize would write: one Agent per kagent node (the
+  // Start/End bounds are not nodes), then the shared runtime half. A reviewer has
+  // to be able to check this list before the write, which is the whole point.
+  assert.deepEqual(
+    report.wouldWrite.filter((row) => row.kind === 'Agent').map((row) => row.name),
+    ['analyze', 'plan', 'code', 'deploy', 'observe'].map((id) => `${prefix}-full-lifecycle-${id}`),
+  );
+  assert.deepEqual(
+    report.runtime.map((row) => `${row.kind}/${row.name}`),
+    [
+      `Harness/${prefix}-harness-claude-code`,
+      `ModelConfig/${prefix}-model-anthropic`,
+      `Harness/${prefix}-harness-codex`,
+      `ModelConfig/${prefix}-model-openai`,
+      `Harness/${prefix}-harness-deepagent`,
+      `ModelConfig/${prefix}-model-byok`,
+    ],
+    'one Harness per distinct runtime, one ModelConfig per distinct family',
+  );
+  assert.equal(report.wouldWrite.every((row) => row.namespace === 'tenant-t0123456789ab'), true);
+  // Each Agent row carries the fingerprint materialize skips a node on. That is what
+  // turns the readiness panel's object list from "would write" into "would change",
+  // and it has to be the same hash the write compares against, not a second one.
+  assert.equal(report.wouldWrite.filter((row) => row.kind === 'Agent')
+    .every((row) => /^[0-9a-f]{8,}$/.test(String(row.hash || ''))), true);
+  assert.equal(report.wouldWrite.filter((row) => row.kind !== 'Agent')
+    .every((row) => row.hash === undefined), true, 'only an Agent step has a fingerprint to drift on');
+  assert.deepEqual(report.promptLengths.map((row) => row.node), ['analyze', 'plan', 'code', 'deploy', 'observe']);
+  assert.equal(report.promptLengths.every((row) => row.chars > 0 && row.inConfigMap === false && row.configMap === null), true,
+    'the shipped prompts are short enough to go inline, and the report says so');
+});
+
+test('preflight says which cluster object a node names that the namespace does not have', () => {
+  const graph = referencingGraph();
+  const bare = materialize.preflightWorkflow({ graph, projectId: PROJECT, organizationId: ORG });
+  assert.equal(bare.ok, true, 'an unread cluster is not a verdict that the names are wrong');
+  assert.deepEqual(bare.references.remoteMcpServers, [{ name: 'kagent-tool-server', present: null, nodes: ['code'] }]);
+  assert.equal(bare.workerPool.known, null, 'a cluster that reports no pools cannot be said to be missing one');
+  assert.ok(bare.issues.some((row) => row.code === 'clusterNotRead' && row.level === 'info'));
+
+  const missing = materialize.preflightWorkflow({
+    graph,
+    projectId: PROJECT,
+    organizationId: ORG,
+    capabilities: {
+      namespace: 'fleet-agents',
+      harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [], egressPolicies: [],
+      api: { ok: false, code: 'kagent_version_mismatch', group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha1'], storage: 'v1alpha1' },
+    },
+  });
+  assert.equal(missing.ok, false);
+  assert.deepEqual(
+    missing.issues.filter((row) => row.level === 'error').map((row) => row.code).sort(),
+    ['agentTemplateMissing', 'crdVersionMismatch', 'egressPolicyMissing', 'mcpServerMissing'],
+    'each reference kind the render path assumes, named separately',
+  );
+  assert.match(missing.issues.find((row) => row.code === 'egressPolicyMissing').message, /is not in fleet-agents/);
+  // The WorkerPool is only blocking for a cluster that actually lists pools; an
+  // empty list means the same as no list, because the substrate CRD may be absent.
+  assert.deepEqual(missing.workerPool, { name: 'kagent-default', known: null, blocking: false });
+
+  const noPool = materialize.preflightWorkflow({
+    graph,
+    projectId: PROJECT,
+    organizationId: ORG,
+    capabilities: { namespace: 'fleet-agents', workerPools: [] },
+  });
+  assert.equal(noPool.ok, false);
+  assert.deepEqual(noPool.workerPool, { name: 'kagent-default', known: false, blocking: true });
+  assert.match(noPool.issues.find((row) => row.code === 'workerPoolMissing').message, /WorkerPoolNotFound/);
+
+  const present = materialize.preflightWorkflow({
+    graph,
+    projectId: PROJECT,
+    organizationId: ORG,
+    capabilities: {
+      remoteMcpServers: ['kagent-tool-server'],
+      agentTemplates: ['code-review'],
+      egressPolicies: ['deny-cluster-egress'],
+      harnesses: [materialize.nodeCrNames({ prefix: materialize.projectPrefix(PROJECT), node: { harness: 'claude-code' } }).harness],
+      workerPools: ['kagent-default'],
+      api: { ok: true, group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha3'], storage: 'v1alpha3' },
+    },
+  });
+  assert.equal(present.ok, true, JSON.stringify(present.issues));
+  assert.equal(present.workerPool.known, true);
+  assert.deepEqual(present.references.remoteMcpServers, [{ name: 'kagent-tool-server', present: true, nodes: ['code'] }]);
+  assert.deepEqual(present.references.egressPolicies, [{ name: 'deny-cluster-egress', present: true, nodes: ['code'] }]);
+  // A Harness the namespace already holds is an update, not a new object: that is
+  // the difference between a first materialize and a re-run, and the Agent names
+  // are deterministic so a reviewer can see which is which.
+  assert.deepEqual(present.references.harnesses, [
+    { name: `${materialize.projectPrefix(PROJECT)}-harness-claude-code`, present: true, nodes: ['code'], created: true, exists: true },
+  ]);
+  assert.deepEqual(present.references.modelConfigs, [
+    { name: `${materialize.projectPrefix(PROJECT)}-model-default`, present: null, nodes: ['code'], created: true },
+  ], 'no ModelConfig list was supplied, so the name is reported as created and unverified');
+});
+
+test('preflight reports the engine each harness renders on, including the fallback', () => {
+  const report = materialize.preflightWorkflow({
+    graph: referencingGraph({ harness: 'deepagent' }),
+    projectId: PROJECT,
+    organizationId: ORG,
+  });
+  assert.deepEqual(report.harnessEngines, [{ harness: 'deepagent', engine: 'kagent', mapped: false }], 'the generic door, named as the fallback it is');
+  assert.ok(report.issues.some((row) => row.code === 'harnessEngineUnmapped' && row.level === 'warning' && /byo/.test(row.message)));
+  assert.equal(report.ok, true, 'an unmapped harness still materializes; it just may not run what the operator chose');
+
+  const pinned = materialize.preflightWorkflow({ graph: referencingGraph(), projectId: PROJECT, organizationId: ORG });
+  assert.deepEqual(pinned.harnessEngines, [{ harness: 'claude-code', engine: 'claude', mapped: true }]);
+  assert.equal(pinned.issues.filter((row) => row.code === 'harnessEngineUnmapped').length, 0);
+
+  assert.deepEqual(Object.keys(materialize.renderRuntimeCrss({ nodes: [{ harness: 'qoder' }], namespace: 'ns', prefix: 'p1' })[0].spec).sort(), ['kagent', 'substrate'],
+    'the byo key stays unused until a workload image is pinned, so nothing silently changes engine');
+});
+
 test('materialize writes into the tenant namespace and records hashes on the binding', async () => {
   const { client, calls, live } = fakeCluster();
   await core.runWithWorkspaceContext({ organizationId: ORG }, async () => {

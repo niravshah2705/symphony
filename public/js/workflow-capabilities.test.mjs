@@ -12,6 +12,8 @@ import {
   familyProviders,
   modelChoices,
   capabilitiesSummary,
+  clusterReadProblem,
+  EMPTY_CAPABILITIES,
 } from './workflow-capabilities.mjs';
 
 function reader(responses) {
@@ -34,6 +36,51 @@ const ENABLED = Object.freeze({
   modelConfigs: ['openrouter-model-config', 'default-model-config'],
   remoteMcpServers: ['kagent-tool-server'],
   agentTemplates: [],
+  // The other two kinds the render path can name, plus the group discovery. An
+  // agent list the reader dropped would leave the preflight panel unable to say
+  // an Agent name is already taken.
+  agents: ['full-lifecycle-plan'],
+  egressPolicies: ['deny-cluster-egress'],
+  api: { ok: true, group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha2', 'v1alpha3'], storage: 'v1alpha3' },
+});
+
+test('the reader carries every kind the render path can name', async () => {
+  const { capabilities } = reader([ENABLED]);
+  const caps = await capabilities.load('org-a');
+  assert.deepEqual(caps.agents, ['full-lifecycle-plan']);
+  assert.deepEqual(caps.egressPolicies, ['deny-cluster-egress']);
+  assert.equal(caps.api.ok, true, 'the group discovery survives the read');
+  assert.deepEqual(caps.api.served, ['v1alpha2', 'v1alpha3']);
+  assert.match(capabilitiesSummary(caps), /1 EgressPolicy/);
+  assert.match(capabilitiesSummary(caps), /1 Agent/, 'the Agents already in the namespace are counted too');
+});
+
+test('a cluster that does not serve the pinned version is said out loud', () => {
+  const withApi = (api) => ({ ...EMPTY_CAPABILITIES, enabled: true, api });
+  assert.equal(clusterReadProblem(null), '', 'nothing read is not a version problem');
+  assert.equal(clusterReadProblem(EMPTY_CAPABILITIES), '', 'an unread group is not a reason to withhold the canvas');
+  assert.equal(clusterReadProblem(withApi({ ok: true })), '');
+  assert.match(clusterReadProblem(withApi({ ok: false, missing: true, group: 'api.kagent.dev' })), /No api\.kagent\.dev objects are installed/);
+  assert.match(
+    clusterReadProblem(withApi({ ok: false, mismatch: true, expected: 'v1alpha3', served: ['v1alpha1'] })),
+    /does not serve v1alpha3: it has v1alpha1/,
+  );
+  assert.match(
+    clusterReadProblem(withApi({ ok: false, error: 'socket hang up' })),
+    /socket hang up/,
+    'an unreadable group still reports the lists that did answer',
+  );
+});
+
+test('the reader, not the card, turns a discovery code into its two failure shapes', async () => {
+  const { capabilities } = reader([{
+    ...ENABLED,
+    api: { ok: false, code: 'kagent_version_mismatch', group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha1'], storage: 'v1alpha1' },
+  }]);
+  const caps = await capabilities.load('org-a');
+  assert.equal(caps.api.mismatch, true);
+  assert.equal(caps.api.missing, false);
+  assert.match(clusterReadProblem(caps), /Publish renders v1alpha3/);
 });
 
 test('the reader dedupes concurrent opens and caches only a real answer', async () => {
