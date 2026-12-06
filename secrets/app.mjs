@@ -20,6 +20,7 @@ import {
   expiryMs,
   expiresAtDate,
 } from './expiry.mjs';
+import { mountThemeToggle } from './theme.mjs';
 
 var cfg = window.__SECRETS_CONFIG__ || {};
 var COLLECTION = 'secret_shares';
@@ -50,6 +51,7 @@ function fail(message) {
 }
 
 function boot() {
+  mountThemeToggle($('theme-toggle'));
   if (!cfg.apiBase) {
     fail('This deployment has no gateway origin configured yet (secrets/config.js).');
     return;
