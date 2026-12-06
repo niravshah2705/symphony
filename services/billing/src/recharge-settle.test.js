@@ -142,10 +142,13 @@ function fakeAdapter({ configured = true, status = 'PAID', amountDecimal = PKG.a
  *
  * `customerMetadata` is the row an org that was provisioned before the GST declaration
  * existed would already have, and `customerUpdateError` the PUT that fails on it.
+ * `customerName` is the row's display name; it defaults to the org id, because that is the
+ * placeholder `customerBody` writes when Billing Information was never filled in — the value
+ * the revenue report renders as "Unknown".
  */
 function fakeFlexprice({
   opening = 1000, conversionRate = '1', creditOnTopUp = true, customerMissing = false,
-  customerMetadata = null, customerUpdateError = null,
+  customerName = null, customerMetadata = null, customerUpdateError = null,
   invoices = [], invoiceError = null, invoiceAlreadyExists = false,
 } = {}) {
   const seen = new Set();
@@ -161,6 +164,7 @@ function fakeFlexprice({
       return {
         id: 'cust_1',
         externalId: externalId,
+        name: customerName || externalId,
         ...(customerMetadata ? { metadata: { ...customerMetadata } } : {}),
       };
     },
@@ -462,7 +466,10 @@ test('a row that already agrees is not rewritten, and a failed convergence is a 
   store.upsertBillingAccount(ORG, {
     paymentInfo: { billingName: 'Agreeing Co', taxId: '24AAAAA0000A1Z5', gstRegistered: true },
   });
-  const inSync = fakeFlexprice({ customerMetadata: { fleet_org_id: ORG, gstin: '24AAAAA0000A1Z5', gstin_registered: 'true' } });
+  const inSync = fakeFlexprice({
+    customerName: 'Agreeing Co',
+    customerMetadata: { fleet_org_id: ORG, gstin: '24AAAAA0000A1Z5', gstin_registered: 'true' },
+  });
   assert.equal((await settleWith(makeIntent({ customerGstin: '24AAAAA0000A1Z5' }), { client: inSync })).status, 'settled');
   assert.equal(inSync.state.customerUpdates.length, 0, 'convergence means no write when there is nothing to converge');
 
@@ -480,6 +487,40 @@ test('a row that already agrees is not rewritten, and a failed convergence is a 
   assert.equal(stale.state.topUps.length, 1);
   assert.ok(logged.some(([e, f]) => e === 'flexprice_customer_not_converged'
     && String(f.stale).includes('gstin_registered')), 'the fields that disagreed are named in the warn');
+});
+
+test('a placeholder customer name is repaired at the next settle', async () => {
+  // The revenue report reads this row's `name`, and a row written before anyone filled in
+  // Billing Information carries the bare org id — which FlexPrice renders as "Unknown".
+  // Metadata-only staleness could not see it, so the placeholder stuck forever.
+  store.upsertBillingAccount(ORG, {
+    paymentInfo: { billingName: 'North Star Software', taxId: '24AAAAA0000A1Z5', gstRegistered: true },
+  });
+  const client = fakeFlexprice({
+    customerName: ORG,
+    customerMetadata: { fleet_org_id: ORG, gstin: '24AAAAA0000A1Z5', gstin_registered: 'true' },
+  });
+
+  const result = await settleWith(makeIntent({ customerGstin: '24AAAAA0000A1Z5' }), { client });
+
+  assert.equal(result.status, 'settled');
+  assert.equal(client.state.customerUpdates.length, 1, 'a stale name alone is enough to write');
+  assert.equal(client.state.customerUpdates[0].body.name, 'North Star Software');
+});
+
+test('an org with no billing name keeps its placeholder without a write', async () => {
+  // `billingName || orgId` over a row that already holds the org id would PUT the customer on
+  // every recharge to change nothing, so an absent billing name is not drift.
+  store.upsertBillingAccount(ORG, { paymentInfo: { taxId: '', gstRegistered: false } });
+  const client = fakeFlexprice({
+    customerName: ORG,
+    customerMetadata: { fleet_org_id: ORG, gstin: '', gstin_registered: 'false' },
+  });
+
+  const result = await settleWith(makeIntent({}), { client });
+
+  assert.equal(result.status, 'settled');
+  assert.deepEqual(client.state.customerUpdates, [], 'nothing disagrees, so nothing is written');
 });
 
 test('a second recharge for the same org reuses its wallet rather than creating one', async () => {
