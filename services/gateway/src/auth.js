@@ -236,6 +236,14 @@ function publicAuthConfig(config = CONFIG.AUTH) {
     // (packages/shared-core/src/workflow/demo.js). A separate key because 'read'
     // would imply an editable workspace the visitor does not have.
     publicWorkflows: 'demo',
+    // What the single Games Archagentix demo lets a visitor do beyond reading:
+    // `run` opens the anonymous run route (services/gateway/src/routes/demo.js,
+    // which executes ONLY the games agent against ONLY the demo repo, under a
+    // rate limit and a credit budget), and `cost` opens the demo-only cost tab
+    // (GET /api/demo/cost, which answers rows attributed to the demo org and
+    // nothing else). Both are capability flags the SPA reads before sign-in;
+    // the gateway is the boundary, the flags only decide what is rendered.
+    publicDemo: { run: true, cost: true },
   });
 }
 

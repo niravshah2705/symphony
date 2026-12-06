@@ -67,6 +67,16 @@ export const TO_BE_RELEASED_ROUTES = new Set([
 
 const LEVEL_RANK = { read: 1, write: 2 };
 
+// Guest demo cost tab: the anonymous visitor gets the Cost view scoped to the
+// demo org only (GET /api/demo/cost). Visibility follows the publicDemo.cost
+// capability flag carried on the session (public/js/auth.js → /api/auth/config);
+// the server-side org filter is the boundary. Read off `session` rather than
+// imported: this module stays dependency-free (permissions.test.mjs loads it
+// as standalone ESM).
+function isGuestDemoCost(session, route) {
+  return route === 'cost' && !session?.authenticated && Boolean(session?.publicDemo && session.publicDemo.cost);
+}
+
 export function permitted(permissions, domain, level) {
   const have = permissions && permissions[domain];
   if (!have) return false;
@@ -75,6 +85,7 @@ export function permitted(permissions, domain, level) {
 
 export function canAccessRoute(session, route) {
   if (AUTHENTICATED_ONLY_ROUTES.has(route) && !session?.authenticated) return false;
+  if (isGuestDemoCost(session, route)) return true;
   const permissions = session?.permissions || {};
   const need = MENU_PERMISSIONS[route];
   if (!need) return true; // routes without an entry are not permission-gated
@@ -86,12 +97,15 @@ export function canAccessRoute(session, route) {
 // (canAccessRoute above) so bookmarks don't break; to-be-released pages are
 // also blocked at render time by toBeReleasedBlocked.
 export function menuRouteVisible(session, route) {
+  if (isGuestDemoCost(session, route)) return true;
   if (DEPRECATED_ROUTES.has(route) && !session?.deprecatedUiEnabled) return false;
   if (toBeReleasedBlocked(session, route)) return false;
   return canAccessRoute(session, route);
 }
 
-// True when the route is unreleased and this request did not opt in.
+// True when the route is unreleased and this request did not opt in. The guest
+// demo cost tab is the one exception: its capability flag is explicit server-side
+// opt-in, not the deprecated local-dev header path.
 export function toBeReleasedBlocked(session, route) {
-  return TO_BE_RELEASED_ROUTES.has(route) && !session?.toBeReleasedUiEnabled;
+  return TO_BE_RELEASED_ROUTES.has(route) && !session?.toBeReleasedUiEnabled && !isGuestDemoCost(session, route);
 }

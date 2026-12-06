@@ -24,6 +24,7 @@ import {
   rehydrateState,
   resetSeededWorkflows,
   serializeState,
+  setServerProfileIds,
   storageKeyForOrganization,
   updateCustomAgent,
   updateCustomContext,
@@ -546,4 +547,30 @@ test('v2 git sources pass validation but warn about readiness on both models', (
   const input = { skills: [{ name: 'from-git', source: { git: { url: 'https://x.example/r.git', commit: 'b'.repeat(40) } } }] };
   assert.deepEqual(v2.kagentSpecWarnings(v2.normalizeKagentSpec(input)), serverModel.kagentSpecWarnings(serverModel.normalizeKagentSpec(input)));
   assert.equal(v2.kagentSpecWarnings(v2.normalizeKagentSpec(input)).length, 1);
+});
+
+test('server-published profiles survive re-normalization until the next load clears them', () => {
+  const state = {
+    schemaVersion: WORKFLOW_SCHEMA_VERSION,
+    activeWorkflowId: 'wf-demo',
+    workflows: [{
+      id: 'wf-demo',
+      name: 'Games Demo',
+      nodes: [{ id: 'games', kind: 'agent', refId: 'games-archagentix', name: 'Games Archagentix', x: 0, y: 0 }],
+      edges: [],
+    }],
+    customAgents: [],
+    customContexts: [],
+  };
+  assert.deepEqual(normalizeState(state).workflows[0].nodes.map((node) => node.id), [], 'an unknown profile stays dropped');
+  setServerProfileIds(['games-archagentix']);
+  try {
+    const kept = normalizeState(state);
+    assert.deepEqual(kept.workflows[0].nodes.map((node) => node.id), ['games']);
+    const afterUpsert = upsertWorkflow(kept, { ...kept.workflows[0], name: 'Renamed' });
+    assert.deepEqual(afterUpsert.state.workflows[0].nodes.map((node) => node.id), ['games'], 'a later re-normalization keeps the node');
+  } finally {
+    setServerProfileIds([]);
+  }
+  assert.deepEqual(normalizeState(state).workflows[0].nodes.map((node) => node.id), [], 'a load without agents restores the drop');
 });

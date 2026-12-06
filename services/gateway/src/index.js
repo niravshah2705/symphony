@@ -14,6 +14,7 @@ const globalWorkflowStore = require('@software-factory/shared-core/workflow/glob
 const workflowCards = require('@software-factory/shared-core/workflow/cards');
 const atespaceStore = require('@software-factory/shared-core/agent/atespace-store');
 const { publicAtespaceAgentsHandler } = require('./routes/atespace-agents');
+const { createDemoRoutes } = require('./routes/demo');
 const { createProxy } = require('./proxy');
 const { blockInternalProxy } = require('./settings-internal-guard');
 const { mountRemovedAgentRouteTombstones } = require('./removed-agent-routes');
@@ -288,6 +289,15 @@ app.get('/api/workflows', publicWorkflowsHandler);
 // The anonymous atespace gallery: listed mirror records from the platform-global
 // collection only, GET-only, mounted before the auth gate for the same reason.
 app.get('/api/atespace/agents', publicAtespaceAgentsHandler);
+// The guest demo surface (routes/demo.js): anonymous POST /api/demo/run forwards
+// a fixed choiceId to the orchestrator's 'demo'-attributed run route, and GET
+// /api/demo/cost answers only demo-org usage rows. Exact paths, mounted before
+// the authenticated catch-alls; the publicDemo capability flags in
+// publicAuthConfig only decide what the SPA renders — these handlers are the
+// boundary.
+const demoRoutes = createDemoRoutes();
+app.post('/api/demo/run', demoRoutes.run);
+app.get('/api/demo/cost', demoRoutes.cost);
 app.use('/api/workflows', requireAuthenticated(), requirePermission('workspace'), requireOrganizationContext(), createWorkflowsRouter({
   kagentAdapter: kagent,
 }));

@@ -732,14 +732,16 @@ test('platform lanes are authored by a global admin only', async () => {
   } finally { server.close(); }
 });
 
-test('an anonymous caller gets the card-only gallery surface and nothing else', async () => {
+test('an anonymous caller gets the one Games demo card and nothing else', async () => {
   const express = require('express');
   const { publicWorkflowsHandler } = require('./workflows');
   const cardStore = require('@software-factory/shared-core/workflow/cards');
+  const demo = require('@software-factory/shared-core/workflow/demo');
   const defaults = require('@software-factory/shared-core/workflow-defaults');
+  // Seed a REAL gallery: the anonymous surface is code-built, so none of these
+  // cards may reach public traffic no matter what an admin writes.
   core.writeLegacyStore({ ...core.normalizeStore({}), workflowCards: [], workflowCardsSeededAt: null });
   cardStore.seedWorkflowCards();
-  // A tenant graph and an off-type card must never reach anonymous traffic.
   cardStore.putCard({ ...cardStore.listCards()[0], id: 'card-secret', workflowType: 'other-type' });
   const app = express();
   const state = { auth: { authenticated: false, mode: 'firebase', role: 'public', user: null } };
@@ -753,13 +755,18 @@ test('an anonymous caller gets the card-only gallery surface and nothing else', 
     assert.equal(res.body.readOnly, true);
     assert.equal(res.body.scope, 'demo');
     assert.equal(res.body.namespace, 'demo');
-    const adlcAgents = defaults.DEFAULT_ADLC_WORKFLOW.nodes.filter((n) => n.kind === 'agent').map((n) => `card-${n.id}`);
-    assert.deepEqual(res.body.workflows.map((wf) => wf.id).sort(), [...adlcAgents].sort());
+    assert.deepEqual(res.body.workflows.map((wf) => wf.id), [demo.GAMES_CARD_ID]);
+    assert.deepEqual(res.body.cards.map((card) => card.id), [demo.GAMES_CARD_ID]);
     assert.equal(res.body.workflows.some((wf) => wf.id === LANE), false, 'the full-lifecycle lane is not an anonymous default');
-    assert.equal(res.body.workflows.some((wf) => wf.id === 'card-secret'), false, 'off-type cards stay invisible');
-    assert.equal(res.body.cards.every((card) => card.workflowType === 'default-adlc' && card.listed), true);
-    assert.equal(res.body.workflows.every((wf) => wf.nodes.every((node) => node.kind !== 'agent' || node.harness === 'claude-code')), true);
-    assert.equal(res.body.workflows.every((wf) => wf.canEdit === false), true);
+    assert.equal(res.body.workflows.some((wf) => wf.id === 'card-secret'), false, 'stored gallery cards never reach the surface');
+    const node = res.body.workflows[0].nodes[0];
+    assert.equal(node.harness, 'deepagent', 'the card describes the harness the demo actually runs on');
+    assert.equal(node.backend, 'substrate');
+    assert.equal(res.body.workflows[0].canEdit, false);
+    assert.deepEqual(res.body.agents.map((profile) => profile.id), ['games-archagentix']);
+    assert.equal(res.body.agents[0].systemPrompt, defaults.GAMES_SYSTEM_PROMPT);
+    assert.equal(res.body.demoChoices.length, 4);
+    assert.equal(res.body.demoChoices.every((choice) => choice.prompt === undefined), true, 'choice prompts stay server-side');
     assert.equal(res.body.canAdminDefaults, false);
 
     state.auth = IDENTITIES.builder;

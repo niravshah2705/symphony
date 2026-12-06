@@ -76,6 +76,60 @@ const BEEP_SYSTEM_PROMPT = [
   'If the repository variable is unset, say so and stop rather than guessing a repo.',
 ].join(' ');
 
+// The Games Archagentix demo agent's fixed rules, in ONE constant — the same
+// split as BEEP_SYSTEM_PROMPT: the profile carries it for the designer, and
+// agent/workflows/games.workflow.js carries it for the deepagent run, because
+// nothing on the substrate run path reads an agent profile.
+//
+// No angle brackets anywhere (plainText() deletes them), so the slug slot is
+// written as "slug", not as a placeholder in brackets.
+const GAMES_SYSTEM_PROMPT = [
+  'You are Games Archagentix, the platform demo agent. You build one small browser game',
+  'and deploy a live preview for the visitor who asked.',
+  'Work only in the demo repository named by the DEMO_GITHUB_REPO variable',
+  '(archagentix-dev/games-demo). If that variable is unset, say so and stop.',
+  'The repository may be EMPTY: seed it with an initial commit rather than failing on a',
+  'missing base. The visitor already picked a game through the choice card: arcade-runner,',
+  'snake-neon, puzzle-blocks, or breakout-classic. Build exactly that one.',
+  'Scaffold a self-contained static game under games/slug/ as index.html plus game.js plus',
+  'style.css, with a README.md stating the controls. No build step, no external assets,',
+  'no network calls from the game itself.',
+  'Create .ai-fleet/deployment.json with schemaVersion 1 and one preview environment whose',
+  'provider is github-actions, ref is the branch you push, workflow is deploy-preview.yml,',
+  'and idempotencyInput is commandId. Create .github/workflows/deploy-preview.yml that',
+  'copies the picked games/slug directory plus an index.html launcher into demo/ and',
+  'publishes demo/ to GitHub Pages, reporting the deployment URL as an environment output.',
+  'Commit and push a branch named demo/ followed by the slug, then call the',
+  'repository_deployment tool with action deploy and a stable commandId built from the slug.',
+  'Report the branch name and the preview URL in your final message.',
+  'Never print, request, or store a credential: the egress proxy injects the token.',
+  'Keep the whole run inside the picked game: do not refactor, do not add dependencies,',
+  'do not touch other directories.',
+].join(' ');
+
+// The single demo agent served to anonymous traffic (workflow/demo.js). Kept
+// OUTSIDE DEFAULT_AGENT_PROFILES on purpose: the curated-catalog parity test and
+// every tenant palette enumerate that list, and the games agent is a demo
+// surface, not a grantable platform profile.
+const GAMES_AGENT_PROFILE = deepFreeze(profile({
+  id: 'games-archagentix',
+  name: 'Games Archagentix',
+  category: 'Demo',
+  persona: 'builder',
+  purpose: 'Builds one small browser game in the demo repository and deploys a playable preview for the visitor.',
+  inputs: ['Game choice', 'Optional theme wording'],
+  outputs: ['Demo branch', 'Preview URL'],
+  guardrails: ['Never handle raw credentials', 'Work only on a demo branch', 'Build only the picked game', 'Stop when the demo repository is not configured'],
+  tools: ['repository'],
+  connectors: ['github'],
+  taskTier: 'medium',
+  backend: 'substrate',
+  harness: 'deepagent',
+  modelFamily: 'byok',
+  chat: true,
+  systemPrompt: GAMES_SYSTEM_PROMPT,
+}));
+
 // 17 curated delivery agents + the 5 ADLC palette roles sketched in the
 // code.html design (Ideation, Engineering, Quality, Deployment, Monitoring) +
 // the Beep demo template.
@@ -388,6 +442,8 @@ module.exports = {
   DEFAULT_GLOBAL_WORKFLOWS,
   DEFAULT_DEMO_WORKFLOW,
   BEEP_SYSTEM_PROMPT,
+  GAMES_SYSTEM_PROMPT,
+  GAMES_AGENT_PROFILE,
   DEFAULT_KAGENT_CR_TEMPLATES,
   DEFAULT_ROLE_GRANTS,
   DEFAULT_TENANT_SEED,

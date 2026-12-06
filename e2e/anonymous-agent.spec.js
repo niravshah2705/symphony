@@ -2,6 +2,15 @@
 
 const { test, expect } = require('@playwright/test');
 
+// The choice card renders from the same anonymous surface the gateway ships, so
+// this spec proves against demoSurface() rather than a hand-written stand-in.
+// An empty data dir keeps any store read out of the projection.
+process.env.SOFTWARE_FACTORY_DATA_DIR = process.env.SOFTWARE_FACTORY_DATA_DIR
+  || require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'e2e-anon-demo-'));
+const { demoSurface } = require('../packages/shared-core/src/workflow/demo.js');
+
+const PREVIEW_URL = 'https://archagentix-dev.github.io/games-demo/snake-neon';
+
 function json(route, body, status = 200) {
   return route.fulfill({
     status,
@@ -33,7 +42,7 @@ const SIGNED_OUT_FIREBASE_STUB = `
   export async function signOut() {}
 `;
 
-function authConfig() {
+function authConfig(publicDemo) {
   return {
     mode: 'firebase',
     enabled: true,
@@ -46,6 +55,9 @@ function authConfig() {
       microsoftEnabled: false,
     },
     publicPermissions: { workspace: 'read' },
+    // The guest demo capability flags are explicit opt-ins; without them the
+    // visitor gets the read-only surface only.
+    ...(publicDemo ? { publicDemo } : {}),
   };
 }
 
@@ -108,7 +120,7 @@ async function settlePublishedWork(page) {
   }));
 }
 
-async function installSignedOutHarness(page, { firstPrivateRequestIs401 = false } = {}) {
+async function installSignedOutHarness(page, { firstPrivateRequestIs401 = false, publicDemo = null, demoRunBody = null, demoRunStatus = 200, demoCostBody = null } = {}) {
   const requests = [];
   let sentAuthenticationRequired = false;
 
@@ -126,9 +138,45 @@ async function installSignedOutHarness(page, { firstPrivateRequestIs401 = false 
     const call = apiRecord(route.request());
     requests.push(call);
 
-    if (call.pathname === '/api/auth/config') return json(route, authConfig());
+    if (call.pathname === '/api/auth/config') return json(route, authConfig(publicDemo));
     if (call.pathname === '/api/config') {
       return json(route, { authenticated: false, status: 'shared', gatewayUrl: '', orgName: '' });
+    }
+    // The guest demo surface, shaped exactly like the gateway's handlers.
+    if (call.pathname === '/api/workflows' && call.method === 'GET') {
+      return json(route, demoSurface());
+    }
+    if (call.pathname === '/api/demo/run' && call.method === 'POST') {
+      if (demoRunStatus !== 200) {
+        return json(route, demoRunBody || {
+          error: 'The guest demo budget is spent for this window — sign in to run your own agents.',
+          code: 'demo_budget_exhausted',
+        }, demoRunStatus);
+      }
+      return json(route, demoRunBody || {
+        ok: true,
+        finalText: 'Snake Neon shipped to the demo branch — the preview build passed its checks.',
+        model: 'gpt-x',
+        choice: 'snake-neon',
+        previewUrl: PREVIEW_URL,
+        usage: { inputTokens: 10, outputTokens: 5 },
+        traceId: 'demo-trace-1',
+        substrate: { credentialSync: 'synced', credentialWithheld: [] },
+      });
+    }
+    if (call.pathname === '/api/demo/cost' && call.method === 'GET') {
+      return json(route, demoCostBody || {
+        namespace: 'demo',
+        runs: 2,
+        windowDays: 30,
+        budgetCredits: 1000,
+        choices: demoSurface().demoChoices.map((c) => c.id),
+        totals: { inputTokens: 150, outputTokens: 50, credits: 10 },
+        perRun: [
+          { createdAt: new Date().toISOString(), model: 'gpt-x', inputTokens: 100, outputTokens: 40, credits: 7 },
+          { createdAt: new Date(Date.now() - 8 * 60 * 60 * 1000).toISOString(), model: 'gpt-y', inputTokens: 50, outputTokens: 10, credits: 3 },
+        ],
+      });
     }
     if (call.pathname === '/api/locale/suggestions') {
       return json(route, {
@@ -262,6 +310,96 @@ test.describe('anonymous Firebase Agent boundary', () => {
     await expect(page.locator('#tabs a[data-route="agent-jobs"]')).toBeHidden();
     await expect(page.locator('.job-history-page')).toHaveCount(0);
     expect(harness.requests.filter((call) => call.pathname.startsWith('/api/agent/jobs')).map(callLabel)).toEqual([]);
+  });
+
+  // Without the publicDemo capability flags the visitor gets exactly the old
+  // read-only surface: no choice card, no demo endpoints touched.
+  test('guest demo card is absent unless the gateway advertises publicDemo.run', async ({ page }) => {
+    const harness = await installSignedOutHarness(page);
+    await openPublicAgent(page);
+
+    await expect(page.locator('.guest-demo-card')).toHaveCount(0);
+    expect(harness.requests.filter((call) => call.pathname.startsWith('/api/demo/')).map(callLabel)).toEqual([]);
+  });
+
+  test('one click on a demo choice fires exactly one /api/demo/run and renders the playable preview', async ({ page }) => {
+    const harness = await installSignedOutHarness(page, { publicDemo: { run: true, cost: true } });
+    await openPublicAgent(page);
+
+    const card = page.locator('.guest-demo-card');
+    await expect(card).toBeVisible();
+    await expect(card.locator('.guest-demo-choice')).toHaveCount(4);
+    harness.resetRequests();
+
+    await card.locator('button[data-demo-choice="snake-neon"]').click();
+
+    // Exactly one run request, carrying only the choice id.
+    await expect.poll(() => harness.requests.filter((call) => call.pathname === '/api/demo/run').length).toBe(1);
+    const runCall = harness.requests.find((call) => call.pathname === '/api/demo/run');
+    expect(runCall.method).toBe('POST');
+    expect(runCall.body).toEqual({ choiceId: 'snake-neon' });
+
+    // One deterministic user message, not prose, and the card retires.
+    await expect(page.locator('.conversation-message.user [data-user-content]').last())
+      .toContainText('[a2ui-action] tool=render_choices event=choice_submit context={"choice":"snake-neon"}');
+    await expect(page.locator('.guest-demo-card')).toHaveCount(0);
+
+    // The result is playable in place: external link plus a sandboxed frame.
+    const result = page.locator('.guest-demo-result');
+    await expect(result).toBeVisible();
+    await expect(result.getByRole('link', { name: 'Open preview' })).toHaveAttribute('href', PREVIEW_URL);
+    await expect(result.locator('iframe.guest-demo-frame')).toHaveAttribute('sandbox', 'allow-scripts');
+    await expect(result.locator('iframe.guest-demo-frame')).toHaveAttribute('src', PREVIEW_URL);
+
+    // The guest demo never touches the tenant agent surface.
+    expect(harness.requests
+      .filter((call) => isTenantPrivateRequest(call) || (call.method !== 'GET' && call.pathname !== '/api/demo/run'))
+      .map(callLabel)).toEqual([]);
+  });
+
+  test('typing the choice action replays through the demo run, bypassing the tenant router', async ({ page }) => {
+    const harness = await installSignedOutHarness(page, { publicDemo: { run: true, cost: true } });
+    await openPublicAgent(page);
+    harness.resetRequests();
+
+    await sendAgentRequest(page, '[a2ui-action] tool=render_choices event=choice_submit context={"choice":"snake-neon"}');
+
+    await expect.poll(() => harness.requests.filter((call) => call.pathname === '/api/demo/run').length).toBe(1);
+    expect(harness.requests.find((call) => call.pathname === '/api/demo/run').body).toEqual({ choiceId: 'snake-neon' });
+    await expect(page.locator('.guest-demo-result')).toBeVisible();
+    expect(harness.requests.filter((call) => isTenantPrivateRequest(call)).map(callLabel)).toEqual([]);
+  });
+
+  test('a budget-exhausted demo run explains itself without signing the visitor into anything', async ({ page }) => {
+    await installSignedOutHarness(page, { publicDemo: { run: true, cost: true }, demoRunStatus: 503 });
+    await openPublicAgent(page);
+
+    await page.locator('.guest-demo-card button[data-demo-choice="snake-neon"]').click();
+    await expect(page.getByText('The demo run did not finish.')).toBeVisible();
+    await expect(page.getByText(/guest demo budget is spent/)).toBeVisible();
+  });
+
+  test('the cost tab opens for a guest only with publicDemo.cost, and reads the demo ledger alone', async ({ page }) => {
+    const harness = await installSignedOutHarness(page, { publicDemo: { run: true, cost: true } });
+
+    const response = await page.goto('/#/cost', { waitUntil: 'domcontentloaded' });
+    expect(response && response.ok()).toBeTruthy();
+    await expect(page.getByText('Demo runs')).toBeVisible();
+    await expect(page.getByText('Credits spent')).toBeVisible();
+    await expect(page.getByText('gpt-x')).toBeVisible();
+    expect(harness.requests.filter((call) => call.pathname === '/api/demo/cost').map(callLabel)).toEqual(['GET /api/demo/cost']);
+    // No tenant cost endpoints are ever consulted for a guest.
+    expect(harness.requests
+      .filter((call) => call.pathname.startsWith('/api/cost') || call.pathname.startsWith('/api/usage') || isTenantPrivateRequest(call))
+      .map(callLabel)).toEqual([]);
+  });
+
+  test('the cost tab stays gated for a guest without the publicDemo.cost flag', async ({ page }) => {
+    const harness = await installSignedOutHarness(page, { publicDemo: { run: true, cost: false } });
+
+    await page.goto('/#/cost', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('.auth-card #auth-title')).toHaveText('Sign in to continue');
+    expect(harness.requests.filter((call) => call.pathname === '/api/demo/cost').map(callLabel)).toEqual([]);
   });
 });
 
