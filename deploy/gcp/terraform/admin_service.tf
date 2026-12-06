@@ -64,7 +64,9 @@ resource "google_cloud_run_v2_service" "admin" {
 
       dynamic "env" {
         for_each = merge(local.common_env, {
-          PORT                 = "8080"
+          # "PORT" is reserved by Cloud Run (system-injected) — declaring it is a
+          # 400 at service creation, so the env name matches the other services.
+          ADMIN_SERVICE_PORT   = "8080"
           ADMIN_ALLOWED_EMAILS = var.admin_allowed_emails
           # The static UI is the only browser allowed to call this API; an
           # unattached custom domain leaves the CORS list empty (nothing
