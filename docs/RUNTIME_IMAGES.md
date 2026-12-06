@@ -36,7 +36,16 @@ intentional. Integrating them behind `substratePlannerImage` /
 > "runtime"` was the `gemini`, `pi`, `kilo` and `goose` symptom until their readers landed, and a pin
 > built from an earlier commit still carries that failure. As OpenAI-compatible CLIs, every
 > one of them except `qoder` dials the tenant's LiteLLM with the virtual key substituted by an
-> `EgressPolicy` rather than a credential anyone compiles; `qoder` instead dials its own vendor cloud with
+> `EgressPolicy` rather than a credential anyone compiles; since the per-harness-key change the
+> substitution is per runtime — one policy `litellm-<runtime>` carrying Secret key
+> `key-<runtime>`, each a distinct virtual key minted with `metadata.fleet_harness` so the
+> billing callback can attribute spend without any header support from the CLI. Old tenants
+> get the family from `fleet-local/scripts/fixes/t36-harness-keys.sh`. Per-turn
+> `x-fleet-session-id` stamping is configured for `codex` (`env_http_headers`) and
+> `opencode` (`{env:FLEET_SESSION_ID}` provider headers); the drivers of `deepagent`,
+> `deepseek`, `gemini` and `qoder` export `FLEET_SESSION_ID`/`FLEET_HARNESS_ID` into the CLI
+> environment, but no header-forwarding mechanism is proven for those CLIs (see
+> `fleet-local/docs/TROUBLESHOOTING.md` item 32); `qoder` instead dials its own vendor cloud with
 > a minted job token (that switch is `byoDialsTenantLitellm()` — one function, mirrored by
 > `BYO_VENDOR_RUNTIMES` in `fleet-local/scripts/fixes/_catalog.sh`).
 >

@@ -270,6 +270,25 @@ class CompletenessTest(unittest.TestCase):
         props = fc._to_event(make_slp())["properties"]
         self.assertEqual(props["missing_fields"], "user_id,session_id,harness")
 
+    def test_the_per_harness_key_metadata_alone_closes_the_harness_gap(self):
+        # What the control plane mints now: one virtual key per (project, runtime) whose
+        # auth metadata carries fleet_harness. Legs that cannot stamp headers — upstream
+        # claude/codex images, BYO egress substitution — still bill attributed.
+        meta = {"user_api_key_auth_metadata": {"fleet_org": ORG, "fleet_project": PROJECT, "fleet_harness": "codex"}}
+        props = fc._to_event(make_slp(metadata=meta))["properties"]
+        self.assertEqual(props["harness"], "codex")
+        self.assertEqual(props["missing_fields"], "user_id,session_id")
+
+    def test_key_metadata_outranks_the_harness_header(self):
+        # The resolver's precedence is deliberate (fleet_identity.py): a harness-pinned key
+        # bills with its harness even when the caller stamps a different one.
+        meta = {
+            "user_api_key_auth_metadata": {"fleet_org": ORG, "fleet_project": PROJECT, "fleet_harness": "codex"},
+            "requester_metadata": {"headers": {"x-fleet-harness-id": "opencode"}},
+        }
+        props = fc._to_event(make_slp(metadata=meta))["properties"]
+        self.assertEqual(props["harness"], "codex")
+
     def test_an_incomplete_event_is_still_posted(self):
         event = fc._to_event(make_slp())
         self.assertIsNotNone(event)

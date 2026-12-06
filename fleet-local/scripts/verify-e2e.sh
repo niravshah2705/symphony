@@ -58,14 +58,25 @@ if [ -n "$ORG_UUID" ]; then
   # when a billable call arrived without organisation_id / project_id / user_id / session_id /
   # harness / model (fleet-local/deploy/litellm/flexprice_callback.py). A non-empty one is an
   # event that spent credits no invoice can attribute, and the field list names the hop that
-  # dropped them — kagent stamps its own x-session-id and forwards none of the fleet baggage,
-  # so a `harness`/`user_id` gap is the kagent path, not the browser one.
+  # dropped them. `user_id` is tracked separately (the actor path does not populate it yet), so
+  # it is counted but does NOT gate: the hard check covers everything the fleet controls —
+  # organisation/project/harness arrive via the per-harness key metadata, session_id via
+  # kagent's x-session-id on platform legs and the adapter stamps on BYO legs.
   ukev=$(fpcurl -G "http://api.flexprice.local/v1/events" --data-urlencode "external_customer_id=$ORG_UUID" \
     --data-urlencode 'event_name=ai.usage' --data-urlencode 'limit=50' 2>/dev/null)
-  incomplete=$(echo "$ukev" | jq -r '[(.events // .items // [])[] | select(((.properties.missing_fields // "") | length) > 0)
-    | "\(.properties.harness // .metadata.harness // "no-harness"): \(.properties.missing_fields)"] | unique | join(" | ")' 2>/dev/null)
-  [ -z "$incomplete" ] && ok "ai.usage events carry the full identity set" \
+  incomplete=$(echo "$ukev" | jq -r '[(.events // .items // [])[]
+    | ( ((.properties.missing_fields // "") | if . == "" then [] else split(",") end) - ["user_id"] ) as $gaps
+    | select(($gaps | length) > 0)
+    | "\(.properties.harness // .metadata.harness // "no-harness"): \($gaps | join(","))"] | unique | join(" | ")' 2>/dev/null)
+  [ -z "$incomplete" ] && ok "all ai.usage rows carry organisation/project/harness (user_id tracked below)" \
     || bad "unattributable spend — $incomplete"
+  uidgap=$(echo "$ukev" | jq -r '[(.events // .items // [])[]
+    | select(((.properties.missing_fields // "") | split(",") | index("user_id")) != null)] | length' 2>/dev/null)
+  if [ "${uidgap:-0}" = "0" ]; then
+    ok "ai.usage rows carry user_id too"
+  else
+    echo "NOTE: $uidgap ai.usage events missing user_id (user_id population is tracked separately — not a gate)"
+  fi
   priced=$(echo "$ukev" | jq -r '[(.events // .items // [])[] | select(((.properties.rate_match // "") == "Missing" or (.properties.rate_match // "") == "ZeroSpend")) | "\(.properties.model): \(.properties.rate_match)"] | unique | join(" | ")' 2>/dev/null)
   [ -z "$priced" ] && ok "every ai.usage event was priced by the cost map or the card" \
     || man "unpriced / zero-spend models on this window — $priced (add a credit-rates.yaml row or a gateway cost-map entry)"

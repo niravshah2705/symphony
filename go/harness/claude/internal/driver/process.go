@@ -21,6 +21,7 @@ import (
 	"github.com/niravshah2705/symphony/go/harness/claude/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 	"github.com/niravshah2705/symphony/go/pkg/logging"
@@ -190,6 +191,13 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 		message = nil
 	} // --resume replays deferred input without a new user turn.
 	environment := traceEnvironment(ctx, d.config.Environment)
+	// Claude Code forwards ANTHROPIC_CUSTOM_HEADERS verbatim on every model request. It
+	// is assembled here, per turn, because the chart forbids ANTHROPIC_* names in the
+	// Harness env (_helpers.tpl) — and a stale session id in a durable env would outlive
+	// the turn it describes.
+	if headers := fleetenv.CustomHeaders(turn, "claude"); headers != "" {
+		environment = append(environment, "ANTHROPIC_CUSTOM_HEADERS="+headers)
+	}
 	var gate *tracingGate
 	if d.config.AwaitTelemetry {
 		if gate, err = newTracingGate(); err != nil {

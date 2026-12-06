@@ -5,7 +5,7 @@
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
 import { FLEET_HEADERS, BYO_RUNTIMES, byoDialsTenantLitellm, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
-import { litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
+import { litellmSecretKey, litellmHarnessKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
 
 // OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
 // collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
@@ -247,10 +247,13 @@ export function buildTenantValues(input: TenantValuesInput) {
   const memoryHooks = Boolean(memoryTarget) && hasQoder;
   // Every BYO agent carries `otel`, the policy its harness env's
   // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
+  // The LiteLLM grant is per-runtime (`litellm-<runtime>`) so each runtime's gateway
+  // substitution authenticates with the key that carries its own fleet_harness
+  // metadata — that is what puts `harness` on the ai.usage row.
   const agentEgress = (runtime?: string) => {
     if (!isByoRuntime(runtime)) return [];
     return [
-      ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? ['litellm'] : []),
+      ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? [`litellm-${runtime}`] : []),
       'otel',
       ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
     ];
@@ -284,11 +287,16 @@ export function buildTenantValues(input: TenantValuesInput) {
     // of Harness env. runtime:"qoder" → the Qoder endpoint itself, not LiteLLM: the
     // baseUrl is kagent's own network config for that origin, and the credential the
     // gateway substitutes on each call is the tenant Secret key named below.
+    //
+    // Every LiteLLM-dialing branch names its OWN per-runtime key (key-<runtime>,
+    // minted by steps/key.ts with metadata.fleet_harness) instead of the shared bare
+    // `key`: headers cannot carry harness on these legs, and the billing resolver
+    // ranks key metadata above headers, so the key choice IS the harness attribution.
     models: catalog.map((m) =>
       m.runtime === 'claude'
-        ? { name: m.id, provider: 'Anthropic', model: m.model }
+        ? { name: m.id, provider: 'Anthropic', model: m.model, apiKeySecretKey: litellmHarnessKey('claude') }
         : m.runtime === 'codex'
-          ? { name: m.id, provider: 'OpenAI', model: m.model, apiFormat: 'responses', noDefaultHeaders: true }
+          ? { name: m.id, provider: 'OpenAI', model: m.model, apiFormat: 'responses', noDefaultHeaders: true, apiKeySecretKey: litellmHarnessKey('codex') }
           : m.runtime === 'qoder'
             ? {
                 name: m.id,
@@ -313,6 +321,7 @@ export function buildTenantValues(input: TenantValuesInput) {
                 apiFormat: 'chatCompletions',
                 stream: true,
                 defaultHeaders: fleetHeaders,
+                apiKeySecretKey: litellmHarnessKey(m.runtime ?? 'kagent'),
               },
     ),
     harnesses: [
@@ -383,26 +392,24 @@ export function buildTenantValues(input: TenantValuesInput) {
           ]
         : []),
       // The in-cluster LiteLLM origin, for the BYO runtimes that have no controller
-      // translator to compile the key for them. This is the tenant's own virtual key
-      // (Secret key "key"), and it is substituted on exactly the origin it belongs to:
-      // the chart refuses Secret key "key" on any other destination.
-      ...(hasByoLitellm
-        ? [
-            {
-              name: 'litellm',
-              destinations: [
-                {
-                  origin: litellmOrigin,
-                  authentication: {
-                    header: 'authorization',
-                    prefix: 'Bearer ',
-                    secretRef: { name: secretName, key: litellmSecretKey },
-                  },
-                },
-              ],
+      // translator to compile the key for them. One entry per LiteLLM-dialing BYO
+      // runtime, each substituting that runtime's own virtual key (Secret key
+      // `key-<runtime>`, whose metadata carries fleet_harness — the chart refuses a
+      // LiteLLM key on any other origin). A bare `key` stays unused by agents; it
+      // exists only for hand-rolled values written before this split.
+      ...BYO_RUNTIMES.filter((runtime) => byoDialsTenantLitellm(runtime) && byoPresent(runtime)).map((runtime) => ({
+        name: `litellm-${runtime}`,
+        destinations: [
+          {
+            origin: litellmOrigin,
+            authentication: {
+              header: 'authorization',
+              prefix: 'Bearer ',
+              secretRef: { name: secretName, key: litellmHarnessKey(runtime) },
             },
-          ]
-        : []),
+          },
+        ],
+      })),
       // The memory guard, on the exact origin the hooks dial. This is what makes capture
       // attributable: the actor sends the inert placeholder, the gateway substitutes the
       // tenant's guard token (the same JWT the RemoteMCPServer header carries, which is

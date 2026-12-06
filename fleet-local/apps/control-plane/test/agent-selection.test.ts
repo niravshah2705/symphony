@@ -105,7 +105,7 @@ test('a byo row that is declined grants no litellm substitution', () => {
     cfg,
   });
   assert.deepEqual(v.agents.map((a) => a.name), ['qoder-worker', 'deepagent-worker']);
-  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'litellm', 'otel']);
+  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'litellm-deepagent', 'otel']);
   assert.equal(v.harnesses.some((h) => h.name === 'deepseek'), false);
 });
 
