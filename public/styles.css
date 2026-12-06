@@ -425,6 +425,11 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   box-shadow: none;
 }
 .footer-link:is(:hover, :focus-visible) { background: transparent; color: var(--text); text-decoration: underline; text-underline-offset: 3px; box-shadow: none; transform: none; }
+/* Footer nav groups read as plain inline links on desktop; only ≤780px they
+   fold behind a summary with an arrow (see the media block below). */
+.footer-nav-group { display: contents; }
+.footer-nav-group > summary { display: none; }
+.footer-nav-group .fl-short { display: none; }
 .adlc-ai-links {
   width: fit-content; max-width: 100%; margin: 0; padding: 3px 4px 3px 10px;
   display: flex; flex-wrap: wrap; justify-self: end; justify-content: center; align-items: center; gap: 5px;
@@ -715,6 +720,13 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px
 
 @media (max-width: 780px) {
   .app-footer { grid-template-columns: minmax(0, 1fr); }
+  .footer-nav-group { display: block; min-width: 100%; }
+  .footer-nav-group > summary { min-height: 34px; display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 10px; font-weight: 600; cursor: pointer; list-style: none; }
+  .footer-nav-group > summary::after { content: '\203A'; transition: transform 120ms; }
+  .footer-nav-group[open] > summary::after { transform: rotate(90deg); }
+  .footer-nav-group:not([open]) > nav { display: none; }
+  .footer-nav-group .fl-full { display: none; }
+  .footer-nav-group .fl-short { display: inline; }
   .adlc-ai-links { justify-self: start; }
   .runtime-picker { grid-template-columns: 1fr; }
   .runtime-cards, .help-links { grid-template-columns: 1fr; }

@@ -199,13 +199,13 @@ agents:
     template: deepagent-coding
     harness: deepagent
     egress:
-      - litellm
+      - litellm-deepagent
       - otel
   - name: deepseek-worker
     template: deepseek-coding
     harness: deepseek
     egress:
-      - litellm
+      - litellm-deepseek
       - otel
   # Every LiteLLM-dialing BYO row has this identical pair: litellm because the harness
   # env carries only the inert key, otel because the harness advertises the collector
@@ -214,13 +214,13 @@ agents:
     template: opencode-coding
     harness: opencode
     egress:
-      - litellm
+      - litellm-opencode
       - otel
   - name: gemini-worker
     template: gemini-coding
     harness: gemini
     egress:
-      - litellm
+      - litellm-gemini
       - otel
 # Mirrors buildTenantValues: egress entries are only rendered for an agent that
 # references them, since the chart refuses a policy nothing points at.
@@ -241,17 +241,39 @@ egress:
           secretRef: { name: litellm-demo-default, key: QODER_API_KEY }
       - origin: https://*.qoder.sh
       - origin: https://*.qoder.com
-  # The in-cluster LiteLLM origin is the one destination allowed to carry Secret key
-  # "key", because that is the tenant's own LiteLLM virtual key and it never leaves
-  # the cluster. A BYO runtime has no translator to compile it, so the gateway
-  # substitutes it onto the exact origin the inert placeholder is sent to.
-  - name: litellm
+  # The in-cluster LiteLLM origin is the one destination allowed to carry the tenant's
+  # LiteLLM virtual keys (`key`, `key-<runtime>`), because they never leave the cluster.
+  # A BYO runtime has no translator to compile one, so the gateway substitutes that
+  # runtime's own key onto the exact origin the inert placeholder is sent to — the key
+  # metadata carries fleet_harness, which is where the billing row's harness comes from.
+  - name: litellm-deepagent
     destinations:
       - origin: http://litellm.litellm.svc.cluster.local:4000
         authentication:
           header: authorization
           prefix: "Bearer "
-          secretRef: { name: litellm-demo-default, key: key }
+          secretRef: { name: litellm-demo-default, key: key-deepagent }
+  - name: litellm-deepseek
+    destinations:
+      - origin: http://litellm.litellm.svc.cluster.local:4000
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: litellm-demo-default, key: key-deepseek }
+  - name: litellm-opencode
+    destinations:
+      - origin: http://litellm.litellm.svc.cluster.local:4000
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: litellm-demo-default, key: key-opencode }
+  - name: litellm-gemini
+    destinations:
+      - origin: http://litellm.litellm.svc.cluster.local:4000
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: litellm-demo-default, key: key-gemini }
   # The collector the Actor's OTEL_EXPORTER_OTLP_ENDPOINT names: FQDN because an Actor's
   # resolver appends no search domain, 4318 because the exporter speaks OTLP/HTTP. No
   # authentication — the collector takes no credential and a rewrite on a path that sends

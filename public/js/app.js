@@ -400,6 +400,17 @@ function initShellInteractions() {
     window.addEventListener('resize', syncFooterHeight);
   }
 
+  // The footer nav groups collapse via <details> only on small screens; a
+  // closed state carried into desktop width would hide links the CSS cannot
+  // reveal, so force them open above the breakpoint.
+  const wideFooter = window.matchMedia('(min-width: 781px)');
+  const forceOpenFooterGroups = () => {
+    if (!wideFooter.matches) return;
+    document.querySelectorAll('#app-footer .footer-nav-group:not([open])').forEach((group) => { group.open = true; });
+  };
+  forceOpenFooterGroups();
+  wideFooter.addEventListener('change', forceOpenFooterGroups);
+
   toggle?.addEventListener('click', () => syncSidebar(!state.sidebarOpen, { restoreFocus: state.sidebarOpen }));
   collapse?.addEventListener('click', () => syncSidebarCollapsed(!state.sidebarCollapsed));
   backdrop?.addEventListener('click', () => syncSidebar(false, { restoreFocus: true }));

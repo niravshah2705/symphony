@@ -216,6 +216,28 @@ class CreditsTest(unittest.TestCase):
                      "ABCDEFGH/openrouter/a", "482f3225", "", None):
             self.assertEqual(fc.catalog_model(name), (name or "").strip())
 
+    def test_scale_1_emits_whole_credits(self):
+        saved = fc.CREDIT_SCALE
+        fc.CREDIT_SCALE = 1
+        self.addCleanup(setattr, fc, "CREDIT_SCALE", saved)
+        # Card path: price_run's 5220 (= 52.2 credits) crosses the boundary as ceil(52.2).
+        props = fc._to_event(make_slp())["properties"]
+        self.assertEqual(props["token_credits"], "53")
+        self.assertEqual(props["rate_match"], "Card")
+        # Gateway path: the same number, derived directly from the marked-up spend;
+        # the decimal audit field keeps the raw credit figure.
+        props = fc._to_event(make_slp(response_cost=52.2))["properties"]
+        self.assertEqual(props["token_credits"], "53")
+        self.assertEqual(props["rate_match"], "Gateway")
+        self.assertEqual(props["gateway_spend_credits"], "52.2")
+        # Ceil, not round: a sub-credit paid run must never bill 0.
+        props = fc._to_event(make_slp(response_cost=0.4))["properties"]
+        self.assertEqual(props["token_credits"], "1")
+        # Free stays free: ceil(0) is 0, not 1.
+        props = fc._to_event(make_slp(model_group="mock-gpt", custom_llm_provider="openai",
+                                      response_cost=0.0))["properties"]
+        self.assertEqual(props["token_credits"], "0")
+
     def test_cache_reads_are_not_billed_at_the_input_rate(self):
         counts = fc._token_counts(
             {"usage_object": {"prompt_tokens_details": {"cached_tokens": 20000}}},
@@ -278,6 +300,25 @@ class CompletenessTest(unittest.TestCase):
         # key-side fallback, which is what the property is for.
         props = fc._to_event(make_slp())["properties"]
         self.assertEqual(props["missing_fields"], "user_id,session_id,harness")
+
+    def test_the_per_harness_key_metadata_alone_closes_the_harness_gap(self):
+        # What the control plane mints now: one virtual key per (project, runtime) whose
+        # auth metadata carries fleet_harness. Legs that cannot stamp headers — upstream
+        # claude/codex images, BYO egress substitution — still bill attributed.
+        meta = {"user_api_key_auth_metadata": {"fleet_org": ORG, "fleet_project": PROJECT, "fleet_harness": "codex"}}
+        props = fc._to_event(make_slp(metadata=meta))["properties"]
+        self.assertEqual(props["harness"], "codex")
+        self.assertEqual(props["missing_fields"], "user_id,session_id")
+
+    def test_key_metadata_outranks_the_harness_header(self):
+        # The resolver's precedence is deliberate (fleet_identity.py): a harness-pinned key
+        # bills with its harness even when the caller stamps a different one.
+        meta = {
+            "user_api_key_auth_metadata": {"fleet_org": ORG, "fleet_project": PROJECT, "fleet_harness": "codex"},
+            "requester_metadata": {"headers": {"x-fleet-harness-id": "opencode"}},
+        }
+        props = fc._to_event(make_slp(metadata=meta))["properties"]
+        self.assertEqual(props["harness"], "codex")
 
     def test_an_incomplete_event_is_still_posted(self):
         event = fc._to_event(make_slp())

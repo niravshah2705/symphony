@@ -795,6 +795,7 @@ async function readSetting(key) {
 module.exports = {
   SERVICE_PATH,
   ACTOR_STATE,
+  DEFAULT_ATESPACE,
   GRPC_OK,
   GRPC_UNAUTHENTICATED,
   GRPC_NOT_FOUND,

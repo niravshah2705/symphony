@@ -15,6 +15,7 @@ import (
 	"github.com/niravshah2705/symphony/go/harness/deepseek/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -126,7 +127,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	// dsh keys one session's history on its working directory, so every turn of a
 	// continuation must run in the same directory or the resume is refused.
 	cmd.Dir = d.workspace
-	cmd.Env = d.environment
+	cmd.Env = fleetenv.Stamp(d.environment, turn, "deepseek")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open dsh stdin: %w", err)

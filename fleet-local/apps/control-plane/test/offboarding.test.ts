@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYO_RUNTIMES, OFFBOARDING_STEPS, type OffboardingStepId, type StepState } from '@fleet-local/shared';
 import { idempotencyKey, runOffboarding, type StepExecutor } from '../src/onboarding/machine.ts';
-import { TENANT_KINDS, orgLabelSelector } from '../src/offboarding/steps.ts';
+import { TENANT_KINDS, litellmKeysIn, orgLabelSelector } from '../src/offboarding/steps.ts';
 import { buildTenantValues } from '../src/onboarding/tenant-values.ts';
 import { resolveNaming } from '../src/onboarding/names.ts';
 
@@ -218,4 +218,25 @@ test('the label the teardown deletes by is the label the release stamps', () => 
   assert.deepEqual(Object.keys(values.commonLabels), ['fleet.local/org-id', 'fleet.local/project-id']);
   assert.equal(orgLabelSelector('org-uuid'), 'fleet.local/org-id=org-uuid');
   assert.ok('fleet.local/org-id' in values.commonLabels);
+});
+
+// The key step hands this list to /key/delete. A per-harness key that is missed here is a
+// live spend path on a deleted tenant, so the whole `key` + `key-<runtime>` family must be
+// collected — and a name that merely contains "key" (QODER_API_KEY) is not part of it.
+test('teardown collects every LiteLLM key from the Secret and no credential neighbour', () => {
+  const enc = (v: string) => Buffer.from(v).toString('base64');
+  const keys = litellmKeysIn({
+    key: enc('sk-bare'),
+    'key-kagent': enc('sk-kagent'),
+    'key-claude': enc('sk-claude'),
+    'key-deepagent': enc('sk-deepagent'),
+    QODER_PAT: enc('pat'),
+    QODER_API_KEY: enc('minted-job-token'),
+    MEMORY_GUARD_TOKEN: enc('mg'),
+  });
+  assert.deepEqual(keys, ['sk-bare', 'sk-kagent', 'sk-claude', 'sk-deepagent']);
+  // An already-deleted Secret is "gone is fine", not a crash: keyStep falls back to the
+  // team listing only when this comes back empty.
+  assert.deepEqual(litellmKeysIn(undefined), []);
+  assert.deepEqual(litellmKeysIn({ QODER_PAT: enc('pat') }), []);
 });

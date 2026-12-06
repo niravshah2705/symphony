@@ -244,6 +244,9 @@ export function createWorkflowSync({ client, model, storage = null, organization
       canAdminDefaults: Boolean(payload.canAdminDefaults),
       namespace: payload.namespace || null,
       agents: payload.agents || [],
+      // Anonymous gallery (workflow/cards.js): default-type cards only; empty
+      // for every authenticated payload.
+      cards: payload.cards || [],
       loaded: true,
     };
     recordLocks(payload);

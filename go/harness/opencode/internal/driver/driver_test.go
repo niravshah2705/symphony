@@ -228,3 +228,32 @@ func TestRunPlacesAttachmentsInTheWorkspace(t *testing.T) {
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
+
+// The adapter's opencode.json binds x-fleet-session-id to {env:FLEET_SESSION_ID}; this is
+// the other half of that wiring: each turn's spawn carries the turn's own context id, and a
+// turn with no context leaves the empty base value rather than a stale one.
+func TestRunStampsPerTurnEnv(t *testing.T) {
+	for _, tc := range []struct{ name, contextID, want string }{
+		{"turn context wins over the base", "ctx-7", "ctx-7\nopencode\n"},
+		{"no context keeps the empty base", "", "\nopencode\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			record := filepath.Join(dir, "env.txt")
+			cli := stubCLI(t, `printf '%s\n%s\n' "$FLEET_SESSION_ID" "$FLEET_HARNESS_ID" > `+shellQuote(record)+`; printf '%s' `+shellQuote(stream))
+			d := newDriver(cli)
+			d.workspace = dir
+			d.environment = []string{"FLEET_SESSION_ID=", "FLEET_HARNESS_ID=opencode"}
+			if _, err := d.Run(context.Background(), runtime.Turn{Prompt: "go", ContextID: tc.contextID}, &recordingSink{}); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			raw, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.want {
+				t.Fatalf("spawn env was %q, want %q", raw, tc.want)
+			}
+		})
+	}
+}

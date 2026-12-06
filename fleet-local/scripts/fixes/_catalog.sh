@@ -96,9 +96,11 @@ catalog_owned() {
         harnesses: (["app","claude","codex"] + ($declRuntimes | unique)),
         # A policy the org no longer has a row for is pruned; one it still has is left as the
         # release has it, because the Secret substitution is not this script to rebuild.
+        # The litellm grants are per-runtime (`litellm-<runtime>`), so each declined
+        # LiteLLM-dialing runtime prunes exactly its own policy — mirroring the renderer,
+        # which only emits one when that row is present.
         egress:    (($declRuntimes | map(select(. as $r | ($vendor | index($r)) != null)) | unique)
-                    + (if ([ $selByo[] | .runtime as $r | select(($vendor | index($r)) == null) ] | length) > 0
-                       then [] else ["litellm"] end)
+                    + ($declRuntimes | map(select(. as $r | ($vendor | index($r)) == null)) | unique | map("litellm-" + .))
                     + (if ($selByo | length) > 0 then [] else ["otel"] end)),
         mcp:       ["webfetch"] }'
 }

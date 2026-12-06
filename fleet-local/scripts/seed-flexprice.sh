@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Idempotent Flexprice seed: 7 ai.usage meters (token totals, tag splits, and the
-# token-credit meter that carries the money) + actor-compute meter + plan
-# + usage prices (backdated; USD + the INR credit line the BFF's INR subscriptions need)
-# + tenant spend-alert toggle + FLEXPRICE_PLAN_ID publish to fleet-bff-config.
-# Configuration only.
+# Idempotent Flexprice seed: the plan's two usage meters (ai-llm-token-credits, the
+# ai.usage credit carrier + actor-compute-credits for fleet.actor_compute) + plan
+# + the three component prices (Platform Fee 0 / AI Usage 1 / Fleet Compute 1 per
+# compute credit, all INR, backdated) + wallet-topup/invoice settings + tenant
+# spend-alert toggle + FLEXPRICE_PLAN_ID publish to fleet-bff-config. Configuration only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -43,18 +43,6 @@ while read -r m; do
   fi
 done < <(jq -c '.[]' deploy/flexprice/meters.json)
 
-ACTOR_NAME=actor-compute
-id=$(awk -F'\t' -v n="$ACTOR_NAME" '$2==n{print $1; exit}' "$tmp/meters.tsv")
-if [ -z "$id" ]; then
-  id=$(curlf -X POST "$FP_BASE/v1/meters" -d '{
-    "name":"actor-compute","event_name":"fleet.actor_compute",
-    "aggregation":{"type":"SUM","field":"duration_seconds"},
-    "reset_usage":"BILLING_PERIOD"}' | jq -r '.id')
-  echo "created meter $ACTOR_NAME -> $id"
-else
-  echo "exists  meter $ACTOR_NAME -> $id"
-fi
-
 PLAN_NAME=$(jq -r '.plan.name' deploy/flexprice/prices-plan.json)
 curlf -G "$FP_BASE/v1/plans" --data-urlencode 'limit=200' \
   | jq -r '(.plans // .items // [])[] | [.id, .name] | @tsv' > "$tmp/plans.tsv"
@@ -69,41 +57,66 @@ fi
 curlf -G "$FP_BASE/v1/prices" --data-urlencode 'limit=200' \
   --data-urlencode "entity_type=PLAN" --data-urlencode "entity_id=$PLAN_ID" \
   | jq -r '(.prices // .items // [])[] | [.id, .display_name] | @tsv' > "$tmp/prices.tsv"
-i=0
-# prices[i] is attached to meters[i] BY INDEX: the <METER_ID_*> placeholders in
-# prices-plan.json are never substituted, so the two files must be appended to in the
-# same order. A price whose meter is missing resolves to an empty meter_id and Flexprice
-# rejects the create — now a hard failure rather than a "created price X -> null" line.
+# A price attaches to its meter through the row's own `meter_name` field (a meters.json
+# name), so prices-plan.json and meters.json no longer share an index lockstep. A row
+# without `meter_name` is the FIXED platform-fee line and is posted without a meter_id.
+# A USAGE row whose meter has no id resolves to an empty meter_id and Flexprice rejects
+# the create — now a hard failure rather than a "created price X -> null" line.
 while read -r p; do
-  meter_name=$(jq -r ".[$i].name" deploy/flexprice/meters.json)
   display=$(jq -r '.display_name' <<<"$p")
+  meter_name=$(jq -r '.meter_name // empty' <<<"$p")
   pid=$(awk -F'\t' -v n="$display" '$2==n{print $1; exit}' "$tmp/prices.tsv")
   if [ -z "$pid" ]; then
-    mid=$(meter_id "$meter_name")
-    [ -n "$mid" ] || { echo "FAILED to create price $display: meter '$meter_name' has no id (meters.json[$i] and prices-plan.json prices[$i] are out of lockstep)" >&2; exit 1; }
-    resp=$(curlf -X POST "$FP_BASE/v1/prices" -d "$(jq --arg plan "$PLAN_ID" --arg meter "$mid" --arg start "$PRICE_START" \
-      '.entity_id=$plan | .meter_id=$meter | .start_date=$start' <<<"$p")")
+    if [ -n "$meter_name" ]; then
+      mid=$(meter_id "$meter_name")
+      [ -n "$mid" ] || { echo "FAILED to create price $display: meter '$meter_name' has no id (prices-plan.json meter_name not covered by meters.json)" >&2; exit 1; }
+      p=$(jq --arg meter "$mid" '.meter_id=$meter' <<<"$p")
+    fi
+    resp=$(curlf -X POST "$FP_BASE/v1/prices" -d "$(jq --arg plan "$PLAN_ID" --arg start "$PRICE_START" \
+      'del(.meter_name) | .entity_id=$plan | .start_date=$start' <<<"$p")")
     pid=$(jq -r '.id // empty' <<<"$resp" 2>/dev/null)
     [ -n "$pid" ] || { echo "FAILED to create price $display: $(head -c 300 <<<"$resp")" >&2; exit 1; }
     echo "created price $display -> $pid"
   else
     echo "exists  price $display -> $pid"
   fi
-  i=$((i+1))
 done < <(jq -c '.prices[]' deploy/flexprice/prices-plan.json)
 
-# No separate INR passthrough price any more. The BFF creates the wallet, top-up and
-# subscription in INR, and Flexprice rejects a subscription whose plan has no INR/MONTHLY
-# price ("No prices match the subscription criteria") — that requirement is met by
-# "LLM Token Credits (INR)" in deploy/flexprice/prices-plan.json, which the loop above
-# creates. The old ₹83-per-USD `LLM Passthrough Cost (INR)` line is retired with the
-# `reported_cost` field it summed: under markup pricing the event carries CREDITS, so that
-# row would charge ₹83 per credit. scripts/fixes/t06-flexprice-inr.sh is the repair for a
-# plan that predates this seed; a cluster that still has the passthrough price live must
-# retire it in the same release that enables USAGE_DEBIT_ENABLED, or the tokens are billed
-# twice.
+# The three rows above are the whole plan: a FIXED platform fee of 0 (launch month), the
+# AI Usage credit line at 1 (1 token credit = 1 credit = ₹1, the ai-llm-token-credits sum),
+# and Fleet Compute at 1 per compute credit (the actor-compute-credits sum of
+# compute_credits = stream-seconds/100, i.e. the same ₹0.01/second = ₹36/actor-hour, shown
+# as ₹1/1 unit like AI Usage). Both USAGE rows are
+# INR/MONTHLY because Flexprice refuses a subscription whose plan has no INR/MONTHLY price
+# ("No prices match the subscription criteria") and snapshots the plan's prices into the
+# subscription's line items AT CREATE TIME — the missing actor-compute line on the old plan
+# is what made every usage-invoice call answer 404 ("No subscription line items found for
+# matched prices"). The retired ₹83-per-USD `LLM Passthrough Cost (INR)` and the zero-amount
+# `LLM Token Credits (INR)` rows stay only on the old "LiteLLM AI Usage — Payg" plan, which
+# existing subscriptions keep; a non-zero credit line beside a live USAGE_DEBIT job would
+# bill the same credits twice, and fleet-local runs no such job.
+# scripts/fixes/t06-flexprice-inr.sh is the legacy-plan repair, not part of this seed.
 
-echo "alert toggle: $(jq -c '.' "$tmp/alerts.json" | head -c 200)"
+# The tenant spend-alert toggle is written by the BFF at onboarding
+# (clients/flexprice.ts setAlertConfig); the seed never held an alerts file —
+# the old echo catted a path that does not exist.
+
+# Wallet configuration, both keys upserted (idempotent, merge-not-clobber):
+#  - wallet_topup_config: a fresh environment only carries the USD top-up minimum;
+#    without an INR entry the UI's wallet settings read unconfigured (PUT replaces
+#    the whole value, so the existing map is echoed back with INR added).
+#  - invoice_config.auto_complete_purchased_credit_transaction: the BFF recharges
+#    wallets with PURCHASED_CREDIT_INVOICED top-ups (clients/flexprice.ts), which
+#    creates the invoice the flow must have; this flag FINALIZES and pays it in one
+#    shot. Without it the top-up invoice sits PENDING forever, because this stack
+#    runs no payment gateway.
+WT_MIN=$(curlf -G "$FP_BASE/v1/settings/wallet_topup_config" | jq -c '(.value.min_topup_amount_per_currency // {}) | .INR = "1"')
+curlf -X PUT "$FP_BASE/v1/settings/wallet_topup_config" \
+  -d "{\"value\":{\"free_credit_limit_per_transaction\":\"0\",\"min_topup_amount_per_currency\":$WT_MIN}}" >/dev/null \
+  && echo "ok    wallet_topup_config (INR min 1)"
+INVCFG=$(curlf -G "$FP_BASE/v1/settings/invoice_config" | jq -c '.value | .auto_complete_purchased_credit_transaction = true')
+curlf -X PUT "$FP_BASE/v1/settings/invoice_config" -d "{\"value\":$INVCFG}" >/dev/null \
+  && echo "ok    invoice_config (auto-complete purchased-credit top-up invoices)"
 
 # The FLEXPRICE_PLAN_ID literal in deploy/bff/configmap.yaml is a placeholder:
 # every fresh Flexprice database mints a new plan ID, and the wizard step 2c

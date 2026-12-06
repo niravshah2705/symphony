@@ -62,6 +62,7 @@ test('actor-compute event attributes to the bare org uuid with fleet properties'
   assert.equal(e.timestamp, '2026-11-21T00:02:00.000Z');
   assert.deepEqual(e.properties, {
     duration_seconds: '120',
+    compute_credits: '1.2',
     wall_seconds: '120',
     outcome: 'completed',
     turn: '1',
@@ -79,6 +80,7 @@ test('actor-compute bills the measured compute, not the wall clock', () => {
   // human's think-time must never reach the invoice.
   const e = buildActorComputeEvent(session({ duration_seconds: 380, meter_seconds: 80, billed_seconds: 40 }), 'u@x.com');
   assert.equal(e.properties.duration_seconds, '40');
+  assert.equal(e.properties.compute_credits, '0.4');
   assert.equal(e.properties.wall_seconds, '380');
 });
 

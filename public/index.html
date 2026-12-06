@@ -214,13 +214,23 @@
       .conversation-wrap { width: min(100%,900px); min-height: calc(100% - 49px); margin: 0 auto; padding: clamp(52px,8vh,96px) 58px 0; }
       .agent-omnibox-wrap { display: flex; flex-direction: column; }
       .agent-omnibox-wrap > .conversation-stream { flex: 1 1 auto; }
+      /* Logged-out visitor: no history to scroll, so float the composer in the middle
+         of the reader instead of pinned to the bottom edge. */
+      @media (min-width: 781px) {
+        [data-agent-scaffold='public'].agent-workspace { grid-template-columns: minmax(0,1fr); }
+        [data-agent-scaffold='public'].agent-workspace[data-rail-open='true'] { grid-template-columns: minmax(0,1fr) 340px; }
+        [data-agent-scaffold='public'] > .conversation-rail { display: none; }
+        [data-agent-scaffold='public'] .agent-omnibox-wrap { min-height: 100%; padding-top: 0; justify-content: center; }
+        [data-agent-scaffold='public'] .agent-omnibox-wrap > .conversation-stream { flex: 0 0 auto; }
+        [data-agent-scaffold='public'] .agent-omnibox-wrap > .omnibox-composer { position: static; width: min(100%, 720px); margin: 0 auto; padding-top: 0; background: none; }
+      }
       .app-footer { min-width: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px 18px; align-items: center; padding: 8px 14px; border-top: 1px solid var(--border-strong); background: var(--topbar); color: var(--muted); }
       .footer-legal { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; font-size: 10px; }
       .footer-legal p { margin: 0; white-space: nowrap; }
-      /* The registered-office line is long enough to push the footer's scrollWidth
-         past the viewport at 320px if it stays on one line. */
-      .footer-legal p.footer-wrap { white-space: normal; }
       .footer-legal nav { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; }
+      .footer-nav-group { display: contents; }
+      .footer-nav-group > summary { display: none; }
+      .footer-nav-group .fl-short { display: none; }
       .footer-link { min-height: 34px; display: inline-flex; align-items: center; padding: 4px 0; border: 0; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; }
       .adlc-ai-links { width: fit-content; max-width: 100%; margin: 0; padding: 3px 4px 3px 10px; display: flex; flex-wrap: wrap; justify-self: end; justify-content: center; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface-subtle); }
       .adlc-ai-label { margin-inline-end: 2px; color: var(--text); font: 600 11px/1.2 var(--font-sans); white-space: nowrap; }
@@ -239,6 +249,15 @@
       .initial-skeleton.short { width: 52%; }
       @media (max-width: 900px) { .topbar { grid-template-columns: minmax(0,1fr) auto auto; padding: 0 12px; } .mobile-nav-button { display: inline-grid; } .sidebar-collapse { display: none; } .app-frame { display: block; } .content-column { height: 100%; } .app-sidebar { width: min(88vw,310px); position: fixed; z-index: 46; top: var(--topbar-height); bottom: 0; inset-inline-start: 0; transform: translateX(-105%); } .app-sidebar.open { transform: translateX(0); } .sidebar-backdrop { position: fixed; z-index: 45; inset: var(--topbar-height) 0 0; display: block; padding: 0; border: 0; border-radius: 0; background: var(--overlay); } .sidebar-backdrop[hidden] { display: none; } .view { width: 100%; } }
       @media (max-width: 780px) { .app-footer { grid-template-columns: minmax(0,1fr); } .adlc-ai-links { justify-self: start; } .agent-workspace { height: auto; min-height: 100%; display: block; overflow: visible; } .conversation-rail { display: none; } .evidence-rail { min-height: 320px; border-top: 1px solid var(--border-strong); border-left: 0; } #view[data-initial-agent-view] { overflow: auto; } .conversation-wrap { padding: 42px 30px 0; } }
+      @media (max-width: 780px) {
+        .footer-nav-group { display: block; min-width: 100%; }
+        .footer-nav-group > summary { min-height: 34px; display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 10px; font-weight: 600; cursor: pointer; list-style: none; }
+        .footer-nav-group > summary::after { content: '\203A'; transition: transform 120ms; }
+        .footer-nav-group[open] > summary::after { transform: rotate(90deg); }
+        .footer-nav-group:not([open]) > nav { display: none; }
+        .footer-nav-group .fl-full { display: none; }
+        .footer-nav-group .fl-short { display: inline; }
+      }
       @media (max-width: 620px) { .topbar { grid-template-columns: minmax(0,1fr) auto; } .topbar-context { display: none; } .conversation-wrap { padding: 42px 20px 0; } .evidence-rail { display: none; } }
       @media (max-width: 420px) { .app-footer { padding-inline: 10px; } .adlc-ai-links { width: 100%; justify-content: flex-start; padding: 5px; } .adlc-ai-label { flex: 1 0 100%; padding-inline: 4px; } }
     </style>
@@ -491,22 +510,27 @@
       <footer class="app-footer" id="app-footer" aria-label="Site footer" lang="en" dir="ltr" data-i18n-skip>
         <div class="footer-legal" lang="en">
           <p>© 2026 Archagentix Private Limited. All rights reserved.</p>
-          <p class="footer-wrap">Archagentix Private Limited · Hinjewadi IT Park, Pune 411057, Maharashtra, India</p>
-          <p class="footer-wrap"><a class="footer-link" href="tel:+919370580836">+91 93705 80836</a> · <a class="footer-link" href="mailto:support@archagentix.com">support@archagentix.com</a></p>
-          <nav aria-label="Legal">
-            <a class="footer-link" href="#/terms">Terms</a>
-            <a class="footer-link" href="#/privacy">Privacy</a>
-            <a class="footer-link" href="#/refund">Refund &amp; Cancellation</a>
-            <a class="footer-link" href="#/shipping">Delivery</a>
-            <button class="footer-link" id="cookie-preferences-trigger" type="button">Cookie Preferences</button>
-          </nav>
-          <nav aria-label="Company">
-            <a class="footer-link" href="https://www.archagentix.com/about/">About Company</a>
-            <a class="footer-link" href="https://www.archagentix.com/pricing/">Pricing</a>
-            <a class="footer-link" href="https://www.archagentix.com/careers/">Careers</a>
-            <a class="footer-link" href="https://www.archagentix.com/newsroom/">Newsroom</a>
-            <a class="footer-link" href="https://www.archagentix.com/contact/">Contact Us</a>
-          </nav>
+          <p><a class="footer-link" href="mailto:support@archagentix.com">support@archagentix.com</a></p>
+          <details class="footer-nav-group" open>
+            <summary>Legal</summary>
+            <nav aria-label="Legal">
+              <a class="footer-link" href="#/terms">Terms</a>
+              <a class="footer-link" href="#/privacy">Privacy</a>
+              <a class="footer-link" href="#/refund"><span class="fl-full">Refund &amp; Cancellation</span><span class="fl-short">Refunds</span></a>
+              <a class="footer-link" href="#/shipping">Delivery</a>
+              <button class="footer-link" id="cookie-preferences-trigger" type="button"><span class="fl-full">Cookie Preferences</span><span class="fl-short">Cookies</span></button>
+            </nav>
+          </details>
+          <details class="footer-nav-group" open>
+            <summary>Company</summary>
+            <nav aria-label="Company">
+              <a class="footer-link" href="https://www.archagentix.com/about/"><span class="fl-full">About Company</span><span class="fl-short">About</span></a>
+              <a class="footer-link" href="https://www.archagentix.com/pricing/">Pricing</a>
+              <a class="footer-link" href="https://www.archagentix.com/careers/">Careers</a>
+              <a class="footer-link" href="https://www.archagentix.com/newsroom/">Newsroom</a>
+              <a class="footer-link" href="https://www.archagentix.com/contact/">Contact Us</a>
+            </nav>
+          </details>
         </div>
 
         <nav class="adlc-ai-links" aria-label="Ask AI assistants about ADLC" lang="en">

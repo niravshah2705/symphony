@@ -337,6 +337,14 @@ const DEFAULT_STORE = Object.freeze({
   // Same seed-once semantics one level up: an operator who deletes the global
   // graph deliberately must not have it resurrected by the next boot.
   globalWorkflowsSeededAt: null,
+  // Gallery cards for the anonymous workflow surface (workflow/cards.js): one
+  // per single-harness step of the default tenant workflow, legacy root only.
+  workflowCards: [],
+  workflowCardsSeededAt: null,
+  // Platform-wide display mirror of the default agents in atespace
+  // (agent/atespace-store.js), legacy root only; never authoritative for runtime.
+  atespaceAgents: [],
+  atespaceAgentsSeededAt: null,
   // Platform-global default overrides (agents/workflows/gate), persisted only
   // in the legacy singleton root — read via readLegacyStore by the defaults API.
   workflowDefaults: {},
@@ -459,6 +467,10 @@ function normalizeStore(parsed) {
     userProfiles: normalizeUserProfiles(source.userProfiles),
     workflowGraphsSeededAt: typeof source.workflowGraphsSeededAt === 'string' ? source.workflowGraphsSeededAt : null,
     globalWorkflowsSeededAt: typeof source.globalWorkflowsSeededAt === 'string' ? source.globalWorkflowsSeededAt : null,
+    workflowCards: Array.isArray(source.workflowCards) ? source.workflowCards : [],
+    workflowCardsSeededAt: typeof source.workflowCardsSeededAt === 'string' ? source.workflowCardsSeededAt : null,
+    atespaceAgents: Array.isArray(source.atespaceAgents) ? source.atespaceAgents : [],
+    atespaceAgentsSeededAt: typeof source.atespaceAgentsSeededAt === 'string' ? source.atespaceAgentsSeededAt : null,
     workflowDefaults: source.workflowDefaults && typeof source.workflowDefaults === 'object' && !Array.isArray(source.workflowDefaults)
       ? { ...source.workflowDefaults } : {},
     billing: normalizeBilling(source.billing),
@@ -500,7 +512,7 @@ function seedStore() {
 // Top-level keys kept together in one Firestore document (small, singleton) vs.
 // the growing arrays that each become a per-record sub-collection so no single
 // document approaches Firestore's 1 MB limit.
-const STORE_MAIN_KEYS = ['settings', 'businesses', 'assumedRole', 'agentConfig', 'eula', 'billing', 'userProfiles', 'workflowDefaults', 'workflowGraphsSeededAt', 'globalWorkflowsSeededAt'];
+const STORE_MAIN_KEYS = ['settings', 'businesses', 'assumedRole', 'agentConfig', 'eula', 'billing', 'userProfiles', 'workflowDefaults', 'workflowGraphsSeededAt', 'globalWorkflowsSeededAt', 'workflowCardsSeededAt', 'atespaceAgentsSeededAt'];
 const STORE_COLLECTION_KEYS = [
   'jobs', 'memories', 'conversations', 'approvals', 'stackLinks', 'settingsHistory',
   // Discovery question overrides: one doc per question, so an org that adds many
@@ -512,6 +524,9 @@ const STORE_COLLECTION_KEYS = [
   // and one binding doc per project. Both are per-record for the same reason as
   // above: a graph or an override set must never grow a shared document.
   'globalWorkflows', 'workflowBindings',
+  // Anonymous gallery: one doc per workflow card / atespace-agent display record
+  // (legacy root only — workflow/cards.js, agent/atespace-store.js).
+  'workflowCards', 'atespaceAgents',
   // Agent-skill pack mirror: one doc per catalog record (a record with its
   // versions, icon, skills, requirements and prompt append is a few KB, and the
   // catalog grows by packs rather than by events).

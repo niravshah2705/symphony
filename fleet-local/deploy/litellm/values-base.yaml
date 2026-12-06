@@ -68,6 +68,11 @@ envVars:
   PYTHONPATH: /callbacks
   REDIS_HOST: flexprice-redis-master.flexprice.svc.cluster.local
   REDIS_PORT: "6379"
+  # The shared callback defaults to the managed stack's 100-scale `token_credits`
+  # (1 credit = 100 token credits). This plan prices a token credit at ₹1
+  # (AI Usage row amount 1, invariant 1 token credit = 1 credit = ₹1), so events
+  # must carry whole credits — ceil'd, so a non-free run never bills 0.
+  FLEXPRICE_CREDIT_SCALE: "1"
 
 environmentSecrets:
   # litellm-fleet-admin is NOT listed here, and that omission is the security property: it

@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -132,7 +133,10 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, tool *toolCo
 		return runtime.Outcome{}, fmt.Errorf("find Codex executable %q: %w", d.config.Executable, err)
 	}
 	command := exec.Command(executable, "app-server", "--strict-config", "--stdio")
-	command.Dir, command.Env = d.config.Workspace, append([]string(nil), d.config.Environment...)
+	// The app-server is spawned per turn, so the turn's context id can ride the process
+	// environment; config.toml binds x-fleet-* headers to these names.
+	command.Dir = d.config.Workspace
+	command.Env = fleetenv.Stamp(append([]string(nil), d.config.Environment...), turn, "codex")
 	utils.ConfigureProcessGroup(command)
 	stdin, err := command.StdinPipe()
 	if err != nil {

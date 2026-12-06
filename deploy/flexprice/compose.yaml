@@ -95,6 +95,10 @@ x-app: &app
     FLEXPRICE_BULK_EVENT_CONSUMPTION_TOPIC_DLQ: events_dlq
     FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC: events_bulk
     FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC_DLQ: events_dlq
+    # Baked config.yaml defaults bulk_meter_usage_tracking.enabled to false; all fleet
+    # events arrive via /v1/events/bulk, so without this the rollup never runs and usage
+    # invoice lines read zero (fleet-local TROUBLESHOOTING.md T-24).
+    FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED: "true"
     # FLEXPRICE_KAFKA_TOPICS FULLY REPLACES the config block (no merge), so this is
     # the complete desired set: the 11 topics upstream lists, the 6 per-consumer-group
     # DLQs those groups name, the two activity topics (the activity publisher retries

@@ -200,6 +200,25 @@ test.describe('anonymous Firebase Agent boundary', () => {
     await expect(page).toHaveURL(/#\/agent$/);
   });
 
+  test('guest composer is centered in the viewport on desktop', async ({ page }) => {
+    await installSignedOutHarness(page);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openPublicAgent(page);
+
+    const geometry = await page.evaluate(() => {
+      const composer = document.querySelector('[data-agent-scaffold="public"] .agent-omnibox-wrap > .omnibox-composer');
+      const rect = composer.getBoundingClientRect();
+      return {
+        position: getComputedStyle(composer).position,
+        dx: Math.abs(rect.left + rect.width / 2 - window.innerWidth / 2),
+        dy: Math.abs(rect.top + rect.height / 2 - window.innerHeight / 2),
+      };
+    });
+    expect(geometry.position).toBe('static');
+    expect(geometry.dx).toBeLessThanOrEqual(64);
+    expect(geometry.dy).toBeLessThanOrEqual(160);
+  });
+
   test('public knowledge search uses only the reviewed documentation endpoint', async ({ page }) => {
     const harness = await installSignedOutHarness(page);
     await openPublicAgent(page);

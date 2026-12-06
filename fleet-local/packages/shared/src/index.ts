@@ -55,9 +55,10 @@ export const BAGGAGE_KEYS = {
 
 // The tag vocabulary that routes spend to a billable meter. `mcp` is kept rather than
 // renamed to `tool` because the live meters filter on `tag_planning`/`tag_skill`/`tag_mcp`
-// (fleet-local/deploy/flexprice/meters.json) and a rename orphans them mid-release; `tool`
-// and `plugin` are added beside it. Tag meters are NON-ADDITIVE — `tagged=true` matches any
-// non-empty tag list, so one call lands in every tag meter it belongs to.
+// (seeded by an earlier `deploy/flexprice/meters.json`; the tag meters now live on only the
+// Flexprice database, retired from the plan seed) and a rename orphans them mid-release;
+// `tool` and `plugin` are added beside it. Tag meters are NON-ADDITIVE — `tagged=true`
+// matches any non-empty tag list, so one call lands in every tag meter it belongs to.
 export const BILLABLE_TAGS = ['planning', 'skill', 'mcp', 'tool', 'plugin'] as const;
 
 export const MODELS = {
@@ -297,17 +298,23 @@ export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
 }
 
 // The LiteLLM router's provider-prefix form for OpenRouter (deploy/litellm's
-// `openrouter/*` passthrough deployment). The prefix is LiteLLM's routing instruction,
-// not part of the model id OpenRouter accepts, so a row that dials openrouter.ai
-// itself must send the id with it stripped.
+// `openrouter/*` passthrough deployment). It is LiteLLM's routing instruction, not part
+// of what the vendor accepts, and it is the marker of the rows a per-tenant key can
+// route: an org-prefixed BYOK name is only ever `<orgToken>/` in front of one of these.
 export const LITELLM_OPENROUTER_PREFIX = 'openrouter/';
 
 export function isLiteLlmOpenRouterAlias(model: string): boolean {
   return model.startsWith(LITELLM_OPENROUTER_PREFIX) && model.length > LITELLM_OPENROUTER_PREFIX.length;
 }
 
-export function openRouterModelId(model: string): string {
-  return isLiteLlmOpenRouterAlias(model) ? model.slice(LITELLM_OPENROUTER_PREFIX.length) : model;
+// The runtimes that authenticate to the tenant's LiteLLM, so each needs its own
+// virtual key carrying `fleet_harness` metadata. Not byoDialsTenantLitellm: kagent,
+// claude and codex dial LiteLLM through their ModelConfig without being BYO. Qoder is
+// the only exclusion — its leg authenticates to qoder.sh, never LiteLLM.
+// A row with no runtime is the kagent translation (tenant-values `runtime ?? 'kagent'`).
+export function litellmKeyedRuntimes(catalog: readonly { runtime?: HarnessRuntime }[]): HarnessRuntime[] {
+  const present = new Set(catalog.map((m) => m.runtime ?? 'kagent'));
+  return HARNESS_RUNTIMES.filter((r) => r !== 'qoder' && present.has(r));
 }
 
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is

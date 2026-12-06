@@ -24,7 +24,7 @@ import { countRunningSessions } from '../db/sessions.ts';
 import { removeMembers } from '../db/users.ts';
 import {
   keyAlias,
-  litellmSecretKey,
+  isLiteLLMKey,
 } from '../onboarding/names.ts';
 import { tenantNaming } from '../tenant-naming.ts';
 import type { StepContext, StepExecutor } from '../onboarding/machine.ts';
@@ -128,6 +128,17 @@ export const detachStep: OffboardExecutor = async (ctx) => ({ projects: await de
 // Deleting the Secret here rather than relying on the namespace cascade is what makes
 // shared mode teardown-complete: a shared-mode org's namespace outlives it, so anything
 // left behind would sit in tenant-common holding a live LiteLLM key and a seeded Qoder PAT.
+//
+// The whole LiteLLM family, not just the bare `key`: a per-harness key left alive after
+// teardown is a spend path with no owner. Exported for its own test, because keyStep
+// itself needs the DB; the QODER_* and MEMORY_GUARD_* neighbors must stay untouched here
+// even though the Secret delete below collects them with the namespace anyway.
+export function litellmKeysIn(data: Record<string, string> | undefined): string[] {
+  return Object.entries(data ?? {})
+    .filter(([name]) => isLiteLLMKey(name))
+    .map(([, encoded]) => Buffer.from(encoded, 'base64').toString('utf8'));
+}
+
 export const keyStep: OffboardExecutor = async (ctx) => {
   const naming = await namingFor(ctx);
   const ns = naming.namespace;
@@ -140,10 +151,16 @@ export const keyStep: OffboardExecutor = async (ctx) => {
     const secretName =
       naming.mode === 'legacy' ? (await namingFor(ctx, project.slug)).secret : naming.secret;
     const secret = await getJson<{ data?: Record<string, string> }>('secret', secretName, ns);
-    const encoded = secret?.data?.[litellmSecretKey];
-    let keys = encoded ? [Buffer.from(encoded, 'base64').toString('utf8')] : [];
+    // If the Secret is already gone the team listing is the complete inventory (aliases
+    // are per-runtime suffixed now, so the legacy exact-alias lookup alone would miss
+    // every key-* mint).
+    const keys = litellmKeysIn(secret?.data);
     if (keys.length === 0) {
-      keys = await GONE_IS_FINE(() => litellm.listKeysByAlias(keyAlias(ctx.orgId, project.id))) ?? [];
+      const byTeam = (await GONE_IS_FINE(() => litellm.listKeysByTeam(project.id))) ?? [];
+      const byAlias = byTeam.length
+        ? []
+        : ((await GONE_IS_FINE(() => litellm.listKeysByAlias(keyAlias(ctx.orgId, project.id)))) ?? []);
+      keys.push(...byTeam, ...byAlias);
     }
     await deleteResource('secret', secretName, ns);
     if (keys.length === 0) {

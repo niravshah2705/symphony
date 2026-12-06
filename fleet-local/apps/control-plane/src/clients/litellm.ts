@@ -63,7 +63,7 @@ export const litellm = {
     tags?: string[];
     metadata?: Record<string, unknown>;
   } & Budget) {
-    return fetchJson<{ key: string; token_id?: string }>(url('/key/generate'), {
+    return fetchJson<{ key: string; token_id?: string; metadata?: Record<string, unknown> }>(url('/key/generate'), {
       headers: headers(),
       body: params,
     });
@@ -164,6 +164,18 @@ export const litellm = {
   async listKeysByAlias(alias: string): Promise<string[]> {
     const res = await fetchJson<{ keys?: (string | { token?: string; key?: string })[] }>(
       url(`/key/list?key_alias=${encodeURIComponent(alias)}`),
+      { headers: headers() },
+    );
+    return (res.keys ?? [])
+      .map((entry) => (typeof entry === 'string' ? entry : (entry.token ?? entry.key ?? '')))
+      .filter((value) => value !== '');
+  },
+  // Every key under a team, addressed by token hash (what deleteKey/updateKey take).
+  // With one key per (project, harness) the alias fallback below can no longer find
+  // them all — the team is the complete inventory.
+  async listKeysByTeam(teamId: string): Promise<string[]> {
+    const res = await fetchJson<{ keys?: (string | { token?: string; key?: string })[] }>(
+      url(`/key/list?team_id=${encodeURIComponent(teamId)}`),
       { headers: headers() },
     );
     return (res.keys ?? [])

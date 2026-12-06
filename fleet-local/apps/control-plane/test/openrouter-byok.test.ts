@@ -9,6 +9,7 @@ import {
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
   isLiteLlmOpenRouterAlias,
+  litellmKeyedRuntimes,
   type ByoRuntime,
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
@@ -91,6 +92,13 @@ const settings = (over: Partial<ByokSettings> = {}): ByokSettings => ({
 });
 
 /** The release as onboarding left it: no BYOK, every row dialing the tenant LiteLLM. */
+// Every alias a project's keys are addressed by since the per-runtime family: the bare legacy
+// key plus one per LiteLLM-dialing runtime. wireOpenRouter has to reach all of them.
+const grantAliases = (projectId: string) => [
+  keyAlias(ORG, projectId),
+  ...litellmKeyedRuntimes(catalog).map((runtime) => keyAlias(ORG, projectId, runtime)),
+];
+
 const installed = (): Record<string, unknown> =>
   buildTenantValues({ orgId: ORG, naming, projectId: PROJECT.projectId, catalog, cfg: { ...baseCfg, openRouterByok: false } }) as unknown as Record<string, unknown>;
 
@@ -453,22 +461,30 @@ test('a deployment whose credential is gone is not wired', async (t) => {
 });
 
 test('grants go to every project key the org minted', async (t) => {
-  const world = newWorld({
-    keys: new Map([
-      ['token-a', { alias: keyAlias(ORG, 'p1'), models: ['openrouter/*'] }],
-      ['token-b', { alias: keyAlias(ORG, 'p1'), models: ['openrouter/*'] }],
-      ['token-c', { alias: keyAlias(ORG, 'p2'), models: ['openrouter/*'] }],
-    ]),
-  });
+  // steps/key.ts mints the bare legacy key AND one per runtime (`key-<runtime>`, alias
+  // `fleet:<org>:<project>:<runtime>`), and a real turn authenticates with one of THOSE. Granting
+  // only the bare alias would leave an org whose prefix the proxy resolves holding an agent that
+  // cannot ask for it — wired on paper, unbilled in practice.
+  const keys = new Map<string, { alias: string; models: string[] }>([
+    ['token-a', { alias: keyAlias(ORG, 'p1'), models: ['openrouter/*'] }],
+    // p2 has only the legacy bare key: an org mid-migration is the normal state, and a grant pass
+    // must not fail because a per-runtime alias has no key behind it yet.
+    ['token-c', { alias: keyAlias(ORG, 'p2'), models: ['openrouter/*'] }],
+    ...litellmKeyedRuntimes(catalog).map(
+      (r) => [`rt-p1-${r}`, { alias: keyAlias(ORG, 'p1', r), models: ['openrouter/*'] }] as const,
+    ),
+  ]);
+  const world = newWorld({ keys });
   stubNetwork(t, world);
   const done = await grantOpenRouterPrefix({
     orgId: ORG,
     projects: [{ projectId: 'p1' }, { projectId: 'p2' }],
     catalog,
   });
-  assert.deepEqual(done.sort(), [keyAlias(ORG, 'p1'), keyAlias(ORG, 'p2')]);
+  assert.deepEqual(done.sort(), [...grantAliases('p1'), ...grantAliases('p2')].sort());
   const expected = byokKeyGrants(ORG, catalog);
   for (const [, key] of world.keys) assert.deepEqual(key.models, expected, 'the grant list is recomputed from the catalog, not merged');
+  assert.ok(expected.includes(byokModelPrefix(ORG)), 'every one of them carries the org prefix');
 });
 
 // --- the render merge ---
@@ -534,9 +550,11 @@ test('wiring an org renames its alias rows and leaves every other fact of the re
   assert.equal(result.outcome, 'wired');
   assert.equal(result.source, 'pasted');
   assert.deepEqual(result.releases, [naming.release]);
-  assert.deepEqual(result.grants, [keyAlias(ORG, PROJECT.projectId)]);
+  assert.deepEqual([...result.grants!].sort(), [...grantAliases(PROJECT.projectId)].sort());
 
   assert.equal(world.deployments.get(`${TOKEN}/openrouter/*`)?.credential, `byok-${TOKEN}`);
+  // The bare legacy key is the only one this world minted, and it is granted; the per-runtime
+  // aliases are addressed too, so a tenant running on `key-<runtime>` reaches its own prefix.
   assert.deepEqual(world.keys.get(`token-${keyAlias(ORG, PROJECT.projectId)}`)!.models, byokKeyGrants(ORG, catalog));
 
   assert.equal(cluster.upgrades.length, 1, 'one release per project');
@@ -618,7 +636,7 @@ test('a release in a namespace this org does not derive is never upgraded', asyn
   // The credential is still wired: the org's key is stored and routed, so the operator's fix is
   // the release names, not a new key.
   assert.ok(world.deployments.has(`${TOKEN}/openrouter/*`));
-  assert.deepEqual(out!.grants, [keyAlias(ORG, PROJECT.projectId)]);
+  assert.deepEqual([...out!.grants!].sort(), [...grantAliases(PROJECT.projectId)].sort());
 });
 
 // The state a proxy whose model store did not reload would leave: the write was accepted, the

@@ -287,6 +287,33 @@ lane. Two details that are easy to get wrong from the shape alone:
   [`WORKFLOWS_APPLICATION_FLOW.md`](./WORKFLOWS_APPLICATION_FLOW.md) and the grant
   in [`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md) §7.
 
+### 4.3 Workflow cards (`workflowCards`, legacy root)
+
+The anonymous (signed-out) designer surface is NOT a projection of any tenant or
+global graph — it is served from an explicit gallery collection, so "other
+workflows must not be visible" is a property of the data rather than a filter in
+the route. One document per card (`workflow/cards.js`):
+
+```
+schemaVersion: 1, id: 'card-<nodeId>', title, summary,
+workflowType: 'default-adlc',            // the only type servable to anonymous traffic
+source: { workflowId, nodeId },          // provenance from the shipped default workflow
+node: <ONE normalized kind:'agent' node> // the simple 1-harness step, carrying its skills (kagentSpec)
+router: { mode: 'default'|'custom', prompt, examples[] },   // the custom router
+implementation: { objective, steps[], acceptanceCriteria[] },
+listed: bool, order: int, revision: int, updatedAt, updatedBy
+```
+
+- `cardGraph(card)` projects a card into a valid schema-v3 **single-node**
+  workflow, so the designer keeps one renderer for demo and real graphs.
+- Seeded once from `DEFAULT_ADLC_WORKFLOW` behind `workflowCardsSeededAt`;
+  writes only via the platform-admin `PUT/DELETE /api/workflows/cards/:id`.
+  Normalize-on-read: a hand-broken console document is skipped, never served.
+- Companion mirror `atespaceAgents` (legacy root, `agent/atespace-store.js`)
+  carries the platform-wide default agents shown "in atespace"; the public
+  `GET /api/atespace/agents` answers listed records only and never touches a
+  tenant root or the substrate control plane.
+
 ## 5. Revisions and conflict handling
 
 `revision` is owned by the server and incremented by every accepted `PUT`. A
@@ -322,6 +349,11 @@ from emptiness alone.
 operator asked for by name. The client sends `migrate` only when it holds
 localStorage graphs **and** is allowed to write, so a member's read and an empty
 browser's read still get the normal lazy seed.
+
+The legacy root follows the same rule one level up: `globalWorkflowsSeededAt`,
+`workflowCardsSeededAt`, and `atespaceAgentsSeededAt` are stamped by their boot
+seeds in the gateway, so an operator who deletes a global lane, a gallery card,
+or an atespace-agent record in the console is not overruled by the next restart.
 
 The marker lives in the tenant's own main document — the same document the
 `workflows` collection belongs to — because the gateway never consults the org

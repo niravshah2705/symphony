@@ -58,7 +58,9 @@ export interface Breakdown {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  /** Token credits: 100 token credits = 1 credit = ₹1. Not dollars, and not USD x FX. */
+  /** Token credits at this deployment's wire scale (callback FLEXPRICE_CREDIT_SCALE):
+   *  fleet-local emits whole credits, so 1 token credit = 1 credit = ₹1 and this sum is
+   *  already rupees. Not dollars, and not USD x FX. */
   credits: number;
 }
 

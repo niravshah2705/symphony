@@ -342,7 +342,9 @@ test('a row naming an unpinned harness is dropped rather than left dangling', ()
 
 test('the other runtimes render exactly as before', () => {
   const v = input();
-  assert.deepEqual(v.models.find((m) => m.name === 'nemotron-claude'), { name: 'nemotron-claude', provider: 'Anthropic', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free' });
+  assert.deepEqual(v.models.find((m) => m.name === 'nemotron-claude'), { name: 'nemotron-claude', provider: 'Anthropic', model: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', apiKeySecretKey: 'key-claude' });
+  assert.equal(v.models.find((m) => m.name === 'nemotron-codex')?.apiKeySecretKey, 'key-codex');
+  assert.equal(v.models.find((m) => m.name === 'mock')?.apiKeySecretKey, 'key-kagent');
   assert.equal(v.models.find((m) => m.name === 'nemotron-codex')?.apiFormat, 'responses');
   assert.equal(v.models.find((m) => m.name === 'mock')?.defaultHeaders?.['x-fleet-org-id'], 'org-uuid');
   assert.equal(v.agents.find((m) => m.name === 'mock-worker')?.harness, 'app');
@@ -408,7 +410,7 @@ test('deepagent and deepseek bind a byo harness on their pinned images', () => {
     assert.equal(harnessName(name), name);
     const agent = v.agents.find((a) => a.name === `${name}-worker`);
     assert.equal(agent?.harness, name);
-    assert.equal(agent?.egress?.join(','), 'litellm,otel');
+    assert.equal(agent?.egress?.join(','), `litellm-${name},otel`);
   }
 });
 
@@ -441,8 +443,8 @@ test('a byo runtime beyond the first three renders from the shared list alone', 
     false,
     'the qoder job-token envelope belongs to qoder alone',
   );
-  assert.deepEqual(v.agents.find((a) => a.name === 'opencode-worker')?.egress, ['litellm', 'otel']);
-  assert.ok(v.egress.some((e) => e.name === 'litellm'), 'the litellm grant must exist for a runtime this file never names');
+  assert.deepEqual(v.agents.find((a) => a.name === 'opencode-worker')?.egress, ['litellm-opencode', 'otel']);
+  assert.ok(v.egress.some((e) => e.name === 'litellm-opencode'), 'the litellm grant must exist for a runtime this file never names');
   assert.ok(v.egress.some((e) => e.name === 'otel'));
 });
 
@@ -468,19 +470,23 @@ test('the byo harness env carries the inert key and the LiteLLM base url', () =>
   );
 });
 
-test('the litellm policy substitutes the tenant virtual key on the in-cluster origin only', () => {
+test('the litellm policies substitute each runtime\'s own virtual key on the in-cluster origin only', () => {
   const v = input({ catalog: byoCatalog });
-  const policy = v.egress.find((e) => e.name === 'litellm');
-  assert.deepEqual(policy?.destinations, [
-    {
-      origin: 'http://litellm.litellm.svc.cluster.local:4000',
-      authentication: {
-        header: 'authorization',
-        prefix: 'Bearer ',
-        secretRef: { name: 'litellm-demo-default', key: 'key' },
+  for (const runtime of ['deepagent', 'deepseek']) {
+    const policy = v.egress.find((e) => e.name === `litellm-${runtime}`);
+    assert.ok(policy, `litellm-${runtime} grant missing`);
+    assert.deepEqual(policy.destinations, [
+      {
+        origin: 'http://litellm.litellm.svc.cluster.local:4000',
+        authentication: {
+          header: 'authorization',
+          prefix: 'Bearer ',
+          secretRef: { name: 'litellm-demo-default', key: `key-${runtime}` },
+        },
       },
-    },
-  ]);
+    ]);
+  }
+  assert.equal(v.egress.some((e) => e.name === 'litellm'), false, 'the shared single-key grant is replaced by the per-runtime family');
 });
 
 test('a byo runtime with no image renders no harness, agent, or egress grant', () => {
@@ -497,9 +503,11 @@ test('the byo models inherit the tenant LiteLLM endpoint', () => {
   assert.equal(model?.provider, 'OpenAI');
   assert.equal(model?.apiFormat, 'chatCompletions');
   assert.equal(model?.stream, true);
-  // No per-model overrides: litellm.baseUrl / apiKeySecret carry it.
+  // The endpoint inherits from litellm.baseUrl; the key NAME is per-runtime so the
+  // billing identity resolves fleet_harness from the virtual key's metadata.
   assert.equal(model?.baseUrl, undefined);
   assert.equal(model?.apiKeySecret, undefined);
+  assert.equal(model?.apiKeySecretKey, 'key-deepagent');
   assert.equal(model?.defaultHeaders?.['x-fleet-org-id'], 'org-uuid');
 });
 
@@ -566,8 +574,8 @@ test('the memory egress policy substitutes the tenant guard token on the guard o
   // header, so `helm get values` shows a key name rather than a token.
   assert.equal(JSON.stringify(v).includes('eyJ'), false, 'no minted JWT anywhere in the render');
   assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'claude-mem']);
-  assert.deepEqual(v.agents.find((a) => a.name === 'deepseek-worker')?.egress, ['litellm', 'otel']);
-  assert.deepEqual(v.agents.find((a) => a.name === 'deepagent-worker')?.egress, ['litellm', 'otel']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepseek-worker')?.egress, ['litellm-deepseek', 'otel']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepagent-worker')?.egress, ['litellm-deepagent', 'otel']);
   assert.equal(v.agents.find((a) => a.name === 'mock-worker')?.egress, undefined);
 });
 
@@ -604,14 +612,19 @@ const OR_PREFIX = 'orguuid/openrouter/*';
 const orCfg = (over: Partial<TenantValuesConfig> = {}) => cfg({ openRouterByok: true, ...over });
 const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
 
+// The claim these rows test is "the prefix is the ONLY delta", so the honest way to state it is a
+// comparison against the same render with the flag off — not literals for fields another concern
+// (the per-runtime key family) is free to rename.
+const without = (o: Record<string, unknown> | undefined, key: string) =>
+  Object.fromEntries(Object.entries(o ?? {}).filter(([k]) => k !== key));
+
 test('a wired tenant asks LiteLLM for its own prefixed deployment', () => {
+  const off = input({ catalog: byoCatalog, cfg: cfg() });
   const v = input({ catalog: byoCatalog, cfg: orCfg() });
   const model = v.models.find((m) => m.name === 'deepagent');
   assert.equal(model?.model, `orguuid/${NEMOTRON}`);
-  // And nothing else moves: same endpoint, same tenant key, no vendor reference anywhere.
-  assert.equal(model?.baseUrl, undefined);
-  assert.equal(model?.apiKeySecret, undefined);
-  assert.equal(model?.apiKeySecretKey, undefined);
+  // And nothing else moves on the row: same endpoint, same tenant key reference.
+  assert.deepEqual(without(model, 'model'), without(off.models.find((m) => m.name === 'deepagent'), 'model'));
   assert.equal(v.litellm.baseUrl, 'http://litellm.litellm.svc.cluster.local:4000/v1');
   assert.equal(JSON.stringify(v).includes('openrouter.ai'), false, 'the vendor origin must not enter the release');
   assert.equal(JSON.stringify(v).includes('sk-or-'), false);
@@ -620,7 +633,9 @@ test('a wired tenant asks LiteLLM for its own prefixed deployment', () => {
 test('no openrouter egress policy is ever rendered, and litellm keeps its caller', () => {
   const v = input({ catalog: byoCatalog, cfg: orCfg() });
   assert.equal(v.egress.find((e) => e.name === 'openrouter'), undefined);
-  assert.equal(v.agents.find((a) => a.name === 'deepagent-worker')?.egress.join(','), 'litellm,otel');
+  // The proxy grant is the per-runtime one: wired or not, the deepagent worker still dials the
+  // tenant LiteLLM, which is what keeps the trace and the ai.usage row on the path.
+  assert.equal(v.agents.find((a) => a.name === 'deepagent-worker')?.egress.join(','), 'litellm-deepagent,otel');
   const env = v.harnesses.find((h) => h.name === 'deepagent')?.env ?? [];
   assert.deepEqual(env.filter((e) => e.name.startsWith('OPENAI_')), [
     { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },

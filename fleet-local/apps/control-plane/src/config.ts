@@ -159,7 +159,7 @@ export const config = {
   // per-database plan id is minted by Flexprice, so no boot-config id is read any more —
   // FLEXPRICE_PLAN_ID in the ConfigMap now only serves scripts/fixes. Keep the default
   // byte-identical to deploy/flexprice/prices-plan.json .plan.name (pinned by a test).
-  flexpricePlanName: opt('FLEXPRICE_PLAN_NAME', 'LiteLLM AI Usage — Payg'),
+  flexpricePlanName: opt('FLEXPRICE_PLAN_NAME', 'Software Factory Usage - Payg'),
 
   // Langfuse (unexposed; reached in-cluster).
   langfuseHost: opt('LANGFUSE_HOST', 'http://langfuse-web.langfuse.svc.cluster.local:3000'),

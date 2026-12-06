@@ -48,6 +48,14 @@ export function buildActorComputeEvent(s: SessionRow, rawUser: string): ActorCom
     external_customer_id: customerId(s.org_id),
     properties: {
       duration_seconds: String(turnSeconds(s)),
+      // Money unit for the actor-compute-credits meter (₹1 per credit): 100 stream
+      // seconds = 1 credit, carried as a FRACTION — a 23s turn posts 0.23 and pays
+      // ₹0.23. The plan's Fleet Compute row is therefore FLAT_FEE (amount x quantity);
+      // a PACKAGE row would ceil any turn under 100s to a full ₹1 (measured live:
+      // quantity 2.5 charged as 3). Same ₹36-per-actor-hour rate, paise precision from
+      // the INR currency rounding. duration_seconds stays for the costs breakdown and
+      // the retired seconds-summing meter.
+      compute_credits: String(turnSeconds(s) / 100),
       wall_seconds: String(s.duration_seconds ?? 0),
       outcome: turnOutcome(s),
       turn: String(s.turn),

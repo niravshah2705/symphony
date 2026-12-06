@@ -283,8 +283,11 @@ test('footer mirrors the platform footer and carries the company sections', () =
     assert.ok(spaFooter.includes(`href="#/${route}"`), `platform footer missing #/${route}`);
   }
   assert.match(spaFooter, /Archagentix Private Limited/);
-  assert.match(spaFooter, /Hinjewadi IT Park, Pune 411057/);
-  assert.ok(spaFooter.includes(SUPPORT_PHONE), 'platform footer missing the support phone');
+  // The signed-in app footer carries the support email only: phone and the
+  // registered-office address stay on the crawler-facing marketing pages.
+  assert.ok(!spaFooter.includes('Hinjewadi IT Park'), 'platform footer must not show the registered office');
+  assert.ok(!spaFooter.includes(SUPPORT_PHONE), 'platform footer must not show the support phone');
+  assert.ok(spaFooter.includes(SUPPORT_EMAIL), 'platform footer missing the support email');
 });
 
 test('the brand query has a landing page: every public title names Archagentix', () => {

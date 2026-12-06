@@ -32,7 +32,7 @@ import { helmGetValues, helmUpgradeInstall } from '../clients/k8s.ts';
 import { tenantNaming } from '../tenant-naming.ts';
 import { buildTenantValues, type TenantValuesConfig } from './tenant-values.ts';
 import { byokCredentialName, byokKeyGrants, byokModelPrefix, byokWorkspaceSlug, keyAlias } from './names.ts';
-import { isLiteLlmOpenRouterAlias, selectCatalog, type ModelCatalogEntry } from '@fleet-local/shared';
+import { isLiteLlmOpenRouterAlias, litellmKeyedRuntimes, selectCatalog, type ModelCatalogEntry } from '@fleet-local/shared';
 
 export interface ByokProject {
   projectId: string;
@@ -205,14 +205,23 @@ export async function ensureOpenRouterCredential(input: {
 export async function grantOpenRouterPrefix(input: {
   orgId: string;
   projects: readonly { projectId: string }[];
-  catalog?: readonly { model: string }[];
+  catalog?: readonly ModelCatalogEntry[];
 }): Promise<string[]> {
-  const models = byokKeyGrants(input.orgId, input.catalog ?? config.modelCatalog);
+  const catalog = input.catalog ?? config.modelCatalog;
+  const models = byokKeyGrants(input.orgId, catalog);
+  // The bare alias is the legacy key; every per-runtime key from steps/key.ts mints its own
+  // `…:<runtime>` alias, and a real turn authenticates with one of THOSE. Granting only the bare
+  // alias would wire an org the proxy can route and leave the agent unable to ask for the name.
+  const aliases = (projectId: string) => [
+    keyAlias(input.orgId, projectId),
+    ...litellmKeyedRuntimes(catalog).map((runtime) => keyAlias(input.orgId, projectId, runtime)),
+  ];
   const done: string[] = [];
   for (const project of input.projects) {
-    const alias = keyAlias(input.orgId, project.projectId);
-    for (const key of await litellm.listKeysByAlias(alias)) await litellm.updateKeyModels(key, models);
-    done.push(alias);
+    for (const alias of aliases(project.projectId)) {
+      for (const key of await litellm.listKeysByAlias(alias)) await litellm.updateKeyModels(key, models);
+      done.push(alias);
+    }
   }
   return done;
 }

@@ -25,12 +25,27 @@ export type TenantMode = 'legacy' | 'shared' | 'dedicated';
 
 export const SHARED_NAMESPACE = 'tenant-common';
 export const litellmSecretKey = 'key';
+// One LiteLLM virtual key per (project, harness runtime). The key metadata carries
+// fleet_harness, which the billing identity resolver (deploy/litellm/fleet_identity.py)
+// ranks above every header — so the per-runtime key is what attributes ai.usage rows
+// to a harness on legs that cannot stamp headers (upstream claude/codex images, BYO).
+// The `key-` prefix keeps the family distinguishable from the Secret's other
+// inventory (MEMORY_GUARD_TOKEN, QODER_*), which offboarding and rotation must not
+// delete. `key` itself stays minted for back-compat (t26/t32 and hand-written values
+// reference it) but carries no fleet_harness, so it is not part of the harness set.
+export const litellmHarnessKey = (runtime: string) => `${litellmSecretKey}-${runtime}`;
+// Every Secret key that holds a tenant LiteLLM virtual key (the legacy bare `key`
+// plus the per-runtime family) — the set limits updates and offboarding deletes.
+export const isLiteLLMKey = (k: string) => k === litellmSecretKey || k.startsWith(`${litellmSecretKey}-`);
 // The claude-mem guard credential (deploy/claude-mem/guard.mjs) rides in the same
 // per-tenant Secret: the RemoteMCPServer names the key, the substrate egress gateway
 // substitutes the header. Lowercase because that is how the CRD compares it.
 export const memoryGuardSecretKey = 'MEMORY_GUARD_TOKEN';
 export const memoryGuardHeader = 'authorization';
-export const keyAlias = (orgId: string, projectId: string) => `fleet:${orgId}:${projectId}`;
+// The bare alias belongs to the legacy `key`; every per-runtime key must carry the
+// runtime suffix because LiteLLM enforces alias uniqueness.
+export const keyAlias = (orgId: string, projectId: string, runtime?: string) =>
+  runtime ? `fleet:${orgId}:${projectId}:${runtime}` : `fleet:${orgId}:${projectId}`;
 
 export interface OrgNamingInput {
   orgId: string;

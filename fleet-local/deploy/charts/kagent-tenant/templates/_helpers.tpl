@@ -140,8 +140,9 @@ fails here — before the Agent applies and reports a name no reference can reso
 {{- $egress := dict }}
 {{/*
 The tenant's LiteLLM origin, as an EgressPolicy destination must be written
-(scheme://host[:port], no path). Secret key "key" is the tenant's LiteLLM virtual
-key, so it may be substituted onto this origin and nowhere else.
+(scheme://host[:port], no path). Secret keys "key" and "key-<runtime>" are the
+tenant's LiteLLM virtual keys (the legacy shared one and the per-harness family),
+so they may be substituted onto this origin and nowhere else.
 */}}
 {{- $litellmOrigin := "" }}
 {{- with .Values.litellm.baseUrl }}{{ $litellmOrigin = regexFind "^https?://[^/]+" . }}{{ end }}
@@ -170,9 +171,9 @@ key, so it may be substituted onto this origin and nowhere else.
 {{- if or (not .secretRef) (not .secretRef.name) (not .secretRef.key) }}
   {{- fail (printf "egress entry %q destination %q needs authentication.secretRef{name,key}: the gateway substitutes the credential from that Secret key on every matching call" $e.name $origin) }}
 {{- end }}
-{{- if eq .secretRef.key "key" }}
+{{- if or (eq .secretRef.key "key") (hasPrefix "key-" .secretRef.key) }}
 {{- if ne $origin $litellmOrigin }}
-  {{- fail (printf "egress entry %q destination %q authenticates with Secret key \"key\", which is the LiteLLM virtual key: a third-party origin would be handed the platform's billing credential. The only destination that may carry it is the tenant's own LiteLLM origin %q. Point secretRef at the origin's own key (e.g. QODER_API_KEY, the control-plane-minted job token)" $e.name $origin $litellmOrigin) }}
+  {{- fail (printf "egress entry %q destination %q authenticates with Secret key %q, which is a LiteLLM virtual key (the bare \"key\" or a per-harness \"key-<runtime>\"): a third-party origin would be handed the platform's billing credential. The only destination that may carry one is the tenant's own LiteLLM origin %q. Point secretRef at the origin's own key (e.g. QODER_API_KEY, the control-plane-minted job token)" $e.name $origin .secretRef.key $litellmOrigin) }}
 {{- end }}
 {{- end }}
 {{- end }}
