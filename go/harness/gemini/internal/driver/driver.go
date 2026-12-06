@@ -16,6 +16,7 @@ import (
 	"github.com/niravshah2705/symphony/go/harness/gemini/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -111,7 +112,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
-	cmd.Env = d.environment
+	cmd.Env = fleetenv.Stamp(d.environment, turn, "gemini")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open gemini stdin: %w", err)

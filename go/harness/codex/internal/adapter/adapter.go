@@ -15,6 +15,7 @@ import (
 	"github.com/niravshah2705/symphony/go/core/pkg/env"
 	"github.com/niravshah2705/symphony/go/harness/codex/config"
 	"github.com/niravshah2705/symphony/go/harness/codex/internal/driver"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	sharedtelemetry "github.com/niravshah2705/symphony/go/pkg/telemetry"
 	"github.com/niravshah2705/symphony/go/pkg/tracing"
@@ -167,6 +168,12 @@ type nativeModelProvider struct {
 	WireAPI string `toml:"wire_api"`
 	EnvKey  string `toml:"env_key"`
 	BaseURL string `toml:"base_url,omitempty"`
+	// EnvHTTPHeaders maps header name -> environment variable name the CLI resolves at
+	// request time (the same idiom nativeMCPServer uses). The fleet session/harness
+	// identity is per-turn and the driver spawns one app-server per turn, so binding it
+	// from the process environment keeps the durable config.toml credential-free and
+	// turn-independent.
+	EnvHTTPHeaders map[string]string `toml:"env_http_headers,omitempty"`
 	// TODO: REMOVE these test-only retry budgets once upstream denial handling permits
 	// bounded native retries. Alpha3 fixes DNS search fallback, not native backoff:
 	// https://github.com/agent-substrate/substrate/issues/2663
@@ -210,6 +217,10 @@ func renderConfig(cfg config.Config, codexHome string, disableRetries bool) ([]b
 	if cfg.Provider.Name == "openai" {
 		provider := nativeModelProvider{
 			Name: "OpenAI", WireAPI: "responses", EnvKey: "OPENAI_API_KEY", BaseURL: cfg.Provider.BaseURL,
+			EnvHTTPHeaders: map[string]string{
+				"x-fleet-session-id": fleetenv.SessionEnvName,
+				"x-fleet-harness-id": fleetenv.HarnessEnvName,
+			},
 		}
 		if disableRetries {
 			provider.RequestMaxRetries = new(uint(0))
@@ -330,6 +341,11 @@ func reconcileGeneratedDir(directory string, keep map[string]struct{}) error {
 // gzip and refuses to start when asked for it.
 func nativeEnvironment(environment []string, codexHome string, telemetry tracing.RuntimeTelemetry) []string {
 	environment = tracing.ResourceEnvironment(setEnvironment(sharedtelemetry.Environment(environment, telemetry.ExporterConfig()), codexHomeEnv, codexHome), telemetry.ChildResource())
+	// env_http_headers resolves its names by getenv, so pin the per-turn ones: an empty
+	// session reads as absent at the billing callback, and the harness is static here.
+	// The driver overrides FLEET_SESSION_ID with the turn's context id at every spawn.
+	environment = setEnvironment(environment, fleetenv.SessionEnvName, "")
+	environment = setEnvironment(environment, fleetenv.HarnessEnvName, "codex")
 	return slices.DeleteFunc(environment, func(item string) bool {
 		return strings.HasPrefix(item, env.OTELExporterOTLPCompression.Name()+"=")
 	})

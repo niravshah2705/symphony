@@ -788,6 +788,16 @@ trail of why each line exists.
     `_STANDARD_LOGGING_METADATA_KEYS` into `slp["metadata"]`, so an invented key reads back
     empty and looks like a data problem. A key that carries no org stays `unknown` and logs
     `flexprice_unattributed` with the team id and key alias.
+    (a.1) **Harness attribution (2026-12-06).** `harness` was in every `missing_fields`
+    because `fleet_identity.py` reads `metadata.fleet_harness` and nothing ever wrote it.
+    The fix is one LiteLLM virtual key per (project, runtime) — `key-<runtime>` in the
+    tenant Secret, minted with `metadata: {fleet_org, fleet_project, fleet_harness}` by
+    `onboarding/steps/key.ts` (`ensureHarnessKeys`). Key metadata outranks headers, so this
+    works on every leg including the unpatchable upstream claude/codex release images. The
+    same commit moves each BYO runtime's EgressPolicy to its own `litellm-<runtime>` policy
+    substituting exactly `key-<runtime>`, and each ModelConfig row to `apiKeySecretKey:
+    key-<runtime>`. `user_id` remains in `missing_fields` until user population lands —
+    that gap is known and tracked separately; `scripts/verify-e2e.sh` gate 6 ignores it.
     (b) **No credit measure.** The callback now prices every call from the gateway's own
     marked-up spend when it has one (`litellm_settings.cost_margin_config` in
     `deploy/litellm/config.yaml` + `fleet-local/deploy/litellm/values-base.yaml` turns the USD
@@ -823,6 +833,24 @@ trail of why each line exists.
     properties, so no re-seed is needed once traffic carries a tag. And the read side
     still resolves the old empty `llm-token-credits` meter until it repoints to
     `ai.usage`/`token_credits`.
+
+32. **`missing_fields` still says `harness` (or `session_id` on BYO legs) after the
+    per-harness-key change (2026-12-06).** `harness` on a NEW org means onboarding minted
+    the family; on an OLD tenant the Secret has only the bare `key`, so every leg bills
+    without the tag. Remedy: rebuild the BFF (`scripts/fixes/rebuild-bff.sh`) so the pod
+    carries `dist/onboarding/steps/key.js`, then run `scripts/fixes/t36-harness-keys.sh`
+    (idempotent; `ORG_FILTER=<uuid>` for one tenant). It mints the missing keys, asserts
+    them, and re-renders the `litellm-<runtime>` egress set per release. `session_id` on a
+    BYO leg is the adapter gap: codex and opencode stamp `x-fleet-session-id` per turn from
+    the fleet-published `codex-runtime`/`opencode-runtime` images (go/harness +
+    `docs/RUNTIME_IMAGES.md` release loop — the stamp only lands after the images are
+    rebuilt and re-pinned); the upstream claude harness image cannot stamp, and its session
+    arrives via kagent's own `x-fleet-session-id` on ModelConfig-translated legs. Known
+    unproven gaps: deepagent, deepseek, gemini and qoder drivers stamp
+    `FLEET_SESSION_ID`/`FLEET_HARNESS_ID` into the CLI environment, but no header-forwarding
+    mechanism has been proven for those CLIs, so their BYO legs may keep reporting
+    `session_id` missing until one exists (qoder additionally dials its vendor endpoint, so
+    its attribution rides the job token, not the LiteLLM key).
 
 ## T-16 P9 agent internet access — webfetch MCP (no built-in web tool in kagent 1.0)
 

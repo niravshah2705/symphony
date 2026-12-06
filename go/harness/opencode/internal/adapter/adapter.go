@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/opencode/config"
 	"github.com/niravshah2705/symphony/go/harness/opencode/internal/driver"
@@ -78,6 +79,10 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 	// EgressPolicy has no credential for.
 	environment = setEnv(environment, config.ConfigPathEnvName, path)
 	environment = setEnv(environment, config.DisableProjectConfigEnvName, "1")
+	// FLEET_HARNESS_ID is baked in as a static fallback so attribution survives even a CLI
+	// build that ignores the per-turn stamp; the driver overrides both values per turn.
+	environment = setEnv(environment, fleetenv.SessionEnvName, "")
+	environment = setEnv(environment, fleetenv.HarnessEnvName, "opencode")
 	return driver.New(driver.Config{
 		Runtime:     cfg,
 		Workspace:   input.Workspace,
@@ -107,6 +112,10 @@ type provider struct {
 type providerOptions struct {
 	BaseURL string `json:"baseURL"`
 	APIKey  string `json:"apiKey"`
+	// Headers rides the same {env:…} resolution as BaseURL/APIKey so the per-turn
+	// identity never lands in this durable file; an unset FLEET_SESSION_ID resolves to
+	// empty, which fleet_identity.py reads as absent.
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type model struct {
@@ -136,6 +145,10 @@ func renderConfig(cfg config.Config) ([]byte, error) {
 				Options: providerOptions{
 					BaseURL: "{env:" + config.ModelBaseURLEnvName + "}",
 					APIKey:  "{env:" + config.ModelKeyEnvName + "}",
+					Headers: map[string]string{
+						"x-fleet-session-id": "{env:" + fleetenv.SessionEnvName + "}",
+						"x-fleet-harness-id": "{env:" + fleetenv.HarnessEnvName + "}",
+					},
 				},
 				Models: map[string]model{cfg.Model: {Name: cfg.Model}},
 			},

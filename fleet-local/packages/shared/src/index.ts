@@ -296,6 +296,16 @@ export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
   return runtime !== 'qoder';
 }
 
+// The runtimes that authenticate to the tenant's LiteLLM, so each needs its own
+// virtual key carrying `fleet_harness` metadata. Not byoDialsTenantLitellm: kagent,
+// claude and codex dial LiteLLM through their ModelConfig without being BYO. Qoder is
+// the only exclusion — its leg authenticates to qoder.sh, never LiteLLM.
+// A row with no runtime is the kagent translation (tenant-values `runtime ?? 'kagent'`).
+export function litellmKeyedRuntimes(catalog: readonly { runtime?: HarnessRuntime }[]): HarnessRuntime[] {
+  const present = new Set(catalog.map((m) => m.runtime ?? 'kagent'));
+  return HARNESS_RUNTIMES.filter((r) => r !== 'qoder' && present.has(r));
+}
+
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is
 // rejected at apply time, after onboarding has already mutated the tenant.
 export const DIGEST_PIN = /@sha256:[a-f0-9]{64}$/;

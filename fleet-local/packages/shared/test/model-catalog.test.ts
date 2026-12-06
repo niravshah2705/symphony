@@ -10,10 +10,12 @@ import {
   GEMINI_CATALOG_ENTRY,
   OPENCODE_CATALOG_ENTRY,
   CLAUDE_HITL_CATALOG_ENTRY,
+  HARNESS_RUNTIMES,
   HITL_MODES,
   HITL_CAPABLE_RUNTIMES,
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
+  litellmKeyedRuntimes,
   parseModelCatalog,
   withByoCatalog,
   withClaudeHitlCatalog,
@@ -259,4 +261,28 @@ test('withClaudeHitlCatalog appends the approvals row bound to the release claud
   // onto custom-claude.
   const custom = [{ id: 'claude-hitl', label: 'My approvals row', model: 'claude-opus-4', runtime: 'claude' as const }];
   assert.deepEqual(withClaudeHitlCatalog(custom), custom);
+});
+
+// The per-runtime LiteLLM key set (steps/key.ts mints one key per element, metadata
+// fleet_harness = the element). The contract is what fleet_identity.py resolves as
+// `harness`, so the exclusions are load-bearing: qoder never dials LiteLLM, and a row
+// with no runtime is the kagent translation — not a second name for the same key.
+test('litellmKeyedRuntimes is the catalog runtime set minus qoder, in HARNESS_RUNTIMES order', () => {
+  const all = withByoCatalog(DEFAULT_MODEL_CATALOG, {
+    qoder: digest,
+    deepagent: digest,
+    deepseek: digest,
+    opencode: digest,
+    gemini: digest,
+  });
+  assert.deepEqual(litellmKeyedRuntimes(all), ['kagent', 'claude', 'codex', 'deepagent', 'deepseek', 'opencode', 'gemini']);
+  assert.equal(litellmKeyedRuntimes(all).includes('qoder'), false);
+  // Default catalog (no BYO rows): the key family is exactly what those rows translate to.
+  assert.deepEqual(litellmKeyedRuntimes(DEFAULT_MODEL_CATALOG), ['kagent', 'claude', 'codex']);
+  // Rows sharing a runtime (or omitting it) collapse to one key.
+  assert.deepEqual(litellmKeyedRuntimes([{ id: 'a' }, { id: 'b', runtime: 'kagent' }, { id: 'c', runtime: 'opencode' }]), ['kagent', 'opencode']);
+  assert.deepEqual(litellmKeyedRuntimes([]), []);
+  for (const r of litellmKeyedRuntimes(all)) {
+    assert.ok(HARNESS_RUNTIMES.includes(r));
+  }
 });

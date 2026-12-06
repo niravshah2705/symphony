@@ -17,6 +17,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/qoder/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
@@ -143,14 +144,14 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		return runtime.Outcome{}, err
 	}
 	if d.runtime.Asking() {
-		return d.runAttended(ctx, prompt, continuationID, sink)
+		return d.runAttended(ctx, turn, prompt, continuationID, sink)
 	}
-	return d.runUnattended(ctx, prompt, continuationID, sink)
+	return d.runUnattended(ctx, turn, prompt, continuationID, sink)
 }
 
 // runUnattended is the one-shot form: the prompt closes stdin, which is what tells the CLI the
 // turn is over, as a prompt argument would.
-func (d *Driver) runUnattended(ctx context.Context, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
+func (d *Driver) runUnattended(ctx context.Context, turn runtime.Turn, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
 	message, err := agentstream.UserMessage(prompt)
 	if err != nil {
 		return runtime.Outcome{}, err
@@ -158,7 +159,10 @@ func (d *Driver) runUnattended(ctx context.Context, prompt, continuationID strin
 	cmd := exec.CommandContext(ctx, d.runtime.Executable, d.Args()...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
-	cmd.Env = d.environment
+	// Per-turn identity in the environment; whether the qoder CLI forwards it as a model
+	// request header is unproven (docs/TROUBLESHOOTING.md known gap — qoder dials its own
+	// vendor endpoint, not the tenant LiteLLM, so harness attribution rides the job token).
+	cmd.Env = fleetenv.Stamp(d.environment, turn, "qoder")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open qoder stdin: %w", err)
@@ -209,7 +213,7 @@ func (d *Driver) runUnattended(ctx context.Context, prompt, continuationID strin
 // caller's: a parked turn waits for a person, who may answer from another request long after the
 // one that started this process returned. Ending the process is reap's job, and Close is the
 // backstop for a park nobody answers.
-func (d *Driver) runAttended(ctx context.Context, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
+func (d *Driver) runAttended(ctx context.Context, turn runtime.Turn, prompt, continuationID string, sink runtime.EventSink) (runtime.Outcome, error) {
 	if len(prompt) > maxAskPromptBytes {
 		return runtime.Outcome{}, fmt.Errorf("qoder attended prompt is %d bytes, over the %d byte limit of a positional argument", len(prompt), maxAskPromptBytes)
 	}
@@ -219,7 +223,7 @@ func (d *Driver) runAttended(ctx context.Context, prompt, continuationID string,
 	cmd := exec.Command(d.runtime.Executable, append(d.Args(), prompt)...)
 	utils.ConfigureProcessGroup(cmd)
 	cmd.Dir = d.workspace
-	cmd.Env = d.environment
+	cmd.Env = fleetenv.Stamp(d.environment, turn, "qoder")
 	collect := &agentstream.Collector{Dialect: "qoder", Sink: agentstream.OwnSessionSink{EventSink: sink}}
 	// The parser is built before the process starts, so a stream that cannot be configured never
 	// launches a CLI at all.
@@ -247,14 +251,14 @@ func (d *Driver) runAttended(ctx context.Context, prompt, continuationID string,
 		d.release(nil)
 		return runtime.Outcome{}, fmt.Errorf("start qoder: %w", err)
 	}
-	turn := &liveTurn{
+	live := &liveTurn{
 		driver: d, cmd: cmd, stdin: stdin, stderr: stderr, stream: stream, collect: collect,
 		lines: agentstream.NewLineReader(stdout, d.runtime.MaxEventBytes, "qoder"),
 	}
 	d.mu.Lock()
-	d.live = turn
+	d.live = live
 	d.mu.Unlock()
-	return turn.next(ctx, sink)
+	return live.next(ctx, sink)
 }
 
 // reserve refuses a second concurrent turn while one is parked: the parked process holds the CLI

@@ -16,6 +16,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/deepagent/config"
 	"github.com/niravshah2705/symphony/go/harness/internal/attachments"
+	"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -154,7 +155,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	cmd.Cancel = func() error { return utils.TerminateProcessGroup(cmd.Process) }
 	cmd.WaitDelay = d.runtime.InterruptGrace()
 	cmd.Dir = d.workspace
-	cmd.Env = d.environment
+	cmd.Env = fleetenv.Stamp(d.environment, turn, "deepagent")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("open deepagent stdin: %w", err)

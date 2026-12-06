@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+		"github.com/niravshah2705/symphony/go/harness/internal/fleetenv"
 	"github.com/niravshah2705/symphony/go/harness/opencode/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
@@ -114,6 +115,12 @@ func TestNewMaterializesTheFleetProvider(t *testing.T) {
 	if provider.Options.BaseURL != "{env:"+config.ModelBaseURLEnvName+"}" ||
 		provider.Options.APIKey != "{env:"+config.ModelKeyEnvName+"}" {
 		t.Errorf("options = %+v, want {env:…} references", provider.Options)
+	}
+	// The per-turn billing identity rides the same reference mechanism: the file names
+	// the variables, the driver's per-turn spawn carries their values.
+	if provider.Options.Headers["x-fleet-session-id"] != "{env:"+fleetenv.SessionEnvName+"}" ||
+		provider.Options.Headers["x-fleet-harness-id"] != "{env:"+fleetenv.HarnessEnvName+"}" {
+		t.Errorf("options.headers = %+v, want the fleet {env:…} bindings", provider.Options.Headers)
 	}
 	// The models key is the FULL alias, slashes included: the provider id is CLI
 	// namespacing only, and LiteLLM routes on the string that reaches it.
