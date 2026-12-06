@@ -55,9 +55,10 @@ export const BAGGAGE_KEYS = {
 
 // The tag vocabulary that routes spend to a billable meter. `mcp` is kept rather than
 // renamed to `tool` because the live meters filter on `tag_planning`/`tag_skill`/`tag_mcp`
-// (fleet-local/deploy/flexprice/meters.json) and a rename orphans them mid-release; `tool`
-// and `plugin` are added beside it. Tag meters are NON-ADDITIVE — `tagged=true` matches any
-// non-empty tag list, so one call lands in every tag meter it belongs to.
+// (seeded by an earlier `deploy/flexprice/meters.json`; the tag meters now live on only the
+// Flexprice database, retired from the plan seed) and a rename orphans them mid-release;
+// `tool` and `plugin` are added beside it. Tag meters are NON-ADDITIVE — `tagged=true`
+// matches any non-empty tag list, so one call lands in every tag meter it belongs to.
 export const BILLABLE_TAGS = ['planning', 'skill', 'mcp', 'tool', 'plugin'] as const;
 
 export const MODELS = {

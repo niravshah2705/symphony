@@ -17,7 +17,9 @@ data:
   LANGFUSE_PUBLIC_KEY: pk-lf-fleet-local
   FLEXPRICE_ENVIRONMENT_ID: "00000000-0000-0000-0000-000000000000"
   # PLACEHOLDER — scripts/seed-flexprice.sh patches the real plan ID after the
-  # seed (each fresh Flexprice DB mints a new one) and restarts the BFF.
+  # seed (each fresh Flexprice DB mints a new one) and restarts the BFF. The id
+  # now points at "Software Factory Usage - Payg"; onboarding resolves the plan
+  # by name (FLEXPRICE_PLAN_NAME), so this literal only serves scripts/fixes.
   FLEXPRICE_PLAN_ID: plan_01M7T6D75Z1STVQ8JXMY5SP3Z0
   # Both are CREDITS (1 credit = ₹1), not dollars — see config.ts. The vars were
   # `*_BUDGET_USD` while the gateway accrued USD spend; with cost_margin_config the

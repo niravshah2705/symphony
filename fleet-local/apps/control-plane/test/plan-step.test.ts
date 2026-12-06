@@ -2,7 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { planStep, creditsMeterBody, creditsPriceBody, planBody, CREDITS_PRICE_NAME, PRICE_START } from '../src/onboarding/steps/plan.ts';
+import {
+  planStep,
+  creditsMeterBody,
+  computeMeterBody,
+  platformFeePriceBody,
+  creditsPriceBody,
+  computePriceBody,
+  planBody,
+  PLATFORM_FEE_PRICE_NAME,
+  CREDITS_PRICE_NAME,
+  COMPUTE_PRICE_NAME,
+  PRICE_START,
+} from '../src/onboarding/steps/plan.ts';
 import { flexpriceStep } from '../src/onboarding/steps/flexprice.ts';
 import { config } from '../src/config.ts';
 
@@ -31,11 +43,25 @@ function stubApi(t: TestContext, routes: Record<string, unknown>): Call[] {
   return calls;
 }
 
-test('plan step is a no-op when meter, plan and credits price already exist', async (t) => {
+const bothMeters = {
+  meters: [
+    { id: 'meter_1', name: creditsMeterBody.name },
+    { id: 'meter_2', name: computeMeterBody.name },
+  ],
+};
+const threePrices = {
+  prices: [
+    { id: 'price_fee', display_name: PLATFORM_FEE_PRICE_NAME },
+    { id: 'price_credits', display_name: CREDITS_PRICE_NAME },
+    { id: 'price_compute', display_name: COMPUTE_PRICE_NAME },
+  ],
+};
+
+test('plan step is a no-op when meters, plan and all three price rows already exist', async (t) => {
   const calls = stubApi(t, {
-    '/v1/meters': { meters: [{ id: 'meter_1', name: 'ai-llm-token-credits' }] },
-    '/v1/plans': { plans: [{ id: 'plan_1', name: 'LiteLLM AI Usage — Payg' }] },
-    '/v1/prices': { prices: [{ id: 'price_1', display_name: CREDITS_PRICE_NAME }] },
+    '/v1/meters': bothMeters,
+    '/v1/plans': { plans: [{ id: 'plan_1', name: config.flexpricePlanName }] },
+    '/v1/prices': threePrices,
   });
   const result = await planStep({ orgId: 'o', orgName: 'n', results: {} } as never);
   assert.equal(result.planId, 'plan_1');
@@ -46,43 +72,62 @@ test('plan step is a no-op when meter, plan and credits price already exist', as
   );
 });
 
-test('plan step creates meter, plan and price on a fresh Flexprice database', async (t) => {
+test('plan step creates both meters, the plan and the three price rows on a fresh Flexprice database', async (t) => {
   const calls = stubApi(t, {
     '/v1/meters': { meters: [] },
     '/v1/plans': { plans: [] },
     '/v1/prices': { prices: [] },
-    'POST /v1/meters': { id: 'meter_new', name: creditsMeterBody.name },
+    'POST /v1/meters': { id: 'meter_new' },
     'POST /v1/plans': { id: 'plan_new', name: config.flexpricePlanName },
-    'POST /v1/prices': { id: 'price_new', display_name: CREDITS_PRICE_NAME },
+    'POST /v1/prices': { id: 'price_new' },
   });
   const result = await planStep({ orgId: 'o', orgName: 'n', results: {} } as never);
   assert.equal(result.planId, 'plan_new');
   assert.equal(result.meterId, 'meter_new');
+  assert.equal(result.computeMeterId, 'meter_new');
+
+  const meterPosts = calls.filter((c) => c.path === '/v1/meters' && c.method === 'POST');
+  assert.deepEqual(meterPosts.map((c) => c.body.name), [creditsMeterBody.name, computeMeterBody.name]);
 
   const planPost = calls.find((c) => c.path === '/v1/plans' && c.method === 'POST');
   assert.ok(planPost);
   assert.equal(planPost.body.name, config.flexpricePlanName);
 
-  const pricePost = calls.find((c) => c.path === '/v1/prices' && c.method === 'POST');
-  assert.ok(pricePost);
-  assert.equal(pricePost.body.entity_id, 'plan_new');
-  assert.equal(pricePost.body.meter_id, 'meter_new');
-  assert.equal(pricePost.body.currency, 'INR');
-  assert.equal(pricePost.body.start_date, PRICE_START);
+  const pricePosts = calls.filter((c) => c.path === '/v1/prices' && c.method === 'POST');
+  assert.deepEqual(pricePosts.map((c) => c.body.display_name), [CREDITS_PRICE_NAME, COMPUTE_PRICE_NAME, PLATFORM_FEE_PRICE_NAME]);
+  for (const c of pricePosts) {
+    assert.equal(c.body.entity_id, 'plan_new');
+    assert.equal(c.body.currency, 'INR');
+    assert.equal(c.body.billing_period, 'MONTHLY');
+    assert.equal(c.body.start_date, PRICE_START);
+  }
+  const credits = pricePosts.find((c) => c.body.display_name === CREDITS_PRICE_NAME)!.body;
+  assert.equal(credits.amount, '1');
+  assert.equal(credits.meter_id, 'meter_new');
+  assert.equal(credits.invoice_cadence, 'ARREAR');
+  const compute = pricePosts.find((c) => c.body.display_name === COMPUTE_PRICE_NAME)!.body;
+  assert.equal(compute.amount, '1');
+  assert.equal(compute.meter_id, 'meter_new');
+  assert.equal(compute.invoice_cadence, 'ARREAR');
+  const fee = pricePosts.find((c) => c.body.display_name === PLATFORM_FEE_PRICE_NAME)!.body;
+  assert.equal(fee.amount, '0');
+  assert.equal(fee.type, 'FIXED');
+  assert.equal(fee.meter_id, undefined, 'the FIXED platform-fee row must not carry a meter');
 });
 
-test('plan step only adds the credits price to an existing plan that lacks it', async (t) => {
+test('plan step converges an existing plan that lacks price rows', async (t) => {
   const calls = stubApi(t, {
-    '/v1/meters': { meters: [{ id: 'meter_1', name: 'ai-llm-token-credits' }] },
+    '/v1/meters': bothMeters,
     '/v1/plans': { plans: [{ id: 'plan_1', name: config.flexpricePlanName }] },
-    '/v1/prices': { prices: [{ id: 'price_usd', display_name: 'LLM Input Tokens (untagged)' }] },
-    'POST /v1/prices': { id: 'price_new', display_name: CREDITS_PRICE_NAME },
+    '/v1/prices': { prices: [{ id: 'price_credits', display_name: CREDITS_PRICE_NAME }] },
+    'POST /v1/prices': { id: 'price_new' },
   });
   const result = await planStep({ orgId: 'o', orgName: 'n', results: {} } as never);
   assert.equal(result.planId, 'plan_1');
   assert.deepEqual(
-    calls.filter((c) => c.method === 'POST').map((c) => c.path),
-    ['/v1/prices'],
+    calls.filter((c) => c.method === 'POST').map((c) => c.body.display_name),
+    [COMPUTE_PRICE_NAME, PLATFORM_FEE_PRICE_NAME],
+    'only the missing rows are created; the existing credits line is left alone',
   );
 });
 
@@ -105,10 +150,12 @@ const seedPlan = JSON.parse(readFileSync(new URL('../../../deploy/flexprice/pric
 };
 const seedMeters = JSON.parse(readFileSync(new URL('../../../deploy/flexprice/meters.json', import.meta.url), 'utf8')) as Record<string, unknown>[];
 
-test('embedded meter body matches deploy/flexprice/meters.json', () => {
-  const row = seedMeters.find((m) => m.name === creditsMeterBody.name);
-  assert.ok(row, 'meters.json lost the token-credits meter');
-  assert.deepEqual(creditsMeterBody, row);
+test('embedded meter bodies match deploy/flexprice/meters.json', () => {
+  for (const body of [creditsMeterBody, computeMeterBody]) {
+    const row = seedMeters.find((m) => m.name === body.name);
+    assert.ok(row, `meters.json lost the ${body.name} meter`);
+    assert.deepEqual(body, row);
+  }
 });
 
 test('embedded plan body matches prices-plan.json .plan (name included)', () => {
@@ -120,14 +167,34 @@ test('embedded plan body matches prices-plan.json .plan (name included)', () => 
   );
 });
 
-test('embedded credits price body matches prices-plan.json (modulo seed-injected fields)', () => {
-  const row = seedPlan.prices.find((p) => p.display_name === CREDITS_PRICE_NAME);
-  assert.ok(row, 'prices-plan.json lost the token-credits price row');
-  const { description: _desc, ...withoutDescription } = row;
-  assert.deepEqual(creditsPriceBody('<P>', '<M>'), {
-    ...withoutDescription,
-    entity_id: '<P>',
-    meter_id: '<M>',
-    start_date: PRICE_START,
-  });
+test('the seed plan carries exactly the three billing components', () => {
+  assert.deepEqual(seedPlan.prices.map((p) => p.display_name), [
+    PLATFORM_FEE_PRICE_NAME,
+    CREDITS_PRICE_NAME,
+    COMPUTE_PRICE_NAME,
+  ]);
+});
+
+// Seed rows carry two fields the API request never sees: `meter_name` (how the shell
+// resolves the meter id) and `description` (UI/docs). Strip them and inject the fields the
+// seed substitutes, and the row must equal the embedded body.
+const seedBody = (row: Record<string, unknown>, planId: string, meterId?: string) => {
+  const { description: _desc, meter_name: _meterName, ...rest } = row;
+  return { ...rest, ...(meterId ? { meter_id: meterId } : {}), entity_id: planId, start_date: PRICE_START };
+};
+
+test('embedded price bodies match prices-plan.json (modulo seed-injected fields)', () => {
+  const feeRow = seedPlan.prices.find((p) => p.display_name === PLATFORM_FEE_PRICE_NAME);
+  assert.ok(feeRow, 'prices-plan.json lost the platform-fee price row');
+  assert.deepEqual(platformFeePriceBody('<P>'), seedBody(feeRow, '<P>'));
+
+  const creditsRow = seedPlan.prices.find((p) => p.display_name === CREDITS_PRICE_NAME);
+  assert.ok(creditsRow, 'prices-plan.json lost the AI-usage price row');
+  assert.equal(creditsRow.meter_name, creditsMeterBody.name, 'the credits price must route to the token-credits meter');
+  assert.deepEqual(creditsPriceBody('<P>', '<M>'), seedBody(creditsRow, '<P>', '<M>'));
+
+  const computeRow = seedPlan.prices.find((p) => p.display_name === COMPUTE_PRICE_NAME);
+  assert.ok(computeRow, 'prices-plan.json lost the fleet-compute price row');
+  assert.equal(computeRow.meter_name, computeMeterBody.name, 'the compute price must route to the actor-compute-credits meter');
+  assert.deepEqual(computePriceBody('<P>', '<M>'), seedBody(computeRow, '<P>', '<M>'));
 });

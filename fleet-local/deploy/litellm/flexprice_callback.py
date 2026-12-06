@@ -26,6 +26,11 @@ Required env vars:
                            entity; the default is the resolved org, then "unknown".
     FLEXPRICE_BILLABLE_TAGS  optional comma list; default
                            "planning,skill,mcp,tool,plugin"
+    FLEXPRICE_CREDIT_SCALE  optional integer wire scale for `token_credits`;
+                           default 100 — 1 credit = 100 token credits, the figure the
+                           managed stack's readers divide by. fleet-local sets 1: the
+                           plan prices a token credit at ₹1, so the event must carry
+                           WHOLE credits (ceil'd; 1 token credit = 1 credit = ₹1).
     FLEXPRICE_REQUIRE_COMPLETE  optional; when truthy an event missing one of
                            REQUIRED_FIELDS raises instead of logging. Tests/canaries
                            only — in a pod it would drop billable usage.
@@ -39,6 +44,7 @@ import asyncio
 import atexit
 import json
 import logging
+import math
 import os
 import time
 import urllib.request
@@ -64,12 +70,29 @@ BILLABLE_TAGS = [
 
 # The gateway's `cost_margin_config.global` is 99.0, i.e. a logged cost of 1.0 IS 1 credit
 # (values are fractions: final = base + base*value, so 99.0 -> x100 of the base USD cost).
-# This is therefore only the credit -> token-credit step:
+# At the default scale this is therefore only the credit -> token-credit step:
 #   token_credits = round(response_cost * 100) = round(base_USD * 10000)
 # and a $2/$5 model bills 200/500 credits per MTok. It must stay in step with the two
 # gateway configs (deploy/litellm/config.yaml, fleet-local/deploy/litellm/values-base.yaml);
 # a margin change there silently rescales every invoice from here.
 SPEND_IS_CREDITS = True
+
+# The wire scale of `token_credits`. 100 (the default) is the historical figure: the
+# managed stack's readers (services/billing/src/usage-debit-job.js, flexprice-reads.js)
+# divide the sum by TOKEN_CREDITS_PER_CREDIT, so the shipped default keeps their behavior
+# byte-identical. fleet-local sets 1: its plan prices one token credit at ₹1 (1 token
+# credit = 1 credit = ₹1), so the event must carry whole credits, ceil'd so a non-free run
+# never bills 0. The property NAME stays `token_credits` either way — the deployed meter
+# binds on that exact field.
+CREDIT_SCALE = int(os.environ.get("FLEXPRICE_CREDIT_SCALE", "100"))
+
+
+def _to_wire(tc100: int, credits=None) -> int:
+    """Rescale a 100-unit card/gateway figure to CREDIT_SCALE (a no-op at the default)."""
+    if CREDIT_SCALE == TOKEN_CREDITS_PER_CREDIT:
+        return tc100
+    base = credits if credits is not None else tc100 / TOKEN_CREDITS_PER_CREDIT
+    return math.ceil(base * CREDIT_SCALE)
 
 # The six fields a billing event must carry to be attributable and countable. A missing
 # one is a data-quality bug in the stamping chain, never a reason to drop the row: a
@@ -200,6 +223,9 @@ def _gateway_spend(slp: dict):
 def _price_success(model: str, provider: str, counts: dict, spend) -> tuple:
     """(token_credits, rate_match) for a successful call, gateway cost map first.
 
+    The number is emitted at CREDIT_SCALE: the 100-unit historical figure by default,
+    whole credits when the deployment sets the scale to 1 (fleet-local).
+
     `rate_match` names the AUTHORITY that produced the number: `Gateway` when the marked-up
     cost map priced the run, otherwise the card tier that did (Card / Provider / Default /
     Missing), since a deployment with no margin configured — or a provider the map has no
@@ -209,11 +235,12 @@ def _price_success(model: str, provider: str, counts: dict, spend) -> tuple:
     become a free inference tier.
     """
     if spend:
-        return (round(spend * TOKEN_CREDITS_PER_CREDIT) if SPEND_IS_CREDITS else 0), "Gateway"
+        tc100 = round(spend * TOKEN_CREDITS_PER_CREDIT) if SPEND_IS_CREDITS else 0
+        return _to_wire(tc100, spend if SPEND_IS_CREDITS else None), "Gateway"
     credits, match = price_run(model=model, provider=provider, counts=counts)
     if spend is not None and credits and not _card_is_free(model):
-        return credits, "ZeroSpend"
-    return credits, match
+        return _to_wire(credits), "ZeroSpend"
+    return _to_wire(credits), match
 
 
 def _to_event(slp: dict) -> dict | None:

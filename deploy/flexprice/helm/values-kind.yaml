@@ -147,6 +147,15 @@ worker:
       cpu: 500m
       memory: 256Mi
 
+# The NON-bulk meter-usage rollup (topic `events`). The image's baked config already
+# enables this one; the flag is kept explicit because the live namespace mounts no app
+# ConfigMap at all — every real lever is a FLEXPRICE_-prefixed env key in the `env:` map
+# below, including FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED, which is the one the
+# fleet actually needed (all events arrive via /v1/events/bulk; fleet-local
+# docs/TROUBLESHOOTING.md T-24).
+meterUsageTracking:
+  enabled: true
+
 frontend:
   # The UI is a separate image (flexprice-front) and a separate question; the
   # billing service talks to the API only.
@@ -503,6 +512,15 @@ env:
   FLEXPRICE_BULK_EVENT_CONSUMPTION_TOPIC_DLQ: events_dlq
   FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC: events_bulk
   FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC_DLQ: events_dlq
+  # The baked /app/config/config.yaml ships bulk_meter_usage_tracking.enabled: false,
+  # and no meterUsageTracking chart value exists for it (the upstream chart only renders
+  # the NON-bulk meter_usage_tracking block). Every fleet event — the sweeper's
+  # fleet.actor_compute and the LiteLLM callback's ai.usage — arrives via
+  # /v1/events/bulk, so without this the rollup consumer never subscribes to events_bulk,
+  # meter_usage stays empty, and usage invoice lines come back zero/absent even though
+  # /v1/events/usage (which computes live) shows the numbers. The key exists in the
+  # baked config, so the FLEXPRICE_-prefixed viper override applies (T-24).
+  FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED: "true"
   # Full replacement for the image's kafka.topics block, so the set is: the 11
   # upstream topics, the per-consumer-group DLQs those groups name, the two
   # activity topics (the publisher retries `activity_logs` even when the consumer

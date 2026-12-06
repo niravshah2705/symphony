@@ -13,8 +13,13 @@ bad()  { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
 man()  { echo "MANUAL $1"; MANUAL=$((MANUAL+1)); }
 
 ORG_UUID=${ORG_UUID:-}
-FP_KEY=$(kubectl -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_API_KEY")].value}' 2>/dev/null)
-FP_ENV=$(kubectl -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FLEXPRICE_ENVIRONMENT_ID")].value}' 2>/dev/null)
+# Fresh-cluster shape: litellm gets FLEXPRICE_* via envFrom secret litellm-fleet-secrets,
+# not Deployment env literals (same fix as scripts/seed-flexprice.sh) — secret first,
+# env literal fallback for the old layout.
+fp_secret() { kubectl -n litellm get secret litellm-fleet-secrets -o jsonpath="{.data.$1}" 2>/dev/null | base64 -d; }
+fp_env_lit() { kubectl -n litellm get deploy litellm -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$1\")].value}" 2>/dev/null; }
+FP_KEY=$(fp_secret FLEXPRICE_API_KEY); [ -n "$FP_KEY" ] || FP_KEY=$(fp_env_lit FLEXPRICE_API_KEY)
+FP_ENV=$(fp_secret FLEXPRICE_ENVIRONMENT_ID); [ -n "$FP_ENV" ] || FP_ENV=$(fp_env_lit FLEXPRICE_ENVIRONMENT_ID)
 fpcurl() { curl -sS --resolve api.flexprice.local:80:127.0.0.1 \
   -H "x-api-key: $FP_KEY" -H "X-Environment-ID: $FP_ENV" -H 'Content-Type: application/json' "$@"; }
 
