@@ -164,6 +164,35 @@ function customerUpdateBody(orgId, paymentInfo = {}) {
 }
 
 /**
+ * The fields of `customerBody` the stored row disagrees with, or `[]` when it agrees.
+ *
+ * `name` is compared because `customerBody` falls back to the bare org id when Billing
+ * Information was never filled in, and the revenue report renders that row as "Unknown".
+ * A metadata-only diff could see a row it had written itself and still call it converged,
+ * so the placeholder stuck forever. An empty `billingName` is deliberately NOT drift: the
+ * row already carries the placeholder, and writing it back would PUT a customer on every
+ * recharge for no change.
+ *
+ * The address fields are absent from the *detection* on purpose. They default to
+ * 'Not provided', so a row written before those defaults existed can never match one, and
+ * any difference the read model normalises (a trimmed city, a null postal code) would
+ * report stale forever. They still converge, because the write below sends the full
+ * `customerUpdateBody` whenever anything else disagrees.
+ */
+function staleCustomerFields(customer, orgId, paymentInfo = {}) {
+  const stale = [];
+  const wantName = String(paymentInfo.billingName || '').trim();
+  if (wantName && wantName !== String(customer.name ?? '').trim()) stale.push('name');
+  if (customer.metadata && typeof customer.metadata === 'object') {
+    const want = customerBody(orgId, paymentInfo).metadata;
+    for (const key of Object.keys(want)) {
+      if (String(customer.metadata[key] ?? '') !== want[key]) stale.push(key);
+    }
+  }
+  return stale;
+}
+
+/**
  * The org's INR prepaid wallet, creating the customer and wallet if the cache on
  * the billing account has been lost. `conversionRate` is asserted rather than
  * assumed: probe A measured that `credits_to_add` is denominated in credits, so a
@@ -189,14 +218,13 @@ async function ensureWallet({ client, orgId, account, storeImpl, now, logImpl = 
       if (!customer || !customer.id) {
         throw new SettleError(502, 'flexprice_customer_uncreated', 'FlexPrice accepted no customer for this org.');
       }
-    } else if (customer.metadata && typeof customer.metadata === 'object') {
+    } else {
       // The customer row is what their tax associations and any later document read, so a
       // declaration made after the first settle has to reach it. Written FROM paymentInfo,
       // never the reverse — and only when the row actually disagrees, so a settle does not
       // PUT a customer on every recharge. Best-effort: this is the money path, and a stale
       // description on the customer row must not refuse the credit that pays for it.
-      const want = customerBody(orgId, paymentInfo).metadata;
-      const stale = Object.keys(want).filter((k) => String(customer.metadata[k] ?? '') !== want[k]);
+      const stale = staleCustomerFields(customer, orgId, paymentInfo);
       if (stale.length) {
         try {
           await client.updateCustomer(orgId, customerUpdateBody(orgId, paymentInfo));
@@ -780,7 +808,7 @@ module.exports = {
   SettleError,
   // exported for tests — these are the steps, not API surface
   _internals: {
-    requote, ensureWallet, customerBody, customerUpdateBody, readCredits,
+    requote, ensureWallet, customerBody, customerUpdateBody, staleCustomerFields, readCredits,
     // The invoice is a step too: exported so the backfill and the tests build the document
     // through the same door a settle does, rather than restating its shape.
     gstRegistered, rechargeInvoiceKey, rechargeInvoiceBody, findRechargeInvoice, ensureRechargeInvoice,

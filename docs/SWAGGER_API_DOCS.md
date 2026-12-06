@@ -127,8 +127,8 @@ The `x-ai-fleet-api-docs` header acts as a **shared secret**, not true authentic
 | | `GET /api/agent/workspace-stream` | Workspace SSE stream |
 | | `GET /api/agent/stream-token` | Mint conversation token |
 | | `GET /api/agent/workspace-stream-token` | Mint workspace token |
-| **EULA** | `GET /api/eula` | Check acceptance status |
-| | `POST /api/eula` | Record acceptance |
+| **EULA** | `GET /api/eula` | Caller's verdict for the required version |
+| | `POST /api/eula` | Record `{ decision: accepted \| rejected }` |
 | **Billing** | `GET /api/billing` | Organization costs |
 | **Pipeline** | `POST /api/pipeline/start` | Start planner/coder run |
 | **Knowledge** | `POST /api/agent/knowledge-search` | RAG search (public) |
@@ -152,6 +152,27 @@ Public endpoints (no Bearer required):
 - `GET /api/eula` (GET only; POST requires auth)
 - `POST /api/agent/knowledge-search`
 - SSE streams (`/api/agent/stream`, `/api/agent/workspace-stream`) — use signed stream tokens instead
+
+### EULA acceptance as a precondition
+
+Authenticating is not enough: a Bearer identity that has not accepted the version in
+`CONFIG.EULA_VERSION` is answered **`403 EULA_REQUIRED`** by the permission guards, with
+`{ error, code: "EULA_REQUIRED", version }`. The gateway middleware
+(`services/gateway/src/eula.js`) downgrades such a caller to the public read-only
+permissions rather than rejecting the request outright, so:
+
+- The session stays signed in and `GET /api/auth/me` keeps returning the identity, with
+  `permissions` at the public set and `eula: { version, status, accepted: false }`.
+- **Only `POST /api/eula` is exempt** from the downgrade (`requireAuthenticated({ allowEulaUnaccepted: true })`) —
+  otherwise the call that grants access could not be made by the caller who needs it.
+- Organization-scoped routes answer `403 EULA_REQUIRED`, not
+  `organization_context_required`: acceptance is resolved before tenant selection, so
+  unaccepted callers see the terms error first. Tenant-scoped headers are not forwarded
+  for a terms-blocked caller (`services/gateway/src/context-validator.js`).
+- `403` is deliberate. The SPA treats `401` as a lost session and signs the user out,
+  which would make the terms prompt unreachable.
+- Acceptance is keyed to the person (`user:<sub-or-email>`), never to their
+  organisation, and is versioned: bumping `EULA_VERSION` re-prompts every user once.
 
 ## Development Workflow
 

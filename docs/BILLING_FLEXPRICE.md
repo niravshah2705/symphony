@@ -755,6 +755,52 @@ aggregation field nothing else uses, and probe D mints and **revokes** a key to
 prove the money key cannot. Neither is part of the catalog; delete the meters if
 the list bothers you, they are not referenced.
 
+### The disabled tier ladder (`npm run billing:flexprice:tiers`)
+
+`deploy/flexprice/plans-tiers.json` is a four-rung subscription ladder — Starter
+₹999/1000 credits, Standard ₹1999/2000, Plus ₹4999/6000, Max ₹14999/20000, each with
+a first-purchase bonus, a monthly renewal bonus, and a day-30 check-in grant — and
+**nothing in the product reads it**. Production stays on
+`Software Factory Usage - Payg`: `FLEXPRICE_PLAN_NAME` is unchanged, onboarding is
+unchanged, and `scripts/flexprice-seed-tiers.js` creates no customer, no subscription
+and no wallet, so a seeded tier has nobody to bill.
+
+```bash
+npm run billing:flexprice:tiers                     # dry run: prints the 35 rows it would write
+npm run billing:flexprice:tiers -- --apply          # create them, all stamped fleet_disabled=true
+npm run billing:flexprice:tiers -- --apply --tiers=plus
+npm run billing:flexprice:tiers -- --apply --enable plus   # the only way the stamp comes off
+```
+
+Three things about it are worth knowing before reading the script:
+
+- **`POST /v1/plans` has no status field** (verified against
+  `docs.flexprice.io/api-reference/openapi.json`), so "disabled" is a metadata stamp
+  plus the absence of a subscriber — not a flag FlexPrice enforces. `--enable <tier>`
+  is the deliberate change, and it PUTs the whole metadata map because a PUT replaces
+  it (`fleet_tier_monthly_inr` and friends would otherwise be dropped). A plain re-run after that
+  never re-disables the tier: the row is found by `lookup_key` and reported `existing`, so the
+  stack keeps whatever stamp it last was given and this file stays the catalog, not the state.
+- **The two USAGE overage rows are not restated in the tier file.** The script reads
+  them out of `fleet-local/deploy/flexprice/prices-plan.json` at run time and re-homes
+  them under each plan, so a tier cannot drift to a different overage rate than PAYG
+  charges. `scripts/flexprice-seed-tiers.test.js` asserts that equality; a meter the
+  stack does not have aborts the run before it writes anything, because a USAGE row
+  bound to nothing reads as zero usage forever.
+- **The intro offer is a credit grant, not a discount**, and the feature ladder rides
+  in plan metadata (`fleet_tier_limits`) unenforced — FlexPrice
+  features/entitlements are created by no code in this repository, so gating on them
+  belongs to the day a tier is switched on.
+
+The same script publishes the COGS costsheet: `--apply-costs` requires **both**
+`--cost-ai-inr-per-credit` and `--cost-actor-compute-inr-per-credit`, and either one missing
+aborts the stage rather than publishing a half-costsheet. The rates are the operator's decision
+and the script never defaults them. Nothing has to be deployed for the rows to count — the
+Analytics cost figure is computed at read time over `meter_usage` by the newest published
+costsheet, so it appears on the next reload (after a 5 minute cache) and covers usage already
+recorded. `docs/FLEXPRICE_FINDINGS.md` §17 is the finding, including why the
+`costsheetUsageTracking` Helm pair is not the lever.
+
 ## 11. The recharge spine — as built (Phase 2)
 
 Four pieces, and one rule: **`services/billing/src/recharge-settle.js` is the only

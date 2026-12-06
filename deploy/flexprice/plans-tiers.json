@@ -1,0 +1,76 @@
+{
+  "readme": "The disabled tier ladder: four subscription plans that scripts/flexprice-seed-tiers.js can create but never attaches to anyone. Nothing here is read by onboarding, the gateway, or the billing service — `FLEXPRICE_PLAN_NAME` still points at `Software Factory Usage - Payg` in fleet-local/deploy/flexprice/prices-plan.json, and that stays the production plan until an operator enables a tier on purpose. Each tier is a plan (name/lookup_key/metadata) + a FIXED monthly platform fee + the two USAGE credit rows, and the USAGE rows are NOT restated here: the script reads them out of prices-plan.json by meter_name so a tier can never bill overage at a different rate than the live plan does. `enabled: false` is the same retire flag deploy/billing/credit-rates.yaml uses for packages, and `--enable <tier>` overrides it on the stack row — a PUT of the plan metadata, never an edit to this file — so switching a tier on is an operator action with a log line rather than a commit that silently reprices production. The intro offer is a bonus credit grant and not a lower price, because a promotional grant keeps the taxable value at the full monthly amount (credit-rates.yaml's rule for package bonuses) and coupons are modelled nowhere in this repo. The feature ladder lives in plan metadata as `fleet_tier_limits` and is not enforced anywhere: FlexPrice features/entitlements are created by no code in this repository, and gating on them is a product change that belongs to the day a tier is switched on.",
+  "currency": "INR",
+  "credit_conversion_rate": "1",
+  "grant_expiry": {
+    "base": { "expiration_type": "BILLING_CYCLE" },
+    "first_purchase_bonus": { "expiration_type": "DURATION", "expiration_duration": 90, "expiration_duration_unit": "DAY" },
+    "renewal_bonus": { "expiration_type": "DURATION", "expiration_duration": 30, "expiration_duration_unit": "DAY" },
+    "checkin": { "start_offset_days": 30, "expiration_type": "DURATION", "expiration_duration": 30, "expiration_duration_unit": "DAY" }
+  },
+  "tiers": [
+    {
+      "id": "starter",
+      "enabled": false,
+      "plan": {
+        "name": "Software Factory Starter",
+        "lookup_key": "sf-tier-starter",
+        "display_order": 10,
+        "description": "Starter tier: Rs 999/month with 1000 base credits. Disabled catalog entry; production stays on the PAYG plan."
+      },
+      "monthly_inr": "999",
+      "credits": { "base_monthly": 1000, "first_purchase_bonus": 500, "renewal_bonus": 250, "checkin": 3000 },
+      "limits": { "concurrent_agents": "1", "site_publications": "2", "knowledge_base_mb": "200", "priority_models": "false" }
+    },
+    {
+      "id": "standard",
+      "enabled": false,
+      "plan": {
+        "name": "Software Factory Standard",
+        "lookup_key": "sf-tier-standard",
+        "display_order": 20,
+        "description": "Standard tier: Rs 1999/month with 2000 base credits. Disabled catalog entry; production stays on the PAYG plan."
+      },
+      "monthly_inr": "1999",
+      "credits": { "base_monthly": 2000, "first_purchase_bonus": 1000, "renewal_bonus": 500, "checkin": 3000 },
+      "limits": { "concurrent_agents": "3", "site_publications": "5", "knowledge_base_mb": "1000", "priority_models": "true" }
+    },
+    {
+      "id": "plus",
+      "enabled": false,
+      "plan": {
+        "name": "Software Factory Plus",
+        "lookup_key": "sf-tier-plus",
+        "display_order": 30,
+        "description": "Plus tier: Rs 4999/month with 6000 base credits. Disabled catalog entry; production stays on the PAYG plan."
+      },
+      "monthly_inr": "4999",
+      "credits": { "base_monthly": 6000, "first_purchase_bonus": 2000, "renewal_bonus": 1000, "checkin": 3000 },
+      "limits": { "concurrent_agents": "6", "site_publications": "20", "knowledge_base_mb": "5000", "priority_models": "true", "priority_peak_hours": "true" }
+    },
+    {
+      "id": "max",
+      "enabled": false,
+      "plan": {
+        "name": "Software Factory Max",
+        "lookup_key": "sf-tier-max",
+        "display_order": 40,
+        "description": "Max tier: Rs 14999/month with 20000 base credits. Disabled catalog entry; production stays on the PAYG plan."
+      },
+      "monthly_inr": "14999",
+      "credits": { "base_monthly": 20000, "first_purchase_bonus": 5000, "renewal_bonus": 3000, "checkin": 3000 },
+      "limits": { "concurrent_agents": "16", "site_publications": "100", "knowledge_base_mb": "20000", "priority_models": "true", "priority_peak_hours": "true", "featured_cost_effective_models": "true" }
+    }
+  ],
+  "costs": {
+    "costsheet": {
+      "name": "Software Factory COGS",
+      "lookup_key": "sf-cogs",
+      "description": "Input costs for margin analysis. A costsheet re-prices the SAME metered quantity that the billing price charges, so Revenue and Cost come from one usage sum (docs.flexprice.io; the Phase-0 `docs/prds/costsheet.md` path is not in the vendored tree). Nothing in this repo published one before now, which is why the FlexPrice Analytics tab shows Cost Rs 0.00 and Margin 0.00%. Read from docs/FLEXPRICE_FINDINGS.md section 17 before assuming a deploy step: the cost figure is computed at read time over meter_usage by the newest published costsheet for this tenant and environment, so publishing one takes effect on the next reload (5 minute cache) with no redeploy and no Helm flag. Both cost rows must be published together: a costsheet that prices AI but not compute makes Cost read non-zero while omitting the other meter's cost of goods."
+    },
+    "prices": [
+      { "meter_name": "ai-llm-token-credits", "display_name": "AI Usage Cost (Credits)", "lookup_key": "sf-cost-ai-credits", "amount_flag": "cost-ai-inr-per-credit" },
+      { "meter_name": "actor-compute-credits", "display_name": "Fleet Compute Cost (Credits)", "lookup_key": "sf-cost-compute-credits", "amount_flag": "cost-actor-compute-inr-per-credit" }
+    ]
+  }
+}

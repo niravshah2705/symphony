@@ -9,6 +9,7 @@ const {
   PUBLIC_PERMISSIONS,
   ADMIN_PERMISSIONS,
 } = require('@software-factory/shared-core/authz');
+const { eulaRequiredResponse } = require('./eula');
 
 /**
  * Application authentication — Firebase Google SSO.
@@ -162,6 +163,11 @@ function createAuthenticationMiddleware(config = CONFIG.AUTH, verify = defaultVe
  * authorization boundary — apply it to EVERY sensitive router. Unauthenticated
  * callers who lack the permission get 401 (prompt sign-in); authenticated
  * callers who lack it get 403.
+ *
+ * A signed-in caller who has not accepted the current EULA arrives here with
+ * `PUBLIC_PERMISSIONS` already installed by ./eula.js `createEulaGateMiddleware`,
+ * so anything beyond the public read-only surface fails the check below and is
+ * answered 403 EULA_REQUIRED rather than a generic access_denied.
  */
 function requirePermission(domain, opts = {}) {
   return function authorize(req, res, next) {
@@ -169,6 +175,7 @@ function requirePermission(domain, opts = {}) {
     const level = opts.level || requiredLevel(req.method);
     const auth = req.auth || PUBLIC_AUTH;
     if (permitted(auth.permissions, domain, level)) return next();
+    if (auth.eulaUnaccepted) return eulaRequiredResponse(res, req.eula);
     return denyAccess(res, auth.authenticated
       ? authorizationError('You do not have permission to access this resource')
       : authError('Authentication required'));
@@ -180,12 +187,20 @@ function requirePermission(domain, opts = {}) {
  * permission domains. Used for the personal-workspace surface (/api/org/me/*),
  * which every signed-in user may use even without an org role — the org service
  * enforces owner-scoping. Public/anonymous callers get 401. Local dev is open.
+ *
+ * The terms gate is enforced here as well, with a 403 (NOT a 401): this caller IS
+ * authenticated, and a 401 on this surface is exactly what the SPA treats as a
+ * lost session. `allowEulaUnaccepted` is the single opt-in, used only by
+ * POST /api/eula — the accept call must not be blocked by the gate it satisfies.
  */
-function requireAuthenticated() {
+function requireAuthenticated(opts = {}) {
   return function authenticate(req, res, next) {
     if (req.method === 'OPTIONS') return next(); // CORS preflight — never gated
     const auth = req.auth || PUBLIC_AUTH;
-    if (auth.authenticated) return next();
+    if (auth.authenticated) {
+      if (auth.eulaUnaccepted && !opts.allowEulaUnaccepted) return eulaRequiredResponse(res, req.eula);
+      return next();
+    }
     return denyAccess(res, authError('Authentication required'));
   };
 }

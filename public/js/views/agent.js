@@ -5,7 +5,19 @@ import { t } from '../i18n.js';
 import { agentPauseCopy, agentPauseInfo, agentPauseNotice, hasAgentPauseContract } from '../agent-pause.js';
 import { state, setCurrentProject } from '../state.js';
 import { getAuthenticationState } from '../auth.js';
+import { isEulaBlocked } from '../eula-gate.mjs';
 import { activeWorkspaceProject, getWorkspaceContext } from '../workspace-context.js';
+
+/**
+ * Whether this session is limited to the public surface. Two ways in: no identity,
+ * or an identity the terms gate holds behind the agreement. The gateway answers both
+ * with `PUBLIC_PERMISSIONS` (services/gateway/src/eula.js), so the view must treat
+ * them the same way — otherwise a signed-in-but-unaccepted caller fires tenant reads
+ * that each 403, and every one of those re-opens the prompt they just declined.
+ */
+function publicMode(session = getAuthenticationState()) {
+  return !session.authenticated || isEulaBlocked(session);
+}
 
 let workspaceStream = null; // EventSource: global status/jobs/coder/gate feed (replaces polling)
 let gateTimer = null; // display-only countdown tick for an awaiting approval gate (no fetch)
@@ -26,7 +38,6 @@ let pipelineRunError = null;
 let pipelineRunRepoTabNew = false; // the rail badge, cleared when the tab is opened
 let conversation = []; // in-memory entries for the ACTIVE thread (full routeResult fidelity)
 let activeConversationId = null; // the open thread; null = unsaved "new" state (lazy-created on first send)
-let eulaStatus = null; // cached { accepted, version } for this session; gates "actual work"
 let bootstrapController = null; // aborts the one-shot route seed when navigation replaces this view
 let renderGeneration = 0; // prevents a late response from painting into a newer Agent mount
 let omniboxRouterPromise = null;
@@ -72,8 +83,7 @@ function stopGatePoll() {
  * The workspace stream is bound to the organization the token was minted for, and
  * the conversation, jobs and coverage rail are that organization's data; a switch
  * that does not reload the page must not repaint any of it from memory. Module-load
- * promises (omnibox router, secret scanner) and the EULA cache stay: they are code
- * and user-level acceptance, not tenant state.
+ * promises (omnibox router, secret scanner) stay: they are code, not tenant state.
  */
 export function invalidate() {
   renderGeneration += 1;
@@ -116,7 +126,6 @@ function scrollConversationToEnd() {
 export async function renderAgent(view) {
   stopRefresh();
   const generation = ++renderGeneration;
-  eulaStatus = null; // re-check acceptance on each mount (handles a signed-in identity change)
   railState = { mode: 'setup', result: null };
   latestAgentStatus = null;
   latestJobs = [];
@@ -135,9 +144,9 @@ export async function renderAgent(view) {
   const scaffold = ensureAgentScaffold(view, generation);
   const { pauseHost, stream, railBody } = scaffold;
   const session = getAuthenticationState();
-  if (session.enabled && !session.authenticated) {
+  if (session.enabled && publicMode(session)) {
     activeConversationId = null;
-    hydratePublicAgent(scaffold);
+    hydratePublicAgent(scaffold, { blocked: isEulaBlocked(session) });
     return;
   }
 
@@ -302,18 +311,27 @@ export async function renderAgent(view) {
 // experience, but none of the tenant hydration used by an authenticated Agent
 // mount. Keeping this as an early, complete render path prevents future seed or
 // stream additions from silently becoming public network calls.
-function hydratePublicAgent(scaffold) {
+//
+// A signed-in caller who has not accepted the agreement lands here too: the gateway
+// grants them exactly the public permission set, so this mount is the truth about
+// what they can do. Only the wording differs — they are not being asked to sign in,
+// they are being told to answer the prompt the toolbar carries.
+function hydratePublicAgent(scaffold, { blocked = false } = {}) {
   const publicThreads = el('aside', {
     class: 'conversation-rail',
     'aria-label': 'Public Agent access',
     dataset: { agentThreads: '' },
   }, [
     el('div', { class: 'conversation-rail-head' }, [
-      el('strong', {}, 'Public Agent'),
-      el('span', {}, 'Read only'),
+      el('strong', {}, blocked ? 'Signed in · read only' : 'Public Agent'),
+      el('span', {}, blocked ? 'Terms pending' : 'Read only'),
     ]),
-    el('p', { class: 'rail-copy' }, 'Search the reviewed ADLC documentation. Sign in for private history and workspace activity.'),
-    el('a', { class: 'btn', href: '#/settings' }, 'Sign in for workspace access'),
+    el('p', { class: 'rail-copy' }, blocked
+      ? 'Your account is signed in. Use Review and accept in the notice above to unlock tasks, runs, settings and saved work.'
+      : 'Search the reviewed ADLC documentation. Sign in for private history and workspace activity.'),
+    blocked
+      ? el('p', { class: 'rail-copy muted' }, 'Until then this workspace answers read-only.')
+      : el('a', { class: 'btn', href: '#/settings' }, 'Sign in for workspace access'),
   ]);
   scaffold.threadRail.replaceWith(publicThreads);
   scaffold.threadRail = publicThreads;
@@ -322,7 +340,7 @@ function hydratePublicAgent(scaffold) {
     el('div', { class: 'breadcrumbs' }, [
       el('span', {}, 'Workspace'),
       el('span', {}, '›'),
-      el('strong', {}, 'Public Agent'),
+      el('strong', {}, blocked ? 'Read-only Agent' : 'Public Agent'),
     ]),
     el('div', { class: 'reader-actions' }, [
       el('span', { class: 'privacy-chip' }, 'Reviewed docs only'),
@@ -335,7 +353,7 @@ function hydratePublicAgent(scaffold) {
     class: 'rail-tabs agent-rail-tabs',
     id: 'agent-public-tab',
     dataset: { agentRailTabs: '' },
-  }, 'Public access');
+  }, blocked ? 'Read-only access' : 'Public access');
   scaffold.root.querySelector('[data-agent-rail-tabs]')?.replaceWith(publicTabs);
   scaffold.railBody.setAttribute('aria-labelledby', 'agent-public-tab');
   clear(scaffold.railBody).append(
@@ -343,16 +361,22 @@ function hydratePublicAgent(scaffold) {
     el('section', { class: 'route-policy-card', dataset: { panelSection: 'public-access' } }, [
       el('span', { class: 'route-policy-icon', 'aria-hidden': 'true' }, '✳'),
       el('strong', {}, 'Reviewed ADLC documentation'),
-      el('p', {}, 'Ask a documentation question here. Sign in before accessing tenant data or starting work.'),
+      el('p', {}, blocked
+        ? 'Ask a documentation question here. Accept the End User License Agreement to reach tenant data or start work.'
+        : 'Ask a documentation question here. Sign in before accessing tenant data or starting work.'),
     ]),
-    el('a', { class: 'rail-action-link', href: '#/settings' }, 'Sign in to continue'),
+    blocked
+      ? el('p', { class: 'rail-copy muted' }, 'The notice above holds the way to accept.')
+      : el('a', { class: 'rail-action-link', href: '#/settings' }, 'Sign in to continue'),
   );
 
   scaffold.stream.replaceChildren(
     assistantMessage(
-      'Public knowledge is ready.',
-      'Ask about ADLC or search the reviewed documentation. Private memory, conversations, projects, jobs, and agent actions stay unavailable until you sign in.',
-      [{ label: 'Sign in for private workspace access', href: '#/settings' }],
+      blocked ? 'Read-only until you accept.' : 'Public knowledge is ready.',
+      blocked
+        ? 'Your identity is signed in and held at the read-only surface. Accept the End User License Agreement from the notice above to open private memory, conversations, projects, jobs, and agent actions.'
+        : 'Ask about ADLC or search the reviewed documentation. Private memory, conversations, projects, jobs, and agent actions stay unavailable until you sign in.',
+      blocked ? [] : [{ label: 'Sign in for private workspace access', href: '#/settings' }],
       'notice'
     )
   );
@@ -1085,32 +1109,14 @@ function buildComposer(stream, railBody, generation = renderGeneration) {
     try {
       const result = await resolveOmniboxRequest(outgoing);
       if (!isCurrentComposer()) return;
-      // The request needs EULA acceptance — show the inline acceptance card and
-      // stop here. Accepting re-runs the exact same request; declining is recorded.
-      if (result.eulaRequired) {
-        pending.replaceWith(renderEulaGate({
-          version: result.eula && result.eula.version,
-          onAccept: async () => {
-            if (!isCurrentComposer()) return;
-            await api.recordEulaDecision('accepted');
-            if (!isCurrentComposer()) return;
-            eulaStatus = { accepted: true, version: result.eula && result.eula.version };
-            input.value = text;
-            await submit();
-          },
-          onReject: () => api.recordEulaDecision('rejected').catch(() => {}),
-        }));
-        scrollConversationToEnd();
-        return;
-      }
       const entry = { role: 'assistant', routeResult: result };
       conversation.push(entry);
       pending.replaceWith(renderConversationEntry(entry, railBody));
       scrollConversationToEnd();
       showRailResult(railBody, result);
-      // Public conversations stay browser-local. Persist only after the
-      // application has established an authenticated identity.
-      if (getAuthenticationState().authenticated) {
+      // Public conversations stay browser-local: persisting is a tenant write, so
+      // it waits for an identity the gateway has released past the terms gate.
+      if (!publicMode()) {
         const attemptPersist = () => persistTurn(
           outgoing,
           result,
@@ -1303,38 +1309,11 @@ function buildComposer(stream, railBody, generation = renderGeneration) {
   ]);
 }
 
-// Intents that perform "actual work" (schedule enrichment, prepare a business,
-// create an implementation task) and therefore require EULA acceptance. The
-// read-only RAG intents (knowledge/troubleshooting/general/salutation) are never
-// gated, so a first-time user can still ask questions and search.
-const WORK_INTENTS = new Set(['business', 'build', 'implementation']);
+// Intents whose previews read tenant state, so they are documentation-only for a
+// public session. "Actual work" is gated server-side by EULA acceptance
+// (services/gateway/src/eula.js), which the SPA no longer pre-checks: a blocked
+// caller's mutation answers 403 EULA_REQUIRED and app.js opens the prompt from that.
 const AUTHENTICATED_AGENT_INTENTS = new Set(['business', 'build', 'implementation', 'troubleshooting']);
-
-/**
- * Whether the current user may run actions. A member of an organisation is
- * considered to have already accepted (recorded once, up front). The result is
- * cached for the session; the gateway re-checks on every mutation, so this only
- * decides whether to show the acceptance prompt before doing the work.
- */
-async function ensureEulaAccepted() {
-  if (eulaStatus && eulaStatus.accepted) return true;
-  try {
-    const status = await api.getEulaStatus();
-    if (status && status.accepted) { eulaStatus = status; return true; }
-    const me = await api.getMe().catch(() => null);
-    if (me && me.has_organization) {
-      await api.recordEulaDecision('accepted', 'org-member').catch(() => {});
-      eulaStatus = { accepted: true, version: status ? status.version : null };
-      return true;
-    }
-    eulaStatus = status || { accepted: false, version: null };
-    return false;
-  } catch (_) {
-    // Fail closed on the client (prompt to accept); the server gate is the real
-    // trust boundary and will still block the mutation if this is bypassed.
-    return false;
-  }
-}
 
 async function resolveOmniboxRequest(text, agentOverride = null) {
   const router = await loadOmniboxRouter();
@@ -1344,12 +1323,13 @@ async function resolveOmniboxRequest(text, agentOverride = null) {
   // Whichever agent the person is standing on: the live picker, or the step a
   // stored message was originally addressed to.
   const target = agentOverride && agentOverride.nodeId ? agentOverride : chosenChatAgent;
-  // Anonymous visitors get BASIC RAG: the server router (POST /agent/message)
-  // needs workspace:write, so for a public session we classify in the browser
-  // and use only the public reviewed-documentation search endpoint. This
-  // also avoids a 401 that would otherwise churn the auth state mid-search.
+  // A public session gets BASIC RAG: the server router (POST /agent/message) needs
+  // workspace:write, so here we classify in the browser and use only the public
+  // reviewed-documentation search endpoint. This also avoids the refusal a tenant
+  // call would answer mid-search (401 for a visitor, 403 EULA_REQUIRED for a caller
+  // the terms gate holds), which would re-open a prompt they did not ask for.
   const session = getAuthenticationState();
-  if (!session.authenticated) {
+  if (publicMode(session)) {
     routed = { route: router.classifyOmniboxIntent(text), enrichment: null, offline: true };
   } else {
     try {
@@ -1391,27 +1371,20 @@ async function resolveOmniboxRequest(text, agentOverride = null) {
     warning: routed.warning || null,
   };
 
-  // The named agent said no. Nothing downstream may run: not the EULA prompt,
-  // not a classifier-chosen intent, because the person asked a specific step and
-  // the only honest answer is the refusal.
+  // The named agent said no. Nothing downstream may run: not a classifier-chosen
+  // intent, because the person asked a specific step and the only honest answer is
+  // the refusal.
   if (agentRefusal) return { ...base, agentRefused: agentRefusal, payload: {} };
-
-  // Gate "actual work" behind EULA acceptance for signed-in users. RAG questions
-  // fall through untouched. Anonymous visitors are not prompted here — they hit
-  // the normal sign-in-required path when the server rejects the write.
-  if (session.authenticated && WORK_INTENTS.has(route.intent) && !(await ensureEulaAccepted())) {
-    return { ...base, eulaRequired: true, eula: { version: eulaStatus ? eulaStatus.version : null } };
-  }
 
   // Public mode is deliberately documentation-only. These intent previews are
   // useful for explaining what Agent can do, but must not query tenant state or
   // expose controls that can start work.
-  if (!session.authenticated && AUTHENTICATED_AGENT_INTENTS.has(route.intent)) {
+  if (publicMode(session) && AUTHENTICATED_AGENT_INTENTS.has(route.intent)) {
     return { ...base, requiresAuthentication: true, payload: {} };
   }
 
   if (route.intent === 'knowledge') {
-    if (!session.authenticated) {
+    if (publicMode(session)) {
       const documentsResponse = await api.searchAgentKnowledge({ query: route.input })
         .catch((error) => ({ results: [], indexedFiles: 0, error: error.message }));
       const sources = {
@@ -1706,7 +1679,7 @@ function chatAgentRef(result) {
 }
 
 async function persistTurn(userText, result, generation, conversationId) {
-  if (!getAuthenticationState().authenticated) return { ok: true, conversationId: null };
+  if (publicMode()) return { ok: true, conversationId: null };
   let targetConversationId = conversationId;
   try {
     if (!targetConversationId && generation === renderGeneration && agentRouteActive()) {
@@ -1757,7 +1730,7 @@ function renderPersistFailureNotice(onRetry) {
 }
 
 async function refreshThreadRail() {
-  if (!getAuthenticationState().authenticated) return;
+  if (publicMode()) return;
   const host = document.querySelector('.conversation-thread-list');
   if (!host) return;
   const { conversations = [] } = await api.listConversations().catch(() => ({ conversations: [] }));
@@ -1962,7 +1935,7 @@ function projectNameFromGoal(goal) {
 
 /** Append a concise assistant note to the active thread's transcript. */
 function persistNote(intent, copy) {
-  if (!getAuthenticationState().authenticated || !activeConversationId) return;
+  if (publicMode() || !activeConversationId) return;
   api.appendConversationMessages(activeConversationId, [{ role: 'assistant', intent, title: 'Build', copy }])
     .then(() => refreshThreadRail())
     .catch(() => { /* a note that fails to persist should not break the flow */ });
@@ -3037,55 +3010,6 @@ function renderJobRail(host, job) {
         ])))
       : el('p', { class: 'rail-copy' }, 'No detailed activity has been recorded yet.')
   );
-}
-
-/**
- * Inline EULA acceptance card, shown when a first-time user asks for "actual
- * work". Accepting proceeds automatically (re-runs the request); declining is
- * recorded and the user can keep asking questions. This is the acceptance
- * prompt only — the gateway enforces acceptance on every mutation server-side.
- */
-function renderEulaGate({ version, onAccept, onReject }) {
-  const note = el('p', { class: 'message-note' });
-  const accept = el('button', { class: 'primary', type: 'button' }, 'Accept & continue');
-  const decline = el('button', { type: 'button' }, 'Decline');
-  const busy = (on) => { accept.disabled = on; decline.disabled = on; };
-
-  const card = el('article', { class: 'conversation-message assistant eula-gate' }, [
-    el('div', { class: 'message-avatar' }, 'S'),
-    el('div', { class: 'message-copy' }, [
-      el('strong', { class: 'message-title' }, 'Accept the End User License Agreement to continue'),
-      el('p', {}, `Running actions — scheduling work, creating a task, or preparing a business — requires accepting the End User License Agreement${version ? ` (v${version})` : ''}. You can keep asking questions and searching the workspace without accepting.`),
-      el('div', { class: 'message-links' }, [accept, decline]),
-      note,
-    ]),
-  ]);
-
-  accept.addEventListener('click', async () => {
-    busy(true);
-    accept.textContent = 'Recording…';
-    note.classList.remove('error');
-    note.textContent = '';
-    try {
-      await onAccept();
-    } catch (error) {
-      busy(false);
-      accept.textContent = 'Accept & continue';
-      note.classList.add('error');
-      note.textContent = error.message || 'Could not record your acceptance. Try again.';
-    }
-  });
-  decline.addEventListener('click', async () => {
-    busy(true);
-    try { await onReject(); } catch (_) { /* recorded best-effort */ }
-    card.replaceWith(assistantMessage(
-      'Noted — the EULA was not accepted.',
-      'Your response has been recorded. You can still ask questions and search the workspace; accept the EULA anytime to run actions.'
-    ));
-    scrollConversationToEnd();
-  });
-
-  return card;
 }
 
 function assistantMessage(title, copy, links = [], kind = '') {

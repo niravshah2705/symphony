@@ -269,7 +269,9 @@ agentConfig: {
 }
 eula: {
   users: { <user-key>: { status, version, via, at } }
-  orgs: { <org-id>: { status, version, via, at } }
+  orgs: { <org-id>: { status, version, via, at } }   // legacy: the gate reads
+                                                     // `users` only, so an org
+                                                     // record unlocks nothing
 }
 billing: { lastAggregatedAt: ISO string | null }
 workflowGraphsSeededAt: ISO string | null   // once-per-tenant graph seed marker

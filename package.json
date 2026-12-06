@@ -52,6 +52,7 @@
     "billing:flexprice:stage": "node scripts/flexprice-stage-chart.js",
     "billing:flexprice:spike": "node scripts/flexprice-spike/run.js",
     "billing:flexprice:provision": "node scripts/flexprice-provision.js",
+    "billing:flexprice:tiers": "node scripts/flexprice-seed-tiers.js",
     "billing:flexprice:phase1-probes": "node scripts/flexprice-phase1-probes.js",
     "billing:platform:charge": "node services/billing/src/platform-charge-job.js",
     "billing:usage:debit": "node services/billing/src/usage-debit-job.js",

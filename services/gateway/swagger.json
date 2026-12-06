@@ -271,8 +271,18 @@
                     },
                     "role": { "type": "string" },
                     "permissions": {
-                      "type": "array",
-                      "items": { "type": "string" }
+                      "type": "object",
+                      "additionalProperties": { "type": "string", "enum": ["none", "read", "write"] },
+                      "description": "Domain to granted level. A caller who has not accepted the required EULA version gets the public set ({ workspace: \"read\" }) here instead of their role's set."
+                    },
+                    "eula": {
+                      "type": "object",
+                      "description": "The caller's verdict against the version this deployment requires; the SPA opens the terms prompt on accepted=false.",
+                      "properties": {
+                        "version": { "type": "string" },
+                        "status": { "type": "string", "enum": ["accepted", "rejected", null] },
+                        "accepted": { "type": "boolean" }
+                      }
                     },
                     "notificationsEnabled": { "type": "boolean" }
                   }
@@ -432,14 +442,15 @@
           },
           "401": {
             "description": "Not authenticated"
-          }
+          },
+          "403": { "$ref": "#/components/responses/EulaRequired" }
         }
       }
     },
     "/api/eula": {
       "get": {
         "summary": "Get EULA acceptance status",
-        "description": "Check if the current user has accepted the EULA",
+        "description": "The caller's verdict against the version the deployment requires. Public: an anonymous or unaccepted caller reads `accepted: false`.",
         "tags": ["EULA"],
         "responses": {
           "200": {
@@ -449,8 +460,11 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "accepted": { "type": "boolean" },
-                    "acceptedAt": { "type": "string", "format": "date-time" }
+                    "version": { "type": "string", "description": "The EULA version this deployment requires" },
+                    "status": { "type": "string", "enum": ["accepted", "rejected", null], "description": "Last recorded decision, or null before the caller answers" },
+                    "accepted": { "type": "boolean", "description": "True only when the current version was accepted" },
+                    "via": { "type": "string", "description": "`user` for an answer to the prompt, `local` for AUTH_MODE=disabled" },
+                    "at": { "type": "string", "format": "date-time", "nullable": true }
                   }
                 }
               }
@@ -459,8 +473,8 @@
         }
       },
       "post": {
-        "summary": "Record EULA acceptance",
-        "description": "Mark the EULA as accepted for the authenticated user",
+        "summary": "Record the caller's EULA decision",
+        "description": "Answers the terms prompt for the authenticated identity. This is the only write a terms-blocked session may make, which is how accepting unlocks the workspace.",
         "tags": ["EULA"],
         "security": [
           { "Bearer": [] }
@@ -472,16 +486,19 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "accepted": { "type": "boolean" }
+                  "decision": { "type": "string", "enum": ["accepted", "rejected"] }
                 },
-                "required": ["accepted"]
+                "required": ["decision"]
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "EULA acceptance recorded"
+            "description": "EULA decision recorded"
+          },
+          "400": {
+            "description": "Unknown decision"
           },
           "401": {
             "description": "Not authenticated"
@@ -571,9 +588,7 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "EULA not accepted"
-          }
+          "403": { "$ref": "#/components/responses/EulaRequired" }
         }
       }
     },
@@ -666,9 +681,7 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "EULA not accepted"
-          }
+          "403": { "$ref": "#/components/responses/EulaRequired" }
         }
       }
     },
@@ -702,7 +715,8 @@
           },
           "401": {
             "description": "Not authenticated"
-          }
+          },
+          "403": { "$ref": "#/components/responses/EulaRequired" }
         }
       }
     },
@@ -732,7 +746,8 @@
           },
           "401": {
             "description": "Not authenticated"
-          }
+          },
+          "403": { "$ref": "#/components/responses/EulaRequired" }
         }
       }
     }
@@ -779,6 +794,21 @@
             }
           }
         }
+      },
+      "EulaRequired": {
+        "description": "Signed in but the current EULA version is not accepted. The caller is held at the public read-only surface; POST /api/eula with {\"decision\":\"accepted\"} clears this. Deliberately 403, never 401: the SPA reads 401 as an expired session and would sign the user out instead of showing the prompt.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": { "type": "string" },
+                "code": { "type": "string", "example": "EULA_REQUIRED" },
+                "version": { "type": "string", "description": "The version that must be accepted" }
+              }
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -820,7 +850,7 @@
     },
     {
       "name": "EULA",
-      "description": "End-User License Agreement management"
+      "description": "End-User License Agreement management. Every Bearer-authenticated route answers 403 EULA_REQUIRED until the signed-in identity accepts the required version; acceptance is keyed to the person, so an organisation record unlocks nothing."
     },
     {
       "name": "Billing",

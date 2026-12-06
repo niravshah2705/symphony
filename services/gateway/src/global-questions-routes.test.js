@@ -10,6 +10,7 @@ const { requireAuthenticated, requirePermission } = require('./auth');
 const { requireOrganizationContext } = require('./request-context');
 const { requireEulaAccepted } = require('./eula');
 const { PUBLIC_PERMISSIONS, ROLE_PERMISSIONS } = require('@software-factory/shared-core/authz');
+const { CONFIG } = require('@software-factory/shared-core/config');
 
 const IDENTITIES = {
   anonymous: { authenticated: false, mode: 'firebase', user: null, permissions: PUBLIC_PERMISSIONS },
@@ -48,7 +49,7 @@ function buildApp({ identity = IDENTITIES.viewer, eulaAccepted = true } = {}) {
       requireAuthenticated,
       requirePermission,
       requireOrganizationContext,
-      requireEulaAccepted: () => requireEulaAccepted({ readUser: () => (eulaAccepted ? { status: 'accepted', version: '1.0.0' } : null) }),
+      requireEulaAccepted: () => requireEulaAccepted({ readUser: () => (eulaAccepted ? { status: 'accepted', version: CONFIG.EULA_VERSION } : null) }),
     },
   });
   // The catch-all that normally follows these mounts in index.js, so the ordering

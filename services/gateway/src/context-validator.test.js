@@ -183,3 +183,34 @@ test('context-independent org endpoints bypass selected-context validation', () 
   assert.equal(shouldSkip({ originalUrl: '/api/org/projects/p1/invitations' }), false);
   assert.equal(shouldSkip({ originalUrl: '/api/org/projects/p1/access-mode' }), false);
 });
+
+test('the EULA endpoints bypass selected-context validation', () => {
+  // Accepting the terms is the action that unlocks selection, so it must work for
+  // a multi-org caller that has no organization header yet — otherwise the
+  // selection check 400s and the user can never accept.
+  assert.equal(shouldSkip({ originalUrl: '/api/eula' }), true);
+  assert.equal(shouldSkip({ url: '/api/eula', originalUrl: undefined }), true);
+  assert.equal(shouldSkip({ originalUrl: '/api/eula?x=1' }), true);
+  // Acceptance is keyed by identity alone, so nothing else is unvalidated.
+  assert.equal(shouldSkip({ originalUrl: '/api/eula/versions' }), false);
+});
+
+test('middleware gives a terms-blocked caller the empty context and skips the org round trip', async () => {
+  let calls = 0;
+  const middleware = createContextValidationMiddleware({
+    orgUrl: 'http://org',
+    pinnedOrganizationId: '',
+    callJson: async () => { calls += 1; return { status: 200, data: DATA }; },
+  });
+  const req = makeReq({
+    authorization: 'Bearer user',
+    'x-ai-fleet-organization-id': 'org-2',
+    'x-ai-fleet-project-id': 'project-2',
+  });
+  req.auth = { authenticated: true, mode: 'firebase', eulaUnaccepted: true };
+  await middleware(req, makeRes(), () => {});
+  assert.equal(calls, 0, 'a caller that has not accepted reaches no tenant backend');
+  assert.deepEqual(req.fleetContext, { organizationId: '', projectId: '', isDefaultProject: false });
+  // Tenant-shaped headers survive on the request but may not select a workspace.
+  assert.equal(Object.isFrozen(req.fleetContext), true);
+});

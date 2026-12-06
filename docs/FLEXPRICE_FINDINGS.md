@@ -1482,3 +1482,88 @@ id alone it would have let the first org to verify a wallet vouch for every late
 holding the same id, which is the exact record this check exists to catch. A mismatch
 (`wallet_org_mismatch`) suppresses the last-known-view fallback: an unread balance is
 reportable, another tenant's balance is not.
+
+## 17. Revenue, Cost and Margin on the Analytics tab — read from the vendor, not inferred (2026-12-06)
+
+A fresh stack that has consumed exactly one credit shows Billing › Customers ›
+Analytics as **Revenue ₹1.00 · Cost ₹0.00 · Margin ₹0.00 · Margin % 0.00%**, while
+the wallet reads 49 of 50 credits. Both halves of that pair look wrong until the
+three quantities are separated, so this section records what FlexPrice's own
+material says and which of our writes produce the numbers.
+
+**Revenue is billed, not paid.** `flexprice/docs/export/revenue-facts.md` (a Phase-0 checkout path —
+the vendored tree ships only `docs/litellm.md` and `docs/litellm/`, so read it from
+<https://docs.flexprice.io>) defines a
+revenue-fact row as *one calendar day of one subscription line item's revenue*, with
+`revenue_source ∈ usage | fixed | commitment_trueup | overage`, `net_amount` as the
+figure to sum, and a `FINAL`/`PROVISIONAL` distinction; the join to invoices is
+`invoice_id` / `invoice_line_item_id`. So the ₹1 is `actor-compute-credits` × 1 at the
+₹1/credit USAGE price (`fleet-local/deploy/flexprice/prices-plan.json`), posted by the
+sweeper's meter event (`fleet-local/apps/control-plane/src/metering/sweeper.ts:58`,
+which rounds a turn up to a whole credit) once invoice-item recognition ran. It is the
+right number for ₹1 of compute.
+
+**A wallet top-up is not revenue.** `docs/design/2026-10-20-revenue-recognition-erd.md:647`
+puts a purchased top-up in `customer_credit` — a liability consumed when an invoice is
+settled — and revenue is what recognition posts from usage. That is why ₹50 in the wallet
+reports as a credit balance and never as ₹50 of revenue. An earlier reading of this page
+said otherwise; the ERD is the correction. `PURCHASED_CREDIT_INVOICED`
+(`services/billing/src/recharge-settle.js`) is deliberately named for the liability it is.
+
+**Cost is an input we have to publish.** Upstream states a "clear separation between revenue
+calculations and cost tracking" (`docs/prds/costsheet.md`, a Phase-0 checkout path — the vendored
+tree has no `docs/prds/`; see <https://docs.flexprice.io>). A `costsheet` row is the vehicle, and a
+cost price re-prices the *same* metered quantity the billing price charges. Nothing in this
+repository published a costsheet before `scripts/flexprice-seed-tiers.js --apply-costs`, so Cost is
+₹0.00 by absence, and Margin % is 0.00% for the same reason — it is not a claim that compute is
+free. Measured on the live stack the day this was written: `select count(*) from costsheets` → 0,
+and all 58 `prices` rows are `entity_type = PLAN`. `revenue_analytics.go:41-45` swallows the
+lookup error (`costAnalytics = nil`), which is why the tab prints `₹0.00` instead of
+`no active costsheet found`.
+
+**Margin divides by revenue, not by cost.** `55b0884b:flexprice/service/costsheet.go:329-341`
+defines `CalculateMargin = (TotalRevenue − TotalCost) / TotalRevenue × 100`; the `/TotalCost`
+form is `CalculateMarkup` (`:336-341`). The two columns in the tab are different ratios.
+
+**There is no costsheet pipeline to switch on.** The obvious lever — the
+`costsheetUsageTracking.enabled` / `...Lazy.enabled` pair at
+`flexprice/infrastructure/helm/flexprice/values.yaml:1572-1584` — does nothing here, for two
+independent reasons, both verified against the running `kind-flexprice-local` stack:
+
+- *The value never renders.* `templates/app/configmap.yaml:1` is gated `{{- if not .Values.env }}`
+  and both of our values files define a top-level `env:` map, so the whole ConfigMap is skipped;
+  `kubectl -n flexprice get cm` shows only `flexprice-clickhouse-syslogs` and `kube-root-ca.crt`.
+  Containers read the image's baked `/app/config/config.yaml` (T-24 above), and that file has no
+  costsheet block at all — `meter_usage_tracking: enabled: true` (:544),
+  `meter_usage_tracking_lazy: enabled: true` (:554), `bulk_meter_usage_tracking: enabled: false` (:650).
+- *The consumer it names does not exist in this build.* `strings /app/server` on
+  `deploy/flexprice-consumer` yields exactly three tracking groups —
+  `v1_bulk_meter_usage_tracking`, `v1_meter_usage_tracking_service`,
+  `v1_meter_usage_tracking_service_lazy` — and ClickHouse's `flexprice` database has
+  `activity_logs, deleted_events_logs, events, meter_usage, raw_events`: no `costsheet_usage`
+  table for a rollup to write. Our own Phase-0 snapshot is explicit about why
+  (`55b0884b:flexprice/service/costsheet_usage_tracking.go:46-51`): the service's single method
+  `GetCostAnalyticsFromMeterUsage` "replaces the previous read path against the `costsheet_usage`
+  ClickHouse table (which was populated by a Kafka consumer **that has now been disabled**)". The
+  deployed binary carries that path (`GetCostAnalyticsFromMeterUsage`, `"no active costsheet found"`,
+  `CalculateMargin`, routes `analytics/cost` / `costs/analytics` / `revenue/analytics`).
+
+Consequences for an operator: publishing a costsheet takes effect on the next page load (the
+costsheet itself is cached 5 m, `costsheet_usage_tracking.go:318-322`), **not** after a redeploy;
+and because cost is read from `meter_usage`, it is retroactive over existing usage — the LATEST-offset
+rule above applies to meter *tracking*, not to cost. `GetActiveCostsheetForTenant`
+(`55b0884b:flexprice/service/costsheet.go:295-319`) lists the tenant+environment's costsheets and
+takes the most recent with prices expanded, so a `POST /v1/costs` is immediately authoritative — which
+is also why a costsheet that prices only one of the two money carriers is a trap: Cost reads non-zero
+while omitting the other meter's COGS. Seed both rates, or none.
+
+**Why the customer column reads "Unknown".** Not a FlexPrice rendering quirk. Our write
+path created the customer with `name = paymentInfo.billingName || orgId`
+(`services/billing/src/recharge-settle.js`), so an intent whose payment info had no
+billing name persisted a bare UUID as the display name — and the convergence check on
+every later settle compared **only** `metadata`, so the placeholder never got repaired.
+`staleCustomerFields()` now includes `name` in the diff while the PUT still sends the whole
+`customerUpdateBody()`. Two rules in that function are load-bearing and tested: an empty
+`billingName` is *not* drift (the placeholder is legitimate when there is no name to
+record), and the address fields are excluded from detection because their `'Not provided'`
+defaults would report stale on every settle — they converge on the write regardless.

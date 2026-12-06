@@ -176,7 +176,7 @@ test('disabled auth skips Firebase and bodyless API GETs omit the JSON content t
   ));
   await page.evaluate(async () => {
     const { api } = await import('/js/api.js');
-    await api.recordEulaDecision('accepted', 'user');
+    await api.recordEulaDecision('accepted');
   });
   expect((await mutation).headers()['content-type']).toContain('application/json');
 });
