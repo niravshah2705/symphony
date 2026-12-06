@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "reply": "I can only help with work on this application — code, features, fixes, documentation, or deployment. Ask me about something in your project.",
+  "comment": "Deterministic fleet chat topic policy, served by topic_guardrail.py from the litellm-callback ConfigMap. Edit here and re-run scripts/30-litellm.sh --callbacks-only; no image rebuild. PRECEDENCE: allow is evaluated first and wins, so an application-development signal outranks an off-topic keyword — 'how do I build a weather app' must stay allowed. Each rule matches when every allOf group matches (a group matches when any of its alternatives does) and any listed pattern matches. A term made only of letters, digits, spaces and . - ' / + # % & @ is matched as a whole-word literal, so 'news' never matches 'newsletter'; a term containing any regex construct (( ) | [ ] * ? ^ $ \\) is compiled as a regex. Conjunctions are required by design: they are ported from packages/shared/src/agent/workspace-router.js:88-108, which demands both a change-verb AND an implementation-noun before it will treat a message as work. UNMATCHED PROMPTS: a turn that matches neither list is a 'fallback' verdict, and TOPIC_GUARDRAIL_FALLBACK decides what that means. allow (the default) makes this file a denylist — only the block list is restricted, so a conceptual question the lists have not learned yet, e.g. 'explain how recursion works', still reaches the model. block makes it an allowlist — application development is permitted and everything else is steered, which is the strict reading of 'chat should focus on application development', but it rejects that same recursion question because it carries no change-verb or artifact noun. Enlarge `allow` from shadow-mode output before switching, and note a fallback interception is recorded with matched_rule 'fallback' so keyword hits and unmatched rejections can be counted separately. Add a rule by writing {'id': ..., 'any': [...]} or {'id': ..., 'allOf': [[...], [...]]} to the list; ids appear in the decision record, so keep them stable.",
+  "allow": [
+    {
+      "id": "change-and-artifact",
+      "allOf": [
+        ["modify", "change", "update", "fix", "refactor", "implement", "remove", "replace", "rename", "add", "redesign", "restyle", "style", "tweak", "optimise", "optimize", "adjust", "wire", "stub", "seed", "instrument"],
+        ["implementation", "code", "component", "screen", "page", "api", "endpoint", "function", "module", "database", "schema", "button", "form", "layout", "workflow", "feature", "file", "repository", "repo", "ui", "ux", "test", "query", "migration", "config", "deploy", "cache", "index", "queue", "payload", "request", "response", "frontend", "backend", "server", "client", "prompt", "pipeline", "service", "route", "handler", "table", "column", "validation", "log", "trace"]
+      ]
+    },
+    {
+      "id": "build-and-product",
+      "allOf": [
+        ["create", "build", "make", "develop", "design", "prototype", "scaffold", "architect", "spin up", "stand up", "kick off", "start building"],
+        ["software", "app", "application", "web app", "website", "platform", "tool", "system", "service", "product", "saas", "mvp", "bot", "assistant", "dashboard", "marketplace", "portal", "extension", "plugin"]
+      ]
+    },
+    {
+      "id": "engineering-verb",
+      "any": ["deploy", "debug", "troubleshoot", "compile", "merge", "commit", "rebase", "bisect", "provision", "migrate", "instrument", "benchmark"]
+    },
+    {
+      "id": "repository-artifact",
+      "any": ["litellm", "kubernetes", "helm", "kubectl", "configmap", "gateway", "proxy", "callback", "guardrail", "terraform", "postgres", "redis", "langfuse", "openrouter", "dockerfile", "github action", "unit test", "stack trace", "exception", "regression", "latency", "endpoint", "webhook", "schema", "prompt injection", "kagent", "substrate", "flexprice", "firestore", "fastapi", "node.js", "next.js", "react", "typescript", "javascript", "python", "golang", "sqlite", "nginx", "grpc", "oauth", "jwt", "websocket", "pubsub", "bigquery", "playwright", "pytest"]
+    },
+    {
+      "id": "docs-and-knowledge",
+      "allOf": [
+        ["document", "docs", "readme", "wiki", "knowledge base", "runbook", "spec", "changelog"],
+        ["our", "this", "the", "project", "repo", "service", "write", "update", "generate"]
+      ]
+    }
+  ],
+  "block": [
+    {
+      "id": "weather",
+      "any": ["weather", "forecast", "temperature outside", "rain today", "umbrella"]
+    },
+    {
+      "id": "news",
+      "any": ["news", "headlines", "breaking news", "current affairs", "journalism"]
+    },
+    {
+      "id": "sports",
+      "any": ["match score", "game score", "series score", "who won", "won the match", "cricket", "ipl", "football", "basketball", "nba", "tournament bracket", "league standings", "match result"]
+    },
+    {
+      "id": "casual-chat",
+      "any": ["how are you", "what's up", "whats up", "tell me a joke", "make me laugh", "small talk", "just chatting", "who are you", "how old are you", "do you dream"]
+    },
+    {
+      "id": "lifestyle",
+      "any": ["recipe", "ingredients", "workout", "diet plan", "horoscope", "zodiac", "astrology", "tarot"]
+    },
+    {
+      "id": "entertainment",
+      "any": ["celebrity", "gossip", "movie review", "series recap", "netflix", "book recommendation", "song lyrics", "meme", "riddle"]
+    },
+    {
+      "id": "travel",
+      "any": ["itinerary", "flight to", "hotel booking", "best time to visit", "vacation spot", "train schedule"]
+    },
+    {
+      "id": "civic",
+      "any": ["election", "politician", "political", "lottery", "gambling", "betting odds", "stock price today"]
+    }
+  ]
+}

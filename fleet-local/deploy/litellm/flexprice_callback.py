@@ -266,6 +266,21 @@ def _price_success(model: str, provider: str, counts: dict, spend) -> tuple:
 def _to_event(slp: dict) -> dict | None:
     meta = slp.get("metadata") or {}
     ident = identity_from_slp(slp)
+    # A topic-guardrail interception answers the caller from `mock_response` without
+    # ever contacting a provider, but it still produces a logging payload carrying the
+    # synthetic token counts litellm invents for a mocked completion. Billing that would
+    # debit a wallet for a call that never happened, at the rate of a model that was
+    # never reached. The metadata marker is the only channel that survives the trip:
+    # the payload is snapshotted before any pre-call hook runs (see fleet_identity.py),
+    # so the guardrail stamps it at log time instead of rewriting the model name — the
+    # audit record keeps what the caller actually asked for.
+    if isinstance(meta, dict) and meta.get("fleet_topic_guardrail") == "intercepted":
+        logger.info(
+            "flexprice_skip_intercepted model=%s org=%s request_id=%s",
+            slp.get("model_group") or slp.get("model") or "",
+            ident["org"] or "", slp.get("id") or "",
+        )
+        return None
     # request-level tags arrive via slp["request_tags"] (from litellm_metadata.tags
     # or key/team tag config); it also carries auto User-Agent pseudo-tags, so only
     # the configured billable tags count for meter routing.

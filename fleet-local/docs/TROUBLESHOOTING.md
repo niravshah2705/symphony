@@ -763,7 +763,8 @@ trail of why each line exists.
     (`iss=https://accounts.google.com`, `email=<user>`) — trusted-proxy mode skips signature
     verification by design; the :8083 NetworkPolicy is the control. Evidence the whole chain ran:
     reply text `P7-CLAUDE-HARNESS-OK`, terminal `TASK_STATE_COMPLETED`, and a
-    `POST /v1/messages … 200` line in `kubectl -n litellm logs deploy/litellm`.
+    `POST /v1/messages … 200` line in the proxy pod's logs (`litellm_proxy_pod kubectl litellm`,
+    not `deploy/litellm` — see T-26).
 
 30. **P8 codex harness — same pattern, different contract.**
     The `codex` harness block is empty and its ModelConfig stays on the **OpenAI** provider but MUST
@@ -1330,7 +1331,9 @@ only the last two):
 kubectl -n litellm get deploy litellm \
   -o jsonpath='{.spec.template.spec.containers[0].envFrom[*].secretRef.name}'; echo
 kubectl -n litellm get cm litellm-config -o jsonpath='{.data.config\.yaml}' | sed -n '/callbacks:/,$p'
-kubectl -n litellm exec deploy/litellm -c litellm -- sh -c 'env | grep -c "^LANGFUSE_"'   # 3, never print the values
+source deploy/litellm/helm-guard.sh
+POD=$(litellm_proxy_pod kubectl litellm)   # deploy/litellm selector can land on the migrations pod — T-26
+kubectl -n litellm exec "$POD" -c litellm -- sh -c 'env | grep -c "^LANGFUSE_"'   # 3, never print the values
 ```
 
 **Mechanism — one helm list merge, not a credential problem.** The Langfuse
@@ -1734,7 +1737,11 @@ bash scripts/fixes/t36-openrouter-byok.sh --status
 ORG_FILTER=<org-slug> MINT=1 bash scripts/fixes/t36-openrouter-byok.sh
 
 # The proxy's own answer (values are masked by the endpoint; never paste the response into a log):
-kubectl -n litellm exec deploy/litellm -- python -c "…GET /credentials/by_name/byok-<orgToken>…"
+# note the explicit pod + container: `exec deploy/litellm` without -c can land on the
+# migrations pod, whose /python has no litellm callbacks loaded (T-26).
+source deploy/litellm/helm-guard.sh
+POD=$(litellm_proxy_pod kubectl litellm)
+kubectl -n litellm exec "$POD" -c litellm -- python -c "…GET /credentials/by_name/byok-<orgToken>…"
 kubectl -n litellm port-forward svc/litellm 14000:4000 &
 curl -s -H "Authorization: Bearer $MK" "localhost:14000/model/info?page_size=200" \
   | jq -r '.data[].model_info.id, .data[].model' | grep -c "^<orgToken>/openrouter"
@@ -1777,6 +1784,122 @@ credential) or replaced by re-running with a new key.
 tests: `apps/control-plane/test/openrouter-byok.test.ts`, `test/render-tenant-values.test.ts`,
 `deploy/litellm/test_flexprice_callback.py`, chart guards in
 `deploy/charts/kagent-tenant/ci/values-invalid.yaml`.
+
+## T-25 `scripts/30-litellm.sh` ends in `UPGRADE FAILED: Pending termination: 1`, and the new pod never goes Ready
+
+**Symptom:** step 3 prints `configmap/litellm-callback configured`, the helm chart pulls fine,
+then exits `level=WARN msg="upgrade failed" ... resource Deployment/litellm/litellm not ready.
+status: InProgress, message: Pending termination: 1`. `helm -n litellm list` shows the release as
+`failed` on a new revision. `kubectl -n litellm get pods` shows the OLD pod still `1/1 Running`
+(chat keeps working) and the new pod `0/1 Running` with `RESTARTS` climbing. `kubectl logs` on the
+new pod returns **nothing at all**, which reads like a crash and is not one.
+
+**Cause: the boot legitimately takes longer than the chart's startup probe allows.** The
+litellm-helm pod template ships `startupProbe: failureThreshold 30 × periodSeconds 10` = **300 s**,
+and two things on this kind node eat that:
+
+- the `litellm-migrations` Job runs concurrently and holds the schema path. Until it logs
+  `LiteLLM: Setup complete.` the proxy waits, and that Job alone measured ~12 min here (220 Prisma
+  migrations to reconcile, `--reuse-values` re-triggers it). Check `kubectl -n litellm get jobs`
+  before blaming the Deployment;
+- a cold `import litellm` in that image measured **52.7 s** wall against 16 s user time — i.e. most
+  of it is I/O wait for the image/page cache, and the same node was returning
+  `ServiceUnavailable` from `metrics.k8s.io` at the time. Boot is slow when the node is busy, not
+  when the config is wrong.
+
+So kubelet kills a container that was minutes from serving, and `kubectl logs` is empty because
+LiteLLM prints only once uvicorn binds. `Pending termination: 1` is the old pod still draining.
+
+**Rule out your own change before retrying anything.** Two cheap probes settle it. Name the proxy
+pod rather than `deploy/litellm`: the chart labels the migrations pod identically, so the bare
+selector resolves to it about half the time and answers `container litellm is not valid for pod
+litellm-migrations-…` (or, without `-c`, silently inspects the wrong `/callbacks`):
+
+```bash
+source deploy/litellm/helm-guard.sh && POD=$(litellm_proxy_pod kubectl litellm)
+# 1. does the callback code work in the RUNNING interpreter? (imports, policy parse, a verdict)
+kubectl -n litellm exec "$POD" -c litellm -- sh -c \
+  'PYTHONPATH=/callbacks /app/.venv/bin/python3 -c "
+import topic_guardrail as tg
+p=tg.parse_policy(open(\"/callbacks/topic-policy.json\").read(),\"x\")
+print(tg.__name__, \"ok\", len(p.allow), len(p.block), p.verdict(\"fix the login form on the page\"))"'
+# 2. is the file set mounted at all? (a missing module WOULD be a real crash)
+kubectl -n litellm exec "$POD" -c litellm -- sh -c 'ls /callbacks'
+```
+
+If (1) prints, the code is fine and the failure is timing. Also confirm Postgres is not the
+bottleneck — `max_connections` 100 / 40 used / 0 ungranted locks means it is not:
+
+```bash
+kubectl -n flexprice exec -c psql flexprice-postgresql-0 -- env PGPASSWORD=flexprice123 \
+  psql -U flexprice -h flexprice-postgresql.flexprice.svc.cluster.local -d litellm -Atc \
+  "select current_setting('max_connections')||'/'||(select count(*) from pg_stat_activity)||' used, '||(select count(*) from pg_locks where not granted)||' waiting'"
+```
+
+**Fix:** wait for the migrations Job to complete, then let one attempt run past the probe budget by
+raising only the budget (this changes nothing about the proxy's behaviour):
+
+```bash
+helm -n litellm upgrade litellm oci://ghcr.io/berriai/litellm-helm --version 1.109.1 \
+  --reuse-values --set startupProbe.failureThreshold=90   # 15 min
+kubectl -n litellm rollout status deploy/litellm --timeout=15m
+```
+
+A `failed` revision is not sticky: the Deployment manifest was already applied before the wait
+timed out, so the next `helm upgrade` supersedes it — no `helm rollback` needed, and rollback would
+throw away the values you were trying to land.
+
+**Do not** scale the old pod down to "make room": it is the only thing serving chat, and on this
+node a second cold LiteLLM import is the expensive part either way. The pod is `requests.memory:
+1Gi` with no limit (see values-base.yaml) precisely so the kernel can evict it last rather than OOM
+it; there is no capacity problem to solve here.
+
+## T-26 A `TOPIC_GUARDRAIL_*` (or any `envVars`) change fails with `Job.batch "litellm-migrations" is invalid: spec.template: … field is immutable`
+
+**Symptom:** `helm -n litellm upgrade … --reuse-values -f deploy/litellm/values-patch.yaml`
+exits `UPGRADE FAILED: server-side apply failed for object litellm/litellm-migrations batch/v1,
+Kind=Job: Job.batch "litellm-migrations" is invalid: spec.template: {…}: field is immutable`. The
+error dumps the whole pod spec, including your env. `helm -n litellm history` marks the revision
+`failed` — **and yet `kubectl -n litellm exec <new pod> -- env | grep TOPIC_` shows the new
+values.** The rollout half-succeeded, which is what makes this so confusing: the release says the
+change did not apply, the pods say it did.
+
+**Cause: litellm-helm renders the `envVars` map into TWO kinds.** The proxy Deployment, and the
+`litellm-migrations` Job (`prisma_migration.py`), whose pod template carries the same env — visible
+in the rejected spec above as `FLEXPRICE_CREDIT_SCALE`, `PYTHONPATH` and every `TOPIC_GUARDRAIL_*`.
+Kubernetes forbids changing `Job.spec.template` on an existing Job (the field is immutable by
+design), the apply is rejected, and Helm had already sent the Deployment. So the flag change lands
+and the release is marked failed by the *other* workload.
+
+**Fix — delete the finished one-shot before upgrading.** `scripts/30-litellm.sh` and
+`scripts/setup/s03-litellm.sh` now source `deploy/litellm/helm-guard.sh` and call
+`clear_stale_migration_job kubectl litellm` ahead of `helm upgrade`; the chart recreates the Job as
+part of the same upgrade:
+
+```bash
+source deploy/litellm/helm-guard.sh && clear_stale_migration_job kubectl litellm
+```
+
+The guard only deletes a job whose `.status.succeeded` is `1`. A failed or still-running migration
+is left alone on purpose: cancelling a real schema failure to make a deploy script green trades a
+visible problem for a silent one.
+
+**Note the difference from T-25.** T-25 is a `--wait` *timeout* (the Deployment never became Ready
+in budget) and its fix is `startupProbe.failureThreshold`. This one is an *apply* rejection
+(immediate, mentions `batch/v1`), and its fix is deleting a Job. Both leave the release
+`failed`, so read which object the error names before choosing.
+
+**Sibling trap in the same file:** `litellm_proxy_pod` (also in `deploy/litellm/helm-guard.sh`).
+Because the chart labels the migrations pod `app.kubernetes.io/name=litellm` as well,
+`kubectl -n litellm logs|exec deploy/litellm` resolves to the wrong pod about half the time — with
+`-c litellm` it errors (`container litellm is not valid for pod litellm-migrations-…`), and without
+`-c` it silently runs against the migrations container, which mounts `/callbacks` too. Both readings
+are wrong answers, not crashes: the "my callback is missing / never logged" investigation starts
+here. `scripts/30-litellm.sh --callbacks-only` uses the helper; so does the log grep in
+SETUP-ENVIRONMENT.md.
+
+`test_litellm_values.py::TestUpgradeGuard` pins that both upgrade callers clear the job **before**
+their `helm upgrade` line and that neither waits only 180 s on a boot that measures longer.
 
 ---
 

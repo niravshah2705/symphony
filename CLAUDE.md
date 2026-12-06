@@ -196,7 +196,7 @@ outbound call.
   per request — `{prefix, upstreamHost, orgId, decision, statusClass, latencyMs,
   method}` in `services/proxy/src/proxy.js` — and that line is what the
   `fleet_egress_cred_unavailable` / `fleet_egress_no_route` metrics count
-  (`deploy/gcp/observability.tf`, gated on `LOG_FORMAT=json` in `local.common_env`).
+  (`deploy/gcp/terraform/observability.tf`, gated on `LOG_FORMAT=json` in `local.common_env`).
   `DECISION_SEVERITY` in the sidecar, the filters in the Terraform and
   `deploy/gcp/observability-config.test.js` are therefore ONE contract: a decision
   added in code with no metric is unmonitored, and a metric naming a decision the
@@ -249,11 +249,30 @@ outbound call.
   uses the same broker entrypoint over loopback; `STREAM_TOKEN_PROXY_URL`
   remains a temporary rollback compatibility input only.
 - **LLM Gateway (per-request feature flag, LangSmith or self-hosted LiteLLM):**
+  **Status correction (2026-12 read of the code, not of this file): only `langsmith` is
+  live.** `CONFIG.LLM_GATEWAY_MODES` in `packages/shared-core/src/config.js` holds one
+  entry today — the `litellm` app-side mode was removed (PR #406), so
+  `normalizeLlmGatewayMode('litellm')` returns `''` and such a run goes direct. Nothing
+  sets `LITELLM_GATEWAY_ENABLED` any more either: the string now survives only in this
+  file and `docs/DEAD_CODE_AUDIT.md`. The sidecar half is gone too — there is **no
+  `/litellm` prefix on the proxy any more** and no `LITELLM_PROXY_UPSTREAM` env (removed
+  2026-12, and `deploy/gcp/kagent-litellm-tenant.test.js:115-123` asserts a Cloud Run spec
+  must not name it). So the only thing that remains real about LiteLLM is the
+  **fleet-local** per-tenant stack, where `LITELLM_URL` is simply the model endpoint the
+  kagent ModelConfigs dial (`fleet-local/deploy/charts/kagent-tenant/values.yaml:63-71`) and
+  `scripts/30-litellm.sh` governs it — that is not this feature flag, and it never reads
+  `X-AI-Fleet-Llm-Gateway`. It does now carry one in-proxy content control: the chat topic
+  guardrail callback (`fleet-local/deploy/litellm/topic_guardrail.py`, `TOPIC_GUARDRAIL_*`
+  flags, ships disabled and in shadow; its `envVars` change needs the immutable
+  `litellm-migrations` Job cleared — `fleet-local/docs/TROUBLESHOOTING.md` T-26).
+  Re-enabling a `litellm` mode means re-adding the enum entry, the gate, the sidecar route
+  and the vault key; do not infer from the text below that it already works.
   a browser request carrying
   `X-AI-Fleet-Llm-Gateway: langsmith|litellm` routes THAT run's LLM calls through
   the named gateway. `langsmith` → `/llmgw` route → `gateway.smith.langchain.com`
   (Bearer workspace key `langsmithGatewayApiKey`, per-org spend/rate caps keyed on
-  the proxy-stamped `x-fleet-org-id` header). `litellm` → `/litellm` route → the
+  the proxy-stamped `x-fleet-org-id` header). `litellm` → *(the historical half of this
+  paragraph — `/litellm` route →* the
   self-hosted LiteLLM proxy (`LITELLM_PROXY_UPSTREAM` on the sidecar,
   `LITELLM_URL` on direct/local runs; Bearer `litellmApiKey`, an operator-minted
   model-scoped virtual key in that org's vault — NEVER the gateway master key,

@@ -186,24 +186,25 @@ fi
 # The callback ConfigMap is /callbacks in the pod (values-base.yaml volumeMounts), and
 # credit-rates.yaml rides in it because the callback prices every call from the SAME card
 # the orchestrator uses — a copy of the rates in Python would be the fourth rate table.
-# scripts/30-litellm.sh builds this same ConfigMap for an existing release: the two lists
-# must stay identical, or re-running one silently reverts the other.
+# scripts/30-litellm.sh writes this same ConfigMap for an existing release, so the file
+# list lives in deploy/litellm/callback-files.sh and both scripts call it.
 #
 # Nothing below restarts the pod FOR A CALLBACK EDIT: the chart's checksum/config hashes
 # configmap-litellm.yaml only, so when the values are unchanged this upgrade is a no-op and
 # the running proxy keeps its imported modules. Iterating on /callbacks/*.py is
 # scripts/30-litellm.sh --callbacks-only, which restarts explicitly.
-kc -n litellm create configmap litellm-callback \
-  --from-file=flexprice_callback.py=deploy/litellm/flexprice_callback.py \
-  --from-file=fleet_metadata.py=deploy/litellm/fleet_metadata.py \
-  --from-file=fleet_identity.py=deploy/litellm/fleet_identity.py \
-  --from-file=credit_rates.py=deploy/litellm/credit_rates.py \
-  --from-file=credit-rates.yaml=../deploy/billing/credit-rates.yaml \
-  --dry-run=client -o yaml | kc apply -f -
+source deploy/litellm/callback-files.sh
+sync_litellm_callbacks kc litellm
 kc -n litellm create configmap llm-mock-srv \
   --from-file=server.py=deploy/litellm/llm-mock-server.py \
   --dry-run=client -o yaml | kc apply -f -
 kc apply -f deploy/litellm/llm-mock.yaml
+
+# Both helm invocations below can collide with the completed litellm-migrations Job, whose
+# pod template is immutable and carries the same envVars — deploy/litellm/helm-guard.sh,
+# T-26. On a fresh cluster the job does not exist yet, so this is a no-op there.
+source deploy/litellm/helm-guard.sh
+clear_stale_migration_job kc litellm
 
 helm upgrade --install litellm oci://ghcr.io/berriai/litellm-helm \
   --version 1.109.1 --namespace litellm \
@@ -222,8 +223,10 @@ helm upgrade --install litellm oci://ghcr.io/berriai/litellm-helm \
 if kc -n litellm get secret litellm-langfuse-keys >/dev/null 2>&1; then
   say "litellm-langfuse-keys exists — values-base just replaced the langfuse half; re-applying the patch"
   helm upgrade litellm oci://ghcr.io/berriai/litellm-helm --version 1.109.1 -n litellm \
-    --kube-context "$CTX" --reuse-values -f deploy/litellm/values-patch.yaml --timeout 5m --wait
+    --kube-context "$CTX" --reuse-values -f deploy/litellm/values-patch.yaml --timeout 15m --wait
 fi
 
-kc -n litellm rollout status deploy/litellm --timeout=180s
+# 180s is not a cold boot on this node class: `import litellm` alone measures ~53s of
+# page-cache I/O and startup also waits on the migrations job (T-25).
+kc -n litellm rollout status deploy/litellm --timeout=900s
 say "STEP3 OK — litellm up (mock-gpt via llm-mock; openrouter/* pending keys if not exported)"

@@ -11,7 +11,6 @@ runnable in CI without it.
 import json
 import os
 import sys
-import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,20 +21,9 @@ os.environ.setdefault("FLEXPRICE_API_URL", "http://flexprice.invalid")
 os.environ.setdefault("FLEXPRICE_API_KEY", "test-key")
 os.environ["FLEET_CREDIT_RATES_FILE"] = os.path.join(ROOT, "deploy", "billing", "credit-rates.yaml")
 
-if "litellm" not in sys.modules:
-    _litellm = types.ModuleType("litellm")
-    _integrations = types.ModuleType("litellm.integrations")
-    _custom_logger = types.ModuleType("litellm.integrations.custom_logger")
+import _litellm_stub  # noqa: E402
 
-    class CustomLogger:  # noqa: D101 - a base-class stand-in
-        pass
-
-    _custom_logger.CustomLogger = CustomLogger
-    _integrations.custom_logger = _custom_logger
-    _litellm.integrations = _integrations
-    sys.modules["litellm"] = _litellm
-    sys.modules["litellm.integrations"] = _integrations
-    sys.modules["litellm.integrations.custom_logger"] = _custom_logger
+_litellm_stub.install()
 
 import credit_rates  # noqa: E402
 import flexprice_callback as fc  # noqa: E402
@@ -112,6 +100,22 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(event["properties"]["organisation_id"], ORG)
         self.assertEqual(event["properties"]["project_id"], PROJECT)
         self.assertEqual(event["event_name"], "ai.usage")
+
+    def test_intercepted_topic_call_is_not_billed(self):
+        # A topic-guardrail interception synthesizes the completion from `mock_response`,
+        # yet still reports a payload carrying the token counts litellm invents for it.
+        # Billing that would debit a wallet for a call that never reached a provider.
+        slp = make_slp()
+        slp["metadata"]["fleet_topic_guardrail"] = "intercepted"
+        self.assertIsNone(fc._to_event(slp))
+        self.assertIsNotNone(fc._to_event(make_slp()))
+
+    def test_only_the_intercepted_marker_suppresses_billing(self):
+        # The marker is authored by the guardrail; any other value must not silence a
+        # real run, or a suppressible meter becomes a caller-controllable one.
+        slp = make_slp()
+        slp["metadata"]["fleet_topic_guardrail"] = "allowed"
+        self.assertIsNotNone(fc._to_event(slp))
 
     def test_org_id_beats_headers_when_key_metadata_is_absent(self):
         slp = make_slp(metadata={"user_api_key_auth_metadata": {}, "user_api_key_org_id": ORG,
