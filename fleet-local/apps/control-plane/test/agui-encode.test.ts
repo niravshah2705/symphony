@@ -306,6 +306,124 @@ test('a structured result is spoken once, after the answer', () => {
   assert.equal(order.at(-1), 'RUN_FINISHED');
 });
 
+// A canonical two-message v1.0 surface: what the a2ui-tools server puts in the
+// MCP result's _meta.a2ui block.
+const A2UI_MESSAGES = [
+  { createSurface: { surfaceId: 's1', catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json' } },
+  { updateComponents: { surfaceId: 's1', components: [{ id: 'root', component: 'Column', children: [] }] } },
+];
+const a2uiEvents = (events: readonly Emit[]): Emit[] =>
+  events.filter((event) => event.type === 'CUSTOM' && event.name === 'fleet.dev/a2ui');
+
+test('a tool result carrying _meta.a2ui speaks a fleet.dev/a2ui surface after its result', () => {
+  const events = ended(
+    [
+      toolCallFrame('u1', 'render_choices', { prompt: 'Which environment?' }),
+      {
+        view: 'artifact-update',
+        toolCalls: [
+          {
+            kind: 'function_response',
+            id: 'u1',
+            name: 'render_choices',
+            response: { summary: 'rendered' },
+            meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } },
+          },
+        ],
+      },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const surfaces = a2uiEvents(events);
+  assert.equal(surfaces.length, 1);
+  assert.deepEqual(surfaces[0]?.value, { toolCallId: 'u1', toolName: 'render_choices', messages: A2UI_MESSAGES });
+  const order = types(events);
+  assert.ok(order.indexOf('TOOL_CALL_RESULT') < order.indexOf('CUSTOM'));
+});
+
+test('the surface is read from the response envelope too, and only when well-formed', () => {
+  const viaResponse = streamed(
+    toolCallFrame('u2', 'render_confirmation'),
+    {
+      view: 'artifact-update',
+      toolCalls: [
+        {
+          kind: 'function_response',
+          id: 'u2',
+          name: 'render_confirmation',
+          response: { summary: 'ok', _meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } } },
+        },
+      ],
+    },
+  );
+  assert.equal(a2uiEvents(viaResponse).length, 1);
+
+  const viaJsonString = streamed(
+    toolCallFrame('u3', 'render_choices'),
+    {
+      view: 'artifact-update',
+      toolCalls: [
+        {
+          kind: 'function_response',
+          id: 'u3',
+          name: 'render_choices',
+          response: JSON.stringify({ summary: 'ok', _meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } } }),
+        },
+      ],
+    },
+  );
+  assert.equal(a2uiEvents(viaJsonString).length, 1);
+
+  // A block that does not claim v1.0, or whose messages are not envelope
+  // operations, renders nothing rather than a v0.9 ghost the processor ignores.
+  const wrongVersion = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u4', name: 'render_choices', response: {}, meta: { a2ui: { version: '0.9', messages: A2UI_MESSAGES } } }],
+  });
+  assert.equal(a2uiEvents(wrongVersion).length, 0);
+  const wrongMessages = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u5', name: 'render_choices', response: {}, meta: { a2ui: { version: '1.0', messages: [{ text: 'hi' }] } } }],
+  });
+  assert.equal(a2uiEvents(wrongMessages).length, 0);
+
+  // An ordinary tool result speaks no surface.
+  assert.equal(a2uiEvents(streamed(toolResultFrame('u6'))).length, 0);
+});
+
+test('a surface tool call whose result lost its _meta still yields the args', () => {
+  const args = { prompt: 'Which environment?', options: [{ id: 'staging', label: 'Staging' }, { id: 'prod', label: 'Production' }] };
+  const events = ended(
+    [
+      toolCallFrame('u7', 'render_choices', args),
+      // Exactly what kagent's A2A conversion forwards: the summary text only.
+      { view: 'artifact-update', toolCalls: [{ kind: 'function_response', id: 'u7', name: 'render_choices', response: { output: 'Rendered 2 choices to the user. Wait for their selection.' } }] },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const surfaces = a2uiEvents(events);
+  assert.equal(surfaces.length, 1);
+  assert.deepEqual(surfaces[0]?.value, { toolCallId: 'u7', toolName: 'render_choices', args });
+
+  // A non-surface tool never takes the args path, and the _meta path wins when
+  // both are available (no doubled card).
+  const other = ended(
+    [toolCallFrame('u8', 'bash', { cmd: 'ls' }), toolResultFrame('u8', 'bash')],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  assert.equal(a2uiEvents(other).length, 0);
+  const both = ended(
+    [
+      toolCallFrame('u9', 'render_choices', args),
+      { view: 'artifact-update', toolCalls: [{ kind: 'function_response', id: 'u9', name: 'render_choices', response: { summary: 'rendered' }, meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } } }] },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const metaFirst = a2uiEvents(both);
+  assert.equal(metaFirst.length, 1);
+  assert.deepEqual((metaFirst[0]?.value as { messages?: unknown }).messages, A2UI_MESSAGES);
+});
+
 test('a HITL request payload rides out on the interrupt metadata', () => {
   const hitl = { type: 'tool_approval_request', tools: [{ id: 'call-1', call_id: 'call-1', name: 'bash' }] };
   const events = ended(

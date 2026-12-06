@@ -37,6 +37,15 @@ export const SOURCES_CUSTOM_EVENT = 'fleet.dev/sources';
 // reach the transcript as an event of its own. `value` is `{kind, props}`.
 export const UI_CUSTOM_EVENT = 'fleet.dev/ui';
 
+// The CUSTOM event carrying an A2UI v1.0 surface produced by a tool call's MCP
+// `_meta.a2ui` block (the a2ui-tools server). TOOL_CALL_RESULT reaches the UI as
+// text only — the assistant-ui tool part never sees the result's `_meta` — so the
+// surface travels on this event instead. `value` is `{toolCallId, toolName,
+// messages}` when the harness forwarded the block, or `{toolCallId, toolName,
+// args}` (the function_call's arguments) when it stripped it — kagent does strip,
+// verified live 2026-12 — and the SPA rebuilds the surface via a2ui/toolSurface.ts.
+export const A2UI_CUSTOM_EVENT = 'fleet.dev/a2ui';
+
 export interface UiSpec {
   kind: string;
   props: Record<string, unknown>;

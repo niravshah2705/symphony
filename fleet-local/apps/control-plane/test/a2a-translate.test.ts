@@ -33,10 +33,24 @@ test('inspectFrame reads the flat kind form and the snake_case keys', () => {
   assert.equal(inspectFrame('{"status_update":{"taskId":"t1","contextId":"c1","status":{"state":"TASK_STATE_COMPLETED"}}}')?.state, 'completed');
 });
 
+// The MCP result's _meta block is how an A2UI tool reaches the browser; the
+// parse must keep it or the encoder downstream can never see the surface.
+test('inspectFrame carries a function_response _meta block onto the activity', () => {
+  const result = {
+    data: { id: 'u1', name: 'render_choices', response: { summary: 'rendered' }, _meta: { a2ui: { version: '1.0', messages: [] } } },
+    metadata: { 'kagent.dev/a2a/part-type': 'function_response' },
+  };
+  const frame = inspectFrame(
+    `{"artifactUpdate":{"taskId":"t1","contextId":"c1","artifact":{"parts":[${JSON.stringify(result)}]}}}`,
+  );
+  assert.deepEqual(frame?.toolCalls, [
+    { kind: 'function_response', id: 'u1', name: 'render_choices', response: { summary: 'rendered' }, meta: { a2ui: { version: '1.0', messages: [] } } },
+  ]);
+});
+
 test('inspectFrame reads tool data parts and the HITL metadata payload', () => {
   const call = { data: { id: 'c1', name: 'bash', args: { cmd: 'ls' } }, metadata: { 'kagent.dev/a2a/part-type': 'function_call' } };
-  const result = { data: { id: 'c1', name: 'bash', response: { exit: 0 } }, metadata: { 'kagent.dev/a2a/part-type': 'function_response' } };
-  const frame = inspectFrame(
+  const result = { data: { id: 'c1', name: 'bash', response: { exit: 0 } }, metadata: { 'kagent.dev/a2a/part-type': 'function_response' } };  const frame = inspectFrame(
     `{"artifactUpdate":{"taskId":"t1","contextId":"c1","artifact":{"parts":[${JSON.stringify(call)},${JSON.stringify(result)}]}}}`,
   );
   assert.deepEqual(frame?.toolCalls, [
