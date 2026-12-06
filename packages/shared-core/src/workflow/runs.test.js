@@ -246,7 +246,38 @@ test('summary rows report per-state counts so the UI never recomputes partial', 
   const summary = runs.runSummary(runs.getWorkflowRun(run.id));
   assert.deepEqual(summary.counts, { pending: 0, running: 0, waiting: 1, settled: 1 });
   assert.equal(summary.nodeCount, 2);
+  assert.equal(summary.unmetCount, 0);
+  assert.equal(summary.warningCount, 0);
   assert.equal('nodes' in summary, false, 'the list route must not carry per-node detail');
+});
+
+test('plan cautions survive a reload, because the 202 body does not', () => {
+  empty();
+  const run = started({
+    unmetNodes: [{ nodeId: 'deploy', reason: 'persona_denied', detail: 'the builder role is not granted this step' }],
+    planWarnings: [
+      { code: 'unmaterialized_node', detail: 'no CR in the binding; dialling the publish-derived name', nodeId: 'build' },
+      {},
+    ],
+  });
+  const stored = runs.getWorkflowRun(run.id);
+  assert.equal(stored.planWarnings.length, 2);
+  assert.deepEqual(stored.planWarnings[0], {
+    code: 'unmaterialized_node',
+    detail: 'no CR in the binding; dialling the publish-derived name',
+    nodeId: 'build',
+  });
+  // A caution with no code of its own still reads as one rather than vanishing.
+  assert.equal(stored.planWarnings[1].code, 'warning');
+  const summary = runs.runSummary(stored);
+  assert.equal(summary.unmetCount, 1, 'a run list that hides the refusals is how a green lane lies');
+  assert.equal(summary.warningCount, 2);
+  // Written once at start: the plan belongs to the revision the lane froze, so a later
+  // patch cannot rewrite it — it is not even in the patchable field list.
+  const patched = runs.patchWorkflowRun(run.id, { planWarnings: [] });
+  assert.equal(patched.ok, true);
+  assert.equal(patched.changed, false);
+  assert.equal(runs.getWorkflowRun(run.id).planWarnings.length, 2);
 });
 
 test('junk node and status values normalize instead of poisoning the row', () => {

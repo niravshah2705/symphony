@@ -234,6 +234,7 @@ test('POST /:id/runs on an unconfigured deployment dials nothing, writes nothing
     assert.equal(res.body.code, 'a2a_not_configured');
     // The plan still ran, so the 503 is diagnosable rather than opaque.
     assert.ok(Array.isArray(res.body.unmet), 'the 503 must carry the plan diagnosis');
+    assert.ok(Array.isArray(res.body.warnings), 'and its cautions, for the same reason');
     assert.equal(runtime.calls.length, 0, 'an unconfigured deployment must not open a socket');
     const list = await call(url, 'GET', `/${graph.id}/runs`);
     assert.deepEqual(list.body.runs, [], 'a refused start must not leave a run row behind');
@@ -259,6 +260,11 @@ test('POST /:id/runs refuses a lane with no step this runtime may dial, and says
     const res = await call(url, 'POST', `/${graph.id}/runs`, { body: { text: 'ship it' } });
     assert.equal(res.status, 409);
     assert.equal(res.body.code, 'no_runnable_nodes');
+    // No row was written, so this response is the only place the diagnosis exists: the
+    // page has to be able to show which step it refused and why.
+    assert.equal(res.body.unmet.length, 1);
+    assert.equal(res.body.unmet[0].nodeId, 'plan');
+    assert.equal(res.body.unmet[0].reason, 'backend_unsupported');
     assert.equal(runtime.calls.length, 0, 'a refused plan must not dial an agent');
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -278,6 +284,9 @@ test('POST /:id/runs answers 202 with the honesty surface, and the row outlives 
     assert.deepEqual(res.body.dialled, ['plan'], 'the caller is told which steps were dialled');
     assert.deepEqual(res.body.unmet, []);
     assert.ok(Array.isArray(res.body.warnings));
+    // The cautions belong to the row, not to this response: after a reload the reader has
+    // to be able to say which naming authority the lane dialled.
+    assert.equal(res.body.run.planWarnings.length, res.body.warnings.length);
     assert.equal(res.body.run.summary.nodeCount, 2);
     leakCheck(res.body, ['8083', 'Bearer', 'the agent wrote a plan'], 'the 202 body');
 
@@ -367,8 +376,8 @@ test('GET /:id/runs lists summaries only, and clamps the limit', async () => {
   const graph = singleFlow(projectId);
   const { server, url } = await serve(buildApp({ projectId, runtime }));
   try {
-    const first = (await call(url, 'POST', `/${graph.id}/runs`, { body: { text: 'one' } })).body.run;
-    const second = (await call(url, 'POST', `/${graph.id}/runs`, { body: { text: 'two' } })).body.run;
+    const first = (await call(url, 'POST', `/${graph.id}/runs`, { body: { text: 'one', conversationId: 'conv_a' } })).body.run;
+    const second = (await call(url, 'POST', `/${graph.id}/runs`, { body: { text: 'two', conversationId: 'conv_b' } })).body.run;
     await parkOrSettle(url, first.id);
     await parkOrSettle(url, second.id);
     const list = await call(url, 'GET', `/${graph.id}/runs`);
@@ -379,7 +388,15 @@ test('GET /:id/runs lists summaries only, and clamps the limit', async () => {
       assert.equal(row.nodeCount, 2);
       assert.equal(row.counts.settled, 2);
       assert.equal(row.status, 'succeeded');
+      assert.equal(row.unmetCount, 0);
+      assert.equal(typeof row.warningCount, 'number');
     }
+    // A thread's lane list is a query on the row's own conversationId: the rail restores
+    // the run belonging to the conversation it reopened, without inventing a second join.
+    const scoped = await call(url, 'GET', `/${graph.id}/runs?conversationId=conv_a`);
+    assert.deepEqual(scoped.body.runs.map((row) => row.id), [first.id]);
+    assert.equal(scoped.body.runs[0].conversationId, 'conv_a');
+    assert.deepEqual((await call(url, 'GET', `/${graph.id}/runs?conversationId=conv_absent`)).body.runs, []);
     const clamped = await call(url, 'GET', `/${graph.id}/runs?limit=99999`);
     assert.ok(clamped.body.runs.length <= runs.MAX_WORKFLOW_RUNS);
     assert.ok(clamped.body.runs.length >= 2);

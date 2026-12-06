@@ -92,6 +92,10 @@ function storeFailure(res, result, fallbackError) {
     error: result.error || fallbackError || 'Workflow could not be saved.',
     code: result.code,
     errors: result.errors,
+    // A plan diagnosis travels with the refusal that produced it: when no run row was
+    // ever written, this response is the only place "which step, and why" exists.
+    ...(Array.isArray(result.unmet) ? { unmet: result.unmet } : {}),
+    ...(Array.isArray(result.warnings) ? { warnings: result.warnings } : {}),
   });
 }
 
@@ -707,6 +711,8 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
   const runFailure = (res, out, fallbackError) => storeFailure(res, {
     code: out.reason === 'not_found' ? 'run_not_found' : out.reason,
     error: out.detail || out.error || fallbackError,
+    unmet: out.unmet,
+    warnings: out.warnings,
   });
 
   router.post('/:id/runs', asyncHandler(async (req, res) => {
@@ -734,6 +740,7 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
         error: 'Lane execution is not enabled on this deployment: set KAGENT_A2A_URL and KAGENT_A2A_MODE.',
         code: 'a2a_not_configured',
         unmet: diagnosis.unmet || [],
+        warnings: diagnosis.warnings || [],
       });
     }
     const out = await executor.startRun({
@@ -764,9 +771,15 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
   router.get('/:id/runs', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
     const limit = Math.min(Math.max(Number(req.query.limit || 20) || 20, 1), runs.MAX_WORKFLOW_RUNS);
+    // A thread-scoped read: the page restores the lane belonging to the conversation it
+    // reopened, and the id arrives from the browser, so it is cleaned like any other
+    // input. Project scoping is NOT an opt-in here — the store partitions by
+    // organization, so this filter is the only thing keeping another project's runs out.
+    const conversationId = cleanContextId(String(req.query.conversationId || ''));
     const rows = runs.listWorkflowRuns({
       workflowId: workflowId(req),
-      ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+      projectId: ctx.projectId || null,
+      ...(conversationId ? { conversationId } : {}),
       limit,
     });
     return res.set('Cache-Control', 'no-store').json({ runs: rows.map((row) => runs.runSummary(row)) });

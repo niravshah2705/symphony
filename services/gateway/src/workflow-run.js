@@ -717,7 +717,18 @@ function createRunExecutor(options = {}) {
   async function startRun({ workflow, binding, scope, persona, grants, text, conversationId, initiatedBy, userEmail }) {
     const namespace = (binding && binding.namespace) || cfg.namespace;
     const plan = planRun({ workflow, binding, persona, grants, namespace });
-    if (!plan.ok) return { ok: false, reason: plan.reason, detail: plan.detail };
+    // The refusal carries the plan's own diagnosis: when a lane cannot start there is no
+    // row to read it back from, and "no step could run" is not an answer an operator can
+    // act on without the per-node reasons.
+    if (!plan.ok) {
+      return {
+        ok: false,
+        reason: plan.reason,
+        detail: plan.detail,
+        ...(plan.unmet ? { unmet: plan.unmet } : {}),
+        ...(plan.warnings ? { warnings: plan.warnings } : {}),
+      };
+    }
     // Recorded on the row because it is a fact about the transcript this run is about
     // to create: under `asserted` the identity kagent files the session under is a name
     // THIS gateway claimed, not one an IdP verified, so the controller-A2A NetworkPolicy
@@ -735,6 +746,7 @@ function createRunExecutor(options = {}) {
       principalIsSelfAsserted: isAssertedMode(cfg.a2aMode),
       input: { text: String(text || ''), truncated: String(text || '').length > runs.MAX_INPUT_CHARS },
       unmetNodes: plan.unmet,
+      planWarnings: plan.warnings,
       nodes: plan.nodes,
       // A lane with steps this runtime cannot dial is not going to succeed; say
       // so from the first render instead of at the end.

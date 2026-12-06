@@ -688,6 +688,53 @@
 .coverage-evidence summary { color: var(--accent-2); font-size: 11px; cursor: pointer; }
 .coverage-evidence ul { margin: 5px 0 0; padding-left: 14px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 
+/* Lane run rail (right side of the agent chat): the browser's view of a workflow run row.
+   Step cards reuse .rail-job-card, so only the lane-specific shapes are new here. Two
+   tones carry meaning the pipeline rail does not have: `waiting` is a lane holding for a
+   person, `warn` is a lane that closed with steps missing from it. Grey stays reserved for
+   "not reached", and never for an unknown outcome. */
+.rail-job-status.status-waiting { background: var(--accent-2); box-shadow: 0 0 0 3px var(--accent-soft); }
+.rail-job-status.status-warn { background: var(--amber); box-shadow: 0 0 0 3px var(--red-soft); }
+.rail-summary.lane-run-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.lane-run-summary [data-tone='done'] strong { color: var(--green); }
+.lane-run-summary [data-tone='running'] strong { color: var(--amber); }
+.lane-run-summary [data-tone='waiting'] strong { color: var(--accent-2); }
+.lane-node-card.is-held { border-color: color-mix(in srgb, var(--accent-2) 40%, var(--border)); background: var(--accent-soft); }
+.lane-node-card small { display: flex; flex-wrap: wrap; gap: 3px; }
+.lane-target-source { color: var(--amber); }
+.lane-dropped { color: var(--red); }
+.lane-gate-note, .lane-verdict, .lane-dropped, .lane-history-card p { font-size: 11px; }
+.lane-handles { margin-top: 6px; }
+.lane-handles summary { color: var(--muted); font-size: 10px; cursor: pointer; }
+.lane-handles ul { margin: 4px 0 0; padding-left: 14px; color: var(--muted); font-family: var(--font-mono); font-size: 10px; line-height: 1.55; overflow-wrap: anywhere; }
+.lane-controls { display: flex; flex-direction: column; gap: 9px; margin: 13px 0 4px; }
+.lane-controls .rail-action-row { align-items: center; }
+.lane-action { min-height: 31px; padding: 5px 12px; border-radius: 8px; font-size: 11px; }
+.lane-action:not(.primary) { border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); cursor: pointer; }
+.lane-action:not(.primary):hover:not(:disabled) { border-color: var(--accent); color: var(--accent-2); }
+.lane-action:disabled { opacity: .55; cursor: progress; }
+.lane-park-label { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.lane-brief, .lane-answer {
+  width: 100%; padding: 8px 9px; border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--panel); color: var(--text); font-family: var(--font-sans); font-size: 12px; line-height: 1.5; resize: vertical;
+}
+.lane-graph-select { min-height: 32px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 12px; }
+.lane-error { margin: 7px 0 0; color: var(--red); font-size: 11px; line-height: 1.5; }
+/* Not a toast: the identity fact has to stay on the row for whoever reads it next. */
+.lane-identity-note {
+  margin: 10px 0; padding: 8px 10px; border-left: 3px solid var(--amber);
+  background: var(--amber-soft); color: var(--text); font-size: 11px; line-height: 1.5;
+}
+.lane-unmet, .lane-warnings { margin: 9px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-subtle); }
+.lane-unmet { border-color: color-mix(in srgb, var(--red) 30%, var(--border)); }
+.lane-unmet summary { color: var(--red); }
+.lane-warnings summary { color: var(--amber); }
+.lane-unmet summary, .lane-warnings summary { font-size: 11px; font-weight: 600; cursor: pointer; }
+.lane-unmet ul, .lane-warnings ul { margin: 6px 0 0; padding-left: 14px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.lane-unmet li strong, .lane-warnings li strong { color: var(--text); font-family: var(--font-mono); font-size: 10px; }
+.lane-unmet p, .lane-warnings p { margin: 2px 0 0; font-size: 10px; }
+.lane-mode-note, .lane-setup-note { font-size: 10px; line-height: 1.5; }
+
 /* Keep route breakpoints after the lazily loaded base rules so their cascade
    matches the former single-stylesheet order. */
 @media (max-width: 1180px) {

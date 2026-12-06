@@ -151,6 +151,15 @@ function normalizeRun(run = {}) {
       reason: text(item && item.reason, 80) || 'unmet',
       detail: text(item && item.detail, MAX_DETAIL_CHARS) || '',
     })) : [],
+    // The plan's cautions, frozen at start like the refusals above. A warning is a fact
+    // about WHICH naming authority this lane dialled, so it has to survive a reload: a
+    // reader that only saw the 202 body would lose the one notice that explains a
+    // mis dialled step.
+    planWarnings: Array.isArray(run.planWarnings) ? run.planWarnings.slice(0, MAX_RUN_NODES).map((item) => ({
+      code: text(item && item.code, 80) || 'warning',
+      detail: text(item && item.detail, MAX_DETAIL_CHARS) || '',
+      nodeId: text(item && item.nodeId, 200) || '',
+    })) : [],
     cancelRequestedAt: run.cancelRequestedAt || null,
     warning: text(run.warning, 80) || null,
     error: text(run.error, MAX_DETAIL_CHARS) || null,
@@ -197,6 +206,11 @@ function runSummary(run) {
     initiatedBy: run.initiatedBy,
     nodeCount: run.nodes.length,
     counts,
+    // The list route carries no per-node detail, so the two things a run list must
+    // still say honestly are how much of the lane never ran and how much of it ran
+    // under a caution.
+    unmetCount: (run.unmetNodes || []).length,
+    warningCount: (run.planWarnings || []).length,
     warning: run.warning,
     error: run.error,
   };
