@@ -62,6 +62,23 @@ export async function secretHasKey(name: string, namespace: string, key: string)
   }
 }
 
+// The decoded value of one Secret key, or undefined when the Secret or the key is absent.
+// `secretHasKey` above answers presence without reading; this one is for the case where the
+// bytes are actually needed — currently only the OpenRouter management key, which the BFF
+// holds in-process for the duration of a mint and then drops. Callers must not log the
+// result or place it in a response: it is the raw vendor credential.
+export async function secretValue(name: string, namespace: string, key: string): Promise<string | undefined> {
+  const secret = await getJson<{ data?: Record<string, string> }>('secret', name, namespace);
+  const encoded = secret?.data?.[key];
+  if (!encoded) return undefined;
+  try {
+    const value = Buffer.from(encoded, 'base64').toString('utf8').trim();
+    return value === '' ? undefined : value;
+  } catch {
+    return undefined;
+  }
+}
+
 // Every object of a kind across all namespaces, filtered by label. The reader that
 // needs cluster-wide state (which tenants exist, from their own labelled Secrets)
 // must not have to know a namespace list, and `getJson` above is single-object only.
@@ -89,7 +106,7 @@ export async function listJson<T = unknown>(kind: string, labelSelector: string)
 export async function patchSecret(
   name: string,
   namespace: string,
-  patch: { data?: Record<string, string>; annotations?: Record<string, string> },
+  patch: { data?: Record<string, string | null>; annotations?: Record<string, string> },
 ): Promise<void> {
   const body: Record<string, unknown> = {};
   if (patch.data) body.data = patch.data;
@@ -102,6 +119,16 @@ export async function patchSecret(
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+// Remove keys from a Secret, leaving every other key alone. The BYOK migration needs this: once a
+// tenant's OpenRouter key lives in the proxy's credential store, the Secret copy is a second place
+// holding one credential — two rotation paths and no audit trail, which is the invariant this
+// feature had violated. A JSON merge patch deletes a key by setting it to null, and it is the same
+// 0600 temp-file path as the write above, so nothing about the value changes here.
+export async function secretPruneKeys(name: string, namespace: string, keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  await patchSecret(name, namespace, { data: Object.fromEntries(keys.map((key) => [key, null])) });
 }
 
 export async function labelResource(

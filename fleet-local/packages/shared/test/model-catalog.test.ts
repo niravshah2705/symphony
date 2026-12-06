@@ -263,7 +263,7 @@ test('withClaudeHitlCatalog appends the approvals row bound to the release claud
   assert.deepEqual(withClaudeHitlCatalog(custom), custom);
 });
 
-test('the openrouter alias test and strip agree with litellmModelList', () => {
+test('the openrouter alias test and strip hold on every catalog row', () => {
   assert.equal(isLiteLlmOpenRouterAlias('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'), true);
   assert.equal(openRouterModelId('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'), 'nvidia/nemotron-3-ultra-550b-a55b:free');
   // Not an alias: nothing to strip, and a flip must not be triggered by a bare id.

@@ -1,7 +1,7 @@
 import { config } from '../../config.ts';
 import { litellm } from '../../clients/litellm.ts';
 import { applyManifest, getJson } from '../../clients/k8s.ts';
-import { keyAlias, litellmSecretKey, litellmModelList } from '../names.ts';
+import { byokKeyGrants, keyAlias, litellmSecretKey } from '../names.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import type { StepExecutor } from '../machine.ts';
 
@@ -36,7 +36,12 @@ export const keyStep: StepExecutor = async (ctx) => {
     const generated = await litellm.generateKey({
       key_alias: keyAlias(ctx.orgId, projectId),
       team_id: projectId,
-      models: litellmModelList(config.modelCatalog),
+      // The catalog plus the org's own OpenRouter pattern: a key minted for a wired tenant
+      // that only grants the bare wildcard cannot call its own prefixed deployment, so the
+      // first turn after onboarding would fail as a model error. byokKeyGrants adds the
+      // pattern only when the catalog actually carries an openrouter row, so an org on a
+      // vendor-alias catalog gets exactly the list it got before BYOK existed.
+      models: byokKeyGrants(ctx.orgId, config.modelCatalog),
       metadata: { fleet_org: ctx.orgId, fleet_project: projectId },
       max_budget: config.defaultProjectBudgetCredits,
       budget_duration: config.budgetDuration,

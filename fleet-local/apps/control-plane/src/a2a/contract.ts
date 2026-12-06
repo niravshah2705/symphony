@@ -103,7 +103,7 @@ const CREDENTIAL_REFUSED = /unauthorized|invalid api key|authentication|\b401\b|
 // The reason is `string | null` on a Settlement, so null is a real input here, not an absent one.
 export function providerCredentialAdvice(reason: string | null | undefined): string {
   if (reason === undefined || reason === null || reason === '' || !CREDENTIAL_REFUSED.test(reason)) return '';
-  return ' — the model credential was refused, not your prompt. If this row uses your own key, re-save it under Credentials and wait for it to read "in use" (a stored key that no gateway rule reads still dials the platform credential); otherwise the shared platform key needs an operator.';
+  return ' — the model credential was refused, not your prompt. If this organisation uses its own key, re-save it under Credentials and wait for that row to read "in use": a key the model proxy has not routed this organisation through still bills the platform credential. Otherwise the shared platform key needs an operator (a rotated or expired key on the platform side reads exactly the same way).';
 }
 
 export function isPlatformFault(reason: string | undefined): boolean {

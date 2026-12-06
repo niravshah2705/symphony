@@ -135,6 +135,41 @@ else
   fi
 fi
 
+# The salt LiteLLM encrypts stored credentials with. Absent, the credential table falls back
+# to PROXY_MASTER_KEY — which works, but makes the one value that rotates freely also the key
+# to every tenant's vendor secret, silently. Generated once and KEPT on every re-run: unlike
+# the master key, re-minting this orphans every row it already sealed. It has to exist before
+# the first credential is written, which is why it lives in the baseline step and not in the
+# BYOK rewire. Never printed.
+if ! kc -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.LITELLM_SALT_KEY}' 2>/dev/null | grep -q .; then
+  SALT="sk-salt-$(openssl rand -hex 32)"
+  kc -n litellm patch secret litellm-fleet-secrets -p \
+    "{\"data\":{\"LITELLM_SALT_KEY\":\"$(printf %s "$SALT" | base64)\"}}" >/dev/null
+  unset SALT
+  kc -n litellm rollout restart deploy/litellm >/dev/null
+  say "secret litellm-fleet-secrets: LITELLM_SALT_KEY generated (credential store encryption) — litellm restarting"
+fi
+
+# Per-tenant OpenRouter keys are minted by an org-scoped MANAGEMENT key (Workspaces API):
+# one workspace per org, one inference key per workspace, each with its own spend limit. The
+# management key can create and revoke those keys and can make NO completion call, and it is
+# the one credential in this namespace that must never reach a proxy pod — so it lives in its
+# OWN secret, which is deliberately absent from environmentSecrets in values-base.yaml. The
+# control plane reads it directly, only when it is minting or revoking.
+#
+# Created empty on purpose: only the operator can mint it (OpenRouter dashboard → Settings →
+# API Keys → Custom access, Workspaces + API keys only, with an expiry). The rewire fails
+# closed with a message naming this secret when it is unset; BYOK mode — a key the owner
+# pasted — needs nothing here.
+if ! kc -n litellm get secret litellm-fleet-admin >/dev/null 2>&1; then
+  kc -n litellm create secret generic litellm-fleet-admin \
+    --from-literal=OPENROUTER_MANAGEMENT_KEY="" \
+    --dry-run=client -o yaml | kc apply -f -
+  warn "secret litellm-fleet-admin created EMPTY — per-org workspace keys cannot be minted until you fill it:"
+  warn "  kubectl -n litellm patch secret litellm-fleet-admin -p \\"
+  warn "    '{\"data\":{\"OPENROUTER_MANAGEMENT_KEY\":\"<base64 of sk-or-v1-...>\"}}'"
+fi
+
 # --- callbacks + mock provider ------------------------------------------------
 # The LiteLLM schema lives in its own database on flexprice's postgres — the
 # bitnami-era install had it pre-created; the fresh chart does not, and prisma

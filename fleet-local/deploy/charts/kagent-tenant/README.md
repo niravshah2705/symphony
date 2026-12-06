@@ -125,7 +125,7 @@ compatibility gate: with no `namePrefix`/`nameSuffix` it must render byte-identi
 the pre-refactor chart, because releases installed under those names are live.
 `ci/values-{kind,gke}.yaml` cover the platform namespace and GCS, and
 `ci/values-invalid.yaml` is the negative fixture: `helm template` must exit non-zero on
-it (see the header for the four defects it carries).
+it (see the header for the five defects it carries).
 
 `Harness.spec.env` remains the one place a secret must *not* appear, and an
 `EgressPolicy` spec does not carry a value either: both reference the Secret by
@@ -151,10 +151,14 @@ cleanly and then never reconcile:
   Reference the Secret from `models[].apiKeySecret` / `apiKeySecretKey` instead;
   `allowLiteralKey: true` acknowledges the plaintext deliberately. The one value that
   is always allowed is the inert `kagent-egress-placeholder`, which is what an
-  OpenAI-compatible `byo` runtime (every one except the vendor-dialing `qoder`) is
-  handed so its own client
-  will build a request — the `EgressPolicy` rewrites the header at the gateway, so no
-  secret ever lands in the release. A
+  OpenAI-compatible `byo` runtime is handed so its own client
+  will build a request: the header is rewritten *after* it leaves the sandbox, at the
+  gateway for `qoder` and at the tenant LiteLLM origin for every model dialed through
+  the proxy, so no secret ever lands in the release. `OPENROUTER_API_KEY` is on the ban
+  list because an organisation's OpenRouter key has no cluster-side reader at all — it is
+  a credential row inside the proxy, selected by the model name (see
+  `docs/AUTH-CONFIGURATION.md` §8), and a per-tenant `EgressPolicy` for openrouter.ai was
+  the rejected design: direct dialling drops the Flexprice callback and the Langfuse trace. A
   `QODER_JOB_TOKEN` that carries a live `jt-`/`jrt-`/`pt-` value is refused even
   with that acknowledgement — the CLI must be handed the inert envelope, because a
   real token is frozen into the ActorTemplate snapshot and cannot be rotated.

@@ -35,12 +35,12 @@ export interface RenderRequest {
    */
   excludeByo?: boolean;
   /**
-   * Whether THIS tenant's Secret carries its own OpenRouter key. The caller reads it
-   * (`kubectl get secret -o jsonpath='{.data.OPENROUTER_API_KEY}'`), because this tool is
-   * synchronous and cluster-blind by design. Absent renders the pre-BYOK shape — a sync
-   * script that forgets to pass it gets today's document, never a half-wired one.
+   * Whether THIS org's own OpenRouter credential is wired in the proxy. The caller reads it
+   * (`GET /model/info` for the `<orgToken>/openrouter/*` row), because this tool is synchronous
+   * and cluster-blind by design. Absent renders the pre-BYOK shape — a sync script that forgets
+   * to pass it gets today's document, never a half-wired one.
    */
-  tenantOpenRouterKey?: boolean;
+  openRouterByok?: boolean;
   /**
    * Print the deployment catalog this process runs with instead of rendering a document.
    * That is the list *after* `withByoCatalog`, so it carries the BYO rows a pinned image
@@ -78,9 +78,7 @@ export function renderTenantValues(request: RenderRequest) {
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,
-      openRouterModelBaseUrl: config.openRouterModelBaseUrl,
-      openRouterApiKeyEnv: config.openrouterCredentialSecretKey,
-      tenantOpenRouterKey: request.tenantOpenRouterKey === true,
+      openRouterByok: request.openRouterByok === true,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,

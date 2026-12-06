@@ -349,3 +349,76 @@ AUTH-CONFIGURATION.md §8.
 
 Steps 1–3 were deferred rather than started because the quiet-window rule (load < 6) was unmet at
 implementation time; the merge is reversible per org with `helm rollback <release> -n <ns>`.
+
+
+## Per-tenant OpenRouter BYOK, take 2: inside LiteLLM (2026-12-06b) — **supersedes the section above**
+
+The section above describes the direct-dial design. It was implemented, reviewed as PR #417, and
+**rejected before deploy** on the rule the user set: *"openrouter calls will be via litellm only.
+just it would be with private key or without."* Bypassing the proxy deletes `flexprice_callback`, so
+a BYO turn records no `ai.usage` row, prices against no credit-rate card, and leaves no Langfuse
+trace. The old text stays as the audit trail of what was tried.
+
+**Step 0 falsified the replacement's own mechanism too.** The plan was LiteLLM team-scoped
+deployments (`access_groups` + a per-org group grant). `deploy/litellm/scripts/byok-probe.py` proved
+against 1.108.14, live:
+
+| Gate | Result |
+|---|---|
+| team-scoped deployment | refused — "You must be a LiteLLM Enterprise user", before the store check was reached |
+| shared alias + access groups | **hijack**: `get_model_list` consults wildcards only when the literal list is empty, and the group filter passes candidates through when no group intersects — so one org's literal row answered for them all |
+| anchored wildcard prefix routing | **works** (the shipped design), including prefix stripping by `set_deployment_model_name` and restart survival from the DB |
+| `store_model_in_db` | required at *values-file* time: a runtime `/config/field/update` persists but does not flip the live process |
+
+So the org's **uuid token** is the isolation boundary: credential `byok-<orgToken>`, deployment
+`<orgToken>/openrouter/*`, `PatternMatchRouter.route()` matching with anchored `re.match`. Nothing
+Enterprise-gated, no team object to keep in sync, and the render delta collapses to one field —
+`model` — which is why there is no new `EgressPolicy` and no deployment switch any more.
+
+**Landed** (`apps/control-plane` 380/380, `packages/shared` 44/44, sidecar 34/34 python, both `tsc`
+clean):
+- `src/onboarding/names.ts` — `byokModelPrefix` / `byokCredentialName` / `byokWorkspaceSlug` /
+  `byokModelName` / `byokKeyGrants`, all derived from the immutable org uuid, never the slug (a rename
+  must not orphan a workspace).
+- `src/clients/litellm.ts` — credential + deployment + `key/list?key_alias` calls; `src/clients/openrouter.ts`
+  — new management client (workspaces, scoped inference keys, revoke by hash), the key read per call
+  from `secret/litellm-fleet-admin` and never returned to a route.
+- `src/onboarding/byok.ts` replaces `rewire.ts` (deleted): `ensureOpenRouterCredential` (credential
+  strictly before the deployment that names it), `grantOpenRouterPrefix`, `mergeByokModels` (names
+  only), `wireOpenRouter`, `unwireOpenRouter`, `byokStatus`.
+- `deploy/litellm/values-base.yaml` — `store_model_in_db: true`; `scripts/setup/s03-litellm.sh` —
+  generates `LITELLM_SALT_KEY` (without it, credentials encrypt under the master key and a master-key
+  rotation silently orphans every tenant's BYOK row) and creates the **empty**
+  `secret/litellm-fleet-admin`; `deploy/bff/rbac.yaml` — the get-on-that-Secret note.
+- Metering: `flexprice_callback.py` gained `catalog_model()` to strip `^[0-9a-f]{8}/` before pricing.
+  Without it a BYO `:free` route priced at the provider default and the Flexprice meter row read
+  `ZeroSpend` — a divergence between what the org spent and what it was billed, found while writing
+  the sidecar tests, not in production.
+- Onboarding (`steps/key.ts`, `steps/workflow.ts`), offboarding (`offboarding/steps.ts`), the SPA
+  Credentials tab (pasted-key vs platform-minted wording, a "Mint a workspace key" button gated on
+  `mintable`), `src/a2a/contract.ts` advice, and `scripts/fixes/{t26-tenant-model-catalog,t36-openrouter-byok}.sh`.
+- A real runtime bug the new tests caught: `createInferenceKey` built its body with the shorthand
+  `{ name, … }`, which bound the DOM global `name` → `ReferenceError: name is not defined` on every
+  mint. `tsconfig` only excludes DOM *types*, not the DOM lib, so TypeScript could not see it.
+
+**Not yet done** — code in the tree, cluster untouched:
+1. **Operator:** fill `secret/litellm-fleet-admin` with an **ORGANIZATION-scoped**
+   `OPENROUTER_MANAGEMENT_KEY` (an inference-scoped key is refused by the workspace API). Until then
+   `mintable` is false and only pasted keys can wire.
+2. **Operator:** rotate the expired platform `OPENROUTER_API_KEY` in `secret/litellm-fleet-secrets` and
+   `kubectl -n litellm rollout restart deploy/litellm`. Discovered while probing: every
+   `openrouter/*` row in the cluster was outage-ing with 401, which is also why the probe's gates D/G
+   were skipped — the selection proof needs a credential the vendor accepts.
+3. Rebuild the BFF (`scripts/fixes/rebuild-bff.sh`, so `dist/onboarding/byok.js` exists), then
+   `bash scripts/30-litellm.sh` in **full** mode (the `--callbacks-only` branch skips the helm upgrade
+   that carries `store_model_in_db`) with load < 6 first.
+4. `bash scripts/fixes/t36-openrouter-byok.sh --status` → then `ORG_FILTER=<one org>` → then all orgs,
+   with `MINT=1` for orgs that never pasted. Read back `/model/info`, `/credentials/by_name/byok-<token>`
+   (masked), and one project key's `models`.
+5. **Decisive live check, still owed:** a `deepagent` turn for a wired org, then the org's
+   `spend/logs` row non-zero **with** `fleet_org`/`fleet_project` tags — proving BYOK did not cost the
+   metering that was the whole reason for routing it through the proxy.
+6. Follow-up, out of scope here: kagent/claude/codex-bound rows keep the bare alias, so those runtimes
+   dial the org's key only when the *platform* key is valid. Per-org routing for a controller-translated
+   ModelConfig would need the key to reach the proxy, not the Actor — same conclusion as §4 of
+   AUTH-CONFIGURATION.

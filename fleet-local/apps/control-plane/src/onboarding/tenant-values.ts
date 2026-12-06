@@ -4,8 +4,8 @@
 // Agent per catalog entry, plus one Harness per runtime the catalog uses. It is a
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
-import { FLEET_HEADERS, BYO_RUNTIMES, byoDialsTenantLitellm, isLiteLlmOpenRouterAlias, openRouterModelId, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
-import { litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
+import { FLEET_HEADERS, BYO_RUNTIMES, byoDialsTenantLitellm, isLiteLlmOpenRouterAlias, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
+import { byokModelName, litellmSecretKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
 
 // OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
 // collector's 4317 leg is the gRPC listener, so an export there never lands. 4318 is
@@ -23,12 +23,6 @@ export const ACTOR_OTLP = 'http://opentelemetry-collector.otel-system.svc.cluste
 // becoming plaintext in the release is for the CLI to send this inert value and
 // for kagent's EgressPolicy to rewrite the header at the gateway.
 export const EGRESS_KEY_PLACEHOLDER = 'kagent-egress-placeholder';
-
-// The name of the tenant's own OpenRouter grant. Exported because a mid-life rewire
-// (onboarding/rewire.ts) identifies the flipped objects by the policy their Agents bind, and
-// re-spelling the string there is how a render and a rewire drift apart on which name the
-// credential travels under.
-export const OPENROUTER_EGRESS = 'openrouter';
 
 // What the qodercli inside the Actor is given: a job-token envelope whose token is
 // inert. Verified against the published 1.1.92 bundle —
@@ -110,23 +104,17 @@ export interface TenantValuesConfig {
   // qoder was the only BYO runtime that dialed a vendor cloud, so it alone needed the
   // credential fields below: the Secret key carrying the org's job token, the origins
   // that token is substituted onto, and the model origin the CLI elects itself.
-  // OpenRouter BYOK (the next block) is the same shape applied to the rows that are
-  // `openrouter/*` LiteLLM aliases.
   qoderApiKeyEnv: string;
   qoderBearerOrigins: readonly string[];
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
-  // Per-tenant OpenRouter BYOK. Empty base URL = the feature is off and the render is
-  // byte-identical to the pre-BYOK one (the claudeMemUrl rule below).
-  openRouterModelBaseUrl: string;
-  // The Secret KEY NAME holding the org's own key — a reference only; the renderer never
-  // sees or sends a value.
-  openRouterApiKeyEnv: string;
-  // The caller's read of `naming.secret`: does THIS tenant actually hold a key? A render
-  // may not name a Secret key it has not established exists, because the chart would then
-  // create an EgressPolicy that substitutes an empty Authorization header, and nothing
-  // downstream would say which Secret key was missing.
-  tenantOpenRouterKey: boolean;
+  // Per-tenant OpenRouter BYOK is ON for this tenant: its own key sits in LiteLLM's
+  // credential store behind <orgToken>/openrouter/*. It changes ONE thing here — an
+  // `openrouter/*` row asks LiteLLM under that prefix instead of the bare alias. The
+  // endpoint, the tenant virtual key and the `litellm` egress grant are untouched, so
+  // tracing, budgeting and the Flexprice meter survive the switch: a tenant that never
+  // wired a key renders byte-identical to the one before this feature existed.
+  openRouterByok: boolean;
   customClaudeImage: string;
   // Full streamable-HTTP MCP endpoint of the claude-mem service (…/mcp). Empty =
   // the feature is off and no claude-mem RemoteMCPServer or template binding is
@@ -193,30 +181,6 @@ export const harnessName = (runtime?: string) =>
         ? runtime
         : 'app';
 
-// The BYO runtimes whose rows dial openrouter.ai with the tenant's own key. Only BYO
-// harnesses may flip: a kagent-bound row reaches its key through the controller's own
-// ModelConfig translation with no EgressPolicy in between — which is why a non-BYO Agent
-// renders with no egressPolicyRefs at all — so pointing one at a vendor key would place
-// that key in an Actor container env. BYO is the shape where the env value stays inert and
-// the gateway substitutes it, proven live by qoder.
-//
-// One runtime is one Harness and therefore one model base URL in its env, while ModelConfig
-// is per row: a runtime mixing alias and non-alias rows cannot split that endpoint, so it
-// flips only when every row it carries is a `openrouter/*` alias.
-function openRouterFlips(catalog: readonly ModelCatalogEntry[], cfg: TenantValuesConfig): Set<ByoRuntime> {
-  const openRouterOn = cfg.openRouterModelBaseUrl !== '' && cfg.tenantOpenRouterKey;
-  const rows = catalog.filter((m) => !isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '');
-  return new Set<ByoRuntime>(
-    BYO_RUNTIMES.filter(
-      (runtime) =>
-        openRouterOn &&
-        byoDialsTenantLitellm(runtime) &&
-        rows.some((m) => m.runtime === runtime) &&
-        rows.every((m) => m.runtime !== runtime || isLiteLlmOpenRouterAlias(m.model)),
-    ),
-  );
-}
-
 // A row can name the Harness its Agent binds instead of taking what its runtime implies.
 // The one that exists is `custom-claude`: this repo's claude-runtime image, newer than the
 // release's. It is an override, not a requirement — the release `claude` Harness ships the
@@ -260,26 +224,23 @@ export function buildTenantValues(input: TenantValuesInput) {
   // baseUrl carries /v1; URL.origin is what the CRD pattern accepts.
   const litellmOrigin = new URL(cfg.litellmUrl).origin;
   // --- per-tenant OpenRouter BYOK -------------------------------------------------
-  // A row dials openrouter.ai directly only when the switch is on, THIS tenant holds
-  // its own key, and the row is a `openrouter/*` LiteLLM alias.
-  const openRouterOn = cfg.openRouterModelBaseUrl !== '' && cfg.tenantOpenRouterKey;
-  const byoFlips = openRouterFlips(catalog, cfg);
-  const dialsOpenRouter = (m: ModelCatalogEntry): boolean => {
-    if (!isLiteLlmOpenRouterAlias(m.model) || !isByoRuntime(m.runtime)) return false;
-    return byoFlips.has(m.runtime);
-  };
-  const openRouterOrigin = openRouterOn ? new URL(cfg.openRouterModelBaseUrl).origin : '';
   // Which BYO rows dial LiteLLM comes from the shared predicate, not a list of names
   // spelled here: a runtime added to BYO_RUNTIMES gets its grant without a second edit.
-  // A flipped runtime must drop out of it: its Agent no longer binds the `litellm`
-  // policy, and the chart refuses an egress entry no Agent references.
-  const hasByoLitellm = BYO_RUNTIMES.some(
-    (runtime) => byoDialsTenantLitellm(runtime) && byoPresent(runtime) && !byoFlips.has(runtime),
-  );
-  // A flipped BYO harness still advertises OTEL_EXPORTER_OTLP_ENDPOINT through orgEnv,
-  // so the telemetry grant is keyed on BYO presence rather than on which endpoint its
-  // model call dials.
+  const hasByoLitellm = BYO_RUNTIMES.some((runtime) => byoDialsTenantLitellm(runtime) && byoPresent(runtime));
+  // The telemetry grant is keyed on BYO presence rather than on which model name a row
+  // asks LiteLLM for.
   const hasByo = BYO_RUNTIMES.some(byoPresent);
+  // The row whose model name carries the org's prefix: a BYO row (its model id reaches
+  // the API request verbatim, so renaming it is a routing decision) whose alias is an
+  // OpenRouter one, and only for a tenant whose own credential is wired.
+  //
+  // A kagent-bound row is excluded on purpose: `claude`/`codex` read the ModelConfig's
+  // model id through the controller's own translation, and the sidecar sends that id back
+  // as the metering label, so a prefixed value would rename the usage row Flexprice bills
+  // against. Wiring those runtimes means translating in the sidecar's registry — a
+  // follow-up recorded in docs/BRANCH-STATUS.md, not a name change here.
+  const byokRow = (m: ModelCatalogEntry): boolean =>
+    cfg.openRouterByok && isLiteLlmOpenRouterAlias(m.model) && isByoRuntime(m.runtime);
   // claude-mem is opt-in via the URL, so a disabled deployment renders nothing. The
   // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
   // reference, so the CR carries a name/key and never the value, and the guard derives
@@ -311,13 +272,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   const agentEgress = (runtime?: string) => {
     if (!isByoRuntime(runtime)) return [];
     return [
-      ...(runtime === 'qoder'
-        ? ['qoder']
-        : byoFlips.has(runtime)
-          ? [OPENROUTER_EGRESS]
-          : byoDialsTenantLitellm(runtime)
-            ? ['litellm']
-            : []),
+      ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? ['litellm'] : []),
       'otel',
       ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
     ];
@@ -353,9 +308,15 @@ export function buildTenantValues(input: TenantValuesInput) {
     // gateway substitutes on each call is the tenant Secret key named below.
     models: catalog.map((m) =>
       m.runtime === 'claude'
-        ? { name: m.id, provider: 'Anthropic', model: m.model }
+        ? { name: m.id, provider: 'Anthropic', model: byokRow(m) ? byokModelName(orgId, m.model) : m.model }
         : m.runtime === 'codex'
-          ? { name: m.id, provider: 'OpenAI', model: m.model, apiFormat: 'responses', noDefaultHeaders: true }
+          ? {
+              name: m.id,
+              provider: 'OpenAI',
+              model: byokRow(m) ? byokModelName(orgId, m.model) : m.model,
+              apiFormat: 'responses',
+              noDefaultHeaders: true,
+            }
           : m.runtime === 'qoder'
             ? {
                 name: m.id,
@@ -373,29 +334,13 @@ export function buildTenantValues(input: TenantValuesInput) {
                 apiKeySecret: secretName,
                 apiKeySecretKey: cfg.qoderApiKeyEnv,
               }
-            : dialsOpenRouter(m)
-              ? {
-                  name: m.id,
-                  provider: 'OpenAI',
-                  // OpenRouter's own model id: `openrouter/` is LiteLLM's routing prefix
-                  // (its passthrough deployment), not part of what openrouter.ai accepts.
-                  model: openRouterModelId(m.model),
-                  apiFormat: 'chatCompletions',
-                  stream: true,
-                  defaultHeaders: fleetHeaders,
-                  // Direct to OpenRouter, not through LiteLLM — the same shape as the
-                  // qoder row above. The org's own account pays for these calls, so the
-                  // gateway's flexprice callback emits no ai.usage for them; actor
-                  // compute is still metered by the BFF sweeper. The credential lives on
-                  // the egress destination below and never enters the Actor.
-                  baseUrl: cfg.openRouterModelBaseUrl,
-                  apiKeySecret: secretName,
-                  apiKeySecretKey: cfg.openRouterApiKeyEnv,
-                }
             : {
                 name: m.id,
                 provider: 'OpenAI',
-                model: m.model,
+                // Still LiteLLM, still the tenant virtual key, still metered: only the
+                // model name moves, and the router resolves that prefix to this org's own
+                // credential.
+                model: byokRow(m) ? byokModelName(orgId, m.model) : m.model,
                 apiFormat: 'chatCompletions',
                 stream: true,
                 defaultHeaders: fleetHeaders,
@@ -428,11 +373,11 @@ export function buildTenantValues(input: TenantValuesInput) {
           // rewrite in place. The CLI needs *a* credential to sign its request with and
           // the EgressPolicy replaces that header at the gateway with the tenant's live
           // key, so this value stays inert. Harness spec.env has no valueFrom, which is
-          // exactly why no credential can live here. A flipped runtime sends that same
-          // placeholder to OpenRouter instead of LiteLLM: the branch is chosen by which
-          // origin the env names, never by which key the gateway substitutes.
+          // exactly why no credential can live here. BYOK does not branch here either: the
+          // org's routing rides on the model name, so the endpoint stays the tenant LiteLLM
+          // whether the run is metered on the platform key or on the org's own.
           env: byoDialsTenantLitellm(runtime)
-            ? byoModelEnv(spec, byoFlips.has(runtime) ? cfg.openRouterModelBaseUrl : `${cfg.litellmUrl}/v1`)
+            ? byoModelEnv(spec, `${cfg.litellmUrl}/v1`)
             : [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }, ...memHookEnv],
         };
       }),
@@ -470,29 +415,11 @@ export function buildTenantValues(input: TenantValuesInput) {
             },
           ]
         : []),
-      // The tenant's own OpenRouter origin, for the BYO runtimes whose rows are
-      // `openrouter/*` LiteLLM aliases. This is the reader the stored BYOK credential
-      // never had: nothing else in the render, or in LiteLLM, consults that key, so
-      // before this entry a pasted key was write-only. Guarded on a caller-confirmed
-      // key (never a name the Secret does not carry) AND on at least one Agent binding
-      // it, because the chart refuses an unreferenced egress entry.
-      ...(byoFlips.size > 0
-        ? [
-            {
-              name: OPENROUTER_EGRESS,
-              destinations: [
-                {
-                  origin: openRouterOrigin,
-                  authentication: {
-                    header: 'authorization',
-                    prefix: 'Bearer ',
-                    secretRef: { name: secretName, key: cfg.openRouterApiKeyEnv },
-                  },
-                },
-              ],
-            },
-          ]
-        : []),
+      // No openrouter.ai grant exists here, and that is the point of the whole scheme: a
+      // tenant's own key never enters this document. It lives in LiteLLM's credential store
+      // and the router substitutes it upstream, so an Actor holds only its own virtual key
+      // and the tracing, budget and Flexprice metering hooks stay on the BYOK path. A
+      // direct-dial render would bypass all three and put a vendor origin in every tenant.
       // The in-cluster LiteLLM origin, for the BYO runtimes that have no controller
       // translator to compile the key for them. This is the tenant's own virtual key
       // (Secret key "key"), and it is substituted on exactly the origin it belongs to:

@@ -74,6 +74,84 @@ export const litellm = {
       body: { key, ...budget },
     });
   },
+  // --- per-tenant credentials, stored by the proxy (not in a Secret) ---
+  //
+  // Shapes verified live against 1.108.14 by deploy/litellm/scripts/byok-probe.py:
+  // `credential_info` is a REQUIRED field on the create body (omitting it is a 422, which
+  // reads like a rejection of the key), every read returns a partial mask (`sk****00`) rather
+  // than the value or an omission, and rows carry `source: db` — so they survive a pod restart
+  // and reload into the router without one. Nothing here can ever read a value back; the
+  // existence check below is the only observable, and it is what `wired` is allowed to assert.
+  async credentialPut(name: string, apiKey: string, info: Record<string, unknown> = {}): Promise<void> {
+    try {
+      await fetchJson(url('/credentials'), {
+        headers: headers(),
+        body: { credential_name: name, credential_info: info, credential_values: { api_key: apiKey } },
+      });
+    } catch (err) {
+      // A second paste of the same provider must not fail the rewire: rotate it instead.
+      if (isAlreadyExists(err)) {
+        await litellm.credentialUpdate(name, apiKey, info);
+        return;
+      }
+      throw err;
+    }
+  },
+  // PATCH /credentials (no name) is a 405: the route is /credentials/{name}, the name is
+  // immutable in the body, and UpdateCredentialItem requires credential_info exactly as the
+  // create does — so a rotation that omits it would 422 and read as a rejected credential.
+  credentialUpdate(name: string, apiKey: string, info: Record<string, unknown> = {}) {
+    return fetchJson(url(`/credentials/${encodeURIComponent(name)}`), {
+      headers: headers(),
+      body: { credential_info: info, credential_values: { api_key: apiKey } },
+      method: 'PATCH',
+    });
+  },
+  async credentialInfo(name: string): Promise<Record<string, unknown> | undefined> {
+    const res = await infoOrUndefined<{ credential_info?: Record<string, unknown> }>(
+      `/credentials/by_name/${encodeURIComponent(name)}`,
+    );
+    return res?.credential_info;
+  },
+  async credentialExists(name: string): Promise<boolean> {
+    const res = await infoOrUndefined<{ credential_name?: string }>(
+      `/credentials/by_name/${encodeURIComponent(name)}`,
+    );
+    return res !== undefined;
+  },
+  credentialDelete(name: string) {
+    return fetchJson(url(`/credentials/${encodeURIComponent(name)}`), { method: 'DELETE', headers: headers() });
+  },
+  // The org-prefixed wildcard that carries one tenant's credential. One deployment per org,
+  // not per model: `model: 'openrouter/*'` substitutes the request's tail into the upstream
+  // id, so a catalog row added later is covered by the row that already exists.
+  async byokDeployment(modelPrefix: string): Promise<{ id?: string; credential?: string } | undefined> {
+    const res = await fetchJson<{ data?: { model_name: string; model_info?: { id?: string }; litellm_params?: { litellm_credential_name?: string } }[] }>(
+      url('/model/info?page_size=200'),
+      { headers: headers() },
+    );
+    const row = (res.data ?? []).find((d) => d.model_name === modelPrefix);
+    if (!row) return undefined;
+    return { id: row.model_info?.id, credential: row.litellm_params?.litellm_credential_name };
+  },
+  newByokDeployment(modelPrefix: string, credentialName: string) {
+    return fetchJson(url('/model/new'), {
+      headers: headers(),
+      body: {
+        model_name: modelPrefix,
+        litellm_params: { model: 'openrouter/*', litellm_credential_name: credentialName },
+      },
+    });
+  },
+  deleteModel(id: string) {
+    return fetchJson(url('/model/delete'), { headers: headers(), body: { id } });
+  },
+  // The prefix is anchored in the router's pattern match, so a key that only grants
+  // `openrouter/*` cannot call `<org>/openrouter/...`: the grant has to name the org's own
+  // pattern. This is the one key change a BYOK wiring needs.
+  updateKeyModels(key: string, models: string[]) {
+    return fetchJson(url('/key/update'), { headers: headers(), body: { key, models } });
+  },
   // --- teardown ---
   //
   // A virtual key whose Secret is gone has no other address: `key` is the raw

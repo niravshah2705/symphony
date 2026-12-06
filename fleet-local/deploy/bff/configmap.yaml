@@ -210,24 +210,18 @@ data:
   QODER_TOKEN_SKEW_SECONDS: "21600"
   QODER_TOKEN_INTERVAL_SECONDS: "300"
   # --- per-tenant OpenRouter BYOK -------------------------------------------------
-  # Absent (or empty) is OFF: every `openrouter/*` catalog row keeps dialing the tenant
-  # LiteLLM with the platform key, and each tenant release renders byte-identically to the
-  # document that existed before this switch did. Point it at OpenRouter's model endpoint to
-  # make a tenant that pasted its own key in the Credentials tab dial there instead: the BYO
-  # row's ModelConfig baseUrl moves, its model id loses LiteLLM's `openrouter/` routing
-  # prefix (that prefix is how the tenant's LiteLLM list names the passthrough, not part of
-  # what openrouter.ai accepts), and an EgressPolicy substitutes the org's key on that origin.
-  # The harness env keeps holding the inert placeholder, so no raw vendor key enters an Actor.
-  # Know the billing consequence before turning it on: those turns bypass the proxy, so
-  # Flexprice records no `ai.usage` event and the LLM spend lands on the org's own OpenRouter
-  # bill. Actor compute (`fleet.actor_compute`) is still metered and the session/turn rows
-  # still write. Only BYO runtimes flip — a kagent row's key is translated by the controller
-  # with no EgressPolicy in between, so a vendor key there would have to be placed in the
-  # Actor's env, which is exactly what this stack forbids.
-  # OPENROUTER_MODEL_BASE_URL: https://openrouter.ai/api/v1
-  # The Secret KEY the Credentials tab writes and the policy above reads. Named here because
-  # it must agree with whatever the tenant Secrets use; the value never lives in this ConfigMap.
-  OPENROUTER_CREDENTIAL_SECRET_KEY: OPENROUTER_API_KEY
+  # No switch lives here any more, and that is the design: an organisation's own OpenRouter key
+  # is resolved inside the LiteLLM proxy (a credential plus one `<orgToken>/openrouter/*`
+  # deployment), so the tenant render is unchanged by whether a key was pasted and there is no
+  # deployment-wide flag to turn on. Enrolment is per org — the Credentials tab, or
+  # scripts/fixes/t36-openrouter-byok.sh for tenants that pasted before it existed.
+  # The consequence worth knowing: the run still transits the proxy, so Langfuse tracing, the
+  # project/key budgets and the Flexprice `ai.usage` row all survive; only the upstream bill
+  # moves to the org's OpenRouter account.
+  # The management key that mints a per-org workspace key is NOT mounted here and NOT in the
+  # proxy's environmentSecrets: the runtime provisioner clones every container, so a key mounted
+  # on the proxy is a key any model-generated code can read. It stays in its own Secret
+  # (secret/litellm-fleet-admin) that the BFF reads directly, only when minting.
   # GCP project hosting the secrets.archagentix.com `secret_shares` collection the
   # Credentials tab consumes (BYOK intake). Empty on kind = the tab stays inert
   # (source=none). On hosted GKE, scripts/setup/s10-gcp-identity.sh patches the real

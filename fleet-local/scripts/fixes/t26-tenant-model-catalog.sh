@@ -90,6 +90,18 @@ LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 # defaultHeaders for runtime:"codex" — are buildTenantValues' business now. This list is the
 # LiteLLM allow-list only, which is deliberately wider than any one org's agents.
 LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
+# A wired org needs one more grant on top of this list — its own routing pattern — so the list
+# becomes per-org below rather than staying global. It is the same byokKeyGrants() onboarding
+# mints with; asking the proxy rather than the database is the point, since the deployment row is
+# where the fact lives.
+byok_alias() {
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
+    const [orgId] = process.argv.slice(1);
+    const { isOpenRouterWired } = await import("/app/apps/control-plane/dist/onboarding/byok.js");
+    const { byokModelPrefix } = await import("/app/apps/control-plane/dist/onboarding/names.js");
+    console.log((await isOpenRouterWired(orgId)) ? byokModelPrefix(orgId) : "");
+  ' "$1" </dev/null
+}
 
 rows=$(fp "select o.slug||'|'||o.id||'|'||p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'')||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'') from orgs o join projects p on p.org_id=o.id;")
 [ -n "$rows" ] || { echo "no org/project rows — nothing to do"; exit 0; }
@@ -123,6 +135,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   # The chat default follows the ORG's catalog, a byo row included: that Agent is in the
   # release whether or not this run is allowed to render it.
   DEF=$(jq -r 'map(select(.default))[0].id // .[0].id' <<<"$OCATALOG")
+  ORGMODELS=$(jq -c --arg p "$(byok_alias "$orgId")" 'if $p == "" then . else . + [$p] end' <<<"$LMODELS")
 
   # The names this run owns, per values list — see catalog_owned in _catalog.sh.
   OWNED=$(catalog_owned "$CATALOG" "$OCATALOG")
@@ -148,7 +161,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
       if (token) { await post("/key/update", { key: token, models }); console.log("key models updated"); }
       else console.log("WARN: empty tenant key secret (key models not touched)");
     })().catch((e) => { console.error(String(e).slice(0, 300)); process.exit(1); });
-  ' "$LITELLM_URL" "$LMODELS" "$projId"
+  ' "$LITELLM_URL" "$ORGMODELS" "$projId"
 
   # 2) the values document, rendered IN THE POD by the same buildTenantValues() that
   #    steps/workflow.ts runs for a new org: the model shapes, the harness set, the egress

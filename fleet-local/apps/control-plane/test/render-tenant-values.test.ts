@@ -132,17 +132,25 @@ test('the deployment catalog is what the BYO pins actually produce', async () =>
   ]);
 });
 
-// The rollback guarantee, at the tool boundary a sync script drives: with no
-// OPENROUTER_MODEL_BASE_URL in this process, a tenant that HAS a key renders exactly the
-// document a tenant without one does. So flipping the ConfigMap key off is a real off switch,
-// not a half-wired state, and t36 can run against a cluster that has it unset.
-test('the OpenRouter key flag flips nothing while the deployment switch is off', () => {
-  assert.deepEqual(renderTenantValues({ ...shared, tenantOpenRouterKey: true }), renderTenantValues({ ...shared }));
-  const values = renderTenantValues({ ...shared, tenantOpenRouterKey: true });
-  assert.equal(
-    values.egress.map((e: { name: string }) => e.name).includes('openrouter'),
-    false,
-    'no openrouter policy may exist without a base URL to substitute onto',
+// The tool boundary a sync script drives. `openRouterByok` moves exactly one field — the model
+// name an alias row asks LiteLLM for — so a tenant that never wired a key renders byte-identical
+// to the document from before the feature, and retiring a key lets the next sync restore it.
+test('the OpenRouter flag renames the alias row at the tool boundary and nothing else', () => {
+  const plain = renderTenantValues({ ...shared });
+  assert.deepEqual(renderTenantValues({ ...shared, openRouterByok: false }), plain);
+  const wired = renderTenantValues({ ...shared, openRouterByok: true });
+  const row = (v: { models: { name: string; model: string; baseUrl?: string }[] }, name: string) =>
+    v.models.find((m) => m.name === name)!;
+  assert.equal(row(wired, 'deepagent').model, `60c90971/${row(plain, 'deepagent').model}`);
+  // The endpoint is the proof the run is still metered: still the tenant LiteLLM, so the same
+  // Langfuse trace, the same team budget, and the same Flexprice `ai.usage` row.
+  assert.equal(row(wired, 'deepagent').baseUrl, row(plain, 'deepagent').baseUrl);
+  assert.equal(row(wired, 'mock').model, row(plain, 'mock').model, 'a row that is not an alias stays put');
+  assert.equal(JSON.stringify(wired).includes('openrouter.ai'), false, 'no tenant may dial the vendor');
+  assert.deepEqual(
+    (wired.egress as { name: string }[]).map((e) => e.name),
+    (plain.egress as { name: string }[]).map((e) => e.name),
+    'a wiring adds no egress policy',
   );
 });
 

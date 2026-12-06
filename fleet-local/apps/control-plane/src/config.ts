@@ -242,18 +242,32 @@ export const config = {
   // through a form field or the DB). Empty project ⇒ collection is disabled.
   secretsFirestoreProject: opt('SECRETS_FIRESTORE_PROJECT', opt('GOOGLE_CLOUD_PROJECT', '')),
   secretsShareCollection: opt('SECRETS_SHARE_COLLECTION', 'secret_shares'),
-  // Secret key each credential occupies in the per-org tenant Secret. Qoder's PAT
-  // (the long-lived secret the rotation loop exchanges into QODER_API_KEY);
-  // OpenRouter's key, which reaches a model call only through the direct-dial render
-  // below — LiteLLM itself always dials OpenRouter with the platform key.
+  // The Secret key Qoder's PAT occupies in the per-org tenant Secret — the long-lived secret
+  // the rotation loop exchanges into QODER_API_KEY. OpenRouter has no entry here: its
+  // per-tenant key lives in the LiteLLM proxy's credential store (see below), and the one
+  // legacy Secret key some tenants still hold is migrated by scripts/fixes/t36-openrouter-byok.sh.
   qoderCredentialSecretKey: opt('QODER_PAT_SECRET_KEY', 'QODER_PAT'),
-  openrouterCredentialSecretKey: opt('OPENROUTER_CREDENTIAL_SECRET_KEY', 'OPENROUTER_API_KEY'),
-  // Per-tenant OpenRouter BYOK, the qoder pattern (:233) for `openrouter/*` catalog
-  // rows. Set ⇒ a tenant whose own Secret carries the key above renders ModelConfigs
-  // that dial OpenRouter directly, with an EgressPolicy substituting that key at the
-  // gateway. Empty ⇒ off, and every tenant release renders byte-identical to the one
-  // before the switch existed (the CLAUDE_MEM_URL idiom).
-  openRouterModelBaseUrl: opt('OPENROUTER_MODEL_BASE_URL', ''),
+  // --- per-tenant OpenRouter credentials, resolved INSIDE LiteLLM ---
+  // Each org gets one OpenRouter workspace and one inference key minted into it, stored in
+  // LiteLLM's own encrypted credential store (never a k8s Secret) and referenced by an
+  // org-prefixed deployment `<orgToken>/openrouter/*`. Verified live 2026-12-06 by
+  // deploy/litellm/scripts/byok-probe.py: the prefix is what isolates, because the router's
+  // pattern match is anchored — the platform `openrouter/*` can never see an org-prefixed
+  // request — while `set_deployment_model_name` strips that prefix before the upstream call.
+  // Team scoping was the alternative and is Enterprise-gated on this build.
+  //
+  // The management key is read from this Secret at mint/revoke time and from nowhere else. It
+  // must stay out of the proxy's environmentSecrets: the runtime provisioner clones every
+  // container, so a key mounted on the proxy is a key any model-generated code can read.
+  openRouterManagementSecretName: opt('OPENROUTER_MANAGEMENT_SECRET_NAME', 'litellm-fleet-admin'),
+  openRouterManagementSecretKey: opt('OPENROUTER_MANAGEMENT_SECRET_KEY', 'OPENROUTER_MANAGEMENT_KEY'),
+  openRouterApiBaseUrl: opt('OPENROUTER_API_BASE_URL', 'https://openrouter.ai/api/v1'),
+  // Optional ceiling on each minted workspace key, in USD. Off by default on purpose: the
+  // enforcement point for "this org spent too much" is the LiteLLM team/key budget plus the
+  // Flexprice wallet, and a third ledger that can disagree with them is a support ticket, not
+  // a safeguard. Set it only as a backstop for a key that escapes the platform.
+  openRouterKeyLimitUsd: opt('OPENROUTER_KEY_LIMIT_USD', ''),
+  openRouterKeyLimitReset: opt('OPENROUTER_KEY_LIMIT_RESET', 'monthly'),
   // The platform "common tenant" Secret an org falls back to when it carries no
   // BYOK value. Read-only here (status only) — the LiteLLM gateway already dials
   // OpenRouter with this Secret's OPENROUTER_API_KEY, so it is the effective source.

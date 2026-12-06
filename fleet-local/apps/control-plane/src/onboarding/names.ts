@@ -1,3 +1,5 @@
+import { isLiteLlmOpenRouterAlias } from '@fleet-local/shared';
+
 // One place for every derived tenant name, so the onboarding steps, the offboarding
 // steps, the chat proxy and the fix scripts all agree. UUIDs are canonical.
 //
@@ -207,6 +209,38 @@ export function agentModel(baseName: string): string | undefined {
 // passthrough wildcard, so new openrouter/<author>/<model> ids need no re-mint.
 export function litellmModelList(catalog: readonly { model: string }[]): string[] {
   return [...new Set([...catalog.map((m) => m.model), 'openrouter/*'])];
+}
+
+// --- per-tenant OpenRouter credentials, named by the org's uuid ---
+//
+// The org TOKEN (8 hex of the immutable uuid) is what names all four objects, never the
+// slug: a rename must not be able to orphan a workspace, a credential or a deployment under
+// a name nothing derives any more. It is also why these are safe in shared mode, where one
+// namespace holds every tenant.
+//
+// The prefix IS the isolation boundary. PatternMatchRouter.route() matches with re.match, so
+// the platform deployment `openrouter/*` cannot see a request named `<token>/openrouter/...`,
+// and the org's deployment cannot be reached by an unprefixed request. Nothing else — no
+// access group, no team id — has to hold for the two to stay apart, which is what makes this
+// work on the OSS proxy where team scoping is Enterprise-gated.
+export const byokModelPrefix = (orgId: string) => `${orgToken(orgId)}/openrouter/*`;
+export const byokCredentialName = (orgId: string) => `byok-${orgToken(orgId)}`;
+// OpenRouter's slug pattern is ^[a-z0-9]+(?:-[a-z0-9]+)*$; the token satisfies it.
+export const byokWorkspaceSlug = (orgId: string) => `fleet-${orgToken(orgId)}`;
+
+// The model an agent asks LiteLLM for: the org's own prefix over the catalog row's model id.
+// Returns the input untouched for a row that is not an OpenRouter alias, so a qoder or
+// mock-gpt agent renders exactly as it did before this feature existed.
+export function byokModelName(orgId: string, model: string): string {
+  return isLiteLlmOpenRouterAlias(model) ? `${orgToken(orgId)}/${model}` : model;
+}
+
+// A tenant key's grant list must name the org's own pattern (see the comment above): the
+// wildcard it already carries will not match a prefixed request. Deduped because onboarding
+// and a mid-life rewire both call this, and a repeated grant is noise in /key/info.
+export function byokKeyGrants(orgId: string, catalog: readonly { model: string }[]): string[] {
+  const openrouter = catalog.some((m) => isLiteLlmOpenRouterAlias(m.model));
+  return [...new Set([...litellmModelList(catalog), ...(openrouter ? [byokModelPrefix(orgId)] : [])])];
 }
 
 export function assertRfc1123Slug(slug: string): void {

@@ -40,6 +40,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import time
 import urllib.request
 
@@ -164,6 +165,25 @@ def _missing_fields(props: dict) -> tuple:
     return tuple(f for f in REQUIRED_FIELDS if not str(props.get(f) or "").strip())
 
 
+# A tenant with its own OpenRouter key asks LiteLLM for "<token>/openrouter/<author>/<model>",
+# where <token> is the first eight hex characters of the org uuid; the router strips that segment
+# before the upstream call, and logs the requested name as `model_group`. Stripping it here is what
+# keeps the price and the meter on the catalog row: the card has no key with a tenant segment, so a
+# prefixed name would fall through to the provider default — a `:free` route billed as if it were
+# paid — and the same model would appear in FlexPrice under two different labels.
+#
+# The shape is deliberately narrow. A catalog model id never begins with eight hex characters and a
+# slash, so anything else — `openrouter/...`, `gpt-4o`, `mock-gpt` — passes through untouched.
+_ORG_TOKEN = re.compile(r"^[0-9a-f]{8}/(.+)$")
+
+
+def catalog_model(name) -> str:
+    """The card key a requested model name prices at, without the tenant's BYOK prefix."""
+    stripped = str(name or "").strip()
+    match = _ORG_TOKEN.match(stripped)
+    return match.group(1) if match else stripped
+
+
 def _card_is_free(model: str) -> bool:
     """True only when the card prices this model at an EXPLICIT zero — the free list.
 
@@ -243,8 +263,9 @@ def _to_event(slp: dict) -> dict | None:
     counts = _token_counts(meta, slp)
     # model_group is the name the caller asked for, which is the name the card is keyed
     # by; `model` is the upstream deployment (openrouter/anthropic/...) that a card row
-    # would never match.
-    model = str(slp.get("model_group") or slp.get("model") or "")
+    # would never match. A BYOK request carries the org's routing prefix in that name, and
+    # `catalog_model` removes it so the run prices and meters as the catalog row it is.
+    model = catalog_model(slp.get("model_group") or slp.get("model") or "")
     provider = str(slp.get("custom_llm_provider") or "")
     # The gateway's marked-up cost, in credits. Kept in the event even when the card
     # priced the run, because the two numbers disagreeing is the reconciliation signal.

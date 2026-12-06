@@ -127,15 +127,27 @@ export const api = {
   // Owner-only secure credentials. The value is collected client-side-encrypted at
   // secrets.archagentix.com and posted here as {shareId, keyMaterial}; the server
   // decrypts, burns, and stores it. Status is masked to 'tenant' | 'platform' | 'none';
-  // `wired` is the separate answer to whether a gateway rule reads the stored key.
+  // `wired` is the separate answer to whether the routing that reads the key exists.
+  // OpenRouter carries two more facts: `mode` is whose key the proxy dials for this org
+  // (a pasted one or a minted workspace one), and `mintable` is whether this deployment
+  // holds an org-scoped management key — the choice must not be offered when it is false,
+  // because that click can only fail.
   getSecureCredentials: (orgId: string) =>
     json<{
-      credentials: Array<{ provider: 'qoder' | 'openrouter'; source: 'tenant' | 'platform' | 'none'; wired: boolean }>;
+      credentials: Array<{
+        provider: 'qoder' | 'openrouter';
+        source: 'tenant' | 'platform' | 'none';
+        wired: boolean;
+        mode?: 'pasted' | 'workspace' | 'none';
+        mintable?: boolean;
+      }>;
     }>(`/api/orgs/${orgId}/secure-credential`),
-  setSecureCredential: (orgId: string, provider: 'qoder' | 'openrouter', shareId: string, keyMaterial: string) =>
-    json<{ provider: string; configured: boolean; source: string; wired: boolean }>(`/api/orgs/${orgId}/secure-credential`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, shareId, keyMaterial }),
-    }),
+  setSecureCredential: (
+    orgId: string,
+    body: { provider: 'qoder' | 'openrouter'; mode?: 'byok' | 'workspace'; shareId?: string; keyMaterial?: string },
+  ) =>
+    json<{ provider: string; mode?: string; configured: boolean; source: string; wired: boolean; detail?: string }>(
+      `/api/orgs/${orgId}/secure-credential`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    ),
 };

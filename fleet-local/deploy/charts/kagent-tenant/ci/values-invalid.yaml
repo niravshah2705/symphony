@@ -31,9 +31,9 @@ harnesses:
     env:
       - name: QODER_JOB_TOKEN
         value: '{"token":"jt-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expireTime":4102444800}'
-    # Reason 5: the org's key belongs in the tenant Secret, read by the openrouter
-    # EgressPolicy at the gateway. A literal here is visible to `helm get values`,
-    # `kubectl get harness -o yaml`, and every Actor snapshot of this Harness.
+    # Reason 5: the org's key has no cluster-side reader — it is a credential row in the
+    # proxy's store, named by the `<orgToken>/openrouter/*` deployment. A literal here is
+    # visible to `helm get values`, `kubectl get harness -o yaml`, and every Actor snapshot.
       - name: OPENROUTER_API_KEY
         value: sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 

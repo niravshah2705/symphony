@@ -1,8 +1,9 @@
 import { config } from '../../config.ts';
-import { helmUpgradeInstall, secretHasKey } from '../../clients/k8s.ts';
+import { helmUpgradeInstall } from '../../clients/k8s.ts';
 import { mintQoderToken } from '../../credentials/qoderTokens.ts';
 import { ensureTenantGuardToken } from '../../memory/tenantToken.ts';
 import { assertNamesFit } from '../names.ts';
+import { isOpenRouterWired } from '../byok.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import { buildTenantValues } from '../tenant-values.ts';
 import { selectCatalog } from '@fleet-local/shared';
@@ -39,11 +40,11 @@ export const workflowStep: StepExecutor = async (ctx) => {
   // in its own right.
   assertNamesFit(naming, catalog);
 
-  // Same ordering rule as the qoder mint below: the release must not name a Secret key
-  // that is not already there. An owner's BYOK POST writes the key into this exact
-  // Secret, so reading it here is what decides whether this tenant dials OpenRouter
-  // with its own credential or stays on the platform path.
-  const tenantOpenRouterKey = await secretHasKey(naming.secret, naming.namespace, config.openrouterCredentialSecretKey);
+  // A tenant asks for the org-prefixed model name only once the proxy actually resolves that
+  // prefix to its own credential, so the deployment — not a Secret key, and not a flag this
+  // app once set — is what the render reads. Wiring an existing org afterwards is
+  // onboarding/byok.ts, which re-renames the release the same way.
+  const openRouterByok = await isOpenRouterWired(ctx.orgId);
   const values = buildTenantValues({
     orgId: ctx.orgId,
     naming,
@@ -52,9 +53,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,
-      openRouterModelBaseUrl: config.openRouterModelBaseUrl,
-      openRouterApiKeyEnv: config.openrouterCredentialSecretKey,
-      tenantOpenRouterKey,
+      openRouterByok,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,

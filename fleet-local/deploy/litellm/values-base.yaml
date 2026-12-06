@@ -9,6 +9,13 @@
 #                                                    proxy_config reads os.environ/PROXY_MASTER_KEY)
 #   secret/litellm-fleet-secrets OPENROUTER_API_KEY, FLEXPRICE_API_KEY (+ non-secret
 #                                                    FLEXPRICE_API_URL, FLEXPRICE_ENVIRONMENT_ID)
+#                                                    + LITELLM_SALT_KEY — the key the credential
+#                                                    store encrypts per-tenant BYOK values with
+#                                                    (without it they seal under PROXY_MASTER_KEY,
+#                                                    so a master-key rotation silently orphans
+#                                                    every tenant credential). Generated once,
+#                                                    kept on re-runs; re-minting it is a
+#                                                    credential-destroying operation.
 #   secret/litellm-langfuse-keys                   -> added later by scripts/30-litellm.sh
 #                                                    once Langfuse exists (step 5: it needs
 #                                                    the RustFS bucket that arrives with
@@ -63,6 +70,12 @@ envVars:
   REDIS_PORT: "6379"
 
 environmentSecrets:
+  # litellm-fleet-admin is NOT listed here, and that omission is the security property: it
+  # holds the OpenRouter MANAGEMENT key, which can mint and revoke every tenant's inference
+  # key but can make no completion call. The runtime provisioner clones every container
+  # (packages/shared/src/provisioning/containers.js), so anything mounted here also lands in
+  # pods that run model-generated code. The control plane reads that secret from the API
+  # instead, only at mint/revoke time.
   - litellm-fleet-secrets
 
 volumes:
@@ -78,6 +91,14 @@ volumeMounts:
 proxy_config:
   general_settings:
     master_key: os.environ/PROXY_MASTER_KEY
+    # Per-tenant BYOK credentials are DB deployments, so /model/new has to be reachable.
+    # Probed live (2026-12-06): the guard reads the module global, which boot sets from HERE
+    # (or from $STORE_MODEL_IN_DB, or from the LiteLLM_Config row — proxy_server.py has an
+    # explicit chicken-and-egg breaker for the DB case). Setting the row at runtime through
+    # POST /config/field/update reports source=db and survives a restart but does NOT flip the
+    # global in the live process, so /model/new keeps answering 500. Declaring it here is what
+    # makes the flag actually on. No effect on the yaml model_list below: it keeps serving.
+    store_model_in_db: true
   litellm_settings:
     drop_params: true
     # Must match deploy/litellm/config.yaml: a logged spend/response_cost is CREDITS
