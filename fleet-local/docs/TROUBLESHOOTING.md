@@ -1570,17 +1570,21 @@ subscribe time; this 404 is its sibling at bill time.
 **Fix (new orgs only, operator decision):** the onboarding `plan` step now ensures
 **`Software Factory Usage - Payg`** with all three components — `Platform Fee (Credits)` FIXED 0
 (launch month), `AI Usage (Credits)` USAGE 1 on `ai-llm-token-credits`, `Fleet Compute (Credits)`
-USAGE 1 on `actor-compute-credits` (the sweeper posts `compute_credits` =
-stream-seconds/100, so ₹1/credit is the same ₹0.01/second and the UI reads "₹1 / 1 units"
-exactly like AI Usage) — all INR/MONTHLY, prices backdated to `PRICE_START`. A new org's
+USAGE 1 on `actor-compute-credits` — **FLAT_FEE**, so the sweeper's fractional
+`compute_credits` = stream-seconds/100 bills to the paisa (a 23 s turn = 0.23 credits = ₹0.23;
+₹1/credit is the same ₹0.01/second and the UI reads "₹1 / 1 units" exactly like AI Usage) —
+all INR/MONTHLY, prices backdated to `PRICE_START`. A new org's
 subscription snapshots **3** line items, so cancel-with-invoice produces the usage invoice and the
 wallet debit lands at finalization. Existing orgs keep their old line items **by design**: Flexprice
 offers no subscription price-update path, and the retired rows bill nothing (the ₹83 sums a field
 that no longer carries data; the amount-0 row bills 0). Exception made 2026-12-06: the one live
-demo org still 404ing was re-subscribed by hand (cancel old sub with `skip`, POST a new sub on
-`Software Factory Usage - Payg`), and the chain verified end to end — 3 snapshotted line items, a
-bulk-posted 120 s + 53-credit pair rolled up, and `/v1/invoices/preview` answering
-`total 54.2 = 53 × 1 + 120 × 0.01`.
+demo org still 404ing was re-subscribed by hand (`POST /v1/subscriptions/:id/cancel` with
+`cancellation_type: "immediate"` + invoice policy `skip`, then POST a new sub on
+`Software Factory Usage - Payg` — `billing_period` and `currency` are required on create), and the
+chain verified end to end — 3 snapshotted line items, a bulk-posted 120 s + 53-credit pair rolled
+up, and `/v1/invoices/preview` answering `total 54.2 = 53 × 1 + 120 × 0.01`. Re-done the same
+evening after the FLAT_FEE reprice: a 23 s event previewed `Fleet Compute quantity 0.23 →
+amount 0.23`.
 
 **Invariant on this plan:** 1 token credit = 1 credit = ₹1. The AI Usage row prices the metered sum
 1:1, and the fleet-local callback posts `token_credits` at that scale (`FLEXPRICE_CREDIT_SCALE=1` in
@@ -1588,9 +1592,11 @@ bulk-posted 120 s + 53-credit pair rolled up, and `/v1/invoices/preview` answeri
 managed readers (`services/billing/src/usage-debit-job.js`, `flexprice-reads.js`) divide by, so the
 symphony stack is behavior-identical. Mixing the scales is the failure mode to watch: 100-scale
 events at amount 1 bill 100x the intent; a scale-1 event stream on the managed debit job under-bills
-100x. Fleet Compute sums `compute_credits` (= stream-seconds/100, CEILED per turn — a PACKAGE
-price bills whole packs, so a fractional quantity would round up anyway and a short turn pays a
-₹1 minimum, matching the callback's whole-credit scale) at ₹1 per credit — the same
+100x. Fleet Compute sums `compute_credits` (= stream-seconds/100, carried as a FRACTION — a 23 s
+turn posts 0.23 and pays ₹0.23) at ₹1 per credit; the price row is therefore **FLAT_FEE**, not
+PACKAGE: PACKAGE bills whole packs and ceilings any partial credit (measured live: quantity 2.5
+charged as ₹3), which would silently floor-bill every short turn to a ₹1 minimum. FLAT_FEE charges
+amount × quantity with per-line rounding at INR currency precision (paise). Same
 ₹0.01/second = 36 credits per actor-hour, expressed in credit units. The credits meter is a
 distinct name (`actor-compute-credits`, not a re-created `actor-compute`) because
 `PUT /v1/meters/:id` only edits filters — an aggregation field can never be changed in place, and

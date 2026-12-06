@@ -107,6 +107,8 @@ test('plan step creates both meters, the plan and the three price rows on a fres
   assert.equal(credits.invoice_cadence, 'ARREAR');
   const compute = pricePosts.find((c) => c.body.display_name === COMPUTE_PRICE_NAME)!.body;
   assert.equal(compute.amount, '1');
+  assert.equal(compute.billing_model, 'FLAT_FEE', 'PACKAGE would ceil fractional compute_credits to whole ₹1 packs');
+  assert.equal(compute.transform_quantity, undefined, 'FLAT_FEE bills amount x quantity with no transform');
   assert.equal(compute.meter_id, 'meter_new');
   assert.equal(compute.invoice_cadence, 'ARREAR');
   const fee = pricePosts.find((c) => c.body.display_name === PLATFORM_FEE_PRICE_NAME)!.body;
