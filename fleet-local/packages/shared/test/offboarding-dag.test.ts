@@ -23,6 +23,10 @@ const reverses: Record<OnboardingStepId, OffboardingStepId[]> = {
   attach: ['detach'],
   key: ['key'],
   namespace: ['workspace', 'namespace', 'substrate'],
+  // The plan is a GLOBAL Flexprice object shared by every org (resolved by name), so
+  // per-org teardown must not undo it — cancelling the org's own subscription below is
+  // the only billing teardown an org run owns.
+  plan: [],
   flexprice: ['flexprice'],
   limits: ['flexprice'],
 };
@@ -41,7 +45,7 @@ test('teardown step ids are unique and every dependency is declared', () => {
   }
 });
 
-test('every create step is reversed, and no teardown step undoes nothing', () => {
+test('every org-owned create step is reversed, and no teardown step undoes nothing', () => {
   const covered = new Set(Object.values(reverses).flat());
   assert.deepEqual(
     [...covered].sort(),

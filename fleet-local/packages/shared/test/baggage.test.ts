@@ -42,11 +42,18 @@ test('customer id is the bare org uuid', () => {
 test('onboarding DAG respects dependencies and diagram mapping', () => {
   assert.deepEqual(nextRunnableSteps({}), ['org']);
   const states = { org: { step: 'org', status: 'done', attempt: 1, idempotencyKey: 'k' } } as const;
-  assert.deepEqual(nextRunnableSteps(states).sort(), ['flexprice', 'namespace', 'project']);
+  // flexprice waits on the global plan step; namespace/project do not.
+  assert.deepEqual(nextRunnableSteps(states).sort(), ['namespace', 'plan', 'project']);
+  const withPlan = {
+    ...states,
+    plan: { step: 'plan', status: 'done', attempt: 1, idempotencyKey: 'k' },
+  } as const;
+  assert.ok(nextRunnableSteps(withPlan).includes('flexprice'));
   const diagram = Object.fromEntries(ONBOARDING_STEPS.map((s) => [s.id, s.diagram]));
   assert.equal(diagram.org, 1);
   assert.equal(diagram.namespace, 6);
   assert.equal(diagram.limits, 9);
+  assert.equal(diagram.plan, 10);
   const allDone = Object.fromEntries(
     ONBOARDING_STEPS.map((s) => [s.id, { step: s.id, status: 'done', attempt: 1, idempotencyKey: 'k' }]),
   );

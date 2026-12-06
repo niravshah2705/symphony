@@ -3,6 +3,7 @@ import type { StepExecutor } from '../machine.ts';
 import { orgStep } from './org.ts';
 import { namespaceStep } from './namespace.ts';
 import { projectStep } from './project.ts';
+import { planStep } from './plan.ts';
 import { flexpriceStep } from './flexprice.ts';
 import { keyStep } from './key.ts';
 import { workflowStep } from './workflow.ts';
@@ -14,6 +15,7 @@ export const executors: Record<OnboardingStepId, StepExecutor> = {
   org: orgStep,
   namespace: namespaceStep,
   project: projectStep,
+  plan: planStep,
   flexprice: flexpriceStep,
   key: keyStep,
   workflow: workflowStep,

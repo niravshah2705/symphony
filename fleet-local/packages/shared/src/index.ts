@@ -476,7 +476,11 @@ export const ONBOARDING_STEPS = [
   { id: 'org', diagram: 1, deps: [] },
   { id: 'namespace', diagram: 6, deps: ['org'] },
   { id: 'project', diagram: 2, deps: ['org'] },
-  { id: 'flexprice', diagram: 5, deps: ['org'] },
+  // The billing plan is a GLOBAL Flexprice object shared by every org: resolved by name
+  // first, created once if missing, so a fresh environment reuses it instead of chasing
+  // the per-database plan id the BFF used to read from boot config.
+  { id: 'plan', diagram: 10, deps: ['org'] },
+  { id: 'flexprice', diagram: 5, deps: ['org', 'plan'] },
   { id: 'key', diagram: 8, deps: ['org', 'project'] },
   { id: 'workflow', diagram: 3, deps: ['namespace', 'key'] },
   { id: 'agent', diagram: 7, deps: ['workflow'] },

@@ -9,8 +9,12 @@ function isConflict(err: unknown): boolean {
 }
 
 // Diagram 5: Flexprice customer keyed by the BARE org UUID, a pre-paid INR wallet
-// topped up once (fixed idempotency key), and a subscription on the seeded plan.
+// topped up once (fixed idempotency key), and a subscription on the plan the global
+// plan step resolved by name (`plan` is a declared dependency, so planId is always
+// there — no boot-config plan id to go stale any more).
 export const flexpriceStep: StepExecutor = async (ctx) => {
+  const planId = ctx.results.plan?.planId as string | undefined;
+  if (!planId) throw new Error('flexprice step: plan step result missing');
   const externalId = customerId(ctx.orgId);
   const customer = await flexprice.findOrCreateCustomer(externalId, ctx.orgName);
 
@@ -27,11 +31,8 @@ export const flexpriceStep: StepExecutor = async (ctx) => {
     if (!isConflict(err)) throw err;
   }
 
-  let subscriptionId: string | undefined;
-  if (config.flexpricePlanId) {
-    const existing = await flexprice.findSubscription(customer.id);
-    subscriptionId = existing?.id ?? (await flexprice.createSubscription(customer.id, config.flexpricePlanId)).id;
-  }
+  const existing = await flexprice.findSubscription(customer.id);
+  const subscriptionId = existing?.id ?? (await flexprice.createSubscription(customer.id, planId)).id;
 
   return { customerId: customer.id, externalId, walletId: wallet.id, subscriptionId };
 };

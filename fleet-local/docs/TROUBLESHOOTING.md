@@ -80,6 +80,13 @@ that row existed; it writes the INR line onto `ai-llm-token-credits`).
 Flexprice database mints a new one — so after a re-seed the ConfigMap names a plan that no
 longer exists while `/v1/plans` lists different ids entirely. The BFF reads
 `FLEXPRICE_PLAN_ID` only at boot.
+**Fixed at the root (2026-12-06):** onboarding no longer reads a boot-config plan id. The new
+`plan` wizard step ("Flexprice plan (global)", `onboarding/steps/plan.ts`) resolves the plan by
+name (`FLEXPRICE_PLAN_NAME`, default = the seed's `LiteLLM AI Usage — Payg`), creates the
+plan + `ai-llm-token-credits` meter + token-credits price when missing, and the `flexprice`
+step subscribes on that id — so a fresh or re-seeded database self-heals and every environment
+sharing one Flexprice converges on the same plan. `FLEXPRICE_PLAN_ID` in the ConfigMap now only
+serves `scripts/fixes/*`. Recovery without a BFF redeploy is unchanged:
 **Fix:** `bash scripts/seed-flexprice.sh` — idempotent, resolves the plan by name from
 `deploy/flexprice/prices-plan.json`, patches `cm/fleet-bff-config`, and restarts the BFF. Then
 re-run onboarding (`POST /api/orgs/:id/onboard` re-selects only the steps that are not `done`;
