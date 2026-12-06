@@ -41,10 +41,10 @@ test('excludeByo renders only the rows a sync script is allowed to build', () =>
   assert.deepEqual(
     templates.map((t) => [t.name, t.mcp]),
     [
-      ['mock-coding', ['webfetch']],
-      ['claudish-coding', ['webfetch']],
-      ['codexish-coding', ['webfetch']],
-      ['claude-hitl-coding', [{ name: 'webfetch', requireApproval: true }]],
+      ['mock-coding', ['webfetch', 'a2ui-tools']],
+      ['claudish-coding', ['webfetch', 'a2ui-tools']],
+      ['codexish-coding', ['webfetch', 'a2ui-tools']],
+      ['claude-hitl-coding', [{ name: 'webfetch', requireApproval: true }, 'a2ui-tools']],
     ],
   );
   // The mirror this function replaces omitted the MCP description, so the release lost it
@@ -54,6 +54,11 @@ test('excludeByo renders only the rows a sync script is allowed to build', () =>
       name: 'webfetch',
       description: 'Web page fetch (public internet only)',
       url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp',
+    },
+    {
+      name: 'a2ui-tools',
+      description: 'A2UI v1.0 interactive choice and confirmation surfaces',
+      url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
     },
   ]);
 });

@@ -9,7 +9,7 @@ existing A2uiHitl MessageProcessor with no LLM re-formatting.
 Serves on 0.0.0.0:8000, endpoint /mcp (FastMCP default path).
 """
 
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
@@ -24,7 +24,7 @@ mcp = FastMCP("a2ui-tools", host="0.0.0.0", port=8000, stateless_http=True)
 class Choice(TypedDict):
     id: str
     label: str
-    description: str | None
+    description: NotRequired[str | None]
 
 
 def _a2ui_result(summary: str, messages: list[dict]) -> CallToolResult:

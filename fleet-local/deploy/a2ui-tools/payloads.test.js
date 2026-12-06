@@ -4,12 +4,13 @@
 // literalString, explicitList, MultipleChoice, usageHint — are what broke the
 // original draft of this server, so they are asserted absent by name.
 
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const path = require('node:path');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const PAYLOADS = path.join(__dirname, 'payloads.py');
+const PAYLOADS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'payloads.py');
 const BASIC_CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
 const V1_COMPONENTS = new Set(['Text', 'Button', 'Row', 'Column', 'Card', 'ChoicePicker', 'List', 'Image']);
 
