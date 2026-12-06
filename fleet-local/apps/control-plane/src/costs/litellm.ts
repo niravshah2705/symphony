@@ -11,9 +11,10 @@ export interface LitellmCrossCheck {
 // `spend` is NOT dollars any more. LiteLLM accrues the number it hands to logging hooks —
 // `spend=kwargs.get("response_cost")` in proxy/spend_tracking/spend_tracking_utils.py:851 —
 // and `cost_margin_config` is applied before that, so on a margin-configured gateway these
-// are CREDITS (100 = ₹1), the same unit `token_credits` divides by 100 to produce. The
-// accrued totals of a window that predates the config are still USD, so a cross-check
-// across that boundary is mixed-unit and must not be presented as one currency.
+// are CREDITS (1 credit = ₹1). The fleet-local callback posts `token_credits` at that same
+// unit (FLEXPRICE_CREDIT_SCALE=1); the managed stack's 100-scale wire divides it by 100 to
+// produce it. Accrued totals of a window that predates the config are still USD, so a
+// cross-check across that boundary is mixed-unit and must not be presented as one currency.
 export async function litellmCrossCheck(projectIds: string[]): Promise<LitellmCrossCheck> {
   const globalDaily = await litellm.globalSpendLogs().catch(() => []);
   const teamSpend: Record<string, number> = {};

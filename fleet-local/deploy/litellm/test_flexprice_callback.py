@@ -185,6 +185,28 @@ class CreditsTest(unittest.TestCase):
         self.assertEqual(props["rate_match"], "Default")
         self.assertEqual(props["token_credits"], "5220")  # defaults mirror the claude row
 
+    def test_scale_1_emits_whole_credits(self):
+        saved = fc.CREDIT_SCALE
+        fc.CREDIT_SCALE = 1
+        self.addCleanup(setattr, fc, "CREDIT_SCALE", saved)
+        # Card path: price_run's 5220 (= 52.2 credits) crosses the boundary as ceil(52.2).
+        props = fc._to_event(make_slp())["properties"]
+        self.assertEqual(props["token_credits"], "53")
+        self.assertEqual(props["rate_match"], "Card")
+        # Gateway path: the same number, derived directly from the marked-up spend;
+        # the decimal audit field keeps the raw credit figure.
+        props = fc._to_event(make_slp(response_cost=52.2))["properties"]
+        self.assertEqual(props["token_credits"], "53")
+        self.assertEqual(props["rate_match"], "Gateway")
+        self.assertEqual(props["gateway_spend_credits"], "52.2")
+        # Ceil, not round: a sub-credit paid run must never bill 0.
+        props = fc._to_event(make_slp(response_cost=0.4))["properties"]
+        self.assertEqual(props["token_credits"], "1")
+        # Free stays free: ceil(0) is 0, not 1.
+        props = fc._to_event(make_slp(model_group="mock-gpt", custom_llm_provider="openai",
+                                      response_cost=0.0))["properties"]
+        self.assertEqual(props["token_credits"], "0")
+
     def test_cache_reads_are_not_billed_at_the_input_rate(self):
         counts = fc._token_counts(
             {"usage_object": {"prompt_tokens_details": {"cached_tokens": 20000}}},

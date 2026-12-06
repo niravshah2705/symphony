@@ -91,10 +91,18 @@ export const flexprice = {
     );
     return items(res).filter((w) => w.customer_id === customerId);
   },
+  // A recharge is a PURCHASED_CREDIT_INVOICED top-up, so Flexprice creates the
+  // backing invoice instead of a silent direct credit (DIRECT writes no invoice at
+  // all). scripts/seed-flexprice.sh enables invoice_config
+  // .auto_complete_purchased_credit_transaction, which FINALIZES and pays that
+  // invoice in one shot; payInvoice below is the fallback for a database where the
+  // setting was never written. credits_to_add (not amount): the wallet's
+  // conversion_rate is 1, but naming the credit unit keeps the top-up correct if an
+  // operator ever changes it.
   topupWallet(walletId: string, amount: number, idempotencyKey: string) {
     return fetchJson<{ invoice_id?: string }>(url(`/v1/wallets/${walletId}/top-up`), {
       headers: headers(),
-      body: { amount, currency: 'INR', transaction_reason: 'PURCHASED_CREDIT_DIRECT', idempotency_key: idempotencyKey },
+      body: { credits_to_add: String(amount), currency: 'INR', transaction_reason: 'PURCHASED_CREDIT_INVOICED', idempotency_key: idempotencyKey },
     });
   },
   walletBalance(walletId: string) {

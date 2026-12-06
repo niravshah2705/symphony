@@ -66,11 +66,12 @@ PURCHASED_CREDIT_DIRECT, SUBSCRIPTION_CREDIT_GRANT, CREDIT_NOTE, INVOICE_VOID_RE
 ONETIME,QUARTER,WEEKLY} — bare `"MONTHLY"` accepted; `RECURRING` belongs to
 `billing_cadence`, not `billing_period`. Currency must match the plan's prices.
 **Fix:** `{currency: 'INR', billing_period: 'MONTHLY'}` per user decision (prepaid
-wallet in INR). The plan also needs an INR price, so the seed carries one: originally
-₹83 ≈ USD×1.10 at ~₹83/$ as a FLAT_FEE on the passthrough meter, now the
-`LLM Token Credits (INR)` row of `deploy/flexprice/prices-plan.json` (see item 24
-below — the USD meter is retired, and a rupee-per-*USD* rate applied to a
-credit row would charge 8,300× what the tokens cost). Backdated start_date.
+wallet in INR). The plan also needs INR prices, so the seed carries them: originally
+₹83 ≈ USD×1.10 at ~₹83/$ as a FLAT_FEE on the passthrough meter, now the three
+INR/MONTHLY rows of the `Software Factory Usage - Payg` plan in
+`deploy/flexprice/prices-plan.json` (see T-24 — the line items must all exist BEFORE the
+subscription, and a rupee-per-*USD* rate applied to a credit row charges 8,300× what the
+tokens cost). Backdated start_date.
 **Script:** `scripts/fixes/t06-flexprice-inr.sh` (repairs a cluster seeded before
 that row existed; it writes the INR line onto `ai-llm-token-credits`).
 
@@ -82,8 +83,8 @@ longer exists while `/v1/plans` lists different ids entirely. The BFF reads
 `FLEXPRICE_PLAN_ID` only at boot.
 **Fixed at the root (2026-12-06):** onboarding no longer reads a boot-config plan id. The new
 `plan` wizard step ("Flexprice plan (global)", `onboarding/steps/plan.ts`) resolves the plan by
-name (`FLEXPRICE_PLAN_NAME`, default = the seed's `LiteLLM AI Usage — Payg`), creates the
-plan + `ai-llm-token-credits` meter + token-credits price when missing, and the `flexprice`
+name (`FLEXPRICE_PLAN_NAME`, default = the seed's `Software Factory Usage - Payg`), ensures the
+two plan meters + the three price rows and creates the plan when missing, and the `flexprice`
 step subscribes on that id — so a fresh or re-seeded database self-heals and every environment
 sharing one Flexprice converges on the same plan. `FLEXPRICE_PLAN_ID` in the ConfigMap now only
 serves `scripts/fixes/*`. Recovery without a BFF redeploy is unchanged:
@@ -689,10 +690,11 @@ trail of why each line exists.
     cluster had a manual `scripts/fixes/t06-flexprice-inr.sh` patch that added an
     INR line on the `LLM Passthrough Cost (untagged)` meter; that meter and price are
     retired (credits are the ledger unit, so ₹83 per USD re-derived ₹83 per *credit*).
-    The INR/MONTHLY line the subscription needs is now `LLM Token Credits (INR)` in
-    `deploy/flexprice/prices-plan.json`, attached to `ai-llm-token-credits` by index —
-    a row removed from one file must be removed at the same index in the other, and
-    `t06` only exists to repair a cluster that predates it. Recovery:
+    The INR/MONTHLY rows the subscription needs are now all three rows of
+    `Software Factory Usage - Payg` in `deploy/flexprice/prices-plan.json`, each routing to
+    its meter by the row's own `meter_name` field — the index lockstep with meters.json is
+    gone — and `t06` only exists to repair a cluster that predates it. The 404 sibling of
+    this failure at BILL time is T-24. Recovery:
     re-run `scripts/seed-flexprice.sh`.
 25. **Chat fails; LiteLLM 500 `OpenAIException - Connection error` /
     `socket.gaierror` for model `mock-gpt`:** `deploy/litellm/llm-mock.yaml`
@@ -800,14 +802,18 @@ trail of why each line exists.
     (`Gateway|Card|Provider|Default|ZeroSpend|NotBilled|Missing`) + `gateway_spend_credits` +
     `missing_fields`. `ZeroSpend` is the disagreement case — the cost map answered 0 for a model
     the card prices — and it bills the card figure and warns rather than billing a free run.
-    `seed-flexprice.sh` adds the `ai-llm-token-credits` meter (SUM of `token_credits` on
-    `ai.usage` — the name is load-bearing: `services/billing/src/flexprice-reads.js` resolves the
-    credit meter by name, and `scripts/flexprice-provision.js` publishes the same name on the
-    platform stack) and the `LLM Token Credits (INR)` price at **amount 0**, which is the plan's
-    only INR/MONTHLY line: the ₹83-per-USD `LLM Passthrough Cost` meter and price are retired
-    from the seed, because under credits that row charges ₹83 per *credit*. A cluster that still
-    has it published must retire it in the same release that sets `USAGE_DEBIT_ENABLED`, or the
-    tokens are billed twice. Cutover is that amount → `0.01` (100 token credits = ₹1).
+    `seed-flexprice.sh` adds the plan's two meters — `ai-llm-token-credits` (SUM of
+    `token_credits` on `ai.usage` — the name is load-bearing: `services/billing/src/flexprice-reads.js`
+    resolves the credit meter by name, and `scripts/flexprice-provision.js` publishes the same name on the
+    platform stack) and `actor-compute-credits` (SUM of `compute_credits` = stream-seconds/100 on
+    `fleet.actor_compute`, posted by the sweeper) — and the
+    three-row `Software Factory Usage - Payg` plan (T-24). The old `LLM Token Credits (INR)` price at
+    **amount 0** and the ₹83-per-USD `LLM Passthrough Cost` row are retired with the
+    "LiteLLM AI Usage — Payg" plan, because under credits that row charges ₹83 per *credit*. A cluster
+    that still has it published must retire it in the same release that sets `USAGE_DEBIT_ENABLED`, or
+    the tokens are billed twice. The fleet-local cutover landed as `AI Usage (Credits)` at **amount 1**
+    with the callback at `FLEXPRICE_CREDIT_SCALE=1`: 1 token credit = 1 credit = ₹1 (the managed stack
+    keeps the 100-scale wire).
     (c) **Failures billed as usage.** `slp["status"]` is now carried as `status` with
     `error_type` from `error_information.error_class`; a failed call emits
     `token_credits=0`, `rate_match=NotBilled`, `ai_call_count=1`. `error_message` is
@@ -1542,6 +1548,88 @@ listing both the unknown ids and the valid ones (this is how a stale UI list is 
 asserts `scripts/fixes/_catalog.sh` — the bash mirror of the same rules — produces the values
 document `tenant-values.ts` renders, because a sync script that read `FLEET_MODELS` alone would
 re-provision exactly the agents this selection removed.
+
+## T-24 Flexprice 404 — "No subscription line items found for matched prices" (wallet never drops)
+
+**Symptom:** every usage-invoice call for an org — `POST /v1/invoices/preview` with the
+subscription id, the offboarding cancel with `cancel_immediately_invoice_policy=generate_invoice`,
+and the period-end finalize — answers
+`404 {"code":"not_found","message":"No subscription line items found for matched prices"}` once
+`fleet.actor_compute` events exist. The events themselves ingest with 202, yet the wallet balance
+never moves. Offboarding's `isAlreadyGone` swallows any 404 (`offboarding/steps.ts`), so teardown
+looks clean while the final invoice was never produced.
+
+**Cause (verified live):** a subscription's line items are **snapshotted from the plan's prices at
+create time**, never resolved at usage time. Orgs sat on "LiteLLM AI Usage — Payg", whose only
+INR/MONTHLY rows were the retired ₹83 `LLM Passthrough Cost (INR)` and the amount-0
+`LLM Token Credits (INR)`; the only `actor-compute` USAGE price on the database belonged to a stray
+"test" plan. So `fleet.actor_compute` usage matched a meter with a price but no subscription line
+item → 404. The T-06 400 "No prices match the subscription criteria" is the same mechanism at
+subscribe time; this 404 is its sibling at bill time.
+
+**Fix (new orgs only, operator decision):** the onboarding `plan` step now ensures
+**`Software Factory Usage - Payg`** with all three components — `Platform Fee (Credits)` FIXED 0
+(launch month), `AI Usage (Credits)` USAGE 1 on `ai-llm-token-credits`, `Fleet Compute (Credits)`
+USAGE 1 on `actor-compute-credits` (the sweeper posts `compute_credits` =
+stream-seconds/100, so ₹1/credit is the same ₹0.01/second and the UI reads "₹1 / 1 units"
+exactly like AI Usage) — all INR/MONTHLY, prices backdated to `PRICE_START`. A new org's
+subscription snapshots **3** line items, so cancel-with-invoice produces the usage invoice and the
+wallet debit lands at finalization. Existing orgs keep their old line items **by design**: Flexprice
+offers no subscription price-update path, and the retired rows bill nothing (the ₹83 sums a field
+that no longer carries data; the amount-0 row bills 0). Exception made 2026-12-06: the one live
+demo org still 404ing was re-subscribed by hand (cancel old sub with `skip`, POST a new sub on
+`Software Factory Usage - Payg`), and the chain verified end to end — 3 snapshotted line items, a
+bulk-posted 120 s + 53-credit pair rolled up, and `/v1/invoices/preview` answering
+`total 54.2 = 53 × 1 + 120 × 0.01`.
+
+**Invariant on this plan:** 1 token credit = 1 credit = ₹1. The AI Usage row prices the metered sum
+1:1, and the fleet-local callback posts `token_credits` at that scale (`FLEXPRICE_CREDIT_SCALE=1` in
+`deploy/litellm/values-base.yaml`). The shared callback file still **defaults to the 100 scale** the
+managed readers (`services/billing/src/usage-debit-job.js`, `flexprice-reads.js`) divide by, so the
+symphony stack is behavior-identical. Mixing the scales is the failure mode to watch: 100-scale
+events at amount 1 bill 100x the intent; a scale-1 event stream on the managed debit job under-bills
+100x. Fleet Compute sums `compute_credits` (= stream-seconds/100, CEILED per turn — a PACKAGE
+price bills whole packs, so a fractional quantity would round up anyway and a short turn pays a
+₹1 minimum, matching the callback's whole-credit scale) at ₹1 per credit — the same
+₹0.01/second = 36 credits per actor-hour, expressed in credit units. The credits meter is a
+distinct name (`actor-compute-credits`, not a re-created `actor-compute`) because
+`PUT /v1/meters/:id` only edits filters — an aggregation field can never be changed in place, and
+a same-name reuse pointing at `duration_seconds` would bill ₹1/second, 100x the intent. The sweeper
+keeps emitting `duration_seconds` for the costs breakdown and the legacy seconds-summing rows.
+
+**Wallet recharge = invoiced top-up:** onboarding recharges with
+`PURCHASED_CREDIT_INVOICED` (clients/flexprice.ts) so every credit purchase carries an invoice, and
+`scripts/seed-flexprice.sh` upserts `invoice_config.auto_complete_purchased_credit_transaction=true`
+to FINALIZE+pay it in one shot — fleet-local runs no gateway, and an invoiced top-up without that
+flag is exactly how a `Payment status PENDING` one-off ("Purchase N Credits") gets left in the
+invoicing list. `PUT /v1/invoices/:id/payment {"payment_status":"SUCCEEDED"}` settles such an
+invoice by hand. The seed also fills `wallet_topup_config.min_topup_amount_per_currency.INR` (a
+fresh environment ships USD only). Wallets themselves are already `PRE_PAID` at create
+(`createWallet` body); the UI "Wallet configuration" page reads the two settings above.
+
+**Separate gotcha — invoices and usage read ZERO even after events landed:** the rollup consumer for
+the BULK path never ran. Measured on the live cluster: the `flexprice` namespace has **no app
+ConfigMap** — the containers read the image's baked `/app/config/config.yaml` with `FLEXPRICE_`-prefixed
+env overrides — and the baked config ships `meter_usage_tracking.enabled: true` (topic `events`) but
+`bulk_meter_usage_tracking.enabled: false`. Every fleet event arrives via `/v1/events/bulk` onto
+`events_bulk`, so nothing subscribed: `/v1/events/usage` (which computes live from the events store)
+showed 15.187 s while `meter_usage` in ClickHouse stayed empty and invoice lines read zero. Repair
+(applied 2026-12-06; durable in `deploy/flexprice/helm/values-kind.yaml` + `compose.yaml` as
+`FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED` — the chart has NO `bulkMeterUsageTracking` value, so
+the env override is the only lever):
+
+```bash
+kubectl -n flexprice set env deploy/flexprice-consumer FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED=true
+kubectl -n flexprice rollout status deploy/flexprice-consumer
+```
+
+Two more measured rules of the same gap: the `v1_bulk_meter_usage_tracking` group starts at the
+LATEST offset, so events ingested before the consumer ran never re-enter the rollup — post fresh
+usage (dedup is at the `event_id`, so re-posting an already-ingested id is dropped, not double-billed);
+and `meter_usage` rows are keyed by the event's **`external_customer_id` string**, so the event must
+carry the customer's `external_id` (the org id onboarding sets) or the invoice matches nothing even
+after a successful rollup. Cancel policies are spelled `generate_invoice` | `skip` — `no_invoice` is
+a 400.
 
 ---
 
