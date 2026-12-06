@@ -35,7 +35,9 @@
       "billing_model": "PACKAGE",
       "meter_name": "ai-llm-token-credits",
       "invoice_cadence": "ARREAR",
-      "transform_quantity": { "divide_by": 1 },
+      "transform_quantity": {
+        "divide_by": 1
+      },
       "description": "The AI money carrier: 1 token credit = 1 credit = ₹1, so the per-unit amount is 1 and the invoice line IS the metered sum. Requires the callback at FLEXPRICE_CREDIT_SCALE=1 (fleet-local litellm env): the same file defaults to the 100-scale figure the managed stack reads, and a 100-scale event on a per-unit price of 1 would bill 100x the intent. Per-unit pricing on a SUM meter is PACKAGE + divide_by 1: bare FLAT_FEE charges once per window regardless of quantity and PER_UNIT is refused 400 on a SUM aggregation (measured, flexprice-provision.js)."
     },
     {
@@ -48,11 +50,10 @@
       "price_unit_type": "FIAT",
       "billing_period": "MONTHLY",
       "billing_period_count": 1,
-      "billing_model": "PACKAGE",
+      "billing_model": "FLAT_FEE",
       "meter_name": "actor-compute-credits",
       "invoice_cadence": "ARREAR",
-      "transform_quantity": { "divide_by": 1 },
-      "description": "Fleet actor compute at 1 credit per compute credit = ₹1 per 100 stream-seconds (the sweeper posts compute_credits = duration_seconds/100, so the economics stay 0.01/second = 36 credits per actor-hour, and the UI reads ₹1 / 1 units exactly like AI Usage). Its meter sums the compute_credits property, NOT duration_seconds — meters refuse an aggregation-field change over REST (PUT /v1/meters/:id only edits filters), which is why the meter is a distinct name `actor-compute-credits` and not a re-creation of the old `actor-compute` row: a name-reused meter would silently bind the price to the seconds sum at ₹1/second, a 100x mis-bill. The row this replaces was the ₹83-per-USD `LLM Passthrough Cost (INR)` line: the field it summed no longer exists, and the only actor-compute price on the live database sat on a stray \"test\" plan — so `fleet.actor_compute` usage matched no subscription line item and every usage-invoice call answered 404. Subscription line items are snapshotted at create time, which is why the fix is this plan for new orgs rather than an edit to the old one."
+      "description": "Fleet actor compute at ₹1 per compute credit: 100 stream-seconds = 1 credit, carried as a fraction (the sweeper posts compute_credits = duration_seconds/100, so a 23s turn posts 0.23 and pays ₹0.23; the economics stay ₹0.01/second = ₹36 per actor-hour and the UI reads ₹1 / 1 units exactly like AI Usage). FLAT_FEE rather than PACKAGE because PACKAGE bills whole packs and ceilings any partial credit (measured live: quantity 2.5 charged as ₹3); FLAT_FEE charges amount x quantity with per-line rounding at INR currency precision (paise). Its meter sums the compute_credits property, NOT duration_seconds — meters refuse an aggregation-field change over REST (PUT /v1/meters/:id only edits filters), which is why the meter is a distinct name `actor-compute-credits` and not a re-creation of the old `actor-compute` row: a name-reused meter would silently bind the price to the seconds sum at ₹1/second, a 100x mis-bill. The row this replaces was the ₹83-per-USD `LLM Passthrough Cost (INR)` line: the field it summed no longer exists, and the only actor-compute price on the live database sat on a stray \"test\" plan — so `fleet.actor_compute` usage matched no subscription line item and every usage-invoice call answered 404. Subscription line items are snapshotted at create time, which is why the fix is this plan for new orgs rather than an edit to the old one."
     }
   ]
 }

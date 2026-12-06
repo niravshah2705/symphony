@@ -13,11 +13,14 @@ import type { StepExecutor } from '../machine.ts';
 // subscription criteria"): a FIXED platform fee of 0 for the launch month, the AI Usage
 // credit line (1 token credit = 1 credit = ₹1 on meter ai-llm-token-credits), and Fleet
 // Compute at ₹1 per compute credit on meter actor-compute-credits (the sweeper posts
-// compute_credits = stream-seconds/100, so the rate stays ₹0.01/second = 36 credits per
-// actor-hour while the unit reads the same as AI Usage). The meter is a distinct NAME,
-// not a re-created `actor-compute`: PUT /v1/meters/:id only edits filters, so the old
-// seconds-summing row can never be pointed at the new property — and a same-name reuse
-// with the old field would bill ₹1/second, 100x the intent. Every row must exist
+// compute_credits = stream-seconds/100 as a fraction, so a 23s turn pays ₹0.23 and the
+// rate stays ₹0.01/second = 36 credits per actor-hour). That fractional billing is why
+// the compute row is FLAT_FEE, not PACKAGE: a PACKAGE price bills whole packs, ceiling
+// any partial credit up (quantity 2.5 charged as ₹3, measured live). The meter is a
+// distinct NAME, not a re-created `actor-compute`: PUT /v1/meters/:id only edits
+// filters, so the old seconds-summing row can never be pointed at the new property —
+// and a same-name reuse with the old field would bill ₹1/second, 100x the intent.
+// Every row must exist
 // BEFORE the subscription: Flexprice snapshots the plan's prices into the subscription's
 // line items at create time, and a usage event whose meter has no line item on the sub
 // makes every usage-invoice call answer 404 — "No subscription line items found for
@@ -101,10 +104,9 @@ export const computePriceBody = (planId: string, meterId: string) => ({
   price_unit_type: 'FIAT',
   billing_period: 'MONTHLY',
   billing_period_count: 1,
-  billing_model: 'PACKAGE',
+  billing_model: 'FLAT_FEE',
   meter_id: meterId,
   invoice_cadence: 'ARREAR',
-  transform_quantity: { divide_by: 1 },
   start_date: PRICE_START,
 });
 
