@@ -2997,6 +2997,7 @@ function drawRepoRail(host) {
 
 const LANE_POLL_MS = 3000;
 const LANE_RUNS_SHOWN = 6;
+const lanePlural = (count, word) => `${count} ${count === 1 ? word : `${word}s`}`;
 
 const LANE_KIND_LABELS = {
   start: 'Start',
@@ -3135,6 +3136,7 @@ let laneRunError = null;
 let laneRuns = null;         // summary rows for the bound graph
 let laneNotices = null;      // a refused start's diagnosis, when no row was written
 let laneActionError = null;
+let laneBrief = '';          // the typed brief survives its own refusal: retyping it is not feedback
 let laneHost = null;
 let laneTimer = null;
 let laneRenderSeq = 0;
@@ -3161,6 +3163,7 @@ function resetLane() {
   laneRuns = null;
   laneNotices = null;
   laneActionError = null;
+  laneBrief = '';
   laneHost = null;
   laneRenderSeq += 1;
   laneBusy = false;
@@ -3276,13 +3279,26 @@ function adoptLaneRun(runId) {
   return loadLaneRun(true);
 }
 
+/**
+ * Repaint wherever the rail actually stands. With no row there is nothing to watch, so a
+ * refused start has to land back on the brief with its error and its diagnosis attached —
+ * painting the run view instead would show "Loading this lane…" over a lane that never
+ * existed, which is the one state that hides the answer the operator came for.
+ */
+function repaintLane(host) {
+  if (!host) return;
+  if (laneRun) return paintLaneRail(host);
+  if (laneWorkflowId) return paintLaneIdle(host, laneCapability || {});
+  renderLaneRail(host);
+}
+
 /** Every action here is a re-entry into the row: the response is the newest truth, and a
  *  refusal arrives with its own code so the rail can say which kind of "no" it was. */
 function runLaneAction(action, label) {
   if (laneBusy) return Promise.resolve(false);
   laneBusy = true;
   laneActionError = null;
-  if (laneHost) paintLaneRail(laneHost);
+  repaintLane(laneHost);
   return action()
     .then((payload) => {
       if (payload && payload.run) {
@@ -3306,7 +3322,7 @@ function runLaneAction(action, label) {
     })
     .finally(() => {
       laneBusy = false;
-      if (railState.mode === 'lane' && laneHost) paintLaneRail(laneHost);
+      if (railState.mode === 'lane') repaintLane(laneHost);
     });
 }
 
@@ -3360,6 +3376,7 @@ function renderLaneRail(host) {
       laneRuns = null;
       laneNotices = null;
       laneActionError = null;
+      laneBrief = '';
       stopLanePoll();
     }
     if (!laneWorkflowId) {
@@ -3429,6 +3446,7 @@ function paintLanePicker(host, graphs, capability) {
     laneRunError = null;
     laneNotices = null;
     laneActionError = null;
+    laneBrief = '';
     stopLanePoll();
     renderLaneRail(host);
   });
@@ -3445,6 +3463,8 @@ function paintLaneIdle(host, capability) {
     maxlength: String(2000),
     placeholder: 'Optional brief for the entry step — what should this lane do?',
   });
+  brief.value = laneBrief;
+  brief.addEventListener('input', () => { laneBrief = brief.value; });
   const start = el('button', { class: 'btn primary lane-start', type: 'button', disabled: laneBusy ? 'disabled' : null }, 'Start lane');
   start.addEventListener('click', () => {
     void runLaneAction(() => api.startWorkflowRun(laneWorkflowId, {
@@ -3495,7 +3515,7 @@ function laneHistoryBlocks(host, capability) {
       el('div', {}, [
         el('small', {}, `${formatTime(row.startedAt)} · ${row.nodeCount} steps`),
         el('strong', {}, row.status),
-        el('p', {}, `${counts.settled || 0} settled · ${counts.running || 0} running · ${counts.waiting || 0} holding · ${counts.pending || 0} waiting to start${row.unmetCount ? ` · ${row.unmetCount} not run` : ''}${row.warningCount ? ` · ${row.warningCount} cautions` : ''}`),
+        el('p', {}, `${counts.settled || 0} settled · ${counts.running || 0} running · ${counts.waiting || 0} holding · ${counts.pending || 0} waiting to start${row.unmetCount ? ` · ${row.unmetCount} not run` : ''}${row.warningCount ? ` · ${lanePlural(row.warningCount, 'caution')}` : ''}`),
         row.error ? el('p', { class: 'lane-error' }, row.error) : null,
       ]),
     ]);
@@ -3510,6 +3530,17 @@ function laneHistoryBlocks(host, capability) {
   return blocks;
 }
 
+/** A refusal names the step by id, because that is what a plan carries. The row has the
+ *  name a few pixels below, so the table reads the name from it when the row is the carrier;
+ *  a refusal that never wrote a row can only show the id, and says that rather than guessing. */
+function laneStepLabel(source, nodeId) {
+  if (!nodeId) return 'step';
+  const node = source && Array.isArray(source.nodes)
+    ? source.nodes.find((row) => row.nodeId === nodeId)
+    : null;
+  return (node && node.name) || nodeId;
+}
+
 /** The unmet/warning tables. Always rendered when non-empty: a green lane that silently
  *  skipped steps is the failure mode this whole surface exists to avoid. */
 function laneDiagnosisBlocks(source, tail) {
@@ -3519,7 +3550,7 @@ function laneDiagnosisBlocks(source, tail) {
     blocks.push(el('details', { class: 'lane-unmet', open: 'open' }, [
       el('summary', {}, `${unmet.length} step${unmet.length === 1 ? '' : 's'} will not run`),
       el('ul', {}, unmet.map((row) => el('li', {}, [
-        el('strong', {}, row.nodeId || 'step'),
+        el('strong', {}, laneStepLabel(source, row.nodeId)),
         el('span', {}, ` — ${LANE_REASON_LABELS[row.reason] || row.reason || 'not runnable'}`),
         row.detail && row.detail !== row.reason ? el('p', {}, row.detail) : null,
       ]))),
