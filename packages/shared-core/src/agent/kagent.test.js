@@ -330,19 +330,77 @@ test('apply gives up rather than looping when the object keeps moving', async ()
   await assert.rejects(() => client.publishProfile(FULL_PROFILE), /changed on every attempt/);
 });
 
-test('capabilities lists live cluster objects for the palette', async () => {
-  const names = { harnesses: ['claude-code', 'codex'], modelconfigs: ['default-model-config'], remotemcpservers: ['kagent-tool-server'], agenttemplates: ['tpl-a'] };
-  const { client } = stubClient(async (method, url) => {
+const API_GROUP = { versions: [{ version: 'v1alpha2', served: true, storage: false }, { version: 'v1alpha3', served: true, storage: true }] };
+
+test('capabilities lists every kind a designed binding can point at', async () => {
+  const names = {
+    harnesses: ['claude-code', 'codex'],
+    modelconfigs: ['default-model-config'],
+    remotemcpservers: ['kagent-tool-server'],
+    agenttemplates: ['tpl-a'],
+    // The two the palette never asked for and the preflight does: an Agent name
+    // that is already taken, and the EgressPolicy a node references by name.
+    agents: ['full-lifecycle-code'],
+    egresspolicies: ['deny-cluster-egress'],
+  };
+  const { client, calls } = stubClient(async (method, url) => {
+    if (url === '/apis/api.kagent.dev') return { status: 200, body: API_GROUP, text: '' };
     const plural = url.split('/').pop();
     return { status: 200, body: { items: (names[plural] || []).map((name) => ({ metadata: { name } })) }, text: '' };
   });
   assert.deepEqual(await client.capabilities(), {
     namespace: 'kagent',
+    api: { ok: true, group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha2', 'v1alpha3'], storage: 'v1alpha3' },
     harnesses: ['claude-code', 'codex'],
     modelConfigs: ['default-model-config'],
     remoteMcpServers: ['kagent-tool-server'],
     agentTemplates: ['tpl-a'],
+    agents: ['full-lifecycle-code'],
+    egressPolicies: ['deny-cluster-egress'],
   });
+  assert.equal(calls.filter((row) => row.method === 'GET').length, 7, 'six collections and one group discovery');
+  assert.ok(!('problems' in await client.capabilities()), 'a clean read invents no problem list');
+});
+
+test('a kind the cluster does not have leaves the other five readable', async () => {
+  const { client } = stubClient(async (method, url) => {
+    if (url === '/apis/api.kagent.dev') return { status: 200, body: API_GROUP, text: '' };
+    if (url.endsWith('/egresspolicies')) return { status: 404, body: null, text: 'the server could not find the requested resource' };
+    const plural = url.split('/').pop();
+    return { status: 200, body: { items: (plural === 'agents' ? [] : ['x']).map((name) => ({ metadata: { name } })) }, text: '' };
+  });
+  const caps = await client.capabilities();
+  assert.deepEqual(caps.egressPolicies, []);
+  assert.deepEqual(caps.harnesses, ['x'], 'an older release without one CRD must not blank the dropdowns that work');
+  assert.deepEqual(caps.problems, [{ kind: 'egressPolicy', error: 'kagent list egressPolicy failed: 404 the server could not find the requested resource' }]);
+});
+
+test('nothing answering at all is a failure, not six empty lists', async () => {
+  const { client } = stubClient(async (method, url) => (url === '/apis/api.kagent.dev'
+    ? { status: 200, body: API_GROUP, text: '' }
+    : { status: 403, body: null, text: 'cannot list resources' }));
+  await assert.rejects(() => client.capabilities(), /403.*cannot list resources/);
+});
+
+test('discoverApiVersions separates an absent group from a wrong version', async () => {
+  const missing = stubClient(async () => ({ status: 404, body: null, text: 'the server could not find the requested resource' }));
+  assert.deepEqual(await missing.client.discoverApiVersions(), {
+    ok: false, code: 'kagent_crd_missing', group: 'api.kagent.dev', expected: 'v1alpha3', served: [], storage: '',
+  }, 'nothing installed at all: the fix is to install kagent');
+
+  const old = stubClient(async () => ({ status: 200, body: { versions: [{ version: 'v1alpha1', served: true, storage: true }] }, text: '' }));
+  assert.deepEqual(await old.client.discoverApiVersions(), {
+    ok: false, code: 'kagent_version_mismatch', group: 'api.kagent.dev', expected: 'v1alpha3', served: ['v1alpha1'], storage: 'v1alpha1',
+  }, 'installed at another version: the CRs would be refused, not missing');
+
+  const refused = stubClient(async () => ({ status: 403, body: null, text: 'forbidden' }));
+  const denied = await refused.client.discoverApiVersions();
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'kagent_api_unreadable');
+  assert.match(denied.error, /403 forbidden/);
+
+  const down = stubClient(async () => { throw new Error('socket hang up'); });
+  assert.equal((await down.client.discoverApiVersions()).code, 'kagent_api_unreadable', 'a dead cluster is an answer, not an exception');
 });
 
 test('get returns null on 404 and list throws with the server message on anything else', async () => {

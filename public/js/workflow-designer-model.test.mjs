@@ -280,6 +280,29 @@ test('summarizes connected components, roots, and standalone nodes', () => {
   assert.deepEqual(summary.rootNodeIds, ['a', 'd']);
 });
 
+test('start and end bounds are creatable, hold no component, and join the lane', () => {
+  const deps = deterministicDeps();
+  const base = createWorkflow({ id: 'flow', name: 'Flow' }, deps);
+  const start = addNode(base, { kind: 'start', x: 10, y: 20 }, deps);
+  assert.equal(start.ok, true, start.error);
+  assert.equal(start.node.name, 'Start');
+  assert.equal(start.node.refId, null, 'a bound references no agent or context');
+  const step = addNode(start.workflow, { kind: 'agent', refId: 'research', name: 'Research', x: 200, y: 20 }, deps);
+  const end = addNode(step.workflow, { kind: 'end', x: 400, y: 20 }, deps);
+  assert.equal(end.ok, true, end.error);
+  assert.equal(end.node.name, 'End');
+  assert.equal(end.node.refId, null);
+  const first = addEdge(end.workflow, { source: start.node.id, target: step.node.id }, deps);
+  const second = addEdge(first.workflow, { source: step.node.id, target: end.node.id }, deps);
+  assert.equal(second.ok, true, second.error);
+  // The bounds are read as lane ends, not as orphan cards; a kind the canvas
+  // silently dropped would leave them missing here with no error raised.
+  const summary = graphSummary(second.workflow);
+  assert.deepEqual(summary.standaloneNodeIds, []);
+  assert.deepEqual(summary.rootNodeIds, [start.node.id]);
+  assert.equal(summary.componentCount, 1);
+});
+
 test('custom agent CRUD allows structured guidance, cascades edits, and blocks referenced deletion', () => {
   const deps = deterministicDeps();
   let state = createInitialState();
@@ -513,6 +536,8 @@ test('v2 gate, prompt-append, connector and persona helpers agree with the serve
     }
   }
   assert.deepEqual([...v2.WORKFLOW_NODE_KINDS_V2], [...serverModel.WORKFLOW_NODE_KINDS_V2]);
+  assert.deepEqual([...v2.NODE_KINDS_WITHOUT_REF], [...serverModel.NODE_KINDS_WITHOUT_REF]);
+  assert.deepEqual({ ...v2.NODE_KIND_DEFAULT_NAMES }, { ...serverModel.NODE_KIND_DEFAULT_NAMES });
   assert.deepEqual([...v2.WORKFLOW_NODE_BACKENDS], [...serverModel.WORKFLOW_NODE_BACKENDS]);
   assert.deepEqual([...v2.TASK_TIERS], [...serverModel.TASK_TIERS]);
   // The family vocabulary is served data now (agent/registry/model-families.json),

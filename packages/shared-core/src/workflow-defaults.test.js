@@ -18,21 +18,29 @@ test('every default workflow is a valid v2 graph', () => {
   }
 });
 
-test('the global full-lifecycle lane is the five-stage locked canonical workflow', () => {
+test('the global full-lifecycle lane is the bounded locked canonical workflow', () => {
   const wf = defaults.DEFAULT_FULL_LIFECYCLE_WORKFLOW;
   assert.equal(wf.id, 'full-lifecycle');
   assert.equal(wf.name, 'Full lifecycle - Ideation to Deploy');
   assert.equal(wf.scope, 'global');
   assert.equal(wf.locked, true);
-  assert.deepEqual(wf.nodes.map((node) => node.id), ['analyze', 'plan', 'code', 'deploy', 'observe']);
-  assert.deepEqual(wf.nodes.map((node) => node.name), ['Analyze', 'Plan', 'Code', 'Deploy', 'Observe']);
-  // Strictly linear: four edges, one per step, so the lane has no branch a tenant
+  assert.deepEqual(wf.nodes.map((node) => node.id), ['start', 'analyze', 'plan', 'code', 'deploy', 'observe', 'end']);
+  assert.deepEqual(wf.nodes.map((node) => node.name), ['Start', 'Analyze', 'Plan', 'Code', 'Deploy', 'Observe', 'End']);
+  // Strictly linear: one edge per hop, so the lane has no branch a tenant
   // could mistake for an optional stage.
   assert.deepEqual(wf.edges.map((edge) => `${edge.source}->${edge.target}`), [
-    'analyze->plan', 'plan->code', 'code->deploy', 'deploy->observe',
+    'start->analyze', 'analyze->plan', 'plan->code', 'code->deploy', 'deploy->observe', 'observe->end',
   ]);
   const profileIds = new Set(defaults.DEFAULT_AGENT_PROFILES.map((profile) => profile.id));
   for (const node of wf.nodes) {
+    if (node.kind === 'start' || node.kind === 'end') {
+      // A lane bound carries no component and no runtime binding — which is
+      // precisely why renderWorkflowCrs never renders a CR for it.
+      assert.equal(node.refId, null, `${node.id} must not reference a component`);
+      assert.equal(node.backend, undefined, `${node.id} must not carry a backend`);
+      assert.equal(node.kagentSpec, undefined, `${node.id} must not carry a kagent spec`);
+      continue;
+    }
     assert.equal(node.kind, 'agent', `${node.id} must be an agent step`);
     assert.ok(profileIds.has(node.refId), `${node.id} references a profile the platform does not ship`);
     // kagent on every node: the lane is the surface that materializes Agent +

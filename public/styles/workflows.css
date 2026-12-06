@@ -393,6 +393,8 @@ body[data-route='workflows'] #view {
 .workflow-palette-icon .icon { width: 13px; height: 13px; }
 .workflow-palette-icon--approval { color: var(--amber); }
 .workflow-palette-icon--environment { color: var(--green); }
+.workflow-palette-icon--start { color: var(--accent-2); }
+.workflow-palette-icon--end { color: var(--green); }
 .workflow-palette-copy { min-width: 0; display: block; }
 .workflow-palette-copy strong {
   display: block;
@@ -667,6 +669,12 @@ body.workflow-dragging * { cursor: grabbing !important; }
 .workflow-node--environment,
 .workflow-node[data-node-kind='environment'],
 .workflow-node[data-node-type='environment'] { --workflow-node-accent: var(--green); }
+.workflow-node--start,
+.workflow-node[data-node-kind='start'],
+.workflow-node[data-node-type='start'] { --workflow-node-accent: var(--accent-2); }
+.workflow-node--end,
+.workflow-node[data-node-kind='end'],
+.workflow-node[data-node-type='end'] { --workflow-node-accent: var(--green); }
 .workflow-node.is-standalone,
 .workflow-node[data-standalone='true'] {
   border-style: dashed;
@@ -1005,6 +1013,29 @@ body.workflow-dragging * { cursor: grabbing !important; }
   font-size: 8px;
   text-align: center;
 }
+/* Start and End bound the lane instead of doing work in it, so they are drawn as
+   a narrow pill: marker glyph, name, status, and the one-line note of what the
+   lane takes or hands back. --port-y must equal MARKER_NODE_ANCHOR_Y in
+   views/workflows.js — the edge is drawn from the JS constant, the port is
+   placed from CSS, and only the pair keeps them on the same line. */
+.workflow-node--start,
+.workflow-node--end {
+  --port-y: 28px;
+  width: 178px;
+  min-height: 0;
+}
+.workflow-node-marker { padding: 14px 10px 6px; }
+.workflow-node-marker .workflow-node-title { font-size: 12px; }
+.workflow-node-marker .workflow-node-status { min-width: 0; min-height: 18px; padding: 2px 6px; }
+.workflow-node-marker-body {
+  min-height: 0;
+  max-height: none;
+  padding: 0 10px 9px;
+  border-top: 0;
+  background: transparent;
+  font-size: 8.5px;
+  -webkit-line-clamp: 2;
+}
 .workflow-node-configure {
   display: inline-flex;
   align-items: center;
@@ -1175,6 +1206,46 @@ body.workflow-dragging * { cursor: grabbing !important; }
 .workflow-field-grid .workflow-field { margin-bottom: 0; }
 /* kagent surface: what the namespace answered, and what a publish did with it. */
 .workflow-kagent-caps { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+/* The cluster answered, and what it answered is a problem: no CRDs, or a group
+   version this publish does not write. Amber rather than red because nothing has
+   failed yet — the names below are simply not to be trusted. */
+.workflow-kagent-caps--problem { color: var(--amber); }
+/* Preflight: a read of the namespace rendered as a verdict, so the block is
+   coloured by the answer and not by the severity of the loudest line. */
+.workflow-preflight-result { margin-top: 8px; font-size: 12px; }
+.workflow-preflight-report {
+  display: grid; gap: 6px; padding: 9px 10px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--panel);
+}
+.workflow-preflight-report[data-verdict='ready'] { border-color: color-mix(in srgb, var(--green) 35%, var(--border)); background: var(--green-soft); }
+.workflow-preflight-report[data-verdict='blocked'] { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); background: var(--red-soft); }
+.workflow-preflight-verdict { display: flex; align-items: center; gap: 6px; margin: 0; font-weight: 700; color: var(--text); }
+.workflow-preflight-verdict--error { color: var(--red); }
+.workflow-preflight-verdict .icon { width: 14px; height: 14px; flex: none; }
+.workflow-preflight-crd { font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; overflow-wrap: anywhere; }
+.workflow-preflight-group h4 { margin: 4px 0 2px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.workflow-preflight-group--error h4 { color: var(--red); }
+.workflow-preflight-group--warning h4 { color: var(--amber); }
+.workflow-preflight-group--info h4 { color: var(--muted); }
+.workflow-preflight-group ul { margin: 0; padding-left: 16px; display: grid; gap: 3px; line-height: 1.45; overflow-wrap: anywhere; }
+.workflow-preflight-group code { font-size: 11px; }
+.workflow-preflight-crs summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.workflow-preflight-crs td[data-state='absent'] { color: var(--muted); }
+.workflow-preflight-crs td[data-state='same'] { color: var(--green); }
+.workflow-preflight-crs td[data-state='drift'] { color: var(--amber); font-weight: 600; }
+.workflow-preflight-crs table { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 11px; }
+.workflow-preflight-crs th { text-align: left; color: var(--muted); font-weight: 600; padding: 2px 6px 2px 0; }
+.workflow-preflight-crs td { padding: 2px 6px 2px 0; vertical-align: top; overflow-wrap: anywhere; }
+.workflow-preflight-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.workflow-placement { display: grid; gap: 5px; margin-top: 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); font-size: 11px; }
+.workflow-placement--none { display: block; color: var(--muted); }
+.workflow-placement-title { display: flex; align-items: center; gap: 6px; margin: 0; font-weight: 700; color: var(--text); }
+.workflow-placement-title .icon { width: 14px; height: 14px; flex: none; }
+.workflow-placement table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.workflow-placement th { text-align: left; color: var(--muted); font-weight: 600; padding: 2px 6px 2px 0; }
+.workflow-placement td { padding: 2px 6px 2px 0; vertical-align: top; overflow-wrap: anywhere; }
+.workflow-placement code { font-size: 11px; }
+.workflow-placement-lines { margin: 0; padding-left: 18px; display: grid; gap: 3px; line-height: 1.45; overflow-wrap: anywhere; }
 .workflow-caps-reread { justify-self: start; margin-bottom: 8px; font-size: 9px; }
 .workflow-check-list { display: grid; gap: 6px; }
 .workflow-publish-result { margin-top: 8px; font-size: 12px; }

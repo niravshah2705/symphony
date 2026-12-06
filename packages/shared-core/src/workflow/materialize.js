@@ -35,9 +35,17 @@ const wfStore = require('./store.js');
 
 const API_VERSION = 'api.kagent.dev/v1alpha3';
 // The node harness vocabulary is the product's name for a runtime; the Harness CRD
-// takes an engine enum. Anything without an entry runs on the kagent engine, which is
-// the generic one — the platform's own runtime images ride it.
+// takes an engine enum, and the enum is exactly these four keys
+// (docs/HARNESS_CAPABILITY_MATRIX.md). Anything without an entry runs on the kagent
+// engine, which is the generic one — the platform's own runtime images ride it.
 const HARNESS_ENGINES = Object.freeze({ 'claude-code': 'claude', codex: 'codex', kagent: 'kagent' });
+// Every key the CRD accepts. `byo` is deliberately NOT a value HARNESS_ENGINES
+// hands out: a byo Harness is only valid with a pinned spec.workload.image, and
+// this module emits no workload block (see renderRuntimeCrss). The runtimes that
+// the platform mounts as byo (docs/RUNTIME_IMAGES.md) therefore render on the
+// generic engine here and are reported by preflightWorkflow as unmapped, which is
+// the honest difference between "this will apply" and "this will run what you chose".
+const HARNESS_ENGINE_KEYS = Object.freeze(['kagent', 'codex', 'claude', 'byo']);
 const DEFAULT_WORKER_POOL = 'kagent-default';
 const DEFAULT_SNAPSHOT_LOCATION = 's3://ate-snapshots/kagent/';
 const LABEL_MANAGED = 'app.kubernetes.io/managed-by';
@@ -123,11 +131,24 @@ function nodeFingerprint(node, profile, systemPrompt) {
   }));
 }
 
+/**
+ * Which Harness engine a designer harness name implies, and whether that was a
+ * mapping or the fallback. `mapped: false` is the case where the operator chose a
+ * runtime this module cannot name for the CRD; the object still applies, so this
+ * is reported rather than failed — but a caller who shows the field a value that
+ * silently runs something else has to say so.
+ */
+function harnessEngineInfo(node) {
+  const harness = node.harness || 'kagent';
+  const engine = HARNESS_ENGINES[harness];
+  return engine ? { harness, engine, mapped: true } : { harness, engine: 'kagent', mapped: false };
+}
+
 /** Which Harness engine a designer harness name implies. Everything without an entry
  * runs on the generic kagent engine, so a new runtime in HARNESS_OPTIONS materializes
  * instead of failing; a caller that needs a pinned workload image passes it on the node. */
 function harnessEngine(node) {
-  return HARNESS_ENGINES[node.harness] || 'kagent';
+  return harnessEngineInfo(node).engine;
 }
 
 /**
@@ -366,16 +387,199 @@ async function materializeWorkflowCrs({ graph, projectId, organizationId = null,
   return { ok: true, namespace: rendered.namespace, prefix: rendered.prefix, graphId: target.id, applied, skipped, warnings };
 }
 
+// --------------------------------------------------------------------- preflight
+
+/** The names an Agent CR points at without creating them. */
+function agentReferences(agentDoc) {
+  const inline = ((agentDoc.spec || {}).template || {}).inline || {};
+  const tools = Array.isArray(inline.tools) ? inline.tools : [];
+  return {
+    harness: ((agentDoc.spec || {}).harnessRef || {}).name || '',
+    modelConfig: (inline.modelConfig || {}).name || '',
+    remoteMcpServers: tools.map((row) => (((row || {}).mcp || {}).server || {}).name || '').filter(Boolean),
+    agentTemplates: tools.map((row) => (((row || {}).subAgent || {}).templateRef || {}).name || '').filter(Boolean),
+    egressPolicies: (((agentDoc.spec || {}).egressPolicyRefs) || []).map((row) => (row || {}).name || '').filter(Boolean),
+  };
+}
+
+/**
+ * What materializing this graph would do, without doing it.
+ *
+ * `renderWorkflowCrs` already proves the documents are well-formed; what it cannot
+ * say is whether the objects they *reference* exist, because that is a cluster
+ * fact. A Harness and a ModelConfig are created by this same call, so they are
+ * only checked when the caller supplies cluster names; a RemoteMCPServer, an
+ * AgentTemplate, an EgressPolicy and the Substrate WorkerPool are assumed, so a
+ * missing one is a node that sits NotReady on ResolvedRefs after a publish that
+ * answered 200. This is where that is said before the write instead of after.
+ *
+ * Side-effect free: it renders, compares, and returns. It never calls `apply` and
+ * never touches the project binding, so a caller can run it on a graph it has no
+ * permission to materialize.
+ *
+ * @param {object} [capabilities] one kagent capabilities read (the six name lists
+ *   plus `api`); absent or `null` means the cluster was not read, which downgrades
+ *   every reference check to "unverified" rather than "missing".
+ */
+function preflightWorkflow({ graph, projectId, organizationId = null, namespace = null, client = null, workerPool = DEFAULT_WORKER_POOL, capabilities = null } = {}) {
+  const issues = [];
+  const add = (level, code, message, extra = {}) => issues.push({ level, code, message, ...extra });
+
+  const rendered = renderWorkflowCrs({
+    graph,
+    projectId,
+    organizationId,
+    namespace,
+    client: client || undefined,
+    workerPool,
+  });
+  if (!rendered.ok) {
+    for (const message of rendered.errors || []) add('error', 'renderFailed', message);
+  }
+
+  const clusterRead = Boolean(capabilities && !capabilities.error);
+  const known = (key) => (clusterRead && Array.isArray(capabilities[key]) ? capabilities[key] : null);
+
+  const crs = [];
+  const promptLengths = [];
+  const references = { harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [], egressPolicies: [] };
+  /**
+   * Record one reference kind. `required` kinds are objects this call assumes
+   * already exist, so a name the namespace does not have is an error; the Harness
+   * and ModelConfig are created by the same pass, so they are only reported as
+   * existing-or-new.
+   */
+  const record = (key, names, node, { required = false, code = '', label = '' } = {}) => {
+    const list = known(key);
+    for (const name of [...new Set(names.filter(Boolean))]) {
+      let row = references[key].find((item) => item.name === name);
+      if (!row) {
+        row = { name, present: list ? list.includes(name) : null, nodes: [] };
+        references[key].push(row);
+      }
+      const isNewNode = Boolean(node) && !row.nodes.includes(node);
+      if (isNewNode) row.nodes.push(node);
+      if (required && isNewNode && row.present === false) {
+        add('error', code, `${label} "${name}" referenced by ${node} is not in ${capabilities.namespace || 'the namespace'}.`, { node, name });
+      }
+    }
+  };
+
+  for (const item of rendered.agents || []) {
+    const agentDoc = (item.documents || []).find((doc) => doc.kind === 'Agent');
+    const configMap = (item.documents || []).find((doc) => doc.kind === 'ConfigMap');
+    for (const doc of item.documents || []) {
+      crs.push({
+        kind: doc.kind,
+        name: doc.metadata.name,
+        namespace: doc.metadata.namespace,
+        node: item.node,
+        // The same fingerprint materialize compares against `binding.crs` to decide
+        // whether to skip a node. Carrying it here is what lets the designer say
+        // "changed since the last finalise" instead of only "would write".
+        ...(doc.kind === 'Agent' ? { hash: item.fingerprint } : {}),
+      });
+    }
+    if (!agentDoc) continue;
+    const refs = agentReferences(agentDoc);
+    record('harnesses', [refs.harness], item.node);
+    record('modelConfigs', [refs.modelConfig], item.node);
+    record('remoteMcpServers', refs.remoteMcpServers, item.node, { required: true, code: 'mcpServerMissing', label: 'RemoteMCPServer' });
+    record('agentTemplates', refs.agentTemplates, item.node, { required: true, code: 'agentTemplateMissing', label: 'AgentTemplate' });
+    record('egressPolicies', refs.egressPolicies, item.node, { required: true, code: 'egressPolicyMissing', label: 'EgressPolicy' });
+    const inline = agentDoc.spec.template.inline;
+    promptLengths.push({
+      node: item.node,
+      name: item.names.agent,
+      chars: String(inline.systemPrompt || '').length,
+      inConfigMap: Boolean(configMap),
+      configMap: configMap ? configMap.metadata.name : null,
+    });
+    for (const message of item.warnings || []) add('warning', 'renderWarning', message, { node: item.node });
+  }
+  for (const doc of rendered.runtime || []) {
+    crs.push({ kind: doc.kind, name: doc.metadata.name, namespace: doc.metadata.namespace, node: null });
+  }
+  // Harness and ModelConfig are the two kinds this call creates, so their cluster
+  // lists are context (an existing name means an update, not a new object) rather
+  // than a prerequisite.
+  for (const row of references.harnesses) {
+    row.created = true;
+    if (known('harnesses')) row.exists = capabilities.harnesses.includes(row.name);
+  }
+  for (const row of references.modelConfigs) {
+    row.created = true;
+    if (known('modelConfigs')) row.exists = capabilities.modelConfigs.includes(row.name);
+  }
+
+  const harnesses = (graph && Array.isArray(graph.nodes) ? graph.nodes : [])
+    .filter((node) => node && node.kind === 'agent' && node.backend !== 'substrate')
+    .map((node) => harnessEngineInfo(node));
+  for (const row of harnesses.filter((item) => !item.mapped)) {
+    add('warning', 'harnessEngineUnmapped', `Harness "${row.harness}" has no ${HARNESS_ENGINE_KEYS.join('|')} engine key, so its Harness renders on "${row.engine}"; the platform mounts it as a byo workload with a pinned image (docs/RUNTIME_IMAGES.md).`, { harness: row.harness });
+  }
+
+  const api = (clusterRead && capabilities.api) || null;
+  if (api && api.ok === false) {
+    if (api.code === 'kagent_crd_missing') add('error', 'crdsMissing', `The cluster serves no ${api.group || 'api.kagent.dev'} objects, so nothing here can be applied.`);
+    else if (api.code === 'kagent_version_mismatch') add('error', 'crdVersionMismatch', `The cluster does not serve ${api.expected}: it has ${(api.served || []).join(', ') || 'none'}. CRs render ${API_VERSION.split('/')[1]}.`);
+    else add('warning', 'crdApiUnreadable', `The API group could not be read (${api.error || 'no response'}); the name checks below are unverified.`);
+  }
+  if (api && api.storage && api.storage !== api.expected) {
+    add('warning', 'crdStorageVersion', `${api.group || 'api.kagent.dev'} stores ${api.storage} while publish writes ${api.expected}.`);
+  }
+
+  // The WorkerPool is the single most common Ready failure and is never created by
+  // this call — it belongs to the substrate install. Only a cluster that reports
+  // pools can call it missing; a deployment that does not list them is unknown.
+  const pools = known('workerPools');
+  const pool = { name: workerPool, known: pools ? pools.includes(workerPool) : null, blocking: false };
+  if (pools && !pool.known) {
+    pool.blocking = true;
+    add('error', 'workerPoolMissing', `Substrate WorkerPool "${workerPool}" does not exist in this namespace, so every Agent here fails ResolvedRefs/WorkerPoolNotFound.`);
+  }
+  for (const problem of (clusterRead && capabilities.problems) || []) {
+    add('warning', 'kindUnreadable', `${problem.kind} could not be read (${problem.error}); its references are unverified.`);
+  }
+  if (!clusterRead) {
+    add('info', 'clusterNotRead', 'The cluster was not read, so every reference below is unverified; the CR set is what would be written.');
+  }
+  if (!(rendered.agents || []).length) {
+    add('info', 'noKagentNodes', 'No agent node in this graph runs on kagent, so materialize would write nothing.');
+  }
+
+  return {
+    ok: !issues.some((issue) => issue.level === 'error'),
+    issues,
+    graphId: (graph && graph.id) || '',
+    namespace: rendered.namespace,
+    prefix: rendered.prefix,
+    crds: { group: (api && api.group) || 'api.kagent.dev', expected: API_VERSION.split('/')[1], served: (api && api.served) || [], storage: (api && api.storage) || '', read: clusterRead },
+    cluster: { read: clusterRead, namespace: (clusterRead && capabilities.namespace) || '', problems: (clusterRead && capabilities.problems) || [] },
+    harnessEngines: [...new Map(harnesses.map((row) => [row.harness, row])).values()],
+    workerPool: pool,
+    references,
+    promptLengths,
+    runtime: (rendered.runtime || []).map((doc) => ({ kind: doc.kind, name: doc.metadata.name })),
+    wouldWrite: crs,
+  };
+}
+
 module.exports = {
   API_VERSION,
   HARNESS_ENGINES,
+  HARNESS_ENGINE_KEYS,
   DEFAULT_WORKER_POOL,
   projectPrefix,
   projectNamespace,
   nodeCrNames,
   nodeFingerprint,
+  harnessEngine,
+  harnessEngineInfo,
+  agentReferences,
   renderWorkflowCrs,
   renderRuntimeCrss,
+  preflightWorkflow,
   ensureTenantRuntime,
   materializeWorkflowCrs,
 };

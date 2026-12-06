@@ -387,9 +387,43 @@ export const api = {
   }),
   deleteWorkflow: (id) => request(`/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   importWorkflows: (workflows) => request('/workflows/import', { method: 'POST', body: JSON.stringify({ workflows }) }),
-  // Which Harness / ModelConfig / RemoteMCPServer names the kagent namespace
-  // actually holds. Read-only, and answered even when kagent is off.
+  // Which Harness / ModelConfig / RemoteMCPServer / AgentTemplate / Agent /
+  // EgressPolicy names the kagent namespace actually holds, plus the API group
+  // version it serves. Read-only, and answered even when kagent is off.
   kagentCapabilities: () => request('/workflows/kagent/capabilities'),
+  // What materializing this workflow would write, and which cluster objects it
+  // assumes already exist. Side-effect free: no CR is applied and no binding is
+  // recorded, so it is safe to run on a lane the caller cannot publish.
+  preflightWorkflow: (workflowId) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/preflight`, { method: 'POST', body: '{}' },
+  ),
+  // Place this graph's Agents (and their Harness/ModelConfig) in the project's
+  // namespace. The write the preflight describes.
+  materializeWorkflow: (workflowId, payload = {}) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/materialize`, { method: 'POST', body: JSON.stringify(payload) },
+  ),
+  // The runtime half alone: Harness + ModelConfig, for an operator who wants the
+  // references in place before publishing Agents one node at a time.
+  ensureWorkflowRuntime: (payload = {}) => request(
+    '/workflows/runtime/ensure', { method: 'POST', body: JSON.stringify(payload) },
+  ),
+  // Canvas-created agents and contexts: the tenant's own components, persisted
+  // server-side so they survive a different browser.
+  getWorkflowAgents: () => request('/workflows/agents'),
+  putWorkflowAgent: (id, profile) => request(
+    `/workflows/agents/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(profile) },
+  ),
+  deleteWorkflowAgent: (id) => request(`/workflows/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // A context save carries the designer's fields only; the route keeps whatever the
+  // canvas cannot see, so saving an agent card never blanks its runtime binding.
+  getWorkflowContexts: () => request('/workflows/contexts'),
+  putWorkflowContext: (id, profile) => request(
+    `/workflows/contexts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(profile) },
+  ),
+  deleteWorkflowContext: (id) => request(`/workflows/contexts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  duplicateWorkflow: (id, name) => request(
+    `/workflows/${encodeURIComponent(id)}/duplicate`, { method: 'POST', body: JSON.stringify({ name }) },
+  ),
   // Platform-wide component list: current harness runtime images plus the
   // published plugin/skill bundle catalogs. Read-only.
   getWorkflowCatalog: () => request('/workflows/catalog'),

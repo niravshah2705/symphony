@@ -23,6 +23,25 @@ test('normalizeWorkflowV2 accepts a minimal v2 graph and defaults agent fields',
   assert.deepEqual(node.connectors, []);
 });
 
+test('start and end bounds normalize with no component and no runtime binding', () => {
+  for (const kind of ['start', 'end']) {
+    const node = model.normalizeNode({ id: `n-${kind}`, kind, refId: 'coding', backend: 'kagent', x: 0, y: 0 });
+    assert.ok(node, `${kind} is not an accepted node kind`);
+    assert.equal(node.refId, null, `${kind} must not keep a component reference`);
+    assert.equal(node.name, kind === 'start' ? 'Start' : 'End');
+    assert.equal(node.backend, undefined, `${kind} is not a step, so it carries no runtime`);
+    assert.equal(node.kagentSpec, undefined, `${kind} must never render as a CR`);
+  }
+  const wf = model.validateWorkflowGraphV2({
+    id: 'wf1', name: 'Bounded',
+    nodes: [{ id: 's', kind: 'start', x: 0, y: 0 }, agentNode({ id: 'a' }), { id: 'e', kind: 'end', x: 0, y: 0 }],
+    edges: [{ id: 'l1', source: 's', target: 'a' }, { id: 'l2', source: 'a', target: 'e' }],
+  });
+  assert.equal(wf.ok, true, wf.errors.join('; '));
+  assert.deepEqual(wf.workflow.nodes.map((node) => node.kind), ['start', 'agent', 'end']);
+  assert.equal(wf.workflow.edges.length, 2, 'a bound is a real end of a dependency');
+});
+
 test('normalizeWorkflowV2 rejects unusable envelopes and keeps acyclic edges', () => {
   assert.equal(model.validateWorkflowGraphV2(null).ok, false);
   assert.equal(model.validateWorkflowGraphV2({ id: '', name: '' }).ok, false);

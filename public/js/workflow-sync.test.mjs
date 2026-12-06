@@ -41,7 +41,10 @@ function graph(id, overrides = {}) {
 }
 
 function harness({ payload, client = {}, storage = memoryStorage(), organizationId = ORG, canWrite = true } = {}) {
-  const calls = { get: 0, migrate: [], created: [], put: [], deleted: [], imported: [] };
+  const calls = {
+    get: 0, migrate: [], created: [], put: [], deleted: [], imported: [],
+    agentPut: [], agentDeleted: [], contextPut: [], contextDeleted: [], order: [],
+  };
   const api = {
     getWorkflows: async (options) => {
       calls.get += 1;
@@ -50,15 +53,18 @@ function harness({ payload, client = {}, storage = memoryStorage(), organization
       return payload;
     },
     createWorkflow: async (graphBody) => {
+      calls.order.push(`create:${graphBody.id}`);
       calls.created.push(graphBody);
       return client.created ? client.created(graphBody) : { ...graphBody, revision: 1 };
     },
     putWorkflow: async (id, graphBody, revision) => {
+      calls.order.push(`put:${id}`);
       calls.put.push({ id, graph: graphBody, revision });
       if (client.put) return client.put(id, graphBody, revision);
       return { ...graphBody, revision: (revision ?? 0) + 1 };
     },
     deleteWorkflow: async (id) => {
+      calls.order.push(`delete:${id}`);
       calls.deleted.push(id);
       if (client.deleted) return client.deleted(id);
       return { ok: true };
@@ -66,6 +72,30 @@ function harness({ payload, client = {}, storage = memoryStorage(), organization
     importWorkflows: async (workflows) => {
       calls.imported.push(workflows);
       return client.imported ? client.imported(workflows) : { imported: workflows.length, workflows: workflows.map((w) => graph(w.id, { revision: 1 })) };
+    },
+    putWorkflowAgent: async (id, profile) => {
+      calls.order.push(`agent:${id}`);
+      calls.agentPut.push({ id, profile });
+      if (client.agentPut) return client.agentPut(id, profile);
+      return { ...profile, id };
+    },
+    deleteWorkflowAgent: async (id) => {
+      calls.order.push(`agent-removed:${id}`);
+      calls.agentDeleted.push(id);
+      if (client.agentDeleted) return client.agentDeleted(id);
+      return { ok: true };
+    },
+    putWorkflowContext: async (id, profile) => {
+      calls.order.push(`context:${id}`);
+      calls.contextPut.push({ id, profile });
+      if (client.contextPut) return client.contextPut(id, profile);
+      return { ...profile, id };
+    },
+    deleteWorkflowContext: async (id) => {
+      calls.order.push(`context-removed:${id}`);
+      calls.contextDeleted.push(id);
+      if (client.contextDeleted) return client.contextDeleted(id);
+      return { ok: true };
     },
   };
   const sync = createWorkflowSync({ client: api, model, storage, organizationId, canWrite });
@@ -446,4 +476,185 @@ test('the locked default project reads as read-only for every graph it holds', a
   const result = await sync.flush({ ...loaded.state, workflows: edited });
   assert.equal(result.status, 'saved');
   assert.deepEqual([calls.put.length, calls.created.length, calls.deleted.length], [0, 0, 0]);
+});
+
+/* ------------------------------------------------------------------ components */
+
+const sandboxAgent = {
+  id: 'sandbox', name: 'Sandbox runner', category: 'Custom', description: 'Runs in a sandbox.',
+  purpose: 'Runs in a sandbox.', inputs: [], outputs: [], guardrails: [], runtime: 'organization-default',
+  modelPreference: 'organization-default', tools: ['shell'], skills: [], custom: true,
+};
+const stageContext = { id: 'eu-west', name: 'EU west', description: 'The live EU cluster.', custom: true };
+
+function componentPayload(overrides = {}) {
+  return {
+    workflows: [graph('wf-a', { revision: 1 })],
+    agents: [{ id: 'coding', name: 'Coding', custom: false }, { ...sandboxAgent, updatedBy: 'u1', updatedAt: 'now', schemaVersion: 2 }],
+    contexts: [{ ...stageContext, updatedBy: 'u1', updatedAt: 'now', schemaVersion: 2 }],
+    ...overrides,
+  };
+}
+
+test('a tenant component joins the canvas and a platform default does not', async () => {
+  const { sync, calls } = harness({ payload: componentPayload() });
+  const loaded = await sync.load();
+  assert.deepEqual(loaded.state.customAgents.map((a) => a.id), ['sandbox'], 'the merged read carries platform defaults the designer already holds as constants');
+  // A context whose id the built-in catalog already owns is not tenant authorship: the
+  // canvas model drops it, exactly as it drops a custom agent named `coding`.
+  assert.deepEqual(loaded.state.customContexts.map((c) => c.id), ['eu-west']);
+  assert.deepEqual(loaded.context.contexts.map((c) => c.id), ['eu-west'], 'the raw rows ride on the context for the panels that read them');
+  assert.deepEqual([calls.agentPut.length, calls.contextPut.length, calls.put.length], [0, 0, 0], 'a load that changed nothing writes nothing');
+
+  const result = await sync.flush(loaded.state);
+  assert.equal(result.status, 'saved');
+  assert.deepEqual([calls.agentPut.length, calls.contextPut.length], [0, 0], 'the server copy is not an edit just because it carries bookkeeping fields');
+});
+
+test('an unpushed local edit to a component wins over the server copy and is what gets saved', async () => {
+  const storage = memoryStorage();
+  const edited = { ...sandboxAgent, name: 'Renamed here' };
+  storage.setItem(model.storageKeyForOrganization(ORG), model.serializeState({
+    schemaVersion: 2, activeWorkflowId: 'wf-a', workflows: [graph('wf-a')], customAgents: [edited], customContexts: [stageContext],
+  }));
+  storage.setItem(`${model.storageKeyForOrganization(ORG)}.pending`, JSON.stringify({
+    dirty: [], deleted: [], components: { dirty: ['agent:sandbox'], deleted: [] },
+  }));
+  const { sync, calls } = harness({ payload: componentPayload({ workflows: [] }), storage });
+  const loaded = await sync.load();
+  assert.equal(loaded.state.customAgents.find((a) => a.id === 'sandbox').name, 'Renamed here');
+  const sandbox = calls.agentPut.find((call) => call.id === 'sandbox');
+  assert.ok(sandbox, 'the owed edit is re-pushed on the load that resumes it');
+  assert.equal(sandbox.profile.name, 'Renamed here');
+  assert.equal(JSON.parse(storage.getItem(`${model.storageKeyForOrganization(ORG)}.pending`) || '{}').components, undefined, 'the marker is cleared once it is acknowledged');
+});
+
+test('a component is saved before the graph that references it', async () => {
+  const { sync, calls } = harness({ payload: componentPayload() });
+  const loaded = await sync.load();
+  const withNew = {
+    ...loaded.state,
+    customAgents: [...loaded.state.customAgents, { ...sandboxAgent, id: 'new-agent', name: 'New agent' }],
+    customContexts: [...loaded.state.customContexts, { id: 'new-context', name: 'New context', custom: true }],
+    workflows: loaded.state.workflows.map((w) => ({
+      ...w,
+      nodes: [{ id: 'n-new', kind: 'agent', refId: 'new-agent', name: 'New agent', x: 0, y: 0 },
+        { id: 'n-ctx', kind: 'environment', refId: 'new-context', name: 'New context', x: 0, y: 200 }],
+    })),
+  };
+  const result = await sync.flush(withNew);
+  assert.equal(result.status, 'saved');
+  assert.deepEqual(calls.order, ['agent:new-agent', 'context:new-context', 'put:wf-a']);
+  assert.deepEqual(calls.agentPut[0].profile.tools, ['shell']);
+});
+
+test('a component the gateway refuses is reported and never blocks the graphs', async () => {
+  const { sync, calls } = harness({
+    payload: componentPayload(),
+    client: {
+      agentPut: () => { throw httpError(403, 'workflow_locked'); },
+      contextPut: () => { throw httpError(400, 'Context name is required.'); },
+    },
+  });
+  const loaded = await sync.load();
+  const result = await sync.flush({
+    ...loaded.state,
+    workflows: loaded.state.workflows.map((w) => ({ ...w, name: 'Renamed lane' })),
+    customAgents: [...loaded.state.customAgents, { ...sandboxAgent, id: 'other', name: 'Other' }],
+    customContexts: [...loaded.state.customContexts, { id: 'other', name: 'Other context', custom: true }],
+  });
+  assert.equal(result.status, 'saved', 'one refused profile must not make the whole canvas unsavable');
+  assert.deepEqual(result.componentProblems.map((problem) => [problem.kind, problem.id]), [['agent', 'other'], ['context', 'other']]);
+  assert.equal(calls.put.length, 1, 'the graph still reaches the server');
+});
+
+test('a deleted component is only owed a DELETE while it stays gone', async () => {
+  const { sync, calls } = harness({ payload: componentPayload() });
+  const loaded = await sync.load();
+  assert.equal(sync.forgetComponent('agent', 'sandbox'), true);
+  assert.equal(sync.forgetComponent('agent', 'coding'), true, 'a platform default is not a component, so nothing is owed for it');
+  let next = {
+    ...loaded.state,
+    customAgents: loaded.state.customAgents.filter((a) => a.id !== 'sandbox'),
+    customContexts: [],
+  };
+  sync.forgetComponent('context', 'eu-west');
+  let result = await sync.flush(next);
+  assert.equal(result.status, 'saved');
+  assert.deepEqual([calls.agentDeleted, calls.contextDeleted], [['sandbox'], ['eu-west']]);
+
+  // Undo before the push: the same id comes back, so the deletion is not sent.
+  calls.agentDeleted.length = 0;
+  const again = await sync.load();
+  assert.deepEqual(again.state.customAgents.map((a) => a.id), ['sandbox'], 'the row is still on the server until the DELETE lands');
+  assert.equal(calls.agentDeleted.length, 0);
+});
+
+test('an interrupted component push stays owed across a reload', async () => {
+  const storage = memoryStorage();
+  let failNext = true;
+  const { sync, calls } = harness({
+    payload: componentPayload(),
+    storage,
+    client: {
+      agentPut: () => { if (failNext) { failNext = false; throw networkError(); } return { ...sandboxAgent, id: 'sandbox' }; },
+    },
+  });
+  const loaded = await sync.load();
+  const result = await sync.flush({
+    ...loaded.state,
+    customAgents: loaded.state.customAgents.map((a) => ({ ...a, name: 'Renamed here' })),
+  });
+  assert.equal(result.status, 'offline');
+  const debt = JSON.parse(storage.getItem(`${model.storageKeyForOrganization(ORG)}.pending`));
+  assert.deepEqual(debt.components.dirty, ['agent:sandbox']);
+  sync.setOnline();
+  const retried = await sync.flush({
+    ...loaded.state,
+    customAgents: loaded.state.customAgents.map((a) => ({ ...a, name: 'Renamed here' })),
+  });
+  assert.equal(retried.status, 'saved');
+  assert.equal(calls.agentPut.length, 2, 'the retry re-sends exactly what the interrupted flush owed');
+  assert.equal(storage.getItem(`${model.storageKeyForOrganization(ORG)}.pending`), null, 'a clean canvas owes nothing');
+});
+
+/* ---------------------------------------------------------------- placement */
+
+/**
+ * The binding row is the designer's only evidence of what the namespace holds, so it
+ * has to survive the read: a lane that was never finalised and one whose objects are
+ * three edits old look identical on the canvas.
+ */
+test('the read carries what the project was materialized as, and a finalise refreshes it', async () => {
+  const held = [
+    { kind: 'agent', name: 'p1-seed-intake', node: 'Change intake', hash: 'a' },
+    { kind: 'harness', name: 'p1-codex', node: null },
+  ];
+  const { sync } = harness({ payload: {
+    workflows: [graph('wf-a', { revision: 1 })],
+    namespace: 'tenant-default',
+    crs: held,
+    materializedAt: '2026-11-20T10:00:00.000Z',
+  } });
+  const loaded = await sync.load();
+  assert.deepEqual(loaded.context.crs, held);
+  assert.equal(loaded.context.materializedAt, '2026-11-20T10:00:00.000Z');
+
+  sync.recordMaterialized({ crs: [held[0]], materializedAt: '2026-12-06T09:00:00.000Z' });
+  assert.deepEqual(sync.context().crs, [held[0]], 'the panel lists the objects after the write, without a reload');
+  assert.equal(sync.context().materializedAt, '2026-12-06T09:00:00.000Z');
+
+  // A response that carried no row is not a statement that the project holds nothing:
+  // the earlier read stays, because overwriting it would erase the only record.
+  sync.recordMaterialized({});
+  assert.deepEqual(sync.context().crs, [held[0]]);
+  sync.recordMaterialized(null);
+  assert.equal(sync.context().materializedAt, '2026-12-06T09:00:00.000Z');
+});
+
+test('a gateway that predates the placement fields reads as nothing created', async () => {
+  const { sync } = harness({ payload: { workflows: [graph('wf-a', { revision: 1 })] } });
+  const loaded = await sync.load();
+  assert.deepEqual(loaded.context.crs, []);
+  assert.equal(loaded.context.materializedAt, null);
 });

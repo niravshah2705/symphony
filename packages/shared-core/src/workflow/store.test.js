@@ -256,7 +256,9 @@ test('the platform lane reads as if it were stored in the project', () => {
     assert.equal(lane.scope, 'global');
     assert.equal(lane.locked, true);
     assert.equal(lane.canEdit, false);
-    assert.deepEqual(lane.nodes.map((node) => node.id), ['analyze', 'plan', 'code', 'deploy', 'observe']);
+    // The Start/End bounds survive read-side normalization: a kind the model did
+    // not know would be dropped here and the lane would silently lose its ends.
+    assert.deepEqual(lane.nodes.map((node) => node.id), ['start', 'analyze', 'plan', 'code', 'deploy', 'observe', 'end']);
     assert.deepEqual(merged.find((graph) => graph.id === 'team-flow').nodes.map((n) => n.id), ['a'], 'tenant graphs ride along');
     assert.equal(wf.listWorkflows().find((graph) => graph.id === LANE), undefined, 'nothing was written to the tenant collection');
 
@@ -387,5 +389,126 @@ test('bindings are per project and per organization', () => {
     assert.equal(wf.getWorkflowBinding(projectId), null, 'a project id from another org is not here');
     wf.seedTenantFromDefaults();
     assert.equal(wf.duplicateWorkflow(LANE, { guard: { projectId } }).ok, true, 'so the second tenant is not locked by the first');
+  });
+});
+
+/**
+ * The canvas's component library, server-side. A context is the smallest profile in
+ * this store — an id, a name, a sentence — so the interesting behaviour is entirely
+ * in what it refuses: an empty name, HTML, a step that still points at it, and a
+ * locked lane's own component.
+ */
+test('a context profile is stored per tenant and guarded the way an agent profile is', () => {
+  prepared('ctx-org', 'proj-ctx')((projectId) => {
+    assert.deepEqual(wf.listContextProfiles(), [], 'a tenant that authored nothing has no contexts');
+    assert.equal(wf.upsertContextProfile({ id: 'repo', name: '   ' }, { projectId }).error, 'Context name is required.');
+    assert.equal(
+      wf.upsertContextProfile({ id: 'repo', name: '<script>alert(1)</script>' }, { projectId }).error,
+      'Contexts cannot contain secrets, HTML, or executable code.',
+    );
+    assert.equal(wf.listContextProfiles().length, 0, 'a refused profile stores nothing');
+
+    const created = wf.upsertContextProfile(
+      { id: 'repo', name: 'Payments service', description: 'monorepo plus the billing schema', custom: false },
+      { projectId, actor: 'author@t.test' },
+    );
+    assert.equal(created.ok, true);
+    assert.equal(created.profile.custom, true, 'a stored context is always a tenant authorship, whatever the caller claimed');
+    assert.equal(created.profile.updatedBy, 'author@t.test');
+    assert.equal(wf.listContextProfiles().length, 1);
+
+    // A designer save sends the card's fields. What it omits is not a request to clear
+    // it: the row keeps the description it was written with until someone edits that
+    // box, and an empty string is exactly such an edit.
+    const edited = wf.upsertContextProfile({ id: 'repo', name: 'Payments service v2' }, { projectId });
+    assert.equal(wf.listContextProfiles().length, 1, 'the same id updates rather than appends');
+    assert.deepEqual(wf.getContextProfile('repo'), {
+      id: 'repo', name: 'Payments service v2', description: 'monorepo plus the billing schema', custom: true,
+      schemaVersion: 2, updatedBy: null, updatedAt: wf.getContextProfile('repo').updatedAt,
+    }, 'a field the save omitted keeps its stored value');
+    assert.equal(wf.upsertContextProfile({ id: 'repo', name: 'Payments service v2', description: '' }, { projectId }).ok, true);
+    assert.equal(wf.getContextProfile('repo').description, '', 'an explicitly emptied field is emptied');
+
+    // A step that still names it survives as a reference to nothing, so the delete
+    // is the place that has to say no.
+    wf.putWorkflow({
+      id: 'env-flow', name: 'Env flow',
+      nodes: [{ id: 'e1', kind: 'environment', refId: 'repo', name: 'Payments', x: 0, y: 0 }],
+      edges: [],
+    });
+    assert.match(wf.deleteContextProfile('repo').error, /used by workflow\(s\): env-flow/);
+    assert.ok(wf.getContextProfile('repo'), 'a refused delete leaves the profile');
+    assert.equal(wf.deleteContextProfile('never-stored').error, 'Context profile was not found.');
+
+    // Reset returns the lane's components; it does not unwrite the tenant's own.
+    wf.resetTenantToDefaults();
+    assert.ok(wf.listContextProfiles().some((profile) => profile.id === 'repo'),
+      'a context has no platform original to fall back to, so a reset is not its deletion');
+  });
+});
+
+test('a locked lane protects the context its environment step names', () => {
+  prepared('ctx-lock-org', 'proj-ctx-lock')(() => {
+    wf.putWorkflow({ id: 'locked-flow', name: 'Locked', nodes: [{ id: 'e1', kind: 'environment', refId: 'prod', name: 'Prod', x: 0, y: 0 }], edges: [] });
+    const locked = 'proj-locked-ctx';
+    wf.putWorkflowBinding(locked, { workflowId: 'locked-flow', locked: true });
+
+    assert.ok(!wf.protectedProfileIds(locked).has('prod'), 'the agent half does not claim an environment ref');
+    assert.ok(wf.protectedProfileIds(locked, { kind: 'environment' }).has('prod'), 'the context half does');
+    assert.equal(wf.upsertContextProfile({ id: 'prod', name: 'Rewritten' }, { projectId: locked }).code, 'workflow_locked');
+    assert.equal(wf.upsertContextProfile({ id: 'sandbox', name: 'Sandbox' }, { projectId: locked }).ok, true,
+      'adding a component a locked lane does not name stays the customization path');
+  });
+});
+
+test('an agent profile keeps the designer fields it was written with', () => {
+  inOrg('agent-roundtrip', () => {
+    const submitted = {
+      id: 'canvas-agent', name: 'Canvas agent', category: 'Custom',
+      description: 'Drafted on the canvas', purpose: 'Summarize incident threads',
+      skills: ['incident-triage'], tools: ['search_tickets'], modelPreference: 'quality',
+      runtime: 'organization-default',
+    };
+    const saved = wf.upsertAgentProfile(submitted, { actor: 'a@t.test' });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.profile.description, 'Drafted on the canvas');
+    assert.deepEqual(saved.profile.skills, ['incident-triage']);
+    assert.equal(saved.profile.modelPreference, 'quality');
+    // The credential-shaped rule still holds on a profile that came from a canvas.
+    const withSecret = wf.upsertAgentProfile({
+      ...submitted, backend: 'kagent',
+      kagent: { env: [{ name: 'GITHUB_TOKEN', value: 'ghp_reallysecret' }], skills: [], plugins: [], tools: [], egressPolicyRefs: [] },
+    }, { actor: 'a@t.test' });
+    assert.equal(withSecret.ok, true);
+    assert.deepEqual(withSecret.profile.kagent.env, [], 'a secret row is dropped, not stored');
+  });
+});
+
+test('a designer save leaves the runtime binding it cannot see alone', () => {
+  prepared('agent-keep', 'proj-keep')(() => {
+    wf.upsertAgentProfile({
+      id: 'runner', name: 'Runner', category: 'Custom', purpose: 'Runs the build',
+      backend: 'kagent', harness: 'claude', model: 'sonnet', systemPrompt: 'Build only what is asked.',
+      kagent: { skills: ['software-planning'], plugins: [], tools: [], env: [], egressPolicyRefs: [] },
+    }, { actor: 'author@t.test' });
+    const published = wf.getAgentProfile('runner');
+
+    // The agent card has no harness box and no system prompt box: a rename must not
+    // silently re-render this profile's CR from the substrate defaults.
+    const renamed = wf.upsertAgentProfile({
+      id: 'runner', name: 'Runner renamed', category: 'Custom', purpose: 'Runs the build',
+      description: 'Renamed in the designer', tools: [], skills: ['software-planning'],
+    }, { actor: 'other@t.test' });
+    assert.equal(renamed.ok, true);
+    for (const field of ['backend', 'harness', 'model', 'systemPrompt', 'persona', 'taskTier', 'modelFamily']) {
+      assert.deepEqual(renamed.profile[field], published[field], `${field} is not a designer field, so it survives the save`);
+    }
+    assert.deepEqual(renamed.profile.kagent, published.kagent, 'the spec an earlier save wrote is not rewritten by this one');
+    assert.equal(renamed.profile.name, 'Runner renamed', 'the fields that were sent did change');
+
+    // A field the caller owns still follows the caller: an empty list is an edit.
+    const cleared = wf.upsertAgentProfile({ id: 'runner', name: 'Runner renamed', skills: [] }, { actor: 'other@t.test' });
+    assert.deepEqual(cleared.profile.skills, [], 'a list the designer sends replaces the stored one');
+    assert.equal(wf.upsertAgentProfile({ id: 'runner', name: 'Runner renamed', harness: 'byo' }, { actor: 'other@t.test' }).profile.harness, 'byo');
   });
 });

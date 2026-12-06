@@ -151,6 +151,7 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     const scope = ['tenant', 'global'].includes(String(req.query.scope || '')) ? String(req.query.scope) : 'all';
     wfStore.seedTenantFromDefaults({ seedGraphs: !migrate });
     const ctx = callerContext(req);
+    const binding = (ctx.projectId && wfStore.getWorkflowBinding(ctx.projectId)) || null;
     res.set('Cache-Control', 'no-store').json({
       workflows: wfStore.listWorkflowsMerged({
         projectId: ctx.projectId,
@@ -158,13 +159,21 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
         isDefaultProject: ctx.isDefaultProject,
       }),
       agents: wfStore.listAgentProfiles(),
+      // The tenant's own context profiles. Not merged over anything: the built-in
+      // list is a browser constant, so this is only what this organization authored.
+      contexts: wfStore.listContextProfiles(),
       scope,
-      locked: Boolean(ctx.isDefaultProject || (ctx.projectId && (wfStore.getWorkflowBinding(ctx.projectId) || {}).locked)),
+      locked: Boolean(ctx.isDefaultProject || (binding || {}).locked),
       // Where this project's lane actually runs — the atespace its CRs were placed in,
       // null until something has been materialized. Surfaced because "read-only" reads
       // like a permissions problem unless the screen can also say which namespace the
       // shared lane is deployed to.
-      namespace: (ctx.projectId && (wfStore.getWorkflowBinding(ctx.projectId) || {}).namespace) || null,
+      namespace: (binding || {}).namespace || null,
+      // The objects this project was told to run, from the same row. A design on the
+      // canvas and a lane in the namespace are different facts, and the designer has
+      // to be able to tell them apart: this is what "finalise" already wrote.
+      crs: Array.isArray((binding || {}).crs) ? binding.crs : [],
+      materializedAt: (binding || {}).materializedAt || null,
       persona: ctx.persona,
       displayName: ctx.displayName,
       grants: ctx.grants,
@@ -295,6 +304,44 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     res.json(wfStore.effectiveWorkflowDefaults().gateTemplate);
   }));
 
+  // ---------------------------------------------------------- context profiles
+  //
+  // The designer's context library: what an `environment` step names as the code and
+  // services a step works on. Same shape of surface as the agent profiles above, and
+  // for the same reason — a component created on one device has to be pickable from
+  // another, so it cannot live in that browser's localStorage.
+
+  router.get('/contexts', asyncHandler(async (req, res) => {
+    res.json({ contexts: wfStore.listContextProfiles() });
+  }));
+
+  router.post('/contexts', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const result = wfStore.upsertContextProfile(bodyOf(req), {
+      actor: ctx.actor,
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (result.error) return storeFailure(res, result);
+    return res.status(201).json(result.profile);
+  }));
+
+  router.put('/contexts/:id', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const result = wfStore.upsertContextProfile(
+      { ...bodyOf(req), id: workflowId(req) },
+      { actor: ctx.actor, projectId: ctx.projectId, isDefaultProject: ctx.isDefaultProject },
+    );
+    if (result.error) return storeFailure(res, result);
+    return res.json(result.profile);
+  }));
+
+  router.delete('/contexts/:id', asyncHandler(async (req, res) => {
+    const result = wfStore.deleteContextProfile(workflowId(req));
+    if (!result.ok) return res.status(400).json({ error: result.error });
+    return res.json({ ok: true, id: workflowId(req) });
+  }));
+
   // --------------------------------------------------------- persona & me
 
   router.get('/me', asyncHandler(async (req, res) => {
@@ -323,7 +370,20 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
 
   router.get('/kagent/capabilities', asyncHandler(async (req, res) => {
     if (!kagentAdapter || !kagentAdapter.enabled || !kagentAdapter.enabled()) {
-      return res.json({ enabled: false, reason: 'kagent_not_configured', harnesses: [], modelConfigs: [], remoteMcpServers: [], agentTemplates: [] });
+      // Every key the enabled branch can return, empty. A browser that reads
+      // `egressPolicies` to fill a field would otherwise see the field vanish on an
+      // unconfigured deployment rather than see it answered as empty.
+      return res.json({
+        enabled: false,
+        reason: 'kagent_not_configured',
+        harnesses: [],
+        modelConfigs: [],
+        remoteMcpServers: [],
+        agentTemplates: [],
+        agents: [],
+        egressPolicies: [],
+        api: null,
+      });
     }
     try {
       return res.json({ enabled: true, ...(await kagentAdapter.capabilities()) });
@@ -448,6 +508,47 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
   }));
 
   // ------------------------------------------- per-tenant CR materialization
+
+  // What `materialize` would do, without doing it: the CR set, the cluster objects
+  // it assumes already exist, and the engine each Harness renders on. An operator
+  // reading this before publishing is the cheap version of the failure; a node
+  // sitting NotReady on ResolvedRefs in the namespace is the expensive one, and the
+  // two report the same missing name.
+  //
+  // Side-effect free by construction: this reads the cluster and renders documents,
+  // and never calls apply/putWorkflowBinding. A persona that may not write the lane
+  // may still read the diagnosis.
+  router.post('/:id/preflight', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const client = kagentClient(kagentAdapter);
+    const graph = wfStore.getEffectiveWorkflow(workflowId(req), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const body = bodyOf(req);
+    let capabilities = null;
+    // The cluster half of the report is best-effort: an unreachable or
+    // unconfigured kagent turns "does this name exist" into "cluster unreadable",
+    // which is a warning, not a reason to withhold the rendering.
+    if (client && client.enabled() && body.readCluster !== false) {
+      try {
+        capabilities = await client.capabilities();
+      } catch (error) {
+        capabilities = { error: String(error.message || error).slice(0, 300) };
+      }
+    }
+    const outcome = materialize.preflightWorkflow({
+      graph,
+      projectId: ctx.projectId,
+      organizationId: requestContext(req).organizationId,
+      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      client: client || undefined,
+      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+      capabilities,
+    });
+    return res.set('Cache-Control', 'no-store').json(outcome);
+  }));
 
   // A graph is data; the CRs are what makes it run. Because the lane is shared and
   // the Harness/ModelConfig it references must pre-exist in the namespace the Agent

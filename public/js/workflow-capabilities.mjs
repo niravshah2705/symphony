@@ -1,8 +1,9 @@
 /**
  * kagent capabilities for the workflow designer.
  *
- * The cluster decides which Harness, ModelConfig and RemoteMCPServer names
- * exist; this browser does not. `normalizeKagentSpec` accepts any DNS-shaped
+ * The cluster decides which Harness, ModelConfig, RemoteMCPServer,
+ * AgentTemplate, Agent and EgressPolicy names exist, and which version of the
+ * api.kagent.dev group it serves; this browser does not. `normalizeKagentSpec` accepts any DNS-shaped
  * name, so a typed-in one saves cleanly and only fails when the CR is applied —
  * with nothing in the error to say the name was never deployed. Reading the
  * namespace turns those fields from guesses into choices.
@@ -27,6 +28,12 @@ const EMPTY = Object.freeze({
   modelConfigs: [],
   remoteMcpServers: [],
   agentTemplates: [],
+  agents: [],
+  egressPolicies: [],
+  // The API group discovery: { ok, code?, group, expected, served, storage }.
+  // null means it was never read, which is a different fact from a cluster that
+  // answered and does not serve the pinned version.
+  api: null,
 });
 
 function nameList(value) {
@@ -36,6 +43,28 @@ function nameList(value) {
     if (name && !seen.includes(name)) seen.push(name);
   }
   return seen;
+}
+
+/**
+ * The api.kagent.dev discovery, shaped for the card. `missing` and `mismatch`
+ * are the two ways a publish can be refused by a cluster that is running: the
+ * CRDs were never installed, or they are installed at a version this renderer
+ * does not emit. Both come from the server's `code`, so the browser never
+ * re-spells a code it could get wrong.
+ */
+function clusterApi(value) {
+  if (!value || typeof value !== 'object') return null;
+  const code = String(value.code || '');
+  return {
+    ok: Boolean(value.ok),
+    missing: code === 'kagent_crd_missing',
+    mismatch: code === 'kagent_version_mismatch',
+    group: String(value.group || ''),
+    expected: String(value.expected || ''),
+    served: nameList(value.served),
+    storage: String(value.storage || ''),
+    error: String(value.error || ''),
+  };
 }
 
 /**
@@ -70,6 +99,9 @@ export function createCapabilitiesReader({ read } = {}) {
           modelConfigs: nameList(payload && payload.modelConfigs),
           remoteMcpServers: nameList(payload && payload.remoteMcpServers),
           agentTemplates: nameList(payload && payload.agentTemplates),
+          agents: nameList(payload && payload.agents),
+          egressPolicies: nameList(payload && payload.egressPolicies),
+          api: clusterApi(payload && payload.api),
           error: payload && payload.detail ? String(payload.detail) : '',
         };
         // Only a read that answered with names is worth keeping for the whole
@@ -150,6 +182,35 @@ export function mcpChoices(caps) {
   return nameList(caps && caps.remoteMcpServers).map((value) => ({ value, label: value, source: 'cluster' }));
 }
 
+/**
+ * EgressPolicies the Agent could be told to obey. Like a RemoteMCPServer, a
+ * reference to a policy the namespace does not have is accepted at write time and
+ * simply never takes effect, so the cluster list is the only honest vocabulary.
+ */
+export function egressPolicyChoices(caps) {
+  return nameList(caps && caps.egressPolicies).map((value) => ({ value, label: value, source: 'cluster' }));
+}
+
+/**
+ * The one sentence that says whether the names below can be trusted. A group
+ * that serves a different version than the renderer writes is the failure a
+ * published CR shows as an unknown-field error minutes later, so it belongs on
+ * the card and not only in the preflight report.
+ */
+export function clusterReadProblem(caps) {
+  if (!caps || !caps.enabled || !caps.api) return '';
+  if (caps.api.missing) {
+    return `No ${caps.api.group || 'api.kagent.dev'} objects are installed on this cluster, so every binding here is unvalidated.`;
+  }
+  if (caps.api.mismatch) {
+    return `This cluster does not serve ${caps.api.expected}: it has ${(caps.api.served || []).join(', ') || 'none'}. Publish renders ${caps.api.expected}.`;
+  }
+  if (!caps.api.ok) {
+    return `The API group could not be read (${caps.api.error || 'no response'}); the names below are still the lists that answered.`;
+  }
+  return '';
+}
+
 export function capabilitiesSummary(caps) {
   if (!caps || caps.reason === 'not_read') return 'Reading the cluster…';
   if (!caps.enabled) {
@@ -157,10 +218,14 @@ export function capabilitiesSummary(caps) {
       ? `The cluster could not be read (${caps.error || 'no response'}). Names are not validated until it answers.`
       : 'kagent is not configured for this deployment, so no cluster names are available. Saves still accept a binding; publish will answer 503.';
   }
+  const list = (key) => (Array.isArray(caps[key]) ? caps[key].length : 0);
   const counts = [
-    `${caps.harnesses.length} harness`,
-    `${caps.modelConfigs.length} ModelConfig`,
-    `${caps.remoteMcpServers.length} RemoteMCPServer`,
+    `${list('harnesses')} harness`,
+    `${list('modelConfigs')} ModelConfig`,
+    `${list('remoteMcpServers')} RemoteMCPServer`,
+    `${list('agentTemplates')} AgentTemplate`,
+    `${list('egressPolicies')} EgressPolicy`,
+    `${list('agents')} Agent`,
   ];
   return `Namespace ${caps.namespace || 'kagent'} · ${counts.join(' · ')}`;
 }

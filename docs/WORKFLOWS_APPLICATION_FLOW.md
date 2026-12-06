@@ -94,8 +94,9 @@ decision is made:
   dropped from the list; the platform copy wins.
 
 `locked` at the top level is the project verdict (`isDefaultProject`, or the stored
-binding), and `namespace` is where the bound lane was materialized. The designer's
-`workflow-sync.mjs` reads both from the **raw payload** before normalization, because
+binding), and `namespace`, `crs[]` and `materializedAt` are where the bound lane was
+materialized and what the namespace therefore holds. The designer's
+`workflow-sync.mjs` reads all of them from the **raw payload** before normalization, because
 `canEdit`/`readOnly` do not survive the canvas model — see §3.
 
 ### 2.2 The demo read (no session)
@@ -233,8 +234,10 @@ A publish answers:
   checked on the single node before anything is applied.
 
 `GET /api/workflows/kagent/capabilities` is the read that turns the typed-in
-Harness / ModelConfig / RemoteMCPServer names into the names the namespace
-actually holds. It answers even when kagent is off, and a refused read is
+Harness / ModelConfig / RemoteMCPServer / AgentTemplate / EgressPolicy names into
+the names the namespace actually holds, and it carries `api` — the discovery
+answer for `api.kagent.dev` — beside the six lists (§5.2). It answers even when
+kagent is off, and a refused read is
 *remembered* for the session rather than retried on every inspector repaint —
 retry-on-redraw measured ~3,700 requests in a single spec. "Read the cluster
 again" retries on demand.
@@ -291,6 +294,16 @@ CRD, not the designer") is the seam between this paragraph and
 `HARNESS_OPTIONS` in `workflow-designer-model.mjs`; adding a harness to the designer
 without adding it here moves that test.
 
+The one harness that *does* have an engine key the materializer refuses to use is
+`byo`: a `byo` Harness is only valid with a pinned `spec.workload.image`, which
+this module deliberately never writes (see the tag sentence above). So a generic
+runtime — `qoder`, `deepagent`, `deepseek`, `opencode`, `gemini` — stays on the
+`kagent` engine here rather than being emitted as a `byo` Harness that no runtime
+controller would accept, and the mismatch is *reported* instead:
+`harnessEngineInfo` answers `mapped: false` and preflight raises
+`harnessEngineUnmapped` naming `byo` and `RUNTIME_IMAGES.md`. Turning that into a
+real `byo` Harness is a change to this module's output contract, not to the map.
+
 Materializing twice is cheap and safe: `nodeFingerprint` covers exactly the fields
 that reach the cluster (`refId`, `backend`, `harness`, `model`, `modelFamily`,
 composed prompt, category, skills, plugins, MCP tools, egress refs) — **not** names,
@@ -304,6 +317,68 @@ The verbs this path needs in the tenant namespace are granted by
 `deploy/gcp/terraform-substrate-gke/kagent_rbac.tf`; §7 of
 [`WORKFLOWS_AUTHENTICATION.md`](./WORKFLOWS_AUTHENTICATION.md) covers why the subject
 is a `User` and why the grant is a namespaced `Role`.
+
+### 5.2 Preflight: what a publish needs to already exist
+
+`POST /api/workflows/:id/preflight` runs the same render as
+`POST /:id/materialize` and then **writes nothing**. It exists because a kagent
+apply succeeds against a namespace that cannot run the result: `spec.harnessRef`,
+`inline.tools[].mcp.server`, `templateRef`, `spec.egressPolicyRefs[]` and
+`spec.substrate.workerPoolRef` are all names the CRD does not resolve, so a
+missing one is a `Ready=False / ResolvedRefs` Agent sitting in the namespace
+rather than an error at the moment of the click.
+
+Everything is read off the **rendered CRs**, not off `node.kagentSpec`: a
+reference that `normalizeKagentSpec` dropped is not a prerequisite, and reporting
+it would send an operator looking for an object nothing points at.
+
+| Field | Content |
+|---|---|
+| `graphId`, `namespace`, `prefix` | what is being checked and where the objects would be named from |
+| `crds` | discovery of `GET /apis/api.kagent.dev`: `served[]`, the `storage` version, and whether the group is absent (`kagent_crd_missing`) or serves a version this render does not write (`kagent_version_mismatch`) |
+| `cluster` | whether the six lists were read at all, the namespace they came from, and `problems[]` for any kind the cluster refused |
+| `references` | one row per name the CRs reference — `{ name, present, nodes[] }` — for harnesses, ModelConfigs, RemoteMCPServers, AgentTemplates and EgressPolicies |
+| `harnessEngines` | the engine each designer harness renders on, with `mapped` false for the fallback (§5.1) |
+| `workerPool` | the pool a substrate-backed Agent names: `known` is `null` when the cluster cannot list pools, so only a cluster that *answers with a list* can call it missing |
+| `promptLengths` | which node crosses the 60 000-char inline limit and therefore lives in a `ConfigMap` |
+| `wouldWrite` | the full object set materialize would apply: `{ kind, name, namespace, node }`, plus `hash` on an Agent row — the same `nodeFingerprint` the write skips a node on, which is what lets the readiness table say *unchanged* / *changed since* against `binding.crs[]` instead of only *would write* |
+| `issues` | `{ code, level, message, node }`, level `error` / `warning` / `info`; `ok` is "no errors" |
+
+Two of those rows are deliberately **not** blockers: a Harness or ModelConfig the
+namespace does not have carries `created: true`, because materialize writes it in
+the same pass. A `RemoteMCPServer`, `AgentTemplate`, `EgressPolicy` or `WorkerPool`
+is a precondition — nothing here creates it, so a publish would produce an object
+that never resolves.
+
+`capabilities()` in `packages/shared-core/src/agent/kagent.js` reads all six kinds
+(`agents`, `agenttemplates`, `harnesses`, `modelconfigs`, `remotemcpservers`,
+`egresspolicies`) plus the discovery document. One kind refusing — most often
+`egresspolicies` on an older release — empties that one list and reports it in
+`problems[]`; only a cluster that answers nothing at all is a failure, because six
+empty dropdowns and an unreadable cluster are opposite facts for someone deciding
+whether to type a name.
+
+The browser renders this as **kagent readiness** in the workflow inspector
+(`views/workflows.js`, `kagentReadinessSection`). It saves before asking: the
+gateway preflights the stored graph, and a report on an unsaved canvas would
+describe a lane nobody wrote down. The read is offered on a locked project too —
+the read-only default lane is precisely the caller that needs to know which
+Harness is missing before it files the request for one.
+
+Beside it sit the two facts a designer otherwise has to guess:
+
+- **Finalise & create in kagent** is the write the report describes
+  (`POST /:id/materialize`), gated on the role rather than the graph's editability
+  for the same reason publish is: placing a lane changes no graph. It saves first,
+  then reports what the pass did per object — created, updated, unchanged — and
+  refuses out loud when the control plane is not configured, so "nothing was
+  created" is an on-screen statement rather than a silent button.
+- **The objects the namespace holds** come from `binding.crs[]` +
+  `materializedAt`, which the merged read now surfaces beside `namespace`. They are
+  deliberately *not* the same list as `wouldWrite`: preflight is what this canvas
+  would write next, the binding is what an earlier finalise wrote, and the two
+  diverge the moment someone edits a card. Showing only the first is how a stale
+  cluster reads as "published".
 
 ## 6. Publish to substrate
 
