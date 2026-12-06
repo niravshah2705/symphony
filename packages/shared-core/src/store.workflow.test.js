@@ -41,8 +41,26 @@ test('normalizeStore keeps stored workflow records and coerces junk to safe shap
   assert.deepEqual(normalized.userProfiles, { 'uid-1': { persona: 'builder', displayName: 'Nirav' } });
 });
 
+test('normalizeStore seeds and coerces the anonymous gallery collections', () => {
+  const empty = store.normalizeStore({});
+  assert.deepEqual(empty.workflowCards, []);
+  assert.deepEqual(empty.atespaceAgents, []);
+  assert.equal(empty.workflowCardsSeededAt, null);
+  assert.equal(empty.atespaceAgentsSeededAt, null);
+  const kept = store.normalizeStore({
+    workflowCards: [{ id: 'card-planning' }],
+    atespaceAgents: 'not-an-array',
+    workflowCardsSeededAt: 42,
+    atespaceAgentsSeededAt: '2026-12-06T00:00:00.000Z',
+  });
+  assert.deepEqual(kept.workflowCards, [{ id: 'card-planning' }]);
+  assert.deepEqual(kept.atespaceAgents, []);
+  assert.equal(kept.workflowCardsSeededAt, null);
+  assert.equal(kept.atespaceAgentsSeededAt, '2026-12-06T00:00:00.000Z');
+});
+
 test('workflow collections shard per-record like the other collection keys', () => {
-  for (const key of ['workflows', 'agents', 'personaGrants', 'globalWorkflows', 'workflowBindings']) {
+  for (const key of ['workflows', 'agents', 'personaGrants', 'globalWorkflows', 'workflowBindings', 'workflowCards', 'atespaceAgents']) {
     assert.ok(store.STORE_COLLECTION_KEYS.includes(key), `${key} must be a collection key`);
   }
   assert.ok(store.STORE_MAIN_KEYS.includes('userProfiles'));
@@ -51,6 +69,8 @@ test('workflow collections shard per-record like the other collection keys', () 
   // re-seed on the next deploy.
   assert.ok(store.STORE_MAIN_KEYS.includes('workflowGraphsSeededAt'));
   assert.ok(store.STORE_MAIN_KEYS.includes('globalWorkflowsSeededAt'));
+  assert.ok(store.STORE_MAIN_KEYS.includes('workflowCardsSeededAt'));
+  assert.ok(store.STORE_MAIN_KEYS.includes('atespaceAgentsSeededAt'));
 });
 
 test('the global graph and project binding collections round-trip', () => {

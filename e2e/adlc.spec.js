@@ -16,7 +16,10 @@ test('ADLC landing renders without an auth prompt and links to the workspace', a
 
   const response = await page.goto('/adlc/', { waitUntil: 'domcontentloaded' });
   expect(response && response.ok()).toBeTruthy();
-  await expect(page.locator('h1')).toContainText('Ship software with agents');
+  // The hero copy moved in the #356 marketing redesign: the h1 is the "Agents in
+  // the loop" claim, while "ship software with agents" survives only in the
+  // JSON-LD description and the footer blurb.
+  await expect(page.locator('h1')).toContainText('Agents in the loop');
   await expect(page.locator('.auth-card')).toHaveCount(0);
   await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/adlc/manifest.webmanifest');
 

@@ -177,8 +177,10 @@ async function expectSingleVisibleFooter(page) {
   await expect(footer).toBeVisible();
   await expect(page.locator('#view footer#app-footer')).toHaveCount(0);
   await expect(footer.getByText('© 2026 Archagentix Private Limited. All rights reserved.', { exact: true })).toBeVisible();
-  await expect(footer.getByText('Hinjewadi IT Park, Pune 411057, Maharashtra, India', { exact: false })).toBeVisible();
-  await expect(footer.getByRole('link', { name: '+91 93705 80836' })).toBeVisible();
+  await expect(footer.getByRole('link', { name: 'support@archagentix.com' })).toBeVisible();
+  // Phone and registered-office address were removed from the in-app footer.
+  expect(await footer.getByText(/Hinjewadi/).count()).toBe(0);
+  expect(await footer.locator('a[href^="tel:"]').count()).toBe(0);
   return footer;
 }
 
@@ -359,6 +361,22 @@ test('the non-Agent launcher copies its prompt and remains aligned without narro
   expect(mobile.launcherOverflows).toBe(false);
   expect(mobile.footerLeft).toBeGreaterThanOrEqual(0);
   expect(mobile.footerRight).toBeLessThanOrEqual(mobile.viewportWidth);
+
+  // ≤780px the Legal/Company groups fold behind an arrow summary and links shorten.
+  const legalGroup = footer.locator('.footer-nav-group').first();
+  await expect(legalGroup.locator('summary')).toBeVisible();
+  await expect(footer.getByRole('link', { name: 'Refunds' })).toBeVisible();
+  await expect(footer.getByRole('link', { name: 'About' })).toBeVisible();
+  await legalGroup.locator('summary').click();
+  await expect(legalGroup.locator('nav[aria-label="Legal"]')).toBeHidden();
+  await legalGroup.locator('summary').click();
+  await expect(legalGroup.locator('nav[aria-label="Legal"]')).toBeVisible();
+  const stillFits = await page.evaluate(() => ({
+    documentOverflows: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    footerOverflows: document.getElementById('app-footer').scrollWidth > document.getElementById('app-footer').clientWidth,
+  }));
+  expect(stillFits.documentOverflows).toBe(false);
+  expect(stillFits.footerOverflows).toBe(false);
 });
 
 test('Cookie Preferences contains keyboard focus and persists analytics opt-out and opt-in across reloads', async ({ page }) => {

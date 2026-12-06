@@ -12,6 +12,7 @@ process.env.SOFTWARE_FACTORY_DATA_DIR = fs.mkdtempSync(require('node:path').join
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+const core = require('@software-factory/shared-core/store');
 const express = require('express');
 const { createWorkflowsRouter } = require('./workflows');
 const wfStore = require('@software-factory/shared-core/workflow/store');
@@ -724,9 +725,15 @@ test('platform lanes are authored by a global admin only', async () => {
   } finally { server.close(); }
 });
 
-test('an anonymous caller gets the frozen demo surface and nothing else', async () => {
+test('an anonymous caller gets the card-only gallery surface and nothing else', async () => {
   const express = require('express');
   const { publicWorkflowsHandler } = require('./workflows');
+  const cardStore = require('@software-factory/shared-core/workflow/cards');
+  const defaults = require('@software-factory/shared-core/workflow-defaults');
+  core.writeLegacyStore({ ...core.normalizeStore({}), workflowCards: [], workflowCardsSeededAt: null });
+  cardStore.seedWorkflowCards();
+  // A tenant graph and an off-type card must never reach anonymous traffic.
+  cardStore.putCard({ ...cardStore.listCards()[0], id: 'card-secret', workflowType: 'other-type' });
   const app = express();
   const state = { auth: { authenticated: false, mode: 'firebase', role: 'public', user: null } };
   app.use((req, _res, next) => { req.auth = state.auth; next(); });
@@ -739,15 +746,58 @@ test('an anonymous caller gets the frozen demo surface and nothing else', async 
     assert.equal(res.body.readOnly, true);
     assert.equal(res.body.scope, 'demo');
     assert.equal(res.body.namespace, 'demo');
-    assert.equal(res.body.workflows.length, 1);
-    assert.equal(res.body.workflows[0].id, LANE);
-    assert.equal(res.body.workflows[0].nodes.every((node) => node.kind !== 'agent' || node.harness === 'claude-code'), true);
-    assert.equal(res.body.workflows[0].canEdit, false);
+    const adlcAgents = defaults.DEFAULT_ADLC_WORKFLOW.nodes.filter((n) => n.kind === 'agent').map((n) => `card-${n.id}`);
+    assert.deepEqual(res.body.workflows.map((wf) => wf.id).sort(), [...adlcAgents].sort());
+    assert.equal(res.body.workflows.some((wf) => wf.id === LANE), false, 'the full-lifecycle lane is not an anonymous default');
+    assert.equal(res.body.workflows.some((wf) => wf.id === 'card-secret'), false, 'off-type cards stay invisible');
+    assert.equal(res.body.cards.every((card) => card.workflowType === 'default-adlc' && card.listed), true);
+    assert.equal(res.body.workflows.every((wf) => wf.nodes.every((node) => node.kind !== 'agent' || node.harness === 'claude-code')), true);
+    assert.equal(res.body.workflows.every((wf) => wf.canEdit === false), true);
     assert.equal(res.body.canAdminDefaults, false);
 
     state.auth = IDENTITIES.builder;
     assert.equal((await call(url, 'GET', '/api/workflows')).status, 401, 'a signed-in caller reaches the tenant router');
   } finally { server.close(); }
+});
+
+// Authoring the anonymous gallery is platform-admin only: the same collection
+// public traffic reads, so a non-admin write would be an unauthenticated
+// content-injection path.
+test('gallery card authoring is admin-only and revision-checked', async () => {
+  const cardStore = require('@software-factory/shared-core/workflow/cards');
+  core.writeLegacyStore({ ...core.normalizeStore({}), workflowCards: [], workflowCardsSeededAt: null });
+  const cardBody = {
+    title: 'Gateway card',
+    summary: 'Route-written gallery entry.',
+    workflowType: 'default-adlc',
+    node: { id: 'planning', kind: 'agent', refId: 'planning', name: 'Planner', x: 0, y: 0, backend: 'kagent', harness: 'claude-code', modelFamily: 'anthropic' },
+    router: { mode: 'default' },
+    implementation: { objective: 'Plan.', steps: [], acceptanceCriteria: [] },
+  };
+  for (const [identity, label] of [[IDENTITIES.builder, 'builder'], [IDENTITIES.admin, 'admin']]) {
+    const { app, state } = buildApp({ identity });
+    const { server, url } = await start(app);
+    try {
+      const rejected = await call(url, 'PUT', '/api/workflows/cards/card-gateway', { body: cardBody });
+      assert.equal(rejected.status, label === 'admin' ? 200 : 403, `${label} PUT /cards`);
+
+      if (label === 'admin') {
+        assert.equal(rejected.body.revision, 1);
+        const stale = await call(url, 'PUT', '/api/workflows/cards/card-gateway', { body: cardBody, headers: { 'if-match': '0' } });
+        assert.equal(stale.status, 409);
+        assert.equal(stale.body.card.revision, 1);
+        const invalid = await call(url, 'PUT', '/api/workflows/cards/card-bad', { body: { ...cardBody, node: { ...cardBody.node, kind: 'approval' } } });
+        assert.equal(invalid.status, 400);
+        const removed = await call(url, 'DELETE', '/api/workflows/cards/card-gateway');
+        assert.equal(removed.status, 200);
+        assert.equal(removed.body.removed, true);
+        assert.equal(cardStore.getCard('card-gateway'), null);
+      } else {
+        const del = await call(url, 'DELETE', '/api/workflows/cards/card-gateway');
+        assert.equal(del.status, 403, 'non-admin DELETE /cards');
+      }
+    } finally { server.close(); }
+  }
 });
 
 // The picker reads through the project's merged view, the same seam publish and

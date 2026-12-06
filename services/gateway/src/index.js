@@ -11,6 +11,9 @@ const eulaRoutes = require('./routes/eula');
 const { createPipelineRouter } = require('./routes/pipeline');
 const { createWorkflowsRouter, publicWorkflowsHandler } = require('./routes/workflows');
 const globalWorkflowStore = require('@software-factory/shared-core/workflow/global-store');
+const workflowCards = require('@software-factory/shared-core/workflow/cards');
+const atespaceStore = require('@software-factory/shared-core/agent/atespace-store');
+const { publicAtespaceAgentsHandler } = require('./routes/atespace-agents');
 const { createProxy } = require('./proxy');
 const { blockInternalProxy } = require('./settings-internal-guard');
 const { mountRemovedAgentRouteTombstones } = require('./removed-agent-routes');
@@ -267,6 +270,9 @@ app.use('/api/pipeline', requireAuthenticated(), requirePermission('workspace'),
 // of a 401; a signed-in caller falls through to the router below, so this is not a
 // second workflow API. GET only, so nothing on this line can write.
 app.get('/api/workflows', publicWorkflowsHandler);
+// The anonymous atespace gallery: listed mirror records from the platform-global
+// collection only, GET-only, mounted before the auth gate for the same reason.
+app.get('/api/atespace/agents', publicAtespaceAgentsHandler);
 app.use('/api/workflows', requireAuthenticated(), requirePermission('workspace'), requireOrganizationContext(), createWorkflowsRouter({
   kagentAdapter: kagent,
 }));
@@ -447,6 +453,21 @@ initStore()
       if (seeded.seeded) log.info(`  → seeded ${seeded.added} platform workflow(s) for every organization`);
     } catch (err) {
       log.error(`gateway could not seed platform workflows: ${err && err.message ? err.message : err}`);
+    }
+    // Same seed-once rule one level sideways: the anonymous gallery (workflow
+    // cards + atespace agents) must exist before the first public GET, and the
+    // markers keep a deliberate console deletion from coming back on reboot.
+    try {
+      const cardsSeeded = workflowCards.seedWorkflowCards();
+      if (cardsSeeded.seeded) log.info(`  → seeded ${cardsSeeded.added} gallery workflow card(s)`);
+    } catch (err) {
+      log.error(`gateway could not seed workflow cards: ${err && err.message ? err.message : err}`);
+    }
+    try {
+      const agentsSeeded = atespaceStore.seedAtespaceAgents();
+      if (agentsSeeded.seeded) log.info(`  → seeded ${agentsSeeded.added} atespace agent record(s)`);
+    } catch (err) {
+      log.error(`gateway could not seed atespace agents: ${err && err.message ? err.message : err}`);
     }
     app.listen(CONFIG.SERVICES.gatewayPort, () => {
       log.info(`Software Factory gateway running at http://localhost:${CONFIG.SERVICES.gatewayPort}`);

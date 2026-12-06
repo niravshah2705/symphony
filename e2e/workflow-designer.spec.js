@@ -565,7 +565,7 @@ test('organization admin creates a safe custom agent, links nodes, and shares th
   const form = page.locator('.workflow-profile-form');
   await expect(form).toBeVisible();
   await profileField(form, 'Name').fill('Observability Steward');
-  await profileField(form, 'Category').selectOption('Operations');
+  await profileField(form, 'Category').selectOption('Observability');
   await profileField(form, 'Description').fill('Summarizes service health for release owners.');
   await profileField(form, 'Purpose').fill('Detect regressions and produce a bounded health recommendation.');
   await profileField(form, 'Inputs').fill('Service objectives\nRelease markers');
@@ -1240,7 +1240,7 @@ test('the locked default project refuses every edit, on its own graphs too', asy
   expectWorkflowReadsOnly(recording);
 });
 
-test('a signed-out visitor reads the demo lane and gets no editor at all', async ({ page }) => {
+test('a signed-out visitor reads the card gallery and gets no editor at all', async ({ page }) => {
   const recording = await installDesignerStubs(page, {
     authenticated: false,
     globals: [FULL_LIFECYCLE_LANE()],
@@ -1251,26 +1251,30 @@ test('a signed-out visitor reads the demo lane and gets no editor at all', async
 
   await openDesigner(page);
 
-  await expect(page.locator('.workflow-title')).toHaveText('Platform workflow');
-  await expect(page.locator('.workflow-scope-badge')).toHaveText('Demo · platform lane');
+  // The anonymous surface is the stored card gallery, not the platform lane: the
+  // full-lifecycle graph passed to the stub must never render.
+  await expect(page.locator('.workflow-card-gallery .workflow-card')).toHaveCount(6);
+  await expect(page.locator('.workflow-card', { hasText: 'Full lifecycle' })).toHaveCount(0);
+  await expect(page.locator('.workflow-scope-badge')).toContainText('Demo');
   // The banner is read by class, not by role: a guest session also carries the
   // app-wide #guest-banner, and `getByRole('note')` would resolve to both.
   const lockNote = page.locator('.workflow-readonly-banner');
   await expect(lockNote).toContainText('Demo workflow, shown read-only');
   await expect(lockNote).toContainText('demo namespace');
-  await expect(page.locator('.workflow-node')).toHaveCount(5);
-  // The claude actor the demo is specified to run: every step of the lane renders
-  // claude-code, including Deploy and Observe, which are codex/deepagent in the
-  // stored platform graph.
-  for (const id of ['analyze', 'plan', 'code', 'deploy', 'observe']) {
-    await expect(page.locator(`.workflow-node[data-node-id="${id}"]`)).toContainText('claude-code');
-  }
+  // The first card opens as a single-harness graph, rewritten onto the claude actor.
+  await expect(page.locator('.workflow-node')).toHaveCount(1);
+  await expect(page.locator('.workflow-node[data-node-id="ideation"]')).toContainText('claude-code');
+  // Clicking a gallery card swaps the rendered graph to that card's single node.
+  await page.locator('.workflow-card', { hasText: 'Planner Agent' }).click();
+  await expect(page.locator('.workflow-card.active')).toContainText('Planner Agent');
+  await expect(page.locator('.workflow-node')).toHaveCount(1);
+  await expect(page.locator('.workflow-node[data-node-id="planning"]')).toContainText('claude-code');
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New blank', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New custom agent', exact: true })).toBeDisabled();
   // Publishing a runtime is a role grant, not a graph edit, and an anonymous visitor
   // holds no role at all.
-  await selectCanvasNode(page, 'Code', { nodeId: 'code' });
+  await selectCanvasNode(page, 'Planner Agent', { nodeId: 'planning' });
   await expect(page.getByRole('button', { name: 'Publish this node to kagent' })).toBeDisabled();
   // The cluster is never read for a session that cannot see it.
   expect(recording.capabilitiesReads).toEqual([]);

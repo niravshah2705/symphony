@@ -37,6 +37,7 @@ const APPS = [
     html: ['adlc/index.html'],
   },
   { name: 'archagentix', css: ['tokens.css', 'base.css', 'archagentix/styles.css'], html: [] },
+  { name: 'secrets', css: ['../secrets/styles.css'], html: ['../secrets/index.html'] },
 ];
 
 const DECLARATION = /(--[a-z0-9-]+)\s*:/g;
@@ -94,4 +95,14 @@ test('the SPA theme defines the surface tokens its components paint with', () =>
   // defined it, so any rule that reaches for it paints nothing.
   assert.equal(declared.has('--surface'), false,
     '--surface was added to the SPA theme; the SPA already has --panel / --surface-subtle / --surface-inset');
+});
+
+test('the secrets app carries the platform System/Light/Dark theme blocks', () => {
+  const styles = fs.readFileSync(path.join(publicDir, '..', 'secrets', 'styles.css'), 'utf8');
+  assert.match(styles, /:root\s*,\s*\n:root\[data-theme='light'\]/, "secrets is missing the light theme block");
+  assert.match(styles, /:root\[data-theme='dark'\]/, "secrets is missing the dark theme block");
+  const index = fs.readFileSync(path.join(publicDir, '..', 'secrets', 'index.html'), 'utf8');
+  assert.ok(index.includes('src="./theme-boot.js"'), 'secrets lost its no-flash theme bootstrap');
+  assert.ok(index.indexOf('theme-boot.js') < index.indexOf('href="./styles.css"'),
+    'theme-boot.js must run before the stylesheet so the first paint uses the saved theme');
 });

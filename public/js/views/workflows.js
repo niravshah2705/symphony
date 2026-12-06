@@ -2172,6 +2172,37 @@ export async function renderWorkflows(view) {
     clear(inspectorHost).append(...content);
   }
 
+  /**
+   * Anonymous gallery: the default tenant workflow shown as one card per
+   * single-harness step (workflow/cards.js on the server). Selecting a card
+   * activates that card's projected graph — the same switcher the select uses,
+   * so the canvas keeps a single rendering path.
+   */
+  function demoCardGallery(cards) {
+    const list = el('div', { class: 'workflow-card-list', role: 'list' });
+    for (const card of cards) {
+      const cardButton = el('button', { type: 'button', class: 'workflow-card', role: 'listitem', 'data-card-id': card.id }, [
+        el('strong', {}, card.title),
+        card.summary ? el('p', { class: 'muted' }, card.summary) : null,
+        el('div', { class: 'workflow-card-tags' }, [
+          el('span', { class: 'workflow-card-tag' }, card.node?.harness || card.node?.backend || 'agent'),
+          el('span', { class: 'workflow-card-tag' }, card.router?.mode === 'custom' ? 'custom router' : 'default router'),
+          (card.node?.kagentSpec?.skills || []).length ? el('span', { class: 'workflow-card-tag' }, `${card.node.kagentSpec.skills.length} skills`) : null,
+        ]),
+        card.implementation?.objective ? el('p', { class: 'workflow-card-impl' }, card.implementation.objective) : null,
+      ]);
+      cardButton.addEventListener('click', () => {
+        activateWorkflow(card.id);
+        for (const node of list.children) node.classList.toggle('active', node === cardButton);
+      });
+      list.append(cardButton);
+    }
+    return el('section', { class: 'workflow-card-gallery', 'aria-label': 'Default workflow steps' }, [
+      el('h2', {}, 'Default workflow — one harness per step'),
+      list,
+    ]);
+  }
+
   function mount() {
     workflowSelect = el('select', { 'aria-label': 'Active workflow' });
     workflowSelect.addEventListener('change', () => activateWorkflow(workflowSelect.value));
@@ -2257,6 +2288,7 @@ export async function renderWorkflows(view) {
         icon('info', { size: 16 }),
         el('span', {}, 'This browser will not store a local draft, so unsaved edits are lost if the tab closes.'),
       ]) : null,
+      demoView && (loaded.context.cards || []).length ? demoCardGallery(loaded.context.cards) : null,
       designer,
     ]);
     clear(view).append(pageSection);

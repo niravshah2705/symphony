@@ -15,6 +15,8 @@ const express = require('express');
 const { asyncHandler } = require('@software-factory/shared-core/util');
 const wfStore = require('@software-factory/shared-core/workflow/store');
 const globalStore = require('@software-factory/shared-core/workflow/global-store');
+const cardStore = require('@software-factory/shared-core/workflow/cards');
+const atespaceStore = require('@software-factory/shared-core/agent/atespace-store');
 const materialize = require('@software-factory/shared-core/workflow/materialize');
 const { PERSONAS, personaAllowsCategory } = require('@software-factory/shared-core/workflow/model');
 const { globalCatalog } = require('@software-factory/shared-core/agent/global-catalog');
@@ -526,6 +528,49 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     }
     if (result.error) return storeFailure(res, result);
     return res.json(result.workflow);
+  }));
+
+  // ------------------------------------------- anonymous gallery: cards + agents
+  // The workflowCards / atespaceAgents collections ARE the anonymous visibility
+  // boundary (workflow/cards.js): the public GET serves only default-type, listed
+  // cards, so authoring here is platform-admin only and deleting a card removes
+  // it from public traffic immediately.
+
+  router.get('/cards', asyncHandler(async (req, res) => {
+    res.set('Cache-Control', 'no-store').json({ cards: cardStore.listCards() });
+  }));
+
+  router.put('/cards/:id', asyncHandler(async (req, res) => {
+    if (!isGlobalAdmin(req)) return res.status(403).json({ error: 'Gallery cards require the global admin role.', code: 'access_denied' });
+    const card = { ...bodyOf(req), id: workflowId(req) };
+    const result = cardStore.putCard(card, { expectedRevision: expectedRevision(req), actor: callerUid(req) });
+    if (result.conflict) {
+      return res.status(409).json({ error: 'revision_conflict', code: 'revision_conflict', card: result.card });
+    }
+    if (result.error) return storeFailure(res, result);
+    return res.json(result.card);
+  }));
+
+  router.delete('/cards/:id', asyncHandler(async (req, res) => {
+    if (!isGlobalAdmin(req)) return res.status(403).json({ error: 'Gallery cards require the global admin role.', code: 'access_denied' });
+    const result = cardStore.deleteCard(workflowId(req));
+    if (!result.ok) return res.status(400).json({ error: 'invalid card id' });
+    return res.json({ ok: true, removed: result.removed });
+  }));
+
+  router.get('/atespace/agents', asyncHandler(async (req, res) => {
+    res.set('Cache-Control', 'no-store').json({ agents: atespaceStore.listAtespaceAgents() });
+  }));
+
+  router.put('/atespace/agents/:id', asyncHandler(async (req, res) => {
+    if (!isGlobalAdmin(req)) return res.status(403).json({ error: 'Atespace agent records require the global admin role.', code: 'access_denied' });
+    const agent = { ...bodyOf(req), id: workflowId(req) };
+    const result = atespaceStore.putAtespaceAgent(agent, { expectedRevision: expectedRevision(req), actor: callerUid(req) });
+    if (result.conflict) {
+      return res.status(409).json({ error: 'revision_conflict', code: 'revision_conflict', agent: result.agent });
+    }
+    if (result.error) return res.status(400).json({ error: result.error });
+    return res.json(result.agent);
   }));
 
   // ---------------------------------------------- platform-global defaults API

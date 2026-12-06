@@ -2,15 +2,19 @@
 
 // The anonymous (non-logged-in) view of the workflow designer.
 //
-// Built entirely IN CODE from the shipped fixtures — it never reads or writes a
-// store. That is deliberate: a "demo organization" would be a writable tenant
-// reachable by unauthenticated traffic, and a shared demo root would let one
-// visitor's edit become another visitor's canvas. Serving a frozen projection
-// means the demo cannot be mutated from either the API or the console.
+// Built from the platform-global `workflowCards` gallery collection
+// (workflow/cards.js) — the explicit visibility boundary for anonymous
+// traffic: a visitor sees ONLY the cards of the default tenant workflow type,
+// and nothing else, because nothing else is served. Tenant roots are never
+// read; card writes never happen on the request path.
+//
+// Before the gallery was seeded (or if an operator empties it) the surface
+// falls back to cards derived IN CODE from the shipped DEFAULT_ADLC_WORKFLOW
+// fixture, so the demo can never be mutated from the API or the console.
 //
 // Two things the requirement asks for are expressed here:
-//   - the `demo` namespace, reported as display state. Nothing is provisioned in
-//     it: a demo visitor sees where a lane would run, and does not run it.
+//   - the `demo` namespace, reported as display state. Nothing is provisioned
+//     in it: a demo visitor sees where a lane would run, and does not run it.
 //   - the claude actor/harness. Every agent node is rewritten to the `claude-code`
 //     runtime (`HARNESS_OPTIONS` in model.js — the CRD engine name for that binding
 //     is `claude`), so the lane an anonymous visitor reads is the lane the platform
@@ -18,7 +22,7 @@
 
 const defaults = require('../workflow-defaults.js');
 const model = require('./model.js');
-const globalStore = require('./global-store.js');
+const cards = require('./cards.js');
 
 const DEMO_NAMESPACE = 'demo';
 const DEMO_HARNESS = 'claude-code';
@@ -55,18 +59,27 @@ function demoGraph(workflow) {
  * designer needs only the read-only flags rather than a second rendering path.
  * `agents` are the platform profiles: an anonymous visitor has no tenant, so there
  * are no tenant overrides and no persona grants to merge.
+ *
+ * `cards` is the gallery list the visitor may browse; each card is also projected
+ * into `workflows` (one single-harness graph per card) so the canvas needs no
+ * second renderer. Other workflow types are absent by construction.
  */
 function demoSurface() {
   const fixtures = defaults.cloneDefaults();
-  // Prefer the stored global lane when a deployment has revised it, so the demo
-  // shows what the platform actually ships today rather than what it shipped at
-  // build time. Falling back to the fixture keeps the demo working on a store that
-  // has not been seeded yet.
-  const stored = globalStore.listGlobalWorkflows();
-  const globals = stored.length ? stored : fixtures.globalWorkflows;
-  const base = globals.find((workflow) => workflow.id === 'full-lifecycle') || globals[0] || fixtures.workflows[0];
+  const stored = cards.listCards({ workflowType: cards.DEFAULT_CARD_WORKFLOW_TYPE, listedOnly: true });
+  const adlc = fixtures.workflows.find((workflow) => workflow.id === cards.DEFAULT_CARD_WORKFLOW_TYPE)
+    || defaults.DEFAULT_ADLC_WORKFLOW;
+  const effective = stored.length ? stored : (adlc.nodes || [])
+    .filter((node) => node && node.kind === 'agent')
+    .map((node) => cards.cardFromGraphNode(adlc, node))
+    .filter(Boolean);
+  const graphs = effective
+    .map((card) => cards.cardGraph(card))
+    .filter(Boolean)
+    .map((graph) => demoGraph(graph));
   return {
-    workflows: base ? [demoGraph(base)] : [],
+    workflows: graphs,
+    cards: effective,
     agents: fixtures.agentProfiles,
     persona: DEMO_PERSONA,
     displayName: '',
