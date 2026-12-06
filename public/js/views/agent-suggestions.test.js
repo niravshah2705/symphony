@@ -56,6 +56,33 @@ test('a persona denial reads as an access answer, distinct from a gate', () => {
   assert.match(suggestionTitle(states.get('business')), /^Your role isn't granted this/);
 });
 
+test('graph intent coverage disables an un-offered stage behind a barrier', () => {
+  const states = deriveSuggestionStates({ workflows: [{ id: 'wf-1', name: 'Flow', agents: [], excluded: [], intents: {
+    business: { sequence: 3, blocked: true, reason: 'gate_unassessed', detail: 'Specs Gate: 1 of 1 cards have not been assessed.' },
+  } }] });
+  const business = states.get('business');
+  assert.equal(business.state, 'disabled', 'the waterfall counts a stage the chat picker never showed');
+  assert.equal(business.sequence, 3);
+  assert.match(suggestionTitle(business), /^Not reached yet: Specs Gate/);
+});
+
+test('a reachable but un-offered stage activates the suggestion without a target', () => {
+  const states = deriveSuggestionStates({ workflows: [{ id: 'wf-1', name: 'Flow', agents: [], excluded: [], intents: {
+    implementation: { sequence: 1, blocked: false },
+  } }] });
+  const impl = states.get('implementation');
+  assert.equal(impl.state, 'active');
+  assert.equal(impl.target, null, 'nothing is chat-pickable yet, so the classifier routes it');
+  assert.equal(impl.sequence, 1);
+});
+
+test('a reachable stage in any graph wins over a blocked one elsewhere', () => {
+  const states = deriveSuggestionStates({ workflows: [
+    { id: 'a', name: 'A', agents: [], excluded: [], intents: { business: { sequence: 0, blocked: true, reason: 'gate_unassessed', detail: 'x' } } },
+    { id: 'b', name: 'B', agents: [], excluded: [], intents: { business: { sequence: 5, blocked: false } } },
+  ] });
+  assert.equal(states.get('business').state, 'active');
+});
 test('unclaimed intents fall back to the enabled static row', () => {
   const states = deriveSuggestionStates(payload([
     { nodeId: 'early', name: 'Early coder', intents: ['implementation'], sequence: 0, backend: 'substrate' },

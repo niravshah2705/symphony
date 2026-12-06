@@ -190,7 +190,7 @@ test('chat rows carry the intent mapping and the waterfall sequence', () => {
     const graph = CHAT_GRAPH();
     // a6 listed before a2 so the rank can only come from the edges, not the array.
     graph.nodes = [graph.nodes[0], graph.nodes[1], graph.nodes[3], graph.nodes[2], graph.nodes[4], graph.nodes[5], graph.nodes[6]];
-    const { agents, excluded } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'builder' });
+    const { agents, excluded, intents } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'builder' });
     const row = (nodeId) => [...agents, ...excluded].find((agent) => agent.nodeId === nodeId);
     assert.equal(row('a1').sequence, 0, 'a source node starts the waterfall');
     assert.equal(row('a2').sequence, 1, 'one hop past the gate');
@@ -200,6 +200,23 @@ test('chat rows carry the intent mapping and the waterfall sequence', () => {
     assert.deepEqual(row('a5').intents, [], 'a missing profile resolves to Custom, which serves no intent');
     assert.ok(excluded.every((agent) => Array.isArray(agent.intents)), 'excluded rows carry the same shape, reason included');
     assert.equal(row('a3').reason, 'persona_denied', 'the server wording survives the new fields');
+    assert.equal(intents.business.blocked, true, 'the only business stage is persona-denied for the builder');
+    assert.equal(intents.business.reason, 'persona_denied');
+    assert.equal(intents.implementation.blocked, false, 'the un-offered Review node (rank 0, allowed) keeps implementation reachable');
+    assert.ok(!('knowledge' in intents) && !('troubleshooting' in intents), 'the project agent list claims these intents at no stage');
+  });
+});
+
+test('intent coverage reads the whole agent list, even with nothing offered in chat', () => {
+  inOrg('chat-intent-only', () => {
+    wf.seedTenantFromDefaults();
+    const graph = { id: 'no-chat', name: 'No chat', nodes: [{ id: 'x1', kind: 'agent', refId: 'research', name: 'Research' }], edges: [] };
+    const { agents, excluded, intents } = wf.chatAgentsForWorkflow(wf.putWorkflow(graph).workflow, { persona: 'builder' });
+    assert.equal(agents.length, 0, 'the picker stays silent about un-offered nodes…');
+    assert.equal(excluded.length, 0, '…and reports no exclusions for them…');
+    assert.equal(intents.knowledge.blocked, true, '…but the waterfall coverage still counts the node: Builder is not granted Research');
+    assert.equal(intents.knowledge.reason, 'persona_denied');
+    assert.equal(intents.knowledge.sequence, 0);
   });
 });
 

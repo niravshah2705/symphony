@@ -692,6 +692,55 @@ function workflowSequence(nodes, edges) {
 }
 
 /**
+ * Per-intent coverage over the project's full agent list: every agent node in
+ * the graph, offered for chat or not. The composer's intent-aware suggestions
+ * gate on this wider list, so a waterfall stage is a barrier even before an
+ * author makes it chat-pickable. A node whose profile is missing (or is
+ * Custom) carries no intents and claims none.
+ *
+ * Merge rule per intent: a reachable node wins over blocked ones (a parallel
+ * lane is not blocked by another lane's gate), otherwise the lowest sequence
+ * decides the answer — the earliest stage both positions and explains the row.
+ */
+function intentCoverage(nodes, edges, profiles, sequence, gateState, persona, grants) {
+  const covered = {};
+  const blockFor = (node, profile) => {
+    if (!profile) return { reason: 'profile_missing', detail: 'This step points at an agent profile that no longer exists.' };
+    const category = profile.category;
+    if (!model.personaAllowsCategory(persona, category, grants)) {
+      return { reason: 'persona_denied', detail: `The "${category}" category is not granted to the ${persona} persona.` };
+    }
+    const blocking = gateState.filter((gate) => !gate.verdict.passed && model.pathExists(edges, gate.id, node.id));
+    if (!blocking.length) return null;
+    const unassessed = blocking.find((gate) => gate.verdict.unassessed);
+    const gate = unassessed || blocking[0];
+    const verdict = gate.verdict;
+    return {
+      reason: unassessed ? 'gate_unassessed' : 'gate_not_passed',
+      detail: unassessed
+        ? `${gate.name}: ${verdict.unassessed} of ${verdict.total} cards have not been assessed.`
+        : `${gate.name}: ${verdict.total - verdict.met} of ${verdict.total} cards are below their threshold.`,
+    };
+  };
+  for (const node of nodes) {
+    if (!node || node.kind !== 'agent') continue;
+    const profile = node.refId ? profiles.get(node.refId) : null;
+    const intents = model.intentsForCategory(profile ? profile.category : 'Custom');
+    if (!intents.length) continue;
+    const block = blockFor(node, profile);
+    const rank = sequence.get(node.id) ?? 0;
+    for (const intent of intents) {
+      const current = covered[intent];
+      const wins = !current
+        || (current.blocked && !block)
+        || (Boolean(current.blocked) === Boolean(block) && rank < current.sequence);
+      if (wins) covered[intent] = { sequence: rank, blocked: Boolean(block), ...(block || {}) };
+    }
+  }
+  return covered;
+}
+
+/**
  * The agents one stored workflow offers in the chat picker, and why the ones
  * that are missing do not appear.
  *
@@ -709,11 +758,15 @@ function workflowSequence(nodes, edges) {
  * Nodes the author never offered are skipped rather than reported: an
  * un-offered step is not blocked, it is just not a chat agent, and listing one
  * per node would bury the three exclusions an operator can actually act on.
+ *
+ * The third field, `intents`, is different: the project's full agent list —
+ * offered or not — collapsed per intent, so the composer's suggestions honour
+ * a waterfall barrier at a stage the picker does not even show yet.
  */
 function chatAgentsForWorkflow(workflow, { persona, grants = personaGrants() } = {}) {
   const agents = [];
   const excluded = [];
-  if (!workflow || !Array.isArray(workflow.nodes)) return { agents, excluded };
+  if (!workflow || !Array.isArray(workflow.nodes)) return { agents, excluded, intents: {} };
   const edges = Array.isArray(workflow.edges) ? workflow.edges : [];
   const profiles = byId(listAgentProfiles());
   const sequence = workflowSequence(workflow.nodes, edges);
@@ -773,7 +826,7 @@ function chatAgentsForWorkflow(workflow, { persona, grants = personaGrants() } =
     }
     agents.push({ ...describe(node, profile), gateIds: upstream.map((gate) => gate.id) });
   }
-  return { agents, excluded };
+  return { agents, excluded, intents: intentCoverage(workflow.nodes, edges, profiles, sequence, gateState, persona, grants) };
 }
 
 /**

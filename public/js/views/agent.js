@@ -3052,11 +3052,13 @@ function suggestionTitle(verdict) {
 }
 
 /**
- * Per-intent verdict from the chat-agents payload: ACTIVE when the gateway
- * offers an agent serving it, DISABLED with the server's reason when only
- * blocked agents serve it, and FALLBACK (enabled, unscoped) when nothing in
- * the bound workflow claims the intent — the omnibox classifier still routes
- * it and the server enforces on send.
+ * Per-intent verdict from the chat-agents payload, gated by the project's
+ * full agent list (every workflow graph node, chat-offered or not — the
+ * graph-level `intents` coverage the gateway computes): ACTIVE when an
+ * allowed, unblocked stage serves it, DISABLED with the server's reason when
+ * only denied or waterfall-blocked stages serve it, and FALLBACK (enabled,
+ * unscoped) when no agent in the bound workflows claims the intent — the
+ * omnibox classifier still routes it and the server enforces on send.
  *
  * The lowest `sequence` wins, so the waterfall's earliest stage both serves
  * the intent and positions the item in the row. Nothing here recomputes the
@@ -3067,6 +3069,19 @@ function deriveSuggestionStates(payload) {
   const graphs = payload && Array.isArray(payload.workflows) ? payload.workflows : [];
   const offered = graphs.flatMap((graph) => (graph.agents || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
   const blocked = graphs.flatMap((graph) => (graph.excluded || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
+  // Merge each graph's intent coverage across the tenant: a reachable stage
+  // anywhere wins over a blocked one, otherwise the earliest sequence decides.
+  const coverage = {};
+  for (const graph of graphs) {
+    for (const [intent, row] of Object.entries(graph.intents || {})) {
+      const current = coverage[intent];
+      if (!current
+        || (current.blocked && !row.blocked)
+        || (Boolean(current.blocked) === Boolean(row.blocked) && (row.sequence ?? 0) < (current.sequence ?? 0))) {
+        coverage[intent] = row;
+      }
+    }
+  }
   const states = new Map();
   SUGGESTION_CATALOG.forEach((item, index) => {
     const serves = (row) => Array.isArray(row.intents) && row.intents.includes(item.intent);
@@ -3083,7 +3098,16 @@ function deriveSuggestionStates(payload) {
       });
       return;
     }
-    const closed = earliest(blocked.filter(serves));
+    const covered = coverage[item.intent];
+    if (covered && !covered.blocked) {
+      // A stage serves the intent and the caller may use it, but the author
+      // has not offered it in chat — prefill only; the classifier routes.
+      states.set(item.intent, { state: 'active', sequence: covered.sequence ?? index, target: null });
+      return;
+    }
+    const closed = covered && covered.blocked
+      ? covered
+      : earliest(blocked.filter(serves));
     states.set(item.intent, closed
       ? { state: 'disabled', sequence: closed.sequence ?? index, reason: closed.reason, detail: closed.detail }
       : { state: 'fallback', sequence: index });
