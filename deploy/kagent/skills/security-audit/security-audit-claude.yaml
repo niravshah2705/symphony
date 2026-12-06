@@ -69,7 +69,7 @@ spec:
   skills:
   - name: 'security-audit'
     source:
-      oci: 'ghcr.io/niravshah2705/symphony/security-audit-skill@sha256:9adc7d3c38d97a03cfbc902b25e61da747a69b75450c3af9ef3a3272936844ee'
+      oci: 'ghcr.io/niravshah2705/symphony/security-audit-skill@sha256:41e659b82a9cd54f5539794dcebd8c7a231280f5f3665c9db58e44b5e6245b1b'
       path: 'skills/security-audit'
 ---
 # Agent: security-audit-claude-agent
