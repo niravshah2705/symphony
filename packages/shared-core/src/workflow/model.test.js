@@ -184,6 +184,26 @@ test('persona grants gate agent categories with org-admin as the wildcard', () =
   assert.equal(model.personaAllowsCategory('sre', 'Observability', customGrants), true, 'unknown persona falls back to defaults');
 });
 
+test('intent categories map grant categories onto the composer intents', () => {
+  assert.deepEqual(model.intentsForCategory('Coding'), ['implementation']);
+  assert.deepEqual(model.intentsForCategory('Research'), ['knowledge']);
+  assert.deepEqual(model.intentsForCategory('Launch'), ['business']);
+  assert.deepEqual(model.intentsForCategory('Monitoring'), ['troubleshooting']);
+  assert.deepEqual(model.intentsForCategory('Planning'), ['implementation'], 'one category may serve one intent');
+  assert.deepEqual(model.intentsForCategory('Custom'), [], 'tenant-created profiles are not claimed by an intent');
+  assert.deepEqual(model.intentsForCategory('Operations'), [], 'an unmapped category serves none');
+  assert.deepEqual(model.intentsForCategory(undefined), []);
+  const granted = new Set(['Demo']);
+  for (const list of Object.values(model.DEFAULT_PERSONA_GRANTS)) {
+    if (Array.isArray(list)) for (const category of list) granted.add(category);
+  }
+  for (const categories of Object.values(model.INTENT_CATEGORIES)) {
+    for (const category of categories) {
+      assert.ok(granted.has(category), `INTENT_CATEGORIES names "${category}", which no persona grant lists — the mapping drifted from the grant vocabulary`);
+    }
+  }
+});
+
 test('unsafe node text is dropped', () => {
   assert.equal(model.normalizeNode(agentNode({ name: '<img src=x onerror=alert(1)>' })), null);
   const ok = model.normalizeNode(agentNode({ description: 'plain words only' }));

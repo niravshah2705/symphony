@@ -512,6 +512,12 @@ test('GET /:id/chat-agents answers for the caller persona, not the request', asy
     assert.equal(asBuilder.body.persona, 'builder');
     assert.equal(asBuilder.body.revision, created.body.revision);
     assert.equal(asBuilder.body.agents[0].crdName, 'pick-flow-s1');
+    assert.equal(typeof asBuilder.body.agents[0].sequence, 'number', 'rows carry the waterfall rank the composer orders by');
+    assert.ok(Array.isArray(asBuilder.body.agents[0].intents), 'rows carry the intent mapping the composer selects by');
+    assert.equal(asBuilder.body.excluded.find((a) => a.nodeId === 's2').sequence, 1, 'a step behind the gate ranks one past it, on excluded rows too');
+    assert.equal(asBuilder.body.intents.business.blocked, true, 'the graph-level intent coverage rides the wire');
+    assert.equal(asBuilder.body.intents.business.reason, 'persona_denied');
+    assert.equal(asBuilder.body.intents.implementation.blocked, false, 'an un-offered node still counts in the coverage: Test sits at rank 0 and is allowed');
     assert.ok(!asBuilder.body.excluded.some((a) => a.nodeId === 's4'), 'an un-offered node is silent');
 
     state.identity = IDENTITIES.admin;
@@ -553,6 +559,7 @@ test('GET /chat-agents aggregates the tenant, offering what is reachable and exp
     assert.ok(ids.includes('default-quickstart'));
     const flow = list.body.workflows.find((w) => w.id === 'pick-2');
     assert.deepEqual(flow.agents.map((a) => a.nodeId), ['s1', 's2']);
+    assert.ok(flow.intents && 'business' in flow.intents, 'the aggregate carries the same intent coverage');
     assert.equal(list.body.persona, 'builder');
     const quickstart = list.body.workflows.find((w) => w.id === 'default-quickstart');
     assert.deepEqual(quickstart.agents.map((a) => a.nodeId), ['qs-plan'],
@@ -836,11 +843,10 @@ test('a project locked to the shared lane still gets its chat agents', async () 
     assert.equal(collection.status, 200, 'the lock refuses writes, not reads');
     const mine = collection.body.workflows.find((w) => w.id === 'pick-lane');
     assert.deepEqual(mine.agents.map((a) => a.nodeId), ['s1', 's2'], 'so the graph drawn next door is still listed here');
-    assert.equal(
-      collection.body.workflows.some((w) => w.id === LANE),
-      false,
-      'the lane contributes nothing while it offers no node, so the filter drops it',
-    );
+    const laneRow = collection.body.workflows.find((w) => w.id === LANE);
+    assert.ok(laneRow, 'the lane contributes even while it offers no chat node: intent coverage reads the whole agent list');
+    assert.deepEqual([laneRow.agents, laneRow.excluded], [[], []], 'the picker itself stays empty for an offering-free graph');
+    assert.ok(Object.keys(laneRow.intents).length, 'but its un-offered stages still position and gate the composer suggestions');
 
     const lane = await call(url, 'GET', `/api/workflows/${LANE}/chat-agents`);
     assert.equal(lane.status, 200, 'a global lane id resolves through the merged view');

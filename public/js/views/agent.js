@@ -456,6 +456,7 @@ function applyWorkspaceEvent(event, applyWorkspaceUpdate) {
     latestCoderStatus = event.coder || null;
     applyWorkspaceUpdate();
   } else if (event.type === 'gate') {
+    invalidateChatAgents();
     void handleGateEvent(event);
   }
 }
@@ -1282,23 +1283,50 @@ function buildComposer(stream, railBody, generation = renderGeneration) {
     void handleFiles(Array.from((event.dataTransfer && event.dataTransfer.files) || []));
   });
 
-  const suggestions = [
-    { label: 'Search docs & memory', prompt: 'Search docs & memory for ' },
-    { label: 'Assess a business idea', prompt: 'Assess this business idea: ' },
-    { label: 'Troubleshoot a failed run', prompt: 'Troubleshoot this failed run: ' },
-    { label: 'Create an implementation task', prompt: 'Modify this implementation: ' },
-  ];
+  const suggestionRow = el('div', { class: 'suggestion-row' });
+  const paintSuggestions = (payload) => {
+    if (!isCurrentComposer()) return;
+    const states = deriveSuggestionStates(payload);
+    const ordered = SUGGESTION_CATALOG
+      .map((item, index) => ({ item, index, verdict: states.get(item.intent) }))
+      .sort((a, b) => (((a.verdict.sequence ?? a.index) - (b.verdict.sequence ?? b.index)) || (a.index - b.index)));
+    clear(suggestionRow).append(...ordered.map(({ item, verdict }) => {
+      const button = el('button', { type: 'button' }, item.label);
+      if (verdict.state === 'disabled') {
+        button.disabled = true;
+        button.classList.add('is-disabled');
+        // setComposerReady re-enables every composer button on ready; a denied
+        // intent must survive that sweep until the server says otherwise.
+        button.dataset.forceDisabled = 'true';
+        button.title = suggestionTitle(verdict);
+        return button;
+      }
+      if (verdict.state === 'active') {
+        button.classList.add('is-active-intent');
+        button.title = verdict.target
+          ? `Sends to ${verdict.target.name} — the workflow step your role and gates allow.`
+          : 'Routes to the workflow step that serves this intent.';
+      }
+      button.addEventListener('click', () => {
+        input.value = item.prompt;
+        input.dispatchEvent(new Event('input'));
+        input.focus();
+        if (verdict.state === 'active' && verdict.target) {
+          chosenChatAgent = verdict.target;
+          renderCurrentRail(railBody);
+          paintSuggestions(chatAgentsCache);
+        }
+      });
+      return button;
+    }));
+  };
+  repaintSuggestions = paintSuggestions;
+  // First paint is the static list; the gated states arrive with the same
+  // server-decided payload the chat rail uses. Anonymous users never fetch it.
+  paintSuggestions(chatAgentsCache);
+  if (getAuthenticationState().authenticated) fetchChatAgents().then(paintSuggestions);
   return el('div', { class: 'chat-composer omnibox-composer' }, [
-    el('div', { class: 'suggestion-row' }, suggestions.map((suggestion) =>
-      el('button', {
-        type: 'button',
-        onclick: () => {
-          input.value = suggestion.prompt;
-          input.dispatchEvent(new Event('input'));
-          input.focus();
-        },
-      }, suggestion.label)
-    )),
+    suggestionRow,
     surface,
   ]);
 }
@@ -2891,8 +2919,21 @@ let chatAgentsError = null;
 // routing would send a message meant for one agent to whatever the classifier
 // decides.
 let chosenChatAgent = null;
+// The composer's intent suggestions are painted from the same server-decided
+// payload as the rail; the live composer registers its repaint closure here so
+// a gate event or refresh can update both views together.
+let repaintSuggestions = null;
+// Chat-agent verdicts are project-scoped (the bound workflow and its gate
+// scores live there), so a cached payload must not survive an org/project switch.
+let chatAgentsScope = null;
 
 function fetchChatAgents({ refresh = false } = {}) {
+  const scope = `${state.organizationId || ''}:${state.currentProjectId || ''}`;
+  if (chatAgentsScope !== scope) {
+    chatAgentsScope = scope;
+    chatAgentsCache = null;
+    chatAgentsInFlight = null;
+  }
   if (chatAgentsCache && !refresh) return Promise.resolve(chatAgentsCache);
   if (!chatAgentsInFlight) {
     chatAgentsInFlight = api.getChatAgents()
@@ -2912,6 +2953,15 @@ function fetchChatAgents({ refresh = false } = {}) {
       .finally(() => { chatAgentsInFlight = null; });
   }
   return chatAgentsInFlight;
+}
+
+/** Re-read the verdicts after a gate is scored or grants change, and repaint
+ *  both consumers: the chat rail (via its own reload) and the composer. */
+function invalidateChatAgents() {
+  chatAgentsCache = null;
+  chatAgentsInFlight = null;
+  if (!getAuthenticationState().authenticated) return;
+  fetchChatAgents().then((payload) => { if (repaintSuggestions) repaintSuggestions(payload); });
 }
 
 function chatAgentsFlat(payload) {
@@ -2967,12 +3017,102 @@ function chatAgentsSection(host) {
     if (chatAgentsError) body.append(el('p', { class: 'muted' }, chatAgentsError));
     const refresh = el('button', { type: 'button', class: 'rail-action-link' }, 'Refresh after a gate is scored');
     refresh.addEventListener('click', () => {
-      chatAgentsCache = null;
+      invalidateChatAgents();
       renderCurrentRail(host);
     });
     body.append(refresh);
   }
   return [el('div', { class: 'rail-section-label' }, 'Workflow agents in chat'), body];
+}
+
+/* ---------------- intent-aware suggestions ---------------- */
+
+/** The composer's four intents. Labels and prompts are static; state and
+ *  order come from the server-decided chat-agent payload. */
+const SUGGESTION_CATALOG = [
+  { intent: 'knowledge', label: 'Search docs & memory', prompt: 'Search docs & memory for ' },
+  { intent: 'business', label: 'Assess a business idea', prompt: 'Assess this business idea: ' },
+  { intent: 'troubleshooting', label: 'Troubleshoot a failed run', prompt: 'Troubleshoot this failed run: ' },
+  { intent: 'implementation', label: 'Create an implementation task', prompt: 'Modify this implementation: ' },
+];
+
+// The gateway already words the explanation; these prefixes only classify
+// which kind of "no" the user is facing, same distinctions as the rail's
+// "Not available right now" list.
+const SUGGESTION_DENIAL_PREFIX = {
+  persona_denied: 'Your role isn\'t granted this',
+  gate_unassessed: 'Not reached yet',
+  gate_not_passed: 'Not reached yet',
+  profile_missing: 'Not configured',
+};
+
+function suggestionTitle(verdict) {
+  const prefix = SUGGESTION_DENIAL_PREFIX[verdict.reason] || 'Not available';
+  return verdict.detail ? `${prefix}: ${verdict.detail}` : prefix;
+}
+
+/**
+ * Per-intent verdict from the chat-agents payload, gated by the project's
+ * full agent list (every workflow graph node, chat-offered or not — the
+ * graph-level `intents` coverage the gateway computes): ACTIVE when an
+ * allowed, unblocked stage serves it, DISABLED with the server's reason when
+ * only denied or waterfall-blocked stages serve it, and FALLBACK (enabled,
+ * unscoped) when no agent in the bound workflows claims the intent — the
+ * omnibox classifier still routes it and the server enforces on send.
+ *
+ * The lowest `sequence` wins, so the waterfall's earliest stage both serves
+ * the intent and positions the item in the row. Nothing here recomputes the
+ * persona grant or the gate verdict — the browser projects server verdicts
+ * only.
+ */
+function deriveSuggestionStates(payload) {
+  const graphs = payload && Array.isArray(payload.workflows) ? payload.workflows : [];
+  const offered = graphs.flatMap((graph) => (graph.agents || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
+  const blocked = graphs.flatMap((graph) => (graph.excluded || []).map((agent) => ({ ...agent, workflowId: graph.id, workflowName: graph.name })));
+  // Merge each graph's intent coverage across the tenant: a reachable stage
+  // anywhere wins over a blocked one, otherwise the earliest sequence decides.
+  const coverage = {};
+  for (const graph of graphs) {
+    for (const [intent, row] of Object.entries(graph.intents || {})) {
+      const current = coverage[intent];
+      if (!current
+        || (current.blocked && !row.blocked)
+        || (Boolean(current.blocked) === Boolean(row.blocked) && (row.sequence ?? 0) < (current.sequence ?? 0))) {
+        coverage[intent] = row;
+      }
+    }
+  }
+  const states = new Map();
+  SUGGESTION_CATALOG.forEach((item, index) => {
+    const serves = (row) => Array.isArray(row.intents) && row.intents.includes(item.intent);
+    const earliest = (rows) => rows.reduce((best, row) => (!best || (row.sequence ?? index) < (best.sequence ?? index) ? row : best), null);
+    const open = earliest(offered.filter(serves));
+    if (open) {
+      states.set(item.intent, {
+        state: 'active',
+        sequence: open.sequence ?? index,
+        // A kagent chat step answers 501 runtime_not_bound, so an active
+        // kagent-backed item prefills without an auto-target.
+        target: open.backend === 'kagent' ? null
+          : { workflowId: open.workflowId, nodeId: open.nodeId, name: open.name },
+      });
+      return;
+    }
+    const covered = coverage[item.intent];
+    if (covered && !covered.blocked) {
+      // A stage serves the intent and the caller may use it, but the author
+      // has not offered it in chat — prefill only; the classifier routes.
+      states.set(item.intent, { state: 'active', sequence: covered.sequence ?? index, target: null });
+      return;
+    }
+    const closed = covered && covered.blocked
+      ? covered
+      : earliest(blocked.filter(serves));
+    states.set(item.intent, closed
+      ? { state: 'disabled', sequence: closed.sequence ?? index, reason: closed.reason, detail: closed.detail }
+      : { state: 'fallback', sequence: index });
+  });
+  return states;
 }
 
 function renderAgentRail(host, status, analysis) {
