@@ -24,11 +24,14 @@ const LABELS: Record<Provider, { name: string; hint: string }> = {
   },
 };
 
-const SOURCE_TEXT: Record<Source, string> = {
-  tenant: 'Your key (BYOK) — in use',
-  platform: 'Using the platform key (common)',
-  none: 'Not configured',
-};
+// "in use" is reserved for a key the gateway actually substitutes. A stored key with
+// no EgressPolicy reading it is saved, not live — saying otherwise sends owners to
+// their own account settings to debug a platform routing gap.
+function statusText(source: Source, wired: boolean): string {
+  if (source === 'tenant') return wired ? 'Your key (BYOK) — in use' : 'Your key saved — not wired yet';
+  if (source === 'platform') return 'Using the platform key (common)';
+  return 'Not configured';
+}
 
 // Resolve null if the pop-up is closed without a handoff; never resolve a share
 // whose provider does not match the one we asked for.
@@ -72,6 +75,7 @@ function collectSecureToken(provider: Provider): Promise<{ shareId: string; keyM
 
 export function Credentials({ org }: { org: Org }) {
   const [sources, setSources] = useState<Record<Provider, Source>>({ qoder: 'none', openrouter: 'none' });
+  const [wired, setWired] = useState<Record<Provider, boolean>>({ qoder: false, openrouter: false });
   const [busy, setBusy] = useState<Provider | null>(null);
   const [error, setError] = useState('');
   const mounted = useRef(true);
@@ -81,8 +85,13 @@ export function Credentials({ org }: { org: Org }) {
       const { credentials } = await api.getSecureCredentials(org.id);
       if (!mounted.current) return;
       const next: Record<Provider, Source> = { qoder: 'none', openrouter: 'none' };
-      for (const c of credentials) next[c.provider] = c.source;
+      const nextWired: Record<Provider, boolean> = { qoder: false, openrouter: false };
+      for (const c of credentials) {
+        next[c.provider] = c.source;
+        nextWired[c.provider] = c.wired;
+      }
       setSources(next);
+      setWired(nextWired);
     } catch (err) {
       if (mounted.current) setError(err instanceof Error ? err.message : String(err));
     }
@@ -127,7 +136,7 @@ export function Credentials({ org }: { org: Org }) {
               <strong>{LABELS[provider].name}</strong>
               <div className="muted small">{LABELS[provider].hint}</div>
               <div className="small" style={{ marginTop: 6 }}>
-                {SOURCE_TEXT[sources[provider]]}
+                {statusText(sources[provider], wired[provider])}
               </div>
             </div>
             <button

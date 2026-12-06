@@ -296,6 +296,20 @@ export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
   return runtime !== 'qoder';
 }
 
+// The LiteLLM router's provider-prefix form for OpenRouter (deploy/litellm's
+// `openrouter/*` passthrough deployment). The prefix is LiteLLM's routing instruction,
+// not part of the model id OpenRouter accepts, so a row that dials openrouter.ai
+// itself must send the id with it stripped.
+export const LITELLM_OPENROUTER_PREFIX = 'openrouter/';
+
+export function isLiteLlmOpenRouterAlias(model: string): boolean {
+  return model.startsWith(LITELLM_OPENROUTER_PREFIX) && model.length > LITELLM_OPENROUTER_PREFIX.length;
+}
+
+export function openRouterModelId(model: string): string {
+  return isLiteLlmOpenRouterAlias(model) ? model.slice(LITELLM_OPENROUTER_PREFIX.length) : model;
+}
+
 // DigestPin is what the kagent Harness CRD demands of workload.image: a tag is
 // rejected at apply time, after onboarding has already mutated the tenant.
 export const DIGEST_PIN = /@sha256:[a-f0-9]{64}$/;

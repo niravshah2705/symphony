@@ -7,6 +7,7 @@ import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { rewireTenantOpenRouter } from '../onboarding/rewire.ts';
 import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
 import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
 import { reconcile } from '../costs/reconcile.ts';
@@ -60,6 +61,28 @@ async function orgTenantSecrets(orgId: string): Promise<OrgSecretRef[]> {
   return found
     .map((s) => ({ name: s.metadata?.name ?? '', namespace: s.metadata?.namespace ?? '' }))
     .filter((s) => s.name !== '' && s.namespace !== '');
+}
+
+// What a gateway can actually substitute for each provider. This is NOT the stored
+// key name: the qoder PAT is read only by the BFF's rotation loop, and what reaches
+// the vendor is the derived job token beside it.
+const CREDENTIAL_SUBSTITUTED_KEY = {
+  qoder: () => config.qoderApiKeyEnv,
+  openrouter: () => config.openrouterCredentialSecretKey,
+} as const;
+
+// Is anything READing this org's credential? `credentialSource` answers only whether
+// a byte was written, and a stored-but-unreferenced key does nothing: the sole reader
+// a BYOK credential can have is the EgressPolicy that substitutes it at the gateway.
+// Reading the policy (label-matched, so it needs no name derivation) is the honest
+// answer to the Credentials tab's "in use" claim.
+async function credentialWired(provider: CredentialProvider, orgId: string): Promise<boolean> {
+  const key = CREDENTIAL_SUBSTITUTED_KEY[provider]();
+  const policies = await listJson<{ spec?: { destinations?: { authentication?: { secretKeyRef?: { key?: string } } }[] } }>(
+    'egresspolicies.api.kagent.dev',
+    `fleet.local/org-id=${orgId}`,
+  );
+  return policies.some((p) => p.spec?.destinations?.some((d) => d.authentication?.secretKeyRef?.key === key));
 }
 
 // The credential is in effect from the org's own Secret (BYOK) if ANY project
@@ -282,15 +305,21 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     return { traces: res.data ?? [] };
   });
 
-  // Owner-only credential status. Masked: {provider → 'tenant'|'platform'|'none'},
-  // never the value or a derived hint.
+  // Owner-only credential status. Masked: {provider → source, wired}, never the
+  // value or a derived hint. `source` is where the bytes live; `wired` is whether a
+  // gateway rule reads them — the two are not the same thing, and only `wired` means
+  // the org's own credential is on the model call path.
   app.get('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request) => {
     const { orgId } = request.params as { orgId: string };
     const { user } = await orgContext(request, orgId);
     await assertOwner(orgId, user.id);
     const providers = Object.keys(CREDENTIAL_PROVIDERS) as CredentialProvider[];
     const credentials = await Promise.all(
-      providers.map(async (provider) => ({ provider, source: await credentialSource(provider, orgId) })),
+      providers.map(async (provider) => ({
+        provider,
+        source: await credentialSource(provider, orgId),
+        wired: await credentialWired(provider, orgId),
+      })),
     );
     return { credentials };
   });
@@ -301,7 +330,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   // into the org's own tenant Secret(s), which override the shared platform key.
   app.post('/api/orgs/:orgId/secure-credential', { preHandler: requireAuth }, async (request, reply) => {
     const { orgId } = request.params as { orgId: string };
-    const { user } = await orgContext(request, orgId);
+    const { user, org } = await orgContext(request, orgId);
     await assertOwner(orgId, user.id);
 
     const body = (request.body ?? {}) as { provider?: string; shareId?: string; keyMaterial?: string };
@@ -323,8 +352,14 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       return refused(reply, 422, err instanceof Error ? err.message : String(err));
     }
 
+    // Trim is load-bearing, not hygiene: the value becomes `Authorization: Bearer <key>`
+    // at the gateway, and a pasted trailing newline is a control character inside a
+    // header — aiohttp rejects the whole request ("Forbidden control character detected
+    // in headers"), which reads as a bad key rather than a bad paste. T-24.
     const key = CREDENTIAL_PROVIDERS[provider]();
-    const value = Buffer.from(plaintext, 'utf8').toString('base64');
+    const trimmed = plaintext.trim();
+    if (trimmed === '') return refused(reply, 422, 'the collected value is empty or whitespace only');
+    const value = Buffer.from(trimmed, 'utf8').toString('base64');
     try {
       // patchSecret writes data via a 0600 temp file, so the value never enters
       // argv or a log line; it also merge-patches, leaving the LiteLLM `key` intact.
@@ -332,6 +367,28 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       return refused(reply, 502, `the app accepted the key but could not store it in the cluster: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return { provider, configured: true, source: 'tenant' };
+    // Storing a key does not put it on the call path — a render must create the
+    // substitution rule. An org that already has a tenant release gets that render here,
+    // best-effort: an owner who pastes a key should not have to know that the reader of it
+    // is an EgressPolicy. Whatever the outcome, the answer stays the cluster's own —
+    // `wired` is read back from the policies, never taken from the rewire's claim.
+    if (provider === 'openrouter') {
+      try {
+        const projects = await listProjects(orgId);
+        const outcome = await rewireTenantOpenRouter({
+          orgId,
+          orgSlug: org.slug,
+          dedicatedPool: org.dedicated_pool,
+          agentIds: org.agent_ids,
+          projects: projects.map((p) => ({ projectId: p.id, projectSlug: p.slug, agentNamespace: p.agent_namespace })),
+        });
+        if (outcome.status !== 'wired') {
+          app.log.warn({ orgId, rewire: outcome.status, reason: outcome.reason }, 'openrouter credential stored without a wiring render');
+        }
+      } catch (err) {
+        app.log.warn({ orgId, err }, 'openrouter credential rewire raised');
+      }
+    }
+    return { provider, configured: true, source: 'tenant', wired: await credentialWired(provider, orgId) };
   });
 }

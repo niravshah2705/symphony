@@ -1,5 +1,5 @@
 import { config } from '../../config.ts';
-import { helmUpgradeInstall } from '../../clients/k8s.ts';
+import { helmUpgradeInstall, secretHasKey } from '../../clients/k8s.ts';
 import { mintQoderToken } from '../../credentials/qoderTokens.ts';
 import { ensureTenantGuardToken } from '../../memory/tenantToken.ts';
 import { assertNamesFit } from '../names.ts';
@@ -39,6 +39,11 @@ export const workflowStep: StepExecutor = async (ctx) => {
   // in its own right.
   assertNamesFit(naming, catalog);
 
+  // Same ordering rule as the qoder mint below: the release must not name a Secret key
+  // that is not already there. An owner's BYOK POST writes the key into this exact
+  // Secret, so reading it here is what decides whether this tenant dials OpenRouter
+  // with its own credential or stays on the platform path.
+  const tenantOpenRouterKey = await secretHasKey(naming.secret, naming.namespace, config.openrouterCredentialSecretKey);
   const values = buildTenantValues({
     orgId: ctx.orgId,
     naming,
@@ -47,6 +52,9 @@ export const workflowStep: StepExecutor = async (ctx) => {
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,
+      openRouterModelBaseUrl: config.openRouterModelBaseUrl,
+      openRouterApiKeyEnv: config.openrouterCredentialSecretKey,
+      tenantOpenRouterKey,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,

@@ -115,6 +115,16 @@ every tunnel itself ("missing substrate egress request policy"). Actor→LiteLLM
 traffic uses the per-org **team virtual key** only; provider keys never enter
 an actor container env.
 
+The one way a provider key joins that picture without breaking it is an
+**EgressPolicy substitution on the vendor origin**: a BYO harness is handed the
+inert `kagent-egress-placeholder`, and the gateway rewrites the header on the way
+out. That is how a tenant's own OpenRouter key is used (§7) — an
+`egress-openrouter*` policy authenticating `https://openrouter.ai` from
+`<tenant Secret>.OPENROUTER_API_KEY` — and it is why only `byo` Harnesses can
+take a vendor credential: a kagent-row's ModelConfig is translated by the
+controller with no policy in between, so pointing it at a vendor key would put
+that key in the Actor's env.
+
 ## 5. Identity below the controller — UUID convention
 
 One canonical UUID per org / project reused verbatim everywhere (minted by the
@@ -148,6 +158,7 @@ because LiteLLM compares it to the post-margin `spend` it already accrues —
 | per-tenant Secret: `litellm-<org>-<proj>` (legacy) / `secrets-litellm-<uuid8>` (`tenant-common`) / `secrets-litellm` (`tenant-<uuid>`) | team virtual key | wizard step 3 | rotate via LiteLLM admin API, then re-secret. The name is mode-dependent — resolve it with `scripts/fixes/_naming.sh`, never by hand; what is **not** dependent is the tenant's `fleet.local/org-id` label, which is how the rotation loop finds the Secret at all |
 | same Secret, key `QODER_PAT` (tenant ns) | long-lived Qoder personal access token (`pt-…`) | operator: `ORG_FILTER=<org> QODER_TOKEN=… scripts/fixes/t32-qoder-harness.sh` (Secret → stdin, never argv) | read only by the BFF, never mounted on the Actor; delete the key to disconnect the org. `ORG_FILTER` is required so one operator PAT is never seeded into every tenant's Secret |
 | same Secret, keys `QODER_API_KEY` + `QODER_REFRESH_TOKEN` (tenant ns) | control-plane-minted 24h job token (`jt-…`) + its refresh token | the BFF (`src/credentials/qoderTokens.ts`) | derived, not seeded: the loop renews inside the last `QODER_TOKEN_SKEW_SECONDS` and records expiry in the Secret's annotations. `EgressPolicy` substitutes `QODER_API_KEY` as `Bearer …` at the gateway |
+| same Secret, key `OPENROUTER_API_KEY` (tenant ns) | the org's own OpenRouter key (`sk-or-…`), collected by the Credentials tab | owner: `apps/spa` Credentials tab → `POST /api/orgs/:orgId/secure-credential` | **storing it wires nothing on its own**: the reader is `egress-openrouter*`, which only a render with `OPENROUTER_MODEL_BASE_URL` set creates. Onboarding reads the Secret before it renders; an existing tenant gets one more render from `src/onboarding/rewire.ts` (the same POST calls it best-effort; `scripts/fixes/t36-openrouter-byok.sh` drives it for every live org). GET `/secure-credential` reports `wired` from the policies, and the tab says "in use" only then |
 | `kagent-rustfs-credentials`, `substrate-postgres-*` (ate-system) | platform stores | substrate installer | do not copy fleet-side |
 | (no k8s Secret) GCP SA `fleet-bff-firestore` | **identity only** — grants the BFF Firestore get+delete on `secret_shares` for BYOK intake | `setup/s10-gcp-identity.sh` (hosted GKE) | holds no stored key: GKE Workload Identity mints the token at pod start; see §7 |
 
@@ -170,9 +181,17 @@ The Credentials tab (owner-only) collects a Qoder PAT / OpenRouter key through
 the ciphertext to the platform Firestore collection `secret_shares/{id}`, handing
 the one-time key back to this window over `postMessage`. The BFF then
 consumes it — read the document, decrypt with the fragment key, and **delete** it
-so the link is single-use — and writes the recovered plaintext straight into the
-org's `fleet-secret` K8s Secret. The plaintext is never logged, echoed, or
-returned. Consumer:
+so the link is single-use — and writes the recovered plaintext into the org's own
+tenant Secret(s) under the provider's key (`QODER_PAT`, `OPENROUTER_API_KEY`;
+the names are `QODER_PAT_SECRET_KEY` / `OPENROUTER_CREDENTIAL_SECRET_KEY` in
+`cm/fleet-bff-config`). Which Secret that is depends on the tenant mode —
+`litellm-<org>-<proj>`, `secrets-litellm-<uuid8>` or `secrets-litellm` — and the
+route enumerates them by the `fleet.local/org-id` label rather than by a name, so
+there is no `fleet-secret` object in this stack (the earlier name for it). The
+value is trimmed before it is stored: it becomes a header at the gateway, and a
+pasted trailing newline is a control character aiohttp rejects — a bad-paste
+failure that reads as a bad key (T-24). The plaintext is never logged, echoed,
+or returned. Consumer:
 `apps/control-plane/src/clients/secretShare.ts` (`consume` → read → decrypt → burn).
 
 That read+delete runs against Firestore through the **Node Admin SDK**, which
@@ -222,8 +241,9 @@ was run against a different context. It never prints a credential; the token is
 minted by GKE, not by this script.
 
 **Verify:** create a throwaway share at `secrets.archagentix.com`, add it via the
-Credentials tab, and confirm the org Secret's key populated and the
-`secret_shares/{id}` document is gone (burned). A wrong key / expired / already-
+Credentials tab, and confirm the org Secret's key populated, the response's
+`wired` says what the gateway actually reads, and the `secret_shares/{id}`
+document is gone (burned). A wrong key / expired / already-
 used link and a genuine miss surface identically as a dead link, so nothing leaks
 which shares ever existed.
 
@@ -237,3 +257,41 @@ kubectl --context <CTX> -n fleet-system annotate sa fleet-bff iam.gke.io/gcp-ser
 kubectl --context <CTX> -n fleet-system patch cm fleet-bff-config --type merge -p '{"data":{"SECRETS_FIRESTORE_PROJECT":""}}'
 kubectl --context <CTX> -n fleet-system rollout restart deploy/fleet-bff
 ```
+
+## 8. A stored key is not a wired key
+
+The single most confusing state in this stack: the Credentials tab accepts an
+OpenRouter key, writes it into the tenant Secret, and a turn still fails with the
+platform key's 401. Nothing was broken by the paste — **nothing read the key**.
+A BYOK credential has exactly one possible reader, an `EgressPolicy` destination
+that authenticates an origin from that Secret key, and that object is created by a
+*render*, not by a write.
+
+Three facts, each with its own switch:
+
+| Requirement | Where | If missing |
+|---|---|---|
+| The deployment allows direct dialing | `cm/fleet-bff-config.OPENROUTER_MODEL_BASE_URL` (commented out in `deploy/bff/configmap.yaml`) | every `openrouter/*` row dials the tenant LiteLLM and the render is byte-identical to the pre-BYOK document — the off switch is real, not half-wired |
+| This tenant holds a key | `<tenant Secret>.OPENROUTER_API_KEY` | the render names no policy, because a policy on a missing key substitutes an empty `Authorization` header and nothing downstream says which key was missing |
+| A render ran with both of the above | onboarding `steps/workflow.ts` (reads the Secret first), `src/onboarding/rewire.ts` (the POST's best-effort re-render), `scripts/fixes/t36-openrouter-byok.sh` (every live org) | the key sits in the Secret, unread, and the tab reads "Your key saved — not wired yet" |
+
+`GET /api/orgs/:orgId/secure-credential` answers the question from the cluster:
+`source` is where the bytes live, `wired` is whether some policy's
+`authentication.secretRef.key` reads them. Only `wired` means the org's credential
+is on the model call path, and the tab's copy distinguishes the two.
+
+Scope, and why it is that scope: only `byo` rows flip (deepagent, deepseek,
+opencode, gemini — qoder already dials its own vendor). A runtime flips only when
+every row it carries is an `openrouter/*` alias, because one Harness has one model
+base URL in its env while ModelConfig is per row. A kagent/app row never flips: its
+key is compiled by the controller's ModelConfig translation with no EgressPolicy
+in between, so a vendor key there would have to enter the Actor env — the rule §4
+exists to prevent.
+
+What a flipped turn costs, by design: it bypasses the LiteLLM callback, so
+Flexprice records no `ai.usage` event and the token spend appears on the org's own
+OpenRouter bill. Actor compute (`fleet.actor_compute`) is still metered and the
+session/turn rows still write, so history and the compute line do not go quiet.
+
+Symptom-driven path — what to run when a tenant reports it, and how to read the
+cluster's answer: TROUBLESHOOTING.md **T-24**.

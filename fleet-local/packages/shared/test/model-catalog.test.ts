@@ -14,6 +14,8 @@ import {
   HITL_CAPABLE_RUNTIMES,
   QODER_CATALOG_ENTRY,
   byoDialsTenantLitellm,
+  isLiteLlmOpenRouterAlias,
+  openRouterModelId,
   parseModelCatalog,
   withByoCatalog,
   withClaudeHitlCatalog,
@@ -259,4 +261,16 @@ test('withClaudeHitlCatalog appends the approvals row bound to the release claud
   // onto custom-claude.
   const custom = [{ id: 'claude-hitl', label: 'My approvals row', model: 'claude-opus-4', runtime: 'claude' as const }];
   assert.deepEqual(withClaudeHitlCatalog(custom), custom);
+});
+
+test('the openrouter alias test and strip agree with litellmModelList', () => {
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'), true);
+  assert.equal(openRouterModelId('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'), 'nvidia/nemotron-3-ultra-550b-a55b:free');
+  // Not an alias: nothing to strip, and a flip must not be triggered by a bare id.
+  assert.equal(isLiteLlmOpenRouterAlias('claude-sonnet-4'), false);
+  assert.equal(isLiteLlmOpenRouterAlias('mock-gpt'), false);
+  assert.equal(openRouterModelId('gpt-4o'), 'gpt-4o');
+  // The prefix alone routes nothing; naming it as an alias would strip to ''.
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter/'), false);
+  assert.equal(isLiteLlmOpenRouterAlias('openrouter'), false);
 });

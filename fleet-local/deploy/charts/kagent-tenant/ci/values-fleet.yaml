@@ -68,11 +68,21 @@ models:
   # opencode/gemini are the same shape again: the chart owns no list of BYO
   # runtime names, so a new one is only a new set of objects here and in tenant-values.ts.
   # These exist so helm lint and the install-path test see five of them, not three.
+  #
+  # opencode is the BYOK shape, and it is deliberately the ONLY flipped row: the chart must
+  # render litellm and openrouter side by side, because buildTenantValues prunes the LiteLLM
+  # grant only when the last row that bound it flips.
+  # `openrouter/` is the tenant's LiteLLM routing prefix for its passthrough deployment, not
+  # part of what openrouter.ai accepts, so the direct-dial row carries the bare id and the
+  # vendor origin. The credential is a KEY NAME on the tenant Secret; the value never appears.
   - name: opencode
     provider: OpenAI
-    model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+    model: nvidia/nemotron-3-ultra-550b-a55b:free
     apiFormat: chatCompletions
     stream: true
+    baseUrl: https://openrouter.ai/api/v1
+    apiKeySecret: litellm-demo-default
+    apiKeySecretKey: OPENROUTER_API_KEY
     defaultHeaders:
       x-fleet-org-id: ORG_UUID
       x-fleet-project-id: PROJECT_UUID
@@ -142,8 +152,10 @@ harnesses:
     env:
       - name: OPENAI_API_KEY
         value: kagent-egress-placeholder
+      # The flipped row's endpoint moves too: one Harness is one base URL for its CLI, and the
+      # key stays inert here — the openrouter EgressPolicy below substitutes the org's.
       - name: OPENAI_BASE_URL
-        value: http://litellm.litellm.svc.cluster.local:4000/v1
+        value: https://openrouter.ai/api/v1
   - name: gemini
     type: byo
     image: ghcr.io/niravshah2705/symphony/gemini-runtime@sha256:5e03f208d863a82d917e3f8a47a6617484bf4fa2db3490b68cc958f12fe5ea5a
@@ -214,7 +226,7 @@ agents:
     template: opencode-coding
     harness: opencode
     egress:
-      - litellm
+      - openrouter
       - otel
   - name: gemini-worker
     template: gemini-coding
@@ -256,6 +268,17 @@ egress:
   # resolver appends no search domain, 4318 because the exporter speaks OTLP/HTTP. No
   # authentication — the collector takes no credential and a rewrite on a path that sends
   # none is a 400.
+  # The tenant's own OpenRouter key, substituted on the vendor origin for the BYO rows that
+  # dial it instead of the platform path. This is the reader a stored BYOK credential never
+  # had; it exists only when OPENROUTER_MODEL_BASE_URL is set AND this tenant's Secret holds
+  # OPENROUTER_API_KEY, and it must be an EXACT origin — a wildcard cannot carry a credential.
+  - name: openrouter
+    destinations:
+      - origin: https://openrouter.ai
+        authentication:
+          header: authorization
+          prefix: "Bearer "
+          secretRef: { name: litellm-demo-default, key: OPENROUTER_API_KEY }
   - name: otel
     destinations:
       - origin: http://opentelemetry-collector.otel-system.svc.cluster.local:4318
