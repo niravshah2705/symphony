@@ -119,6 +119,7 @@ jobs:
             email:    ['services/email/**', 'deploy/gcp/Dockerfile.email']
             identity: ['services/identity-verification/**', 'deploy/gcp/Dockerfile.identity-verification']
             billing:  ['services/billing/**', 'deploy/gcp/Dockerfile.billing']
+            admin:    ['services/admin/**', 'deploy/gcp/Dockerfile.admin']
 
       - id: plan
         env:
@@ -137,6 +138,7 @@ jobs:
           EMAIL: ${{ steps.filter.outputs.email }}
           IDENTITY: ${{ steps.filter.outputs.identity }}
           BILLING: ${{ steps.filter.outputs.billing }}
+          ADMIN: ${{ steps.filter.outputs.admin }}
           GKE: ${{ steps.filter.outputs.gke }}
           GKE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.gke_reconcile }}
           FLEXPRICE: ${{ steps.filter.outputs.flexprice }}
@@ -159,6 +161,7 @@ jobs:
           if [ "$all" = "true" ] || [ "$EMAIL"   = "true" ]; then push email   email-service deploy/gcp/Dockerfile.email   . ; fi
           if [ "$all" = "true" ] || [ "$IDENTITY" = "true" ]; then push identity identity-verification deploy/gcp/Dockerfile.identity-verification . ; fi
           if [ "$all" = "true" ] || [ "$BILLING"  = "true" ]; then push billing billing deploy/gcp/Dockerfile.billing . ; fi
+          if [ "$all" = "true" ] || [ "$ADMIN"    = "true" ]; then push admin admin-service deploy/gcp/Dockerfile.admin . ; fi
           # The provisioner is a Node service (rebuilds on shared/root/force too).
           # Its image is built even while provisioning is disabled so enabling is a
           # one-var flip; terraform only creates the service when provisioning_enabled.
@@ -413,6 +416,7 @@ jobs:
             write_tag email resolve email email-service
             write_tag identity resolve identity identity-verification
             write_tag billing resolve billing billing
+            write_tag admin resolve admin admin-service
           } >> "$GITHUB_OUTPUT"
 
       - name: Terraform init
@@ -761,6 +765,7 @@ jobs:
           [ -n "${{ steps.tags.outputs.email }}" ] && apply_args+=(-var="email_image_tag=${{ steps.tags.outputs.email }}") || true
           [ -n "${{ steps.tags.outputs.identity }}" ] && apply_args+=(-var="identity_image_tag=${{ steps.tags.outputs.identity }}") || true
           [ -n "${{ steps.tags.outputs.billing }}" ] && apply_args+=(-var="billing_image_tag=${{ steps.tags.outputs.billing }}") || true
+          [ -n "${{ steps.tags.outputs.admin }}" ] && apply_args+=(-var="admin_image_tag=${{ steps.tags.outputs.admin }}") || true
 
           # Idempotently import pre-existing Firestore composite indexes if missing from state.
           #

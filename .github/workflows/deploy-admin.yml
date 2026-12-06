@@ -1,0 +1,96 @@
+name: Deploy Admin console site
+
+# Continuous deployment for admin.archagentix.com — the static admin console
+# shell (source: admin/, hosting target "admin", site <project>-admin). The API
+# itself is the admin-service Cloud Run container, rolled by deploy.yml like
+# every other Node service; this workflow only publishes the UI and pins its
+# runtime config to that service's origin. Nothing secret is involved: the
+# Firebase web config is fetched by the page at runtime from the admin API's
+# public /api/admin/config route, and access is enforced server-side by
+# ADMIN_ALLOWED_EMAILS.
+#
+# Auth is keyless via Workload Identity Federation — same deployer service
+# account as Deploy to GCP; see docs/GCP_CICD.md.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'admin/**'
+      - 'firebase.json'
+      - '.firebaserc'
+      - '.github/workflows/deploy-admin.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-admin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # required for Workload Identity Federation
+
+env:
+  REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # Terraform owns this Hosting site (google_firebase_hosting_site.admin)
+      # and it is applied by "Deploy to GCP" — which fires off the same push to
+      # main that starts this workflow. A first deploy therefore races: publish
+      # fails with `could not find site <project>-admin` while the terraform job
+      # is still running. Wait for the site rather than fail (same guard as
+      # deploy-secrets.yml).
+      - name: Wait for the Terraform-managed Hosting site
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          access_token="$(gcloud auth application-default print-access-token)"
+          url="https://firebasehosting.googleapis.com/v1beta1/projects/${PROJECT_ID}/sites/${PROJECT_ID}-admin"
+          for attempt in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${access_token}" \
+              -H "X-Goog-User-Project: ${PROJECT_ID}" "${url}")"
+            if [ "${code}" = "200" ]; then
+              echo "Hosting site ${PROJECT_ID}-admin exists; publishing."
+              exit 0
+            fi
+            # Only 404 means "terraform has not created it yet"; anything else
+            # is a bug in this job, so stop instead of retrying it for 20m.
+            if [ "${code}" != "404" ]; then
+              echo "::error::unexpected HTTP ${code} checking for hosting site ${PROJECT_ID}-admin — not a missing-site response. Check the token/permissions (401/403) or the API path."
+              exit 1
+            fi
+            echo "Site not ready yet (HTTP ${code}); waiting for terraform apply. Attempt ${attempt}/60."
+            sleep 20
+          done
+          echo "::error::Hosting site ${PROJECT_ID}-admin is still missing after 20m. It is created by google_firebase_hosting_site.admin (deploy/gcp/terraform/firebase.tf), applied by the Deploy to GCP workflow — check that run, or apply terraform by hand, then re-run this job."
+          exit 1
+
+      # The page bootstraps from ONE value: the admin-service origin, from which
+      # it fetches the public Firebase web config (/api/admin/config). Derived
+      # exactly like deploy.yml's GATEWAY_URL — the deterministic run.app form.
+      - name: Generate the runtime config
+        run: |
+          set -euo pipefail
+          PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
+          ADMIN_URL="https://${{ vars.ADMIN_SERVICE_NAME || 'admin-service' }}-${PROJECT_NUMBER}.${REGION}.run.app"
+          printf '%s\n' \
+            "window.__ADMIN_CONFIG__ = { apiBase: '$ADMIN_URL' };" \
+            > admin/config.js
+
+      - name: Publish to Firebase Hosting
+        run: |
+          npx --yes firebase-tools@15 deploy --only hosting:admin \
+            --project "${{ vars.GCP_PROJECT_ID }}" --non-interactive

@@ -37,6 +37,7 @@ from app.schemas.policy import (
 )
 from app.schemas.secrets import InternalOrgSecretsResponse
 from app.schemas.codex_tokens import CodexTokenRotateRequest, CodexTokenRotateResponse
+from app.schemas.qoder_tokens import ManagedKeyRotateRequest, ManagedKeyStatus
 from app.schemas.connectors import ConnectorConfigResponse
 from app.schemas.deployment_approval import (
     DeploymentApprovalConsumeRequest,
@@ -159,6 +160,26 @@ async def resolve_org_effective_policy(
     authorization and the read is confined to the named org (mirrors the org
     secrets S2S resolver)."""
     return await policy_service.resolve_policy_for_org(session, org_id, project_id)
+
+
+@router.get("/s2s/managed-secrets/openrouter/status", response_model=ManagedKeyStatus)
+async def managed_openrouter_status(
+    _: None = Depends(require_internal_token),
+):
+    """Masked status of the platform-managed OpenRouter key for the admin
+    console (S2S; no org scope, no user principal, never the value)."""
+    return await secrets_service.managed_key_status("openrouter")
+
+
+@router.put("/s2s/managed-secrets/openrouter", response_model=ManagedKeyStatus)
+async def rotate_managed_openrouter_key(
+    body: ManagedKeyRotateRequest,
+    _: None = Depends(require_internal_token),
+):
+    """Rotate the platform-managed OpenRouter key: append a new version of the
+    common-tenant Secret Manager secret. Optional compare-and-swap via
+    ``expectedVersionName``; the response is masked like the status read."""
+    return await secrets_service.rotate_managed_key("openrouter", body)
 
 
 @router.put(

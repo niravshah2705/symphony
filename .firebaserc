@@ -13,6 +13,9 @@
         ],
         "secrets": [
           "adlc-9e72f-secrets"
+        ],
+        "admin": [
+          "adlc-9e72f-admin"
         ]
       }
     }

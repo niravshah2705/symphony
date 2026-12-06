@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://apis.google.com; style-src 'self'; connect-src 'self' https://*.archagentix.com https://*.run.app https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src https://*.firebaseapp.com https://accounts.google.com https://apis.google.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Admin Console — ArchAgentix</title>
+  <meta name="description" content="Platform administration: organizations, users, actors, recharge view, managed-key rotation.">
+  <!-- Applies the saved System/Light/Dark theme before first paint (external file: CSP forbids inline scripts). -->
+  <script src="./theme-boot.js"></script>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="icon" type="image/svg+xml" href="./brand/favicon.svg">
+  <link rel="icon" type="image/png" sizes="16x16" href="./brand/favicon-16.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="./brand/favicon-32.png">
+</head>
+<body>
+  <header>
+    <h1><a href="./#organizations">Admin Console</a></h1>
+    <nav id="auth-nav">
+      <span id="sign-in" hidden>
+        <button id="google-signin" type="button">Sign in with ArchAgentix</button>
+      </span>
+      <span id="signed-in" hidden>
+        <span id="user-email"></span>
+        <button id="sign-out" type="button">Sign out</button>
+      </span>
+      <span id="theme-toggle"></span>
+    </nav>
+  </header>
+
+  <nav id="tabs">
+    <a href="#organizations" data-tab="organizations">Organizations</a>
+    <a href="#users" data-tab="users">Users</a>
+    <a href="#actors" data-tab="actors">Actors</a>
+    <a href="#keys" data-tab="keys">Managed Keys</a>
+  </nav>
+
+  <main>
+    <section id="panel-organizations" hidden>
+      <div class="panel-head">
+        <h2>Organizations</h2>
+        <button id="orgs-refresh" type="button">Refresh</button>
+      </div>
+      <p id="orgs-summary" class="muted"></p>
+      <h3>Default (free-tier) <span id="orgs-default-count"></span></h3>
+      <div class="table-wrap"><table id="orgs-default"></table></div>
+      <h3>Normal <span id="orgs-normal-count"></span></h3>
+      <div class="table-wrap"><table id="orgs-normal"></table></div>
+      <div id="recharge-view" hidden>
+        <h3 id="recharge-title"></h3>
+        <button id="recharge-close" type="button" class="ghost">Close</button>
+        <div id="recharge-body"></div>
+      </div>
+    </section>
+
+    <section id="panel-users" hidden>
+      <div class="panel-head">
+        <h2>Firebase Users</h2>
+        <button id="users-refresh" type="button">Refresh</button>
+      </div>
+      <div class="table-wrap"><table id="users-table"></table></div>
+      <p><button id="users-more" type="button" class="ghost" hidden>Load more</button></p>
+    </section>
+
+    <section id="panel-actors" hidden>
+      <div class="panel-head">
+        <h2>Running Actors per Organization</h2>
+        <button id="actors-refresh" type="button">Refresh</button>
+      </div>
+      <p id="actors-summary" class="muted"></p>
+      <div class="table-wrap"><table id="actors-table"></table></div>
+    </section>
+
+    <section id="panel-keys" hidden>
+      <div class="panel-head">
+        <h2>Managed Key Rotation</h2>
+        <button id="keys-refresh" type="button">Refresh</button>
+      </div>
+      <div id="keys-body"></div>
+    </section>
+
+    <section id="view-auth">
+      <p class="lede">
+        This console is restricted to the platform allowlist. Sign in with a
+        Google account that is listed in <code>ADMIN_ALLOWED_EMAILS</code>; every
+        other account is refused by the API regardless of what this page shows.
+      </p>
+    </section>
+
+    <section id="view-error" hidden>
+      <p id="error-message" class="error"></p>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      <a href="https://platform.archagentix.com/">platform.archagentix.com</a>
+      · The console proxies reads only; key rotation stores nothing here.
+    </p>
+  </footer>
+
+  <script src="./config.js"></script>
+  <script src="./vendor/firebase-app-compat.js"></script>
+  <script src="./vendor/firebase-auth-compat.js"></script>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

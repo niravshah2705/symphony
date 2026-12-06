@@ -13,6 +13,10 @@ test('isInternalPath matches internal/operator surfaces but not normal settings 
   assert.equal(isInternalPath('/operator/codex/import'), true);
   assert.equal(isInternalPath('/api/settings-policy/operator/codex/import'), true);
   assert.equal(isInternalPath('/OPERATOR/codex/import'), true); // case-insensitive
+  // Admin console S2S managed-key rotation surface (settings routes_internal.py):
+  // browser-reachable ONLY through this rewrite, so the guard must refuse it.
+  assert.equal(isInternalPath('/internal/s2s/managed-secrets/openrouter'), true);
+  assert.equal(isInternalPath('/api/v1/internal/s2s/managed-secrets/openrouter/status'), true);
   assert.equal(isInternalPath('/settings/effective'), false);
   assert.equal(isInternalPath('/me/settings'), false);
   assert.equal(isInternalPath('/settings/internalized'), false); // not a whole segment

@@ -89,6 +89,50 @@ async def access_latest(
     return await asyncio.to_thread(_access_sync, project_id, secret_id, version, timeout)
 
 
+# Metadata-only read: GET on the version resource (NOT the :access verb) returns
+# the version name/createTime/state without the payload, so the plaintext never
+# crosses this path. The admin console's rotate-CAS needs exactly that.
+_META_URL = (
+    "https://secretmanager.googleapis.com/v1"
+    "/projects/{project}/secrets/{secret}/versions/latest"
+)
+
+
+def _read_latest_meta_sync(
+    project_id: str, secret_id: str, timeout: float
+) -> dict | None:
+    session = _authorized_session()
+    url = _META_URL.format(project=project_id, secret=secret_id)
+    try:
+        response = session.get(url, timeout=timeout)
+        # Absent secret/version => no metadata, not an error.
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        payload = response.json() or {}
+    except Exception as exc:
+        raise SecretManagerError("secret version metadata read failed") from exc
+    return {
+        "versionName": str(payload.get("name") or ""),
+        "createTime": str(payload.get("createTime") or ""),
+        "state": str(payload.get("state") or ""),
+    }
+
+
+async def read_latest_meta(
+    secret_id: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> dict | None:
+    """Name/time/state of a secret's latest version, WITHOUT its payload.
+
+    Returns ``None`` when the secret or version does not exist; raises
+    ``SecretManagerError`` on any other failure (never carrying the value).
+    """
+    project_id = get_settings().gcp_project_id
+    if not project_id:
+        raise SecretManagerError("GCP_PROJECT_ID is not configured")
+    return await asyncio.to_thread(_read_latest_meta_sync, project_id, secret_id, timeout)
+
+
 # ---------------------------------------------------------------------------
 # Write path (secure-token collection) — creates/updates a tenant or common
 # Secret Manager secret. These are the ONLY writers; the settings service reads

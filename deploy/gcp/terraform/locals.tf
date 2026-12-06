@@ -50,6 +50,7 @@ locals {
   email_tag        = var.email_image_tag != "" ? var.email_image_tag : var.image_tag
   identity_tag     = var.identity_image_tag != "" ? var.identity_image_tag : var.image_tag
   billing_tag      = var.billing_image_tag != "" ? var.billing_image_tag : var.image_tag
+  admin_tag        = var.admin_image_tag != "" ? var.admin_image_tag : var.image_tag
   proxy_tag        = var.proxy_image_tag != "" ? var.proxy_image_tag : var.image_tag
 
   gateway_image      = "${local.image_base}/${var.gateway_service_name}:${local.gateway_tag}"
@@ -59,6 +60,7 @@ locals {
   email_image        = "${local.image_base}/${var.email_service_name}:${local.email_tag}"
   identity_image     = "${local.image_base}/${var.identity_service_name}:${local.identity_tag}"
   billing_image      = "${local.image_base}/${var.billing_service_name}:${local.billing_tag}"
+  admin_image        = "${local.image_base}/${var.admin_service_name}:${local.admin_tag}"
   proxy_image        = "${local.image_base}/${var.proxy_service_name}:${local.proxy_tag}"
 
   # Cloud Run's deterministic per-project URL:
@@ -150,4 +152,13 @@ locals {
   # "Sign in with ArchAgentix" flow works on that origin.
   secrets_site_id = "${var.project_id}-secrets"
   secrets_domains = var.secrets_custom_domain == "" ? [] : [var.secrets_custom_domain]
+
+  # Admin console site (admin.archagentix.com) — a fourth Hosting site in this
+  # project, published by .github/workflows/deploy-admin.yml via the hosting
+  # target "admin". Its API is the standalone admin-service (admin_service.tf);
+  # the domain joins Identity Platform authorized domains so the sign-in popup
+  # runs on the console origin.
+  admin_site_id   = "${var.project_id}-admin"
+  admin_domains   = var.admin_custom_domain == "" ? [] : [var.admin_custom_domain]
+  admin_ui_origin = var.admin_custom_domain == "" ? "" : "https://${var.admin_custom_domain}"
 }
