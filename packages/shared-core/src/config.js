@@ -519,6 +519,19 @@ const KAGENT = Object.freeze({
   group: 'api.kagent.dev',
   version: 'v1alpha3',
   timeoutMs: Number(process.env.KAGENT_TIMEOUT_MS || 15000),
+  // --- A2A + Sessions plane (services/gateway/src/kagent-a2a.js) -------------
+  // A second, unrelated endpoint on the same controller: the CRD API is the
+  // Kubernetes API server over TLS, this is kagent's own HTTP listener on :8083.
+  // Empty means the run path is inert, the same gate discipline as `enabled` —
+  // a half-configured pair plans clean and does nothing.
+  a2aUrl: process.env.KAGENT_A2A_URL || '',
+  // oidc | service-account | asserted | none. NO default: an unset mode must
+  // fail closed rather than fall through to "no auth", because kagent's
+  // trusted-proxy auth parses the bearer without verifying its signature.
+  a2aMode: process.env.KAGENT_A2A_MODE || '',
+  a2aAudience: process.env.KAGENT_A2A_AUDIENCE || '',
+  // One SendMessage is the whole agent turn, so this is minutes.
+  a2aTimeoutMs: Number(process.env.KAGENT_A2A_TIMEOUT_MS || 180000),
 });
 
 /**

@@ -47,6 +47,11 @@ locals {
   # regex accepts rather than var.kagent_enabled rendered as "1"/"yes".
   kagent_enabled = var.kagent_enabled && trimspace(var.kagent_api_url) != ""
 
+  # The A2A pair is a second gate, not the same one: an address with no mode and
+  # a mode with no address are both the dark state kagent-a2a.js refuses at call
+  # time, so the map emits the four names together or not at all.
+  kagent_a2a_enabled = local.kagent_enabled && trimspace(var.kagent_a2a_url) != "" && trimspace(var.kagent_a2a_mode) != ""
+
   kagent_env = local.kagent_enabled ? merge(
     {
       KAGENT_ENABLED   = "true"
@@ -55,6 +60,16 @@ locals {
       # Numbers cross the wire as strings, as everywhere else in these maps.
       KAGENT_TIMEOUT_MS = tostring(var.kagent_timeout_ms)
     },
+    local.kagent_a2a_enabled ? merge(
+      {
+        KAGENT_A2A_URL        = trimspace(var.kagent_a2a_url)
+        KAGENT_A2A_MODE       = trimspace(var.kagent_a2a_mode)
+        KAGENT_A2A_TIMEOUT_MS = tostring(var.kagent_a2a_timeout_ms)
+      },
+      # Only the oidc mode consumes it, and an empty audience would beat the
+      # code's "unset" check with a token mint that has no target.
+      trimspace(var.kagent_a2a_audience) != "" ? { KAGENT_A2A_AUDIENCE = trimspace(var.kagent_a2a_audience) } : {},
+    ) : {},
     # Optional paths stay absent when unset: kagent.js falls back to the
     # in-cluster service-account mount paths when it is running inside a cluster,
     # and an empty string would beat that fallback with a path that does not

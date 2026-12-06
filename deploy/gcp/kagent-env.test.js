@@ -261,6 +261,34 @@ test('an address and a switch are one gate, never a half-pair', () => {
   assert.ok(keys.includes('KAGENT_ENABLED') && keys.includes('KAGENT_API_URL'));
 });
 
+// The A2A plane is a second ability on the same controller — publishing an Agent
+// CR and dialling that Agent are different grants, and a cluster can legitimately
+// have only the first. These names therefore need the same three-way gate the CRD
+// pair has, or "I set an address" alone renders a gateway that believes it can run
+// lanes and refuses every call for want of a mode.
+test('the a2a address and the a2a mode are one gate, and both default dark', () => {
+  assert.match(
+    kagentTf,
+    /kagent_a2a_enabled = local\.kagent_enabled && trimspace\(var\.kagent_a2a_url\) != "" && trimspace\(var\.kagent_a2a_mode\) != ""/,
+    'the a2a map must gate on the CRD switch plus an address plus a mode; any subset is the dark state',
+  );
+  const keys = [...kagentTf.replace(/^\s*#.*$/gm, '')
+    .matchAll(/\b(KAGENT_A2A_[A-Z0-9_]+)\s*=/g)].map(([, n]) => n);
+  for (const name of ['KAGENT_A2A_URL', 'KAGENT_A2A_MODE', 'KAGENT_A2A_TIMEOUT_MS']) {
+    assert.ok(keys.includes(name), `${name} is read by config.js but never assigned in kagent.tf`);
+  }
+  assert.equal(varDefault('kagent_a2a_url'), '""', 'lane execution is inert by default');
+  assert.equal(varDefault('kagent_a2a_mode'), '""', 'no default auth mode: an unset mode must fail closed, never fall through to unauthenticated');
+  assert.match(
+    varBlock('kagent_a2a_mode'),
+    /contains\(\["", "oidc", "service-account", "asserted", "none"\]/,
+    'a typo in kagent_a2a_mode has to be refused at plan time, not discovered as a 503 on the first run',
+  );
+  // asserted is the mode that trusts an UNSIGNED token; the variable text is the
+  // only place an operator reads that before applying it.
+  assert.match(varBlock('kagent_a2a_mode'), /WITHOUT verifying its signature/);
+});
+
 test('the kagent surface is dark until an operator names a cluster', () => {
   assert.equal(varDefault('kagent_enabled'), 'false', 'publishing CRDs is opt-in, never a side effect of an address');
   assert.equal(varDefault('kagent_api_url'), '""');
@@ -315,6 +343,26 @@ test('the rendered kagent map is the shape the JS side parses', (t) => {
     ...CONFIGURED, kagent_token_file: '/secrets/kagent-token/token',
   });
   assert.equal(mounted.KAGENT_TOKEN_FILE, '/secrets/kagent-token/token');
+
+  // A CRD-configured cluster with no a2a pair still renders no a2a names: the
+  // run path stays inert rather than half-present.
+  const crdOnly = tfMap('local.kagent_env', CONFIGURED);
+  for (const key of Object.keys(crdOnly)) {
+    assert.ok(!key.startsWith('KAGENT_A2A_'), `${key} was emitted with no a2a url or mode`);
+  }
+  const a2aOn = tfMap('local.kagent_env', {
+    ...CONFIGURED,
+    kagent_a2a_url: 'http://kagent-controller.kagent.svc.cluster.local:8083',
+    kagent_a2a_mode: 'oidc',
+    kagent_a2a_audience: 'https://kagent.example',
+  });
+  assert.equal(a2aOn.KAGENT_A2A_MODE, 'oidc');
+  assert.match(a2aOn.KAGENT_A2A_TIMEOUT_MS, /^\d+$/);
+  // An address without a mode is the half-pair, and it renders as nothing.
+  assert.equal('KAGENT_A2A_MODE' in tfMap('local.kagent_env', { ...CONFIGURED, kagent_a2a_url: 'http://h:8083' }), false);
+  // The audience is oidc-only and stays absent when unset.
+  const noAudience = tfMap('local.kagent_env', { ...CONFIGURED, kagent_a2a_url: 'http://h:8083', kagent_a2a_mode: 'none' });
+  assert.ok(!('KAGENT_A2A_AUDIENCE' in noAudience), 'KAGENT_A2A_AUDIENCE was emitted empty while unset');
 });
 
 test('the names the gateway emits are read by a gateway that is wired to a client', () => {
@@ -355,6 +403,10 @@ test('the operator doc names the gates that exist', () => {
     'kagent_token_file',
     'KAGENT_KUBECONFIG',
     'namespaced Role',
+    'kagent_a2a_mode',
+    'KAGENT_A2A_URL',
+    'without verifying the signature',
+    'ClusterIP',
   ]) {
     assert.match(
       deployDoc,

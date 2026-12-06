@@ -1,0 +1,50 @@
+# Admits the control plane to kagent's A2A listener on :8083.
+#
+# LOAD-BEARING: the kagent controller's trusted-proxy auth parses the Bearer JWT
+# WITHOUT verifying its signature (see
+# fleet-local/deploy/kagent/values-patch.yaml), so anyone who can reach :8083
+# could impersonate any user. This policy is the entire access control for that
+# port; `KAGENT_A2A_MODE=none` is only ever as safe as this file.
+#
+# Not applied by any root in deploy/gcp — there is no `kubernetes` provider in
+# terraform/, so this ships as a manifest plus the `kubectl apply` step in
+# docs/GCP_DEPLOY.md. If that changes, the admission set below is what has to
+# survive the move verbatim.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kagent-controller-a2a-ingress
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kagent
+      app.kubernetes.io/component: controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # The kagent namespace itself: its own UI, tools and health checks.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kagent
+        # Whoever is allowed to dial lanes. An EXPLICIT label rather than a name,
+        # so widening the admission set is something an operator does on a
+        # namespace and not an edit to this file — and a reader can see which
+        # namespaces opted in with `kubectl get ns -L ai-fleet.internal/kagent-caller`.
+        # Today nothing carries it: the gateway is Cloud Run and cannot reach a
+        # ClusterIP at all, so until an internal-LB front or an in-cluster
+        # executor exists, this entry is the shape of the grant, not a live path.
+        - namespaceSelector:
+            matchLabels:
+              ai-fleet.internal/kagent-caller: "true"
+      ports:
+        - protocol: TCP
+          port: 8083
+    # Deliberately ABSENT: the tenant/atespace namespaces
+    # (substrate.ate.dev/atespace="true", tenant=<key>). Those pods execute
+    # model-generated code. Admitting them to a port whose auth trusts an
+    # unverified token turns a sandbox escape into the ability to claim any
+    # user's email. If an actor ever needs :8083, it goes through the agentgateway
+    # seam — the reason fleet-local needs its `ate-system` entry — and never by
+    # adding a tenant selector here.
