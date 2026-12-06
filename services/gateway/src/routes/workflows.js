@@ -419,10 +419,10 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     const workflows = wfStore
       .listWorkflowsMerged({ projectId: ctx.projectId, isDefaultProject: ctx.isDefaultProject })
       .map((graph) => {
-        const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
-        return { id: graph.id, name: graph.name, revision: graph.revision, agents, excluded };
+        const { agents, excluded, intents } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+        return { id: graph.id, name: graph.name, revision: graph.revision, agents, excluded, intents };
       })
-      .filter((graph) => graph.agents.length || graph.excluded.length);
+      .filter((graph) => graph.agents.length || graph.excluded.length || Object.keys(graph.intents).length);
     return res.set('Cache-Control', 'no-store').json({ persona: ctx.persona, workflows });
   }));
 
@@ -436,13 +436,14 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     const ctx = callerContext(req);
     const graph = chatScopeGraph(req, ctx, workflowId(req));
     if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
-    const { agents, excluded } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
+    const { agents, excluded, intents } = wfStore.chatAgentsForWorkflow(graph, { persona: ctx.persona, grants: ctx.grants });
     return res.set('Cache-Control', 'no-store').json({
       workflowId: graph.id,
       revision: graph.revision,
       persona: ctx.persona,
       agents,
       excluded,
+      intents,
     });
   }));
 

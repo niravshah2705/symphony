@@ -425,6 +425,9 @@
 .suggestion-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .suggestion-row button { padding: 6px 10px; background: var(--surface-subtle); color: var(--muted); font-size: 11px; box-shadow: none; }
 .suggestion-row button:hover { background: var(--panel-2); color: var(--text); transform: none; box-shadow: none; }
+.suggestion-row button.is-disabled { opacity: .45; cursor: not-allowed; }
+.suggestion-row button.is-disabled:hover { background: var(--surface-subtle); color: var(--muted); }
+.suggestion-row button.is-active-intent { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--text); }
 .composer-surface, .trace-composer {
   padding: 10px; border: 1px solid var(--border-strong); border-radius: 12px;
   background: var(--panel); box-shadow: var(--shadow-soft);
