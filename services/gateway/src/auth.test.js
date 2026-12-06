@@ -265,6 +265,82 @@ test('requireAuthenticated: OPTIONS preflight is never gated', () => {
   assert.equal(nexted, 1);
 });
 
+/* ------------------------- EULA gate x guards ---------------------------- */
+
+// What createEulaGateMiddleware installs on a signed-in caller that has not
+// accepted: public permissions + the flag, identity preserved.
+const unaccepted = (role = 'admin') => ({
+  authenticated: true,
+  role,
+  user: { sub: 'u1' },
+  permissions: { workspace: 'read' },
+  eulaUnaccepted: true,
+});
+
+test('requirePermission: an unaccepted caller may still READ workspace (the public surface)', () => {
+  const res = responseRecorder();
+  let nexted = 0;
+  requirePermission('workspace', { level: 'read' })({ method: 'GET', auth: unaccepted() }, res, () => { nexted += 1; });
+  assert.equal(nexted, 1);
+  assert.equal(res.statusCode, 200);
+});
+
+test('requirePermission: an unaccepted caller is 403 EULA_REQUIRED, not generic access_denied', () => {
+  for (const [domain, method] of [['planning', 'POST'], ['settings', 'POST'], ['workspace', 'POST'], ['insights', 'GET']]) {
+    const request = { method, auth: unaccepted('viewer') };
+    request.eula = { version: '2.0.0' };
+    const res = responseRecorder();
+    let nexted = 0;
+    requirePermission(domain)(request, res, () => { nexted += 1; });
+    assert.equal(nexted, 0, `${domain} ${method}`);
+    assert.equal(res.statusCode, 403, `${domain} ${method}`);
+    assert.equal(res.body.code, 'EULA_REQUIRED', `${domain} ${method}`);
+    assert.equal(res.body.version, '2.0.0', `${domain} ${method}`);
+  }
+});
+
+test('requirePermission: an accepted caller with an insufficient role still gets access_denied', () => {
+  const res = responseRecorder();
+  requirePermission('planning')({ method: 'POST', auth: authed('viewer', { workspace: 'read', planning: 'read' }) }, res, () => {});
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.code, 'access_denied');
+});
+
+test('requirePermission: an unaccepted OPTIONS preflight is never gated', () => {
+  let nexted = 0;
+  requirePermission('settings', { level: 'write' })({ method: 'OPTIONS', auth: unaccepted() }, responseRecorder(), () => { nexted += 1; });
+  assert.equal(nexted, 1);
+});
+
+test('requireAuthenticated: an unaccepted caller gets 403 EULA_REQUIRED and never a 401', () => {
+  // A 401 here is what the SPA reads as a lost session, turning a terms prompt
+  // into a forced sign-out.
+  const request = { method: 'POST', auth: unaccepted() };
+  request.eula = { version: '2.0.0', accepted: false };
+  const res = responseRecorder();
+  let nexted = 0;
+  requireAuthenticated()(request, res, () => { nexted += 1; });
+  assert.equal(nexted, 0);
+  assert.equal(res.statusCode, 403);
+  assert.notEqual(res.statusCode, 401);
+  assert.equal(res.body.code, 'EULA_REQUIRED');
+  assert.equal(res.headers['www-authenticate'], undefined, 'no WWW-Authenticate: the session is not challenged');
+});
+
+test('requireAuthenticated: allowEulaUnaccepted is the single opt-in (POST /api/eula)', () => {
+  const res = responseRecorder();
+  let nexted = 0;
+  requireAuthenticated({ allowEulaUnaccepted: true })({ method: 'POST', auth: unaccepted() }, res, () => { nexted += 1; });
+  assert.equal(nexted, 1);
+  assert.equal(res.statusCode, 200);
+});
+
+test('requireAuthenticated: an accepted signed-in caller is unaffected by the opt-in semantics', () => {
+  let nexted = 0;
+  requireAuthenticated()({ method: 'POST', auth: authed('viewer', { org: 'read' }) }, responseRecorder(), () => { nexted += 1; });
+  assert.equal(nexted, 1);
+});
+
 test('buildFirebaseAuthConfig: One Tap client id from either env alias (public)', () => {
   const a = buildFirebaseAuthConfig({ AUTH_MODE: 'firebase', FIREBASE_PROJECT_ID: 'p', FIREBASE_API_KEY: 'AIza', GOOGLE_ONE_TAP_CLIENT_ID: 'aaa.apps.googleusercontent.com' });
   assert.equal(a.googleClientId, 'aaa.apps.googleusercontent.com');

@@ -20,7 +20,7 @@ const { createAuthenticationMiddleware, requirePermission, requireAuthenticated,
 const { callJson } = require('./service-client');
 const { createConfigResolver } = require('./config-resolver');
 const { reportBoot: reportBillingGateBoot } = require('@software-factory/shared-core/billing/gate');
-const { requireEulaAccepted } = require('./eula');
+const { requireEulaAccepted, createEulaGateMiddleware } = require('./eula');
 const { createCorsMiddleware } = require('./cors');
 const { initStore, getConversation } = require('@software-factory/shared-core/store');
 const kagent = require('@software-factory/shared-core/agent/kagent');
@@ -138,6 +138,13 @@ app.get('/api/agent/workspace-stream', sse.handleWorkspaceStream);
 // Agent workspace) and 401/403 on anything else. Local dev is fully open.
 app.use('/api', createAuthenticationMiddleware());
 
+// Resolve EULA acceptance once per request and, for a signed-in caller who has
+// not accepted the current version, narrow `req.auth` to the public read-only
+// permission set. Mounted ahead of organization/store context so an unaccepted
+// caller neither pays an org-service round trip nor receives a validated tenant
+// context. The guards in ./auth.js turn this into 403 EULA_REQUIRED.
+app.use('/api', createEulaGateMiddleware());
+
 // A provisioned tenant gateway is pinned to one organization/store namespace.
 // Never let a client carry another organization selection into that stack.
 app.use('/api', enforcePinnedOrganization(CONFIG.BILLING.orgId));
@@ -158,6 +165,14 @@ app.get('/api/auth/me', (req, res) => {
     user: req.auth.user,
     role: req.auth.role,
     permissions: req.auth.permissions,
+    // The terms verdict rides the boot call the SPA already makes, so the login
+    // gate needs no extra request (and `permissions` above is already narrowed
+    // for an unaccepted caller — the client mirrors exactly what the server grants).
+    eula: {
+      version: req.eula ? req.eula.version : CONFIG.EULA_VERSION,
+      status: req.eula ? req.eula.status : null,
+      accepted: req.eula ? req.eula.accepted : false,
+    },
     // Off by default — see request-context.js NOTIFICATIONS_HEADER.
     notificationsEnabled: notificationsRequested(req),
     // Off by default — see request-context.js DEPRECATED_HEADER.

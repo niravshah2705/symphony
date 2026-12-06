@@ -146,14 +146,22 @@ function ownContextHeaders(session, fixture) {
 async function auditTenantReadiness(session, config) {
   const tenant = config.fixtures.tenantA;
   const headers = ownContextHeaders(session, tenant);
+
+  // First, because the gateway holds every other route behind it: for a session that
+  // has not accepted the current version, /api/settings below answers 403
+  // EULA_REQUIRED and the audit would report a settings failure for a terms problem.
+  // The fix is a human one — sign in as the QA account and accept — so this stays an
+  // assertion rather than the audit recording assent on someone's behalf.
+  const eula = await requestJson(session.apiBaseUrl, '/api/eula', { headers });
+  assert(eula.data?.accepted === true,
+    `Tenant A has not accepted EULA v${eula.data?.version || '?'}. Sign in as the QA account and accept it before auditing.`);
+
   const settings = await requestJson(session.apiBaseUrl, '/api/settings', { headers });
   assert(settings.data?.planningConfigured === true, 'Tenant A planning provider is not configured.');
   assert(settings.data?.repositoryConfigured === true, 'Tenant A repository provider is not configured.');
   assert(normalizeRepository(settings.data?.repositoryUrl) === config.repository.toLowerCase(),
     'Tenant A repository does not match E2E_QA_REPOSITORY.');
 
-  const eula = await requestJson(session.apiBaseUrl, '/api/eula', { headers });
-  assert(eula.data?.accepted === true, 'Tenant A has not accepted the current EULA.');
   const billing = await requestJson(session.apiBaseUrl, '/api/billing/summary', { headers });
   // The balance is FlexPrice's wallet, so this is a readiness check on the gate, not
   // on a number the app holds. An env with the gate off has no wallet to prove, and

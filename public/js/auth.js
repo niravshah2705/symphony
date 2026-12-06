@@ -1,6 +1,7 @@
 import { api, setAccessTokenProvider, getApiBase, setApiBase } from './api.js';
 import { pollUntilResolved } from './deployment.js';
 import { clearWorkspaceContext, initializeWorkspaceContext } from './workspace-context.js';
+import { eulaVerdict } from './eula-gate.mjs';
 
 const AUTH_SESSION_TIMEOUT_MS = 15_000;
 // Google Identity Services (One Tap). Loaded on demand only when a public
@@ -26,6 +27,11 @@ let authState = Object.freeze({
   permissions: {},
   user: null,
   error: '',
+  // The End User License Agreement verdict from GET /api/auth/me:
+  // `{ accepted, version, status }`, or null when the gateway reported nothing.
+  // A blocked session stays signed in and is downgraded to the public read-only
+  // permission set by the server, never by this flag.
+  eula: null,
   // Per-org deployment (resolved after sign-in via GET /api/config): 'shared'
   // (the shared stack), 'provisioning' (a dedicated stack is coming up), or
   // 'provisioned' (using the per-tenant gateway). orgName is the workspace label.
@@ -240,6 +246,30 @@ export async function initializeAuthentication() {
     return setState({ mode: 'firebase', enabled: true, authenticated: false, role: 'public', permissions: publicPermissions, user: null, error: error?.message || 'This account is not allowed.', notificationsEnabled: false, deprecatedUiEnabled: Boolean(configuration.deprecatedUiEnabled), toBeReleasedUiEnabled: Boolean(configuration.toBeReleasedUiEnabled) });
   }
 
+  const verdict = eulaVerdict(identity);
+  if (verdict && verdict.accepted === false) {
+    // The terms came before the workspace: the gateway answers this caller's org,
+    // settings and store routes with 403 EULA_REQUIRED, so probing them here would
+    // only produce console noise and a context error that outranks the prompt.
+    // The session stays signed in on the public read-only permissions the gateway
+    // sent back, and it keeps its bearer token and device-local organization
+    // choice: POST /api/eula needs the token, and the tenant selection should
+    // still be there after the accept-reload. app.js opens the prompt from here.
+    return setState({
+      mode: 'firebase',
+      enabled: true,
+      authenticated: true,
+      role: identity.role || 'viewer',
+      permissions: identity.permissions || publicPermissions,
+      user: mergeDisplayProfile(identity.user, { name: user.displayName, email: user.email, picture: user.photoURL }),
+      error: '',
+      eula: verdict,
+      notificationsEnabled: false,
+      deprecatedUiEnabled: Boolean(identity.deprecatedUiEnabled ?? configuration.deprecatedUiEnabled),
+      toBeReleasedUiEnabled: Boolean(identity.toBeReleasedUiEnabled ?? configuration.toBeReleasedUiEnabled),
+    });
+  }
+
   // Validate the device-local org/project choice before any workspace calls.
   // Fail closed when the authoritative context service is unavailable: sending
   // headerless requests would let the gateway fall back to another accessible
@@ -257,6 +287,7 @@ export async function initializeAuthentication() {
     permissions: identity.permissions || {},
     user: mergeDisplayProfile(identity.user, { name: user.displayName, email: user.email, picture: user.photoURL }),
     error: '',
+    eula: verdict,
     deploymentStatus: deployment.deploymentStatus,
     orgName: deployment.orgName,
     notificationsEnabled: Boolean(identity.notificationsEnabled),
@@ -299,6 +330,19 @@ export function getAuthProviders() {
   });
 }
 
+// Record the caller's answer to the agreement. `accepted` reloads so the whole
+// boot sequence re-runs against the now-unlocked permission set — the alternative
+// is to re-derive org context, deployment and notifications here, which is the
+// same path a sign-in already takes. `rejected` is kept in place: the session
+// stays signed in on the read-only surface and the toolbar notice stays up.
+export async function recordEulaChoice(decision) {
+  if (decision !== 'accepted' && decision !== 'rejected') throw new Error('Unknown EULA decision.');
+  const record = await api.recordEulaDecision(decision);
+  setState({ eula: { accepted: record?.accepted === true, version: record?.version || '', status: record?.status || decision } });
+  if (decision === 'accepted') window.location.reload();
+  return record;
+}
+
 export function expireAuthentication(message = '') {
   setAccessTokenProvider(null);
   clearWorkspaceContext();
@@ -310,6 +354,8 @@ export function expireAuthentication(message = '') {
     permissions,
     user: null,
     error: message,
+    // With no identity there is no verdict to carry; the next sign-in re-reads it.
+    eula: null,
     deprecatedUiEnabled: Boolean(configuration?.deprecatedUiEnabled),
     toBeReleasedUiEnabled: Boolean(configuration?.toBeReleasedUiEnabled),
   });

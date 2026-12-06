@@ -8,6 +8,7 @@ import {
 } from './auth-retry.mjs';
 import { mintedStreamContextQuerySuffix } from './stream-context.mjs';
 import { readLlmGatewayFlag } from './llm-gateway.mjs';
+import { EULA_REQUIRED_EVENT, isEulaRequiredPayload } from './eula-gate.mjs';
 
 // Thin fetch wrapper around the backend API.
 
@@ -147,6 +148,16 @@ function notifyAuthenticationRequired(error) {
   }));
 }
 
+// A 403 EULA_REQUIRED is a different answer from a 401: the session is fine and
+// the caller simply has not accepted the agreement. Dispatched BEFORE the
+// auth-required check below so a terms failure can never be routed into the
+// expire-the-session path (that would sign the user out over a dialog they declined).
+function notifyEulaRequired(error) {
+  window.dispatchEvent(new CustomEvent(EULA_REQUIRED_EVENT, {
+    detail: { message: error?.message || 'Accept the End User License Agreement to continue.', version: error?.payload?.version || '' },
+  }));
+}
+
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
   // Context headers are application-owned. Replace rather than merge any
@@ -215,6 +226,10 @@ async function request(path, options = {}) {
     // a workflow revision conflict returns the current server graph. Without
     // this the caller could only re-fetch to discover what it overwrote.
     error.payload = data;
+    if (isEulaRequiredPayload(data)) {
+      notifyEulaRequired(error);
+      throw error;
+    }
     // Connected tools can also return 401. Lock the whole workspace only when
     // the gateway identified an application-auth failure (or while confirming
     // the current application identity), not for an unrelated provider key.
@@ -346,10 +361,13 @@ export const api = {
   // fetched from the SHARED gateway (the bootstrap base) before any re-point.
   getRuntimeConfig: (options = {}) => request('/config', options),
 
-  // End User License Agreement acceptance (gates "actual work" — see agent view).
-  getEulaStatus: (options = {}) => request('/eula', options),
-  recordEulaDecision: (decision, via = 'user') =>
-    request('/eula', { method: 'POST', body: JSON.stringify({ decision, via }) }),
+  // End User License Agreement. The gateway holds every non-public route behind
+  // this acceptance (services/gateway/src/eula.js), so a 403 EULA_REQUIRED from any
+  // call means "answer the prompt", not "your session ended". The verdict the UI
+  // shows rides on GET /auth/me; the record key is the verified identity, so this
+  // body carries only the decision.
+  recordEulaDecision: (decision) =>
+    request('/eula', { method: 'POST', body: JSON.stringify({ decision }) }),
 
   // Settings
   getSettings: (options = {}) => request('/settings', options),

@@ -1,8 +1,8 @@
 # End User License Agreement (EULA)
 
 **Product:** Software Factory ("the Software")
-**Version:** 1.1.0
-**Effective date:** November 20, 2026
+**Version:** 2.0.0
+**Effective date:** December 6, 2026
 **Licensor:** Archagentix Private Limited, a company incorporated under the
 Companies Act, 2013 (CIN U62011PN2026PTC260563, GSTIN 27ABGCA7851D1ZN), with its
 registered office at Hinjewadi IT Park, Pune 411057, Maharashtra, India

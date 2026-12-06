@@ -246,6 +246,51 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer;
 }
 .guest-banner-dismiss:hover { color: var(--text); background: var(--panel); }
+/* The same row, a different requirement. A terms-blocked session is signed in and
+   deliberately held at the public surface, so this notice is not dismissible: the
+   Accept action stays reachable after the dialog closes, and the only way the row
+   goes away is the acceptance the server is waiting for. */
+.terms-banner { border-bottom-color: var(--error-border); background: var(--error-bg); }
+.terms-banner .guest-banner-dot { background: var(--error-text); }
+.terms-banner .guest-banner-copy strong { color: var(--error-text); }
+/* The blocking agreement prompt. <dialog>.showModal() puts it in the top layer, so
+   the shell behind is already unreachable — the rules below only size it. The
+   document scrolls inside its own box so the two choices never scroll out of reach. */
+.eula-dialog {
+  width: min(760px, calc(100vw - 32px)); max-width: calc(100vw - 32px);
+  margin: auto; padding: 20px 22px 18px;
+  border: 1px solid var(--border-strong); border-radius: 12px;
+  background: var(--panel); color: var(--text);
+  box-shadow: var(--shadow-modal);
+}
+.eula-dialog::backdrop { background: var(--overlay); }
+.eula-head { display: flex; align-items: flex-start; gap: 10px; }
+.eula-title { margin: 0; font: 620 19px/1.25 var(--font-serif); letter-spacing: -.02em; }
+.eula-version {
+  flex: 0 0 auto; margin-top: 3px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--border-strong); background: var(--surface-subtle);
+  color: var(--muted); font-size: 11px; font-weight: 600;
+}
+.eula-lead { margin: 10px 0 12px; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+.eula-dialog .eula-document {
+  width: 100%; max-height: min(46vh, 420px); overflow-y: auto; overscroll-behavior: contain;
+  margin: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.eula-dialog .eula-document h1 { margin: 0 0 14px; font-size: 17px; letter-spacing: -.02em; }
+.eula-dialog .eula-document h2 { margin: 22px 0 8px; font-size: 14px; }
+.eula-dialog .eula-document h3 { margin: 16px 0 6px; font-size: 13px; }
+.eula-dialog .eula-document :is(p, li) { font-size: 12px; line-height: 1.65; }
+.eula-links { display: flex; gap: 12px; margin-top: 10px; }
+.eula-full-link { color: var(--accent-2); font-size: 12px; font-weight: 600; }
+.eula-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.eula-actions .btn { min-width: 132px; }
+@media (max-width: 620px) {
+  .eula-dialog { padding: 16px 14px 14px; }
+  .eula-dialog .eula-document { max-height: 40vh; }
+  .eula-actions { flex-direction: column-reverse; }
+  .eula-actions .btn { width: 100%; }
+}
 .account-context { position: relative; }
 .account-context > summary { list-style: none; cursor: pointer; user-select: none; }
 .account-context > summary::-webkit-details-marker { display: none; }

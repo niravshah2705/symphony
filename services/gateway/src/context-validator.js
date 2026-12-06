@@ -69,6 +69,10 @@ function shouldSkip(req) {
     // however, resolves model settings and must follow the selected workspace.
     || path === '/api/locale/suggestions'
     || path === '/api/org/me/context'
+    // Accepting the terms must work with no organization selected — it is the
+    // action that unlocks selection. Gating it here would 400 a multi-org caller
+    // for the very reason they have no context yet: they have not accepted.
+    || path === '/api/eula'
     // Context-independent org-service endpoints keyed by identity or a token,
     // not by a selected org/project. They must work at first login (before any
     // org is selected) and for org-less/multi-org callers, so they must not be
@@ -91,8 +95,9 @@ function createContextValidationMiddleware({
 } = {}) {
   return async function validateContext(req, res, next) {
     if (shouldSkip(req)) return next();
-    if (!req.auth || !req.auth.authenticated) {
-      // Never forward a public caller's unvalidated tenant-shaped headers.
+    if (!req.auth || !req.auth.authenticated || req.auth.eulaUnaccepted) {
+      // Never forward a public caller's — or a terms-blocked one's — unvalidated
+      // tenant-shaped headers.
       req.fleetContext = Object.freeze({ organizationId: '', projectId: '', isDefaultProject: false });
       return next();
     }

@@ -966,11 +966,12 @@ const CONFIG = Object.freeze({
   ISSUE_PAGE_SIZE: 250,
   // Allowed scheduler cadences (minutes).
   INTERVAL_OPTIONS: [5, 10, 15],
-  // Version of the End User License Agreement (EULA.md) the workspace currently
-  // requires a user to accept before running actions (scheduling work, creating
-  // tasks, preparing a business). Acceptance is recorded per user/org against
-  // this version; bumping it re-prompts everyone. Trusted server-side config.
-  EULA_VERSION: String(process.env.EULA_VERSION || '1.0.0'),
+  // Version of the End User License Agreement (EULA.md) a signed-in user must
+  // accept before the workspace is usable at their role's permission level.
+  // Until they accept, the gateway answers with 403 EULA_REQUIRED and the caller
+  // is limited to the public read-only surface. Acceptance is recorded per user
+  // against this version; bumping it re-prompts everyone. Trusted server-side config.
+  EULA_VERSION: String(process.env.EULA_VERSION || '2.0.0'),
   // Deep-agent LLM providers. The local-inference providers (ollama, lmstudio,
   // omlx) were removed; stored settings still naming one fail validation and
   // resolve to the not-configured error path (no migration).

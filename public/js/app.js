@@ -19,6 +19,7 @@ import {
   getAuthProviders,
   initializeAuthentication,
   promptOneTap,
+  recordEulaChoice,
   signIn,
   signInWithMicrosoft,
   signOut,
@@ -27,7 +28,14 @@ import { initThemeToggle } from './theme.js';
 import { initCookiePreferences } from './cookie-preferences.js';
 import { initNotifications } from './notifications.js';
 import { trackGoogleAnalyticsPageView } from './google-analytics.mjs';
-import { dismissGuestBanner, guestBannerVisible } from './guest-banner.mjs';
+import { dismissGuestBanner, guestBannerDismissed } from './guest-banner.mjs';
+import {
+  EULA_REQUIRED_EVENT,
+  isEulaBlocked,
+  shellNoticeVariant,
+  shouldOpenEulaModal,
+} from './eula-gate.mjs';
+import { openEulaModal } from './eula-modal.mjs';
 import { canAccessRoute, menuRouteVisible, permitted, toBeReleasedBlocked, DEFAULT_PUBLIC_ROUTE } from './permissions.js';
 import {
   activeWorkspaceOrganization,
@@ -794,21 +802,111 @@ function guestBannerStorage() {
   }
 }
 
+// The terms prompt, and the notice that outlives it.
+//
+// `eulaDeclined` is per-visit, not per-device: an explicit "not now" stops the
+// modal reopening on every navigation, while the toolbar notice stays as long as
+// the server keeps refusing the account. A mid-action 403 force-opens it again,
+// because at that moment the refusal has an answer the user needs to see.
+let eulaDeclined = false;
+let eulaPrompt = null;
+
+function closeEulaPrompt() {
+  eulaPrompt?.close?.();
+  eulaPrompt = null;
+}
+
+function promptEula({ force = false } = {}) {
+  const session = getAuthenticationState();
+  if (!isEulaBlocked(session)) {
+    closeEulaPrompt();
+    return false;
+  }
+  if (eulaPrompt) return true;
+  if (!force && !shouldOpenEulaModal(session, { declined: eulaDeclined })) return false;
+  eulaPrompt = openEulaModal({
+    session,
+    onAccept: async () => {
+      try {
+        await recordEulaChoice('accepted');
+        // The accept path reloads; this is the only place the modal may close on
+        // success, so a rejected write leaves it open and answerable.
+        closeEulaPrompt();
+      } catch (error) {
+        eulaPrompt = null;
+        toast(error?.message || 'Your acceptance could not be saved. Try again.', 'err');
+      }
+    },
+    onDecline: async () => {
+      eulaPrompt = null;
+      eulaDeclined = true;
+      renderGuestBanner();
+      try {
+        await recordEulaChoice('rejected');
+      } catch (_) {
+        /* the record is best-effort; the gate is the absence of an acceptance */
+      }
+    },
+  });
+  return true;
+}
+
 // A guest is already inside the workspace, not outside it: the gateway answers a
 // missing or invalid token with the public permissions rather than a 401, so
 // nothing refuses them and nothing tells them what they are missing. The toolbar
 // buttons say "Sign in"; this says why anyone would want to.
+//
+// The same host carries the terms variant for a signed-in caller the gateway holds
+// behind the agreement. There the message is not dismissible: the server keeps
+// requiring acceptance, and a banner that could be hidden would advertise an out.
 function renderGuestBanner() {
   const host = document.getElementById('guest-banner');
   if (!host) return;
   const session = getAuthenticationState();
+  const variant = shellNoticeVariant(session);
   const storage = guestBannerStorage();
-  if (!guestBannerVisible({ session, storage })) {
+  if (!variant || (variant === 'guest' && guestBannerDismissed(storage))) {
     host.hidden = true;
+    host.className = 'guest-banner';
+    host.setAttribute('role', 'note');
     host.replaceChildren();
     return;
   }
   host.hidden = false;
+
+  if (variant === 'terms') {
+    host.className = 'guest-banner terms-banner';
+    host.setAttribute('role', 'alert');
+    host.replaceChildren(
+      el('p', {
+        class: 'guest-banner-copy',
+        dataset: { i18n: 'eulaToolbarTitle', i18nAttr: 'title' },
+        title: t('eulaToolbarTitle', 'Your account is signed in but held at read-only access until you accept the End User License Agreement.'),
+      }, [
+        el('span', { class: 'guest-banner-dot', 'aria-hidden': 'true' }),
+        el('strong', { dataset: { i18n: 'eulaToolbarHeading' } }, t('eulaToolbarHeading', 'Accept the End User License Agreement')),
+        el('span', { class: 'guest-banner-short', dataset: { i18n: 'eulaToolbarShort' } }, t('eulaToolbarShort', 'read-only until you accept')),
+      ]),
+      el('div', { class: 'guest-banner-actions' }, [
+        el('button', {
+          class: 'auth-continue primary eula-toolbar-accept',
+          type: 'button',
+          dataset: { i18n: 'eulaToolbarAction' },
+          onclick: () => promptEula({ force: true }),
+        }, t('eulaToolbarAction', 'Review and accept')),
+        el('button', {
+          class: 'guest-banner-dismiss',
+          type: 'button',
+          dataset: { i18n: 'signOut' },
+          onclick: () => { void beginSignOut(); },
+        }, t('signOut', 'Sign out')),
+      ]),
+    );
+    return;
+  }
+
+  host.className = 'guest-banner';
+  host.setAttribute('role', 'note');
   host.replaceChildren(
     el('p', {
       class: 'guest-banner-copy',
@@ -962,7 +1060,10 @@ async function render({ focus = false } = {}) {
   // directly on the real onboarding surface so no workspace renderer gets a
   // chance to issue organization-scoped REST or SSE requests. Invitation links
   // remain reachable because accepting one is the other way out of this state.
-  if (organizationContextRequired(session) && !ORGANIZATION_OPTIONAL_ROUTES.has(name)) {
+  // A terms-blocked caller is excluded: the gateway answers their /api/org/me/context
+  // with 403 EULA_REQUIRED, so the org picker could only fail — the prompt is their
+  // next step, not a workspace selection.
+  if (organizationContextRequired(session) && !isEulaBlocked(session) && !ORGANIZATION_OPTIONAL_ROUTES.has(name)) {
     name = 'organization';
     window.history.replaceState(null, '', '#/organization');
   }
@@ -1026,7 +1127,9 @@ async function render({ focus = false } = {}) {
     // Proactively mint a fresh token before an authenticated view fires its
     // initial data batch, so a token that expired while the tab sat idle does
     // not produce a burst of 401s. No-op for anonymous/disabled; fail-open.
-    if (session.authenticated) await ensureFreshToken();
+    // A terms-blocked session is skipped too: the mint is tenant-scoped and would
+    // answer 403 EULA_REQUIRED, which is the prompt re-opening itself.
+    if (session.authenticated && !isEulaBlocked(session)) await ensureFreshToken();
     const renderer = await routes[name].load();
     if (epoch !== renderEpoch || !view.isConnected) return;
     await renderer(view);
@@ -1149,6 +1252,13 @@ window.addEventListener('DOMContentLoaded', async () => {
     await render();
   }
 
+  // The terms gate belongs to the session, so it is answered before anything else
+  // on the page can be: opened right after the first real paint, while the
+  // blocking dialog keeps the shell behind it unreachable. It is deliberately the
+  // last step of the boot sequence so a configuration failure above still shows its
+  // own retry gate, and no view renders underneath a modal nobody asked for.
+  if (isEulaBlocked(session)) promptEula();
+
   // Suggestions can refine the already-usable language control in the
   // background when the i18n module provides the refresh hook.
   if (typeof i18n.refreshLocaleSuggestions === 'function') {
@@ -1167,7 +1277,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   // no org to bill so it is skipped for them. Off unless the session opted in
   // (see request-context.js NOTIFICATIONS_HEADER) — an always-open stream keeps
   // the gateway's Cloud Run instance billed continuously even with no active work.
-  if (session.authenticated && !organizationContextRequired(session) && session.notificationsEnabled) initNotifications();
+  if (session.authenticated && !isEulaBlocked(session) && !organizationContextRequired(session) && session.notificationsEnabled) initNotifications();
 
 });
 
@@ -1193,6 +1303,8 @@ window.addEventListener('software-factory:auth-required', () => {
   // A connected tool can legitimately return 401 in local mode; only an
   // enabled application-auth session reacts to an app-auth failure.
   if (!session.enabled || !session.authenticated) return;
+  // The session is gone, so the question the dialog asks no longer applies to it.
+  closeEulaPrompt();
   // Every trigger of this event is an app-auth failure, so show the friendly,
   // localized "session expired" copy rather than the raw gateway string.
   expireAuthentication(t('sessionExpired'));
@@ -1200,6 +1312,18 @@ window.addEventListener('software-factory:auth-required', () => {
   // Drop back to the public surface: read-only Agent workspace, or a sign-in
   // prompt if the current route needs a role.
   render();
+});
+
+// A 403 EULA_REQUIRED from anywhere in the app means the action the caller just
+// attempted is the one the agreement is holding. Re-open the prompt even after a
+// declined one: here the refusal has a consequence the user needs to see, and the
+// toolbar notice alone would not explain why their button did nothing.
+window.addEventListener(EULA_REQUIRED_EVENT, () => {
+  const session = getAuthenticationState();
+  if (!isEulaBlocked(session)) return; // an older gateway: the 403 carries its own message
+  eulaDeclined = false;
+  renderGuestBanner();
+  promptEula({ force: true });
 });
 
 // Allow views to request a connection re-check (e.g. after saving a key).
