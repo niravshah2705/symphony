@@ -244,9 +244,16 @@ export const config = {
   secretsShareCollection: opt('SECRETS_SHARE_COLLECTION', 'secret_shares'),
   // Secret key each credential occupies in the per-org tenant Secret. Qoder's PAT
   // (the long-lived secret the rotation loop exchanges into QODER_API_KEY);
-  // OpenRouter's key overrides the shared platform key for this org's LiteLLM team.
+  // OpenRouter's key, which reaches a model call only through the direct-dial render
+  // below — LiteLLM itself always dials OpenRouter with the platform key.
   qoderCredentialSecretKey: opt('QODER_PAT_SECRET_KEY', 'QODER_PAT'),
   openrouterCredentialSecretKey: opt('OPENROUTER_CREDENTIAL_SECRET_KEY', 'OPENROUTER_API_KEY'),
+  // Per-tenant OpenRouter BYOK, the qoder pattern (:233) for `openrouter/*` catalog
+  // rows. Set ⇒ a tenant whose own Secret carries the key above renders ModelConfigs
+  // that dial OpenRouter directly, with an EgressPolicy substituting that key at the
+  // gateway. Empty ⇒ off, and every tenant release renders byte-identical to the one
+  // before the switch existed (the CLAUDE_MEM_URL idiom).
+  openRouterModelBaseUrl: opt('OPENROUTER_MODEL_BASE_URL', ''),
   // The platform "common tenant" Secret an org falls back to when it carries no
   // BYOK value. Read-only here (status only) — the LiteLLM gateway already dials
   // OpenRouter with this Secret's OPENROUTER_API_KEY, so it is the effective source.

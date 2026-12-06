@@ -46,6 +46,22 @@ export async function getJson<T = unknown>(kind: string, name: string, namespace
   }
 }
 
+// Does this Secret actually carry a key with a non-empty value? A render that names a
+// Secret key the Secret does not hold produces an EgressPolicy substituting an empty
+// Authorization header, and nothing downstream says which key was missing — so the
+// renderer is given the fact rather than the hope. Presence only: the value is read no
+// further and never returned.
+export async function secretHasKey(name: string, namespace: string, key: string): Promise<boolean> {
+  const secret = await getJson<{ data?: Record<string, string> }>('secret', name, namespace);
+  const encoded = secret?.data?.[key];
+  if (!encoded) return false;
+  try {
+    return Buffer.from(encoded, 'base64').toString('utf8').trim() !== '';
+  } catch {
+    return false;
+  }
+}
+
 // Every object of a kind across all namespaces, filtered by label. The reader that
 // needs cluster-wide state (which tenants exist, from their own labelled Secrets)
 // must not have to know a namespace list, and `getJson` above is single-object only.

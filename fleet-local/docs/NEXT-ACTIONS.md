@@ -301,3 +301,51 @@ the upstream heals them all, whereas renaming would have moved `FLEET_MODELS`,
   `@sha256` digests in `deploy/bff/configmap.yaml` and the chart's `harness.yaml`
   are bumped — `runtime-images.csv` is the coupling, and until then the cluster
   runs the previous images.
+
+## Per-tenant OpenRouter BYOK (2026-12-06)
+
+A tenant that pasted its own OpenRouter key kept failing on the **platform** key: the Credentials tab
+had one writer (`POST /api/orgs/:orgId/secure-credential`) and **zero readers**, because
+`openrouter/*` is the tenant LiteLLM's alias prefix and the proxy dials OpenRouter with
+`secret/litellm-fleet-secrets`. Symptom path: TROUBLESHOOTING.md **T-24**; design:
+AUTH-CONFIGURATION.md §8.
+
+**Landed** (`packages/shared` 44/44, `apps/control-plane` 363/363, `tsc` clean):
+- `isLiteLlmOpenRouterAlias()` / `openRouterModelId()` in `packages/shared/src/index.ts`, plus
+  `cfg.openRouterModelBaseUrl` / `openRouterApiKeyEnv` / `tenantOpenRouterKey`.
+- The render: `onboarding/tenant-values.ts` flips a **BYO-only** row set — ModelConfig `baseUrl` to
+  openrouter.ai, alias prefix stripped, `OPENROUTER_*` harness env flipped with the value still the
+  inert `kagent-egress-placeholder`, `OPENROUTER_EGRESS = 'openrouter'` bound onto the Agent and
+  `otel` retained. kagent/claude/codex rows **never** flip: their key is translated by the controller
+  with no policy in between, so a vendor key there would have to enter an Actor env.
+- The chart guards (`_helpers.tpl`): a BYO harness setting `OPENROUTER_API_KEY` literally is a render
+  error; an egress entry no agent binds is a render error (so an orphan policy cannot grant a read
+  nothing asked for); authentication stays exact-origin only. CI fixtures:
+  `ci/values-fleet.yaml` now carries the mixed litellm+openrouter shape, `ci/values-invalid.yaml` a
+  fifth deliberate defect.
+- `src/onboarding/rewire.ts`: the mid-life path. `helm get values` → rewrite only the objects whose
+  endpoint moves (a canary Harness image and any hand-added destination survive; a `litellm` policy
+  the last flip orphaned is pruned) → `helm upgrade -i`. The Credentials POST calls it, so a paste
+  wires on its own; `scripts/fixes/t36-openrouter-byok.sh` is the operator driver over every live org
+  (`ORG_FILTER=<slug>` for one) and contains **no** merge logic of its own, deliberately — a second
+  implementation is how a sync run comes to disagree with onboarding.
+- Honesty in the UI and the error: `credentialWired()` answers from the cluster (does some policy's
+  `authentication.secretRef.key` read this org's key?), so `GET /secure-credential` returns
+  `{source, wired}` and the tab says *saved* versus *in use*; `providerCredentialAdvice()` in
+  `src/a2a/contract.ts` appends "the credential was refused, not your prompt" to a 401/402-shaped
+  turn error — only for a credential-shaped reason, never an unrelated crash.
+
+**Not yet done** — the code is in the tree, the cluster is not:
+1. `scripts/fixes/rebuild-bff.sh` (the rewire module must exist in `dist/`), then set
+   `OPENROUTER_MODEL_BASE_URL: https://openrouter.ai/api/v1` in `cm/fleet-bff-config` and rollout.
+   Unset is the off switch: every render stays byte-identical, so a fresh stack is unaffected.
+2. `ORG_FILTER=<one org> bash scripts/fixes/t36-openrouter-byok.sh` → read back
+   `kubectl get egresspolicies.api.kagent.dev -A -l fleet.local/org-id=<uuid>`, then run it for all orgs.
+3. A live BYOK turn through `deepagent` (the runtime that actually failed) and a re-read of the
+   Credentials tab showing `wired: true`. **Consequence to confirm, not assume:** those turns record no
+   `ai.usage` event, so LLM spend moves to the org's own OpenRouter bill while
+   `fleet.actor_compute` and the sessions/turns rows keep writing.
+4. A 401 *after* wiring is the org's own key being refused by OpenRouter, not a substitution defect.
+
+Steps 1–3 were deferred rather than started because the quiet-window rule (load < 6) was unmet at
+implementation time; the merge is reversible per org with `helm rollback <release> -n <ns>`.

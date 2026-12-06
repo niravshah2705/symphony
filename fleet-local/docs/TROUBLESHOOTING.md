@@ -1545,6 +1545,89 @@ re-provision exactly the agents this selection removed.
 
 ---
 
+## T-24 "I used BYOK — why isn't it using my key?"
+
+**Symptom:** a tenant pastes its own OpenRouter key into the **Credentials** tab, the tab confirms
+it saved, and the next chat turn still fails with a platform-credential error
+(`OpenAIAuthenticationError`, or OpenRouter's free-models-per-day cap) — the org's own key is never
+presented to the vendor.
+
+**Cause:** storing a credential and routing on it are two different things, and for the whole life of
+the feature only the first existed. `POST /api/orgs/:orgId/secure-credential` writes one byte into the
+tenant's Secret (`OPENROUTER_API_KEY`) and nothing anywhere *read* that key back. Every `openrouter/*`
+catalog row is a LiteLLM **alias**, so the run dialed the tenant's LiteLLM with the inert placeholder,
+and LiteLLM dialed OpenRouter with the platform key in `secret/litellm-fleet-secrets`. A BYOK tenant
+therefore kept paying on — and failing on — a credential it never supplied. `source: 'tenant'` was
+answering "is a byte written", which is why the UI could honestly say *saved* about a write-only key.
+
+**The one legal reader:** a vendor key joins the call path only as an **EgressPolicy substitution** at
+the gateway (`docs/AUTH-CONFIGURATION.md` §4). An Actor container env may never hold it — model-
+generated code reads `process.env`. So the fix is a render, not a secret: for a BYO runtime whose rows
+are all `openrouter/*` aliases, `buildTenantValues()` moves that row's `ModelConfig.baseUrl` to
+openrouter.ai, strips LiteLLM's routing prefix off the model id (`openrouter/nvidia/x:free` →
+`nvidia/x:free`, since the prefix is how the tenant's proxy names its passthrough, not part of what
+openrouter.ai accepts), keeps the env value as `kagent-egress-placeholder`, and binds an
+`egress-openrouter*` policy that substitutes the org's key on that exact origin.
+
+Three things must ALL hold, and `GET /api/orgs/:orgId/secure-credential` now reports the outcome
+separately:
+
+| Field | Means | Off-switch consequence |
+|---|---|---|
+| `source` | `'tenant'` / `'platform'` / `'none'` — where the *bytes* came from | `'tenant'` alone says nothing about routing |
+| `wired` | does an EgressPolicy in this org's namespace substitute that exact Secret key | `false` = the key is stored and unused |
+| `OPENROUTER_MODEL_BASE_URL` in `cm/fleet-bff-config` | the deployment switch | unset ⇒ every render and every rewire reports `skipped`, byte-identical documents — so it is a real off switch, not a half-wired state |
+
+**Scope, deliberately narrow:** only **BYO** runtimes flip (`deepagent`, `deepseek`, `opencode`,
+`gemini` — the OpenAI-compatible CLIs). A kagent-, claude- or codex-bound row's key is translated by
+the kagent controller with no EgressPolicy in between, so pointing one at a vendor key would require
+placing that key in an Actor env — the invariant above. A runtime flips only when *every* row it
+carries is an alias, because one runtime is one Harness and therefore one base URL in its env, while
+`ModelConfig` is per row.
+
+**Fix / read it back:** after the key is saved the POST calls the same `rewireTenantOpenRouter()` that
+`scripts/fixes/t36-openrouter-byok.sh` drives, so a mid-life paste rewires live tenants without a full
+catalog sync. It reads the installed release back with `helm get values` and rewrites only the objects
+whose endpoint moves, which preserves a canary Harness image and any hand-added destination (t26's
+lesson, recorded in that script's header):
+
+```bash
+# One tenant (or every tenant) rewired. Idempotent: it only upgrades a release whose endpoint
+# actually moves, and it prints `skipped` when the switch or the key is absent.
+ORG_FILTER=<org-slug> bash scripts/fixes/t36-openrouter-byok.sh
+# What the cluster really has: each policy and the origin it substitutes onto
+kubectl get egresspolicies.api.kagent.dev -A -l fleet.local/org-id=<org-id> \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.destinations[*].origin}{"\n"}{end}'
+```
+
+`rewire` statuses: `wired` (a release was upgraded), `skipped` (switch off, or no key in the tenant
+Secret), `unowned` (nothing in this release to bind the grant to, or the release named is another
+tenant's — it refuses rather than creating an object the tenant does not own), `failed`.
+
+**Two adjacent traps:**
+- *A pasted trailing newline reads as a bad key.* The stored value becomes `Authorization: Bearer
+  <key>` at the gateway, and a newline inside a header makes aiohttp refuse the request ("Forbidden
+  control character detected in headers") — an error that names nothing about the paste. The route
+  trims before writing; if you patch a Secret by hand, use `printf '%s' "$KEY" | base64`, **never**
+  `echo` (T-02 documents the same class: patching `.data` requires re-encoding raw bytes).
+- *A 401 on a BYOK turn is the org's own key being refused*, not a defect in the substitution. Check
+  it at openrouter.ai/settings/keys. The turn's error text now says so, appended by
+  `providerCredentialAdvice()` in `src/a2a/contract.ts` — only for a credential-shaped reason
+  (401/402/`insufficient quota`/…), never for an unrelated crash.
+
+**Know the billing consequence before turning the switch on:** those turns bypass the proxy, so the
+Flexprice callback never fires and no `ai.usage` event is recorded — the LLM spend moves onto the
+org's own OpenRouter bill. Actor compute (`fleet.actor_compute`) is still metered and the
+sessions/turns rows still write. Rollback is `helm rollback <release> -n <namespace>`: one revision
+per org the script touches.
+
+**Script:** `deploy/bff/configmap.yaml` (the switch, shipped commented out) ·
+`scripts/fixes/t36-openrouter-byok.sh` (`ORG_FILTER=<slug>` for one tenant) ·
+tests: `apps/control-plane/test/credential-wiring.test.ts`, `test/render-tenant-values.test.ts`,
+chart guards in `deploy/charts/kagent-tenant/ci/values-invalid.yaml`.
+
+---
+
 ```bash
 # Flexprice admin calls (keys fetched inline, never printed; fresh-cluster
 # shape = litellm-fleet-secrets; the deploy-env literal only exists on old clusters)

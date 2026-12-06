@@ -7,7 +7,8 @@
 #   1. an authenticated destination pointing at the tenant's LiteLLM virtual key;
 #   2. the same origin listed twice in one policy;
 #   3. an egress policy no agent references;
-#   4. a real job token written into Harness env.
+#   4. a real job token written into Harness env;
+#   5. a pasted OpenRouter BYOK key written into Harness env.
 tenant:
   id: teama
   snapshotRoot: s3://ate-snapshots/teama
@@ -30,6 +31,11 @@ harnesses:
     env:
       - name: QODER_JOB_TOKEN
         value: '{"token":"jt-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expireTime":4102444800}'
+    # Reason 5: the org's key belongs in the tenant Secret, read by the openrouter
+    # EgressPolicy at the gateway. A literal here is visible to `helm get values`,
+    # `kubectl get harness -o yaml`, and every Actor snapshot of this Harness.
+      - name: OPENROUTER_API_KEY
+        value: sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 egress:
   # Reason 3: no agent below references "orphan".

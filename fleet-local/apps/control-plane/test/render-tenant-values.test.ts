@@ -132,6 +132,20 @@ test('the deployment catalog is what the BYO pins actually produce', async () =>
   ]);
 });
 
+// The rollback guarantee, at the tool boundary a sync script drives: with no
+// OPENROUTER_MODEL_BASE_URL in this process, a tenant that HAS a key renders exactly the
+// document a tenant without one does. So flipping the ConfigMap key off is a real off switch,
+// not a half-wired state, and t36 can run against a cluster that has it unset.
+test('the OpenRouter key flag flips nothing while the deployment switch is off', () => {
+  assert.deepEqual(renderTenantValues({ ...shared, tenantOpenRouterKey: true }), renderTenantValues({ ...shared }));
+  const values = renderTenantValues({ ...shared, tenantOpenRouterKey: true });
+  assert.equal(
+    values.egress.map((e: { name: string }) => e.name).includes('openrouter'),
+    false,
+    'no openrouter policy may exist without a base URL to substitute onto',
+  );
+});
+
 test('a request without an identity field is refused, not rendered', () => {
   assert.throws(() => renderTenantValues({ orgSlug: UUID, projectId: 'p' } as never), /orgId is required/);
   assert.throws(() => renderTenantValues({ ...shared, orgId: '  ' }), /orgId is required/);
