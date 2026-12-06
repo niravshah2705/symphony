@@ -40,6 +40,16 @@ export interface TeamInfo {
   team_info?: { spend?: number; max_budget?: number; budget_duration?: string; model_spend?: Record<string, number> };
 }
 
+// One row of the proxy's deployment store, as far as BYOK wiring reads it. `id` is what
+// /model/delete takes (a `model_name` in that body is a 422), and it is absent on a row the
+// store has not assigned one to — which is a row nothing can retire.
+export interface ByokDeployment {
+  name: string;
+  id?: string;
+  model?: string;
+  credential?: string;
+}
+
 export const litellm = {
   teamInfo(teamId: string) {
     return infoOrUndefined<TeamInfo>(`/team/info?team_id=${encodeURIComponent(teamId)}`);
@@ -122,24 +132,38 @@ export const litellm = {
   credentialDelete(name: string) {
     return fetchJson(url(`/credentials/${encodeURIComponent(name)}`), { method: 'DELETE', headers: headers() });
   },
-  // The org-prefixed wildcard that carries one tenant's credential. One deployment per org,
-  // not per model: `model: 'openrouter/*'` substitutes the request's tail into the upstream
-  // id, so a catalog row added later is covered by the row that already exists.
-  async byokDeployment(modelPrefix: string): Promise<{ id?: string; credential?: string } | undefined> {
-    const res = await fetchJson<{ data?: { model_name: string; model_info?: { id?: string }; litellm_params?: { litellm_credential_name?: string } }[] }>(
-      url('/model/info?page_size=200'),
+  // The org's own deployment rows, every one of them under `<orgToken>/openrouter/`. One row per
+  // catalog model the release dials, never a wildcard: probed live on 2026-12-06, `POST /model/new`
+  // EXPANDS a `*` in `model_name` into one row per catalogued upstream model with the provider
+  // segment dropped (`<token>/openrouter/*` became 21 rows named `<token>/<author>/<model>`), so no
+  // row carrying the name the agent actually asks for is ever created. A `*` confined to
+  // `litellm_params.model` does not expand — it just isn't the name LiteLLM resolves on.
+  //
+  // page_size is deliberately large: a truncated listing reads as "this org has no rows", and the
+  // caller's answer to that is to create them again, which strands a duplicate row per model.
+  async byokDeployments(modelDir: string): Promise<ByokDeployment[]> {
+    const res = await fetchJson<{ data?: { model_name: string; model_info?: { id?: string }; litellm_params?: { model?: string; litellm_credential_name?: string } }[] }>(
+      url('/model/info?page_size=500'),
       { headers: headers() },
     );
-    const row = (res.data ?? []).find((d) => d.model_name === modelPrefix);
-    if (!row) return undefined;
-    return { id: row.model_info?.id, credential: row.litellm_params?.litellm_credential_name };
+    return (res.data ?? [])
+      .filter((d) => d.model_name.startsWith(modelDir))
+      .map((d) => ({
+        name: d.model_name,
+        id: d.model_info?.id,
+        model: d.litellm_params?.model,
+        credential: d.litellm_params?.litellm_credential_name,
+      }));
   },
-  newByokDeployment(modelPrefix: string, credentialName: string) {
+  // `upstreamModel` is the bare catalog alias (`openrouter/<author>/<model>`): LiteLLM dials the
+  // vendor with the deployment's `litellm_params.model`, so the org token appears only in the
+  // name the tenant resolves by and never reaches openrouter.ai.
+  newByokDeployment(modelName: string, upstreamModel: string, credentialName: string) {
     return fetchJson(url('/model/new'), {
       headers: headers(),
       body: {
-        model_name: modelPrefix,
-        litellm_params: { model: 'openrouter/*', litellm_credential_name: credentialName },
+        model_name: modelName,
+        litellm_params: { model: upstreamModel, litellm_credential_name: credentialName },
       },
     });
   },

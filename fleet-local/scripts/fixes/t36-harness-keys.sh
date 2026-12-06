@@ -126,8 +126,11 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
       secretExists: true,
     });
     console.log(JSON.stringify(out));
-  ' "$orgId" "$projId" "$ns" "$secret" <<<"{\"existing\":$data}")
-  echo "  minted: $(jq -r 'if (.created|length) > 0 then (.created | join(",")) else "(nothing — already complete)"' <<<"$mintout")"
+  // argv order must equal the destructure above or runtimes parses the literal "undefined":
+  // the stdin heredoc is easy to notice and the fifth argument is not, so this line failed on the
+  // very first org the script was ever run against.
+  ' "$orgId" "$projId" "$ns" "$secret" "$RUNTIMES" <<<"{\"existing\":$data}")
+  echo "  minted: $(jq -r 'if (.created|length) > 0 then (.created | join(",")) else "(nothing — already complete)" end' <<<"$mintout")"
 
   data=$(k -n "$ns" get secret "$secret" -o json | jq -c '.data // {}')
   missing=$(jq -r --argjson runtimes "$RUNTIMES" \
@@ -135,10 +138,27 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   [ -z "$missing" ] || { echo "  FATAL: $secret still lacks: $missing — not re-rendering $slug" >&2; exit 1; }
 
   # 3) The full document, byo rows included (that is the point), merged over the release.
+  #
+  # The per-org BYOK question, asked of the PROXY and not assumed: the render tool is
+  # cluster-blind, so `openRouterByok` absent means "give me the pre-BYOK shape" — and this
+  # script is the one sync driver that renders byo rows with derived winning its own names.
+  # Running it over an org whose credential IS wired would therefore rewrite that org's
+  # ModelConfigs back to the bare `openrouter/...` alias: the virtual key keeps its grant and
+  # the deployment row stops asking for the prefix, so the org silently goes back to paying on
+  # the platform key. Same failure risk 1 of the design describes, arriving through a door the
+  # BYOK work did not build.
+  byok_wired=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
+    const [orgId] = process.argv.slice(1);
+    const { isOpenRouterWired } = await import("/app/apps/control-plane/dist/onboarding/byok.js");
+    console.log((await isOpenRouterWired(orgId)) ? "true" : "false");
+  ' "$orgId" </dev/null)
+  echo "  byok: $([ "$byok_wired" = "true" ] && echo "wired — keeping the org prefix in the render" || echo "not wired — bare alias")"
   request=$(jq -cn --arg orgId "$orgId" --arg orgSlug "$slug" --arg projectId "$projId" \
-    --arg projectSlug "$projSlug" --arg dedicated "$dedicated" --arg agentIds "$agentIds" '{
+    --arg projectSlug "$projSlug" --arg dedicated "$dedicated" --arg agentIds "$agentIds" \
+    --arg byok "$byok_wired" '{
       orgId: $orgId, orgSlug: $orgSlug, projectId: $projectId, projectSlug: $projectSlug,
       dedicatedPool: ($dedicated == "t"),
+      openRouterByok: ($byok == "true"),
       agentIds: ($agentIds | split(",") | map(select(. != ""))) }')
   derived=$(render <<<"$request")
   want_names="$ns|$NAME_PREFIX|$NAME_SUFFIX|$TENANT_POOL|$secret"
@@ -154,9 +174,14 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   # A byo harness the release does NOT have is kept from the render: that row exists in the
   # deployment catalog and nothing else will ever create it.
   curH=$(jq -c '[.harnesses[]?.name // empty]' <<<"$cur")
-  derived=$(jq -c --arg byo "$BYO_RUNTIMES" --argjson curH "$curH" '
+  # --argjson (BYO_RUNTIMES is a JSON array literal, see _catalog.sh — `--arg` would make it a
+  # string and index() would substring-match), and `$h.name` rather than `.name`: inside
+  # `($byo | index(…))` the dot is REBOUND to $byo, so `.name` asked for a key of the array —
+  # "Cannot index array with string" on the first org this filter ever ran against.
+  derived=$(jq -c --argjson byo "$BYO_RUNTIMES" --argjson curH "$curH" '
     .harnesses = [ .harnesses[]
-      | select((($byo | index(.name)) == null) or (($curH | index(.name)) == null)) ]' <<<"$derived")
+      | . as $h
+      | select((($byo | index($h.name)) == null) or (($curH | index($h.name)) == null)) ]' <<<"$derived")
   # catalog_merge with empty ownership: derived still wins every name it renders (the keep()
   # rule), hand-set values survive, and nothing else is pruned. The one owned-and-absent name
   # is the legacy single `litellm` policy — pruned only when no surviving agent references it,
@@ -203,7 +228,10 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
 
   # 5) Read-backs: the manifest must carry the per-runtime Secret refs, and every key's
   #    /key/info metadata must be the attribution fleet_identity.py reads.
-  refs=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get manifest "$TENANT_RELEASE" -n "$ns" </dev/null | grep -c 'key: key-')
+  # The chart renders the quoted form (`key: "key-deepagent"`), so an unquoted grep counts zero —
+  # and `grep -c` answers 1 on no match, which under `set -e` aborts the whole run AFTER a
+  # successful upgrade: the script died silently here with the release already correct.
+  refs=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get manifest "$TENANT_RELEASE" -n "$ns" </dev/null | grep -Ec 'key: "?key-[a-z]' || true)
   echo "  manifest secretRefs to key-*: $refs"
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
     import { readFileSync } from "node:fs";

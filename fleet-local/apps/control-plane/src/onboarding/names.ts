@@ -233,12 +233,18 @@ export function litellmModelList(catalog: readonly { model: string }[]): string[
 // a name nothing derives any more. It is also why these are safe in shared mode, where one
 // namespace holds every tenant.
 //
-// The prefix IS the isolation boundary. PatternMatchRouter.route() matches with re.match, so
-// the platform deployment `openrouter/*` cannot see a request named `<token>/openrouter/...`,
-// and the org's deployment cannot be reached by an unprefixed request. Nothing else — no
-// access group, no team id — has to hold for the two to stay apart, which is what makes this
-// work on the OSS proxy where team scoping is Enterprise-gated.
-export const byokModelPrefix = (orgId: string) => `${orgToken(orgId)}/openrouter/*`;
+// The prefix IS the isolation boundary, and now it is a boundary of exact names rather than a
+// pattern: wiring creates one deployment per catalog model the release asks for, all of them
+// reading `<token>/openrouter/<author>/<model>`. The platform's `openrouter/*` cannot see a
+// request that starts with a token segment (PatternMatchRouter matches with re.match), no other
+// org's row can either, and a name outside this org's catalog simply has no row to resolve to.
+// Nothing else — no access group, no team id — has to hold for the two to stay apart, which is
+// what makes this work on the OSS proxy where team scoping is Enterprise-gated.
+//
+// The `*` survives as a GRANT pattern only. As a `model_name` it is a row LiteLLM expands: see
+// clients/litellm.ts `newByokDeployment`.
+export const byokModelDir = (orgId: string) => `${orgToken(orgId)}/openrouter/`;
+export const byokModelPrefix = (orgId: string) => `${byokModelDir(orgId)}*`;
 export const byokCredentialName = (orgId: string) => `byok-${orgToken(orgId)}`;
 // OpenRouter's slug pattern is ^[a-z0-9]+(?:-[a-z0-9]+)*$; the token satisfies it.
 export const byokWorkspaceSlug = (orgId: string) => `fleet-${orgToken(orgId)}`;

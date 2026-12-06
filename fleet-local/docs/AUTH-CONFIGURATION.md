@@ -165,7 +165,7 @@ because LiteLLM compares it to the post-margin `spend` it already accrues —
 | per-tenant Secret: `litellm-<org>-<proj>` (legacy) / `secrets-litellm-<uuid8>` (`tenant-common`) / `secrets-litellm` (`tenant-<uuid>`) | team virtual key | wizard step 3 | rotate via LiteLLM admin API, then re-secret. The name is mode-dependent — resolve it with `scripts/fixes/_naming.sh`, never by hand; what is **not** dependent is the tenant's `fleet.local/org-id` label, which is how the rotation loop finds the Secret at all |
 | same Secret, key `QODER_PAT` (tenant ns) | long-lived Qoder personal access token (`pt-…`) | operator: `ORG_FILTER=<org> QODER_TOKEN=… scripts/fixes/t32-qoder-harness.sh` (Secret → stdin, never argv) | read only by the BFF, never mounted on the Actor; delete the key to disconnect the org. `ORG_FILTER` is required so one operator PAT is never seeded into every tenant's Secret |
 | same Secret, keys `QODER_API_KEY` + `QODER_REFRESH_TOKEN` (tenant ns) | control-plane-minted 24h job token (`jt-…`) + its refresh token | the BFF (`src/credentials/qoderTokens.ts`) | derived, not seeded: the loop renews inside the last `QODER_TOKEN_SKEW_SECONDS` and records expiry in the Secret's annotations. `EgressPolicy` substitutes `QODER_API_KEY` as `Bearer …` at the gateway |
-| *(no tenant Secret)* LiteLLM `litellm_credentialstable`, row `byok-<orgToken>` (db `litellm`) | the org's own OpenRouter key (`sk-or-…`), pasted or platform-minted, encrypted with `LITELLM_SALT_KEY` | owner: Credentials tab → `POST /api/orgs/:orgId/secure-credential` (mode `byok`); platform: same route with mode `workspace`; `scripts/fixes/t36-openrouter-byok.sh` for tenants that pasted before this existed | one row, one org prefix, one reader: the `<orgToken>/openrouter/*` deployment names it. Re-PUT the row to rotate; never `kubectl` a value. A legacy copy in a tenant Secret is **pruned by t36** once the wiring is confirmed — one home per credential |
+| *(no tenant Secret)* LiteLLM `litellm_credentialstable`, row `byok-<orgToken>` (db `litellm`) | the org's own OpenRouter key (`sk-or-…`), pasted or platform-minted, encrypted with `LITELLM_SALT_KEY` | owner: Credentials tab → `POST /api/orgs/:orgId/secure-credential` (mode `byok`); platform: same route with mode `workspace`; `scripts/fixes/t36-openrouter-byok.sh` for tenants that pasted before this existed | one row, one org's prefix, one reader: the `<orgToken>/openrouter/…` deployment rows name it. Re-PUT the row to rotate; never `kubectl` a value. A legacy copy in a tenant Secret is **pruned by t36** once the wiring is confirmed — one home per credential |
 | `litellm-fleet-admin` (litellm) | `OPENROUTER_MANAGEMENT_KEY` — the ORGANIZATION-scoped key that creates each org's workspace and mints its inference key | `setup/s03-litellm.sh` creates it **empty**; the operator fills it | deliberately absent from the proxy's `environmentSecrets`: the runtime provisioner clones every container, so a key mounted on the proxy is a key model-generated code can read. Only the BFF reads it, in-process, per mint (§7) |
 | `litellm-fleet-secrets`, key `LITELLM_SALT_KEY` (litellm) | the key LiteLLM encrypts stored credentials with | `setup/s03-litellm.sh` (generated once) | unset, the credential table encrypts under the master key, so rotating that master key would silently orphan every tenant's BYOK row |
 | `kagent-rustfs-credentials`, `substrate-postgres-*` (ate-system) | platform stores | substrate installer | do not copy fleet-side |
@@ -281,27 +281,39 @@ platform key's 401. Nothing was broken by the paste — **nothing read the key**
 `secret/litellm-fleet-secrets` and the org's own credential was write-only.
 
 The fix lives in the proxy, because that is where the vendor call is actually made. An
-org's key is one **credential row** (`byok-<orgToken>`) plus one **wildcard deployment**
-(`<orgToken>/openrouter/*`) naming it, and the tenant's `ModelConfig` asks for the
-prefixed name:
+org's key is one **credential row** (`byok-<orgToken>`) plus **one deployment row per
+catalog model**, each named exactly what the tenant's `ModelConfig` asks for:
 
 ```
+byok-<orgToken>                                     ← the key, in the proxy's encrypted store
+<orgToken>/openrouter/<author>/<model>              ← one deployment per catalog alias,
+<orgToken>/openrouter/<author>/<other-model>           all naming that credential, each with
+                                                        litellm_params.model = the BARE alias
+
 harness ──tenant virtual key──► LiteLLM ──asks for <orgToken>/openrouter/<author>/<model>
                                      │
         PatternMatchRouter.route() matches with re.match — ANCHORED, so the platform's
-        own `openrouter/*` deployment can never see a prefixed request, and no other
-        org's deployment can answer it either. No team_id, no access group: team
-        scoping is Enterprise-gated on this build (1.108.14), which is the shape that
-        was planned and then disproved by deploy/litellm/scripts/byok-probe.py.
+        own `openrouter/*` deployment can never see a request that starts with a token
+        segment, and an org's row cannot be reached by an unprefixed request. No team_id,
+        no access group: team scoping is Enterprise-gated on this build (1.108.14), which
+        is the shape that was planned and then disproved by byok-probe.py.
                                      │
-        set_deployment_model_name() strips the prefix → the vendor sees
+        the row's own litellm_params.model is the vendor id → openrouter.ai sees
         `openrouter/<author>/<model>` and nothing about the org.
 ```
+
+One row per model rather than one wildcard `<orgToken>/openrouter/*` is not a style choice:
+live on 1.108.14, `POST /model/new` **expands** a `*` in `model_name` into one concrete row per
+catalogued upstream model and drops the provider segment on the way (`<orgToken>/openrouter/*`
+became 21 rows named `<orgToken>/<author>/<model>`). None of those is the name the agent dials, so
+the wiring resolved to nothing and `wireOpenRouter`'s read-back reported `failed`. A `*` remains
+legal — and still used — as a **grant** pattern on a key, never as a deployment name.
 
 | Requirement | Where | If missing |
 |---|---|---|
 | DB model storage is on | `general_settings.store_model_in_db` in `deploy/litellm/values-base.yaml` | `/model/new` accepts a row that lives only in the pod that created it: the wiring reads green and vanishes on the next restart (probe gate A) |
 | The credential exists | proxy `POST /credentials`, then `GET /credentials/by_name/byok-<orgToken>` | a deployment naming a deleted credential resolves to a route that cannot authenticate — so `wireOpenRouter` writes the credential **first** and reads the proxy back before claiming anything |
+| A row exists for every name the release dials | `byokPrefixedModels(catalog)` is the one predicate both the render (`byokRow`) and the wiring read | a name with no row falls through to the platform's `openrouter/*` — the org's key is stored, billed to someone else, and invisible in the failure |
 | The org's keys may ask for the prefix | each project key's `models` gains `<orgToken>/openrouter/*` | grants match the model a request *asks for*, so the catalog wildcard `openrouter/*` the key already carries does not cover a prefixed name. `scripts/fixes/t26-tenant-model-catalog.sh` would otherwise silently un-wire an org on its next catalog sync |
 | The release asks for the prefixed name | the tenant Helm values' `models[].model` (`byokModelName`) | the credential sits unused and the turn bills the platform key — the original bug, in a new place |
 
