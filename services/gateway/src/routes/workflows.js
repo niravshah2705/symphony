@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * Workflow designer persistence API (schema v3 — agent substrate + kagent).
+ * Workflow designer persistence API (schema v3 — agent substrate + kagent) and the
+ * lane execution surface (`/runs`), which drives a graph against kagent's A2A plane.
  *
  * Mounted (in index.js) behind requireAuthenticated + requirePermission
  * ('workspace') + requireOrganizationContext, so every handler runs inside the
@@ -18,9 +19,15 @@ const globalStore = require('@software-factory/shared-core/workflow/global-store
 const cardStore = require('@software-factory/shared-core/workflow/cards');
 const atespaceStore = require('@software-factory/shared-core/agent/atespace-store');
 const materialize = require('@software-factory/shared-core/workflow/materialize');
+const runs = require('@software-factory/shared-core/workflow/runs');
 const { PERSONAS, personaAllowsCategory } = require('@software-factory/shared-core/workflow/model');
 const { globalCatalog } = require('@software-factory/shared-core/agent/global-catalog');
+const { CONFIG } = require('@software-factory/shared-core/config');
+const events = require('@software-factory/shared-core/messaging/events');
+const log = require('@software-factory/shared-core/logger');
 const { cleanContextId, requestContext } = require('../request-context');
+const { createA2aClient, isAssertedMode } = require('../kagent-a2a');
+const { createRunExecutor } = require('../workflow-run');
 const { demoSurface } = require('@software-factory/shared-core/workflow/demo');
 
 function callerUid(req) {
@@ -37,7 +44,7 @@ function isGlobalAdmin(req) {
 function callerContext(req) {
   const uid = callerUid(req);
   const personaRecord = wfStore.getUserPersona(uid);
-  const { projectId, isDefaultProject } = requestContext(req);
+  const { projectId, isDefaultProject, organizationId } = requestContext(req);
   const isAdmin = isGlobalAdmin(req);
   return {
     uid,
@@ -48,6 +55,9 @@ function callerContext(req) {
     isAdmin,
     projectId,
     isDefaultProject,
+    // A lane run records the organization it belongs to INSIDE the row, so a later
+    // re-entry binds the row's scope instead of trusting whoever woke it up.
+    organizationId,
     // Passed to every store mutation. Assembling it here, once, is what keeps a
     // handler from shipping a guard that silently omits the project.
     guard: { projectId, isAdmin, isDefaultProject },
@@ -61,6 +71,19 @@ const STORE_STATUS = {
   workflow_not_found: 404,
   invalid_workflow_id: 400,
   kagent_not_configured: 503,
+  a2a_not_configured: 503,
+  // Lane execution. A plan that cannot run is the caller's graph or the caller's
+  // persona, so it is a conflict with an explanation rather than a server fault.
+  run_not_found: 404,
+  run_settled: 409,
+  not_paused: 409,
+  no_runnable_nodes: 409,
+  cyclic_graph: 409,
+  empty_graph: 400,
+  too_many_nodes: 400,
+  unknown_decision: 400,
+  empty_answer: 400,
+  unknown_node: 404,
 };
 
 function storeFailure(res, result, fallbackError) {
@@ -79,6 +102,14 @@ function kagentClient(kagentAdapter) {
   if (typeof kagentAdapter.client === 'function') return kagentAdapter.client();
   return null;
 }
+
+/**
+ * The lane executor is stateless by construction — the run ROW is the state — so one
+ * per process is enough, and a second one would only mean two lease owners per
+ * container. `laneRuntime` below builds it lazily so an deployment that never runs a
+ * lane never resolves a bearer or opens a socket.
+ */
+let sharedRuntime = null;
 
 function denyPersona(res, violations) {
   return res.status(403).json({
@@ -136,8 +167,11 @@ function publicWorkflowsHandler(req, res, next) {
   return res.set('Cache-Control', 'no-store').json(demoSurface());
 }
 
-function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null } = {}) {
+function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, a2a = null, runExecutor = null } = {}) {
   const router = express.Router();
+  // Injection seam for the run surface only: a test supplies a client whose
+  // transport is faked, and production supplies nothing (CONFIG.KAGENT is the source).
+  const runDeps = a2a && runExecutor ? { a2a, runExecutor } : {};
 
   router.get('/', asyncHandler(async (req, res) => {
     // `?migrate=1` asks for the tenant's real emptiness instead of a seeded
@@ -614,6 +648,241 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null }
     });
     if (!outcome.ok) return storeFailure(res, outcome, outcome.error);
     return res.json(outcome);
+  }));
+
+  // ------------------------------------------------------------ lane execution
+  //
+  // A lane run is a ROW (packages/shared-core/src/workflow/runs.js) plus the A2A
+  // dials that carried it. This gateway is Cloud Run: CPU-idle, scale-to-zero, and
+  // NOT a durable worker — so none of these endpoints "runs the workflow". They
+  // enter the state machine the row already is, and the row is what survives the
+  // container. POST answers 202 while the first pass is still in flight; the SPA
+  // polls GET, and POST /continue is the re-entry that moves a wedged lane. GET
+  // stays side-effect-free deliberately: a read that dialed an agent would make
+  // every proxy retry cost someone a turn.
+
+  function laneRuntime(deps = {}) {
+    // An injected pair bypasses the cache, so a test never inherits a client built
+    // by whichever router was constructed first.
+    if (deps.a2a && deps.runExecutor) return { a2a: deps.a2a, executor: deps.runExecutor };
+    if (!sharedRuntime) {
+      const cfg = CONFIG.KAGENT || {};
+      const a2a = createA2aClient({ config: cfg, log });
+      sharedRuntime = {
+        a2a,
+        executor: createRunExecutor({
+          a2a,
+          config: cfg,
+          events,
+          log,
+          // The lease token: one per container instance, so a second gateway can tell
+          // its own live claim from another's and defer rather than double-dial.
+          owner: `${process.env.K_SERVICE || 'gateway'}-${process.pid}`,
+        }),
+      };
+    }
+    return sharedRuntime;
+  }
+
+  /** The row shape the browser gets: linkage and status, never credential material. */
+  function publicRun(run) {
+    if (!run) return null;
+    return {
+      ...run,
+      summary: runs.runSummary(run),
+      // An operator has to be able to see that the identity kagent was told is
+      // self-asserted by THIS gateway rather than verified by an IdP. Under kagent's
+      // trusted-proxy mode that decides whose session the transcript is filed under,
+      // so it is a deployment fact and not a detail.
+      identityNote: run.principalIsSelfAsserted
+        ? 'kagent received this identity from the gateway without an IdP-verified token (KAGENT_A2A_MODE=asserted); the controller-A2A NetworkPolicy is the access control for it.'
+        : null,
+    };
+  }
+
+  const runParam = (req) => cleanContextId(String(req.params.runId || ''));
+
+  // The executor reports a missing row as `not_found`; on this surface that is
+  // always the run, and `run_not_found` is the code the SPA branches on.
+  const runFailure = (res, out, fallbackError) => storeFailure(res, {
+    code: out.reason === 'not_found' ? 'run_not_found' : out.reason,
+    error: out.detail || out.error || fallbackError,
+  });
+
+  router.post('/:id/runs', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const { a2a, executor } = laneRuntime(runDeps);
+    const graph = wfStore.getEffectiveWorkflow(workflowId(req), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const binding = (ctx.projectId && wfStore.getWorkflowBinding(ctx.projectId)) || null;
+    const body = bodyOf(req);
+    if (!a2a.configured()) {
+      // Answer with the plan's own diagnosis instead of a bare 503: the caller sees
+      // which steps WOULD have run and that this deployment simply has no A2A
+      // address. Nothing was dialed, and nothing was written.
+      const diagnosis = executor.planRun({
+        workflow: graph,
+        binding,
+        persona: ctx.persona,
+        grants: ctx.grants,
+        namespace: (binding && binding.namespace) || CONFIG.KAGENT.namespace,
+      });
+      return res.status(503).json({
+        error: 'Lane execution is not enabled on this deployment: set KAGENT_A2A_URL and KAGENT_A2A_MODE.',
+        code: 'a2a_not_configured',
+        unmet: diagnosis.unmet || [],
+      });
+    }
+    const out = await executor.startRun({
+      workflow: graph,
+      binding,
+      scope: { organizationId: ctx.organizationId, projectId: ctx.projectId },
+      persona: ctx.persona,
+      grants: ctx.grants,
+      text: String(body.text || ''),
+      conversationId: cleanContextId(String(body.conversationId || '')) || null,
+      initiatedBy: ctx.uid,
+      userEmail: (req.auth && req.auth.user && req.auth.user.email) || null,
+    });
+    if (!out.ok) {
+      return runFailure(res, out, 'This lane has no step that the A2A runtime is allowed to dial.');
+    }
+    return res.status(202).json({
+      run: publicRun(out.run),
+      // The honesty surface: what will not run here, and why. Rendered, not hidden.
+      unmet: out.plan.unmet,
+      warnings: out.plan.warnings,
+      dialled: out.plan.nodes
+        .filter((node) => node.status === 'pending' && node.kind === 'agent')
+        .map((node) => node.nodeId),
+    });
+  }));
+
+  router.get('/:id/runs', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const limit = Math.min(Math.max(Number(req.query.limit || 20) || 20, 1), runs.MAX_WORKFLOW_RUNS);
+    const rows = runs.listWorkflowRuns({
+      workflowId: workflowId(req),
+      ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+      limit,
+    });
+    return res.set('Cache-Control', 'no-store').json({ runs: rows.map((row) => runs.runSummary(row)) });
+  }));
+
+  // What the run surface can do, WITHOUT touching the cluster — declared before
+  // /runs/:runId because that pattern would otherwise swallow it. The designer uses
+  // it to label the Run control as unavailable instead of discovering it with a 503,
+  // and to show the operator that a self-asserted identity mode is in play. The A2A
+  // address itself is not returned: it is an in-cluster location, not the browser's
+  // business.
+  router.get('/runs/capability', asyncHandler(async (req, res) => {
+    const { a2a } = laneRuntime(runDeps);
+    // Read from the client's own resolved config, so what this answers is the mode the
+    // dials will actually be made with — not a second reading of the environment.
+    const cfg = a2a.config || CONFIG.KAGENT || {};
+    return res.set('Cache-Control', 'no-store').json({
+      configured: a2a.configured(),
+      mode: String(cfg.a2aMode || '') || null,
+      reason: a2a.configured() ? null : 'a2a_not_configured',
+      timeoutMs: Number(cfg.a2aTimeoutMs || 180000),
+      principalIsSelfAsserted: isAssertedMode(cfg.a2aMode),
+    });
+  }));
+
+  router.get('/runs/:runId', asyncHandler(async (req, res) => {
+    const run = runs.getWorkflowRun(runParam(req));
+    if (!run) return res.status(404).json({ error: 'Run was not found.', code: 'run_not_found' });
+    return res.set('Cache-Control', 'no-store').json({
+      run: publicRun(run),
+      // Tells the poll whether a POST /continue could do anything.
+      drivable: !runs.isTerminal(run.status),
+    });
+  }));
+
+  router.post('/runs/:runId/continue', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const { executor } = laneRuntime(runDeps);
+    const run = runs.getWorkflowRun(runParam(req));
+    if (!run) return res.status(404).json({ error: 'Run was not found.', code: 'run_not_found' });
+    const graph = wfStore.getEffectiveWorkflow(run.workflowId, {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    const out = await executor.continueRun(run.id, {
+      ...(graph ? { workflow: graph } : {}),
+      persona: ctx.persona,
+      grants: ctx.grants,
+    });
+    if (!out.ok) return runFailure(res, out, 'This lane could not be continued.');
+    return res.set('Cache-Control', 'no-store').json({
+      run: publicRun(out.run),
+      // `deferred` is a normal answer to a concurrent poll: another container holds
+      // the lease, so this one reports the row as it stands and dialled nothing.
+      deferred: Boolean(out.deferred),
+      deferReason: out.deferReason || null,
+      passes: out.passes || 0,
+      truncated: Boolean(out.truncated),
+    });
+  }));
+
+  // A sign-off, or a gate re-assessment, recorded by a human. Both resume the lane;
+  // neither re-dials anything the rejected branch owned.
+  router.post('/runs/:runId/decision', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const { executor } = laneRuntime(runDeps);
+    const runId = runParam(req);
+    const body = bodyOf(req);
+    const nodeId = cleanContextId(String(body.nodeId || '')) || null;
+    const existing = runs.getWorkflowRun(runId);
+    if (!existing) return res.status(404).json({ error: 'Run was not found.', code: 'run_not_found' });
+    const held = nodeId ? existing.nodes.find((node) => node.nodeId === nodeId && node.status === 'waiting_approval') : null;
+    const recorded = held && held.kind === 'gate'
+      ? executor.decideGate(runId, { nodeId, actor: ctx.uid })
+      : executor.decideApproval(runId, { decision: String(body.decision || ''), actor: ctx.uid, nodeId });
+    if (!recorded.ok) {
+      return runFailure(res, recorded, 'This run has no step waiting for that decision.');
+    }
+    const graph = wfStore.getEffectiveWorkflow(recorded.run.workflowId, {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    const out = await executor.continueRun(recorded.run.id, {
+      ...(graph ? { workflow: graph } : {}),
+      persona: ctx.persona,
+      grants: ctx.grants,
+    });
+    return res.set('Cache-Control', 'no-store').json({
+      run: publicRun(out.run || recorded.run),
+      decided: recorded.nodeId || nodeId,
+      deferred: Boolean(out.deferred),
+    });
+  }));
+
+  // Answers an agent that parked the lane in `input_required`. The text goes into the
+  // SAME A2A context, so it continues that session instead of opening a new one.
+  router.post('/runs/:runId/answer', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const { executor } = laneRuntime(runDeps);
+    const body = bodyOf(req);
+    const out = await executor.answerInput(runParam(req), {
+      text: String(body.text || ''),
+      persona: ctx.persona,
+      grants: ctx.grants,
+    });
+    if (!out.ok) return runFailure(res, out, 'This run has no step waiting for an answer.');
+    return res.status(202).json({ run: publicRun(out.run), answered: out.answered || [], deferred: Boolean(out.deferred) });
+  }));
+
+  router.post('/runs/:runId/cancel', asyncHandler(async (req, res) => {
+    const { executor } = laneRuntime(runDeps);
+    const out = await executor.requestCancel(runParam(req));
+    if (!out.ok) return runFailure(res, out, 'Run was not found.');
+    // `cancel_unobserved` is a real outcome, not a failure: this gateway stopped its
+    // lane and cannot assert the agent upstream stopped. The row says which.
+    return res.set('Cache-Control', 'no-store').json({ run: publicRun(out.run), outcomes: out.outcomes || [] });
   }));
 
   // ---------------------------------------------- platform-global workflow API

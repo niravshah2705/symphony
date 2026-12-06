@@ -234,6 +234,16 @@ function base64url(value) {
 }
 
 /**
+ * The ONE place that decides which identity mode files a transcript under a name the
+ * gateway claimed instead of one an IdP signed. Both the run row and the capability
+ * endpoint read this, so an operator-facing honesty flag cannot drift from the mode
+ * that is actually dialling.
+ */
+function isAssertedMode(mode) {
+  return String(mode || '').trim().toLowerCase() === 'asserted';
+}
+
+/**
  * An UNSIGNED assertion of an email, the way fleet-local's oauth2-proxy front
  * delivers it. kagent reads `userIdClaim: email` from the Bearer JWT WITHOUT
  * verifying the signature — its NetworkPolicy is the access control, not the
@@ -414,7 +424,23 @@ function createA2aClient(options = {}) {
     }),
   };
 
-  return { configured, rpc, calls, a2aUrl, identityHeaders: () => identityHeaders({}) };
+  return {
+    configured,
+    rpc,
+    calls,
+    a2aUrl,
+    // The resolved config, so a caller that needs the mode or the timeout reads the
+    // SAME values this client dials with instead of re-reading CONFIG.
+    config: cfg,
+    // The pure parts, reachable from the client so a caller needs one object and
+    // a test double has to implement one surface.
+    identityHeaders,
+    publicHeaders,
+    normalizeState,
+    isTerminalState,
+    isAwaitingState,
+    taskText,
+  };
 }
 
 module.exports = {
@@ -437,6 +463,7 @@ module.exports = {
   identityHeaders,
   publicHeaders,
   assertEmailToken,
+  isAssertedMode,
   resolveBearer,
   createA2aClient,
 };

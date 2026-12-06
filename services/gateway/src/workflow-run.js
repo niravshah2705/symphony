@@ -33,6 +33,7 @@ const wfStore = require('@software-factory/shared-core/workflow/store');
 const model = require('@software-factory/shared-core/workflow/model');
 const runs = require('@software-factory/shared-core/workflow/runs');
 const { CONFIG } = require('@software-factory/shared-core/config');
+const { isAssertedMode } = require('./kagent-a2a');
 
 const TICK_BUDGET_MS = 25000;
 // What one predecessor's output contributes to the next stage's prompt. The
@@ -538,19 +539,39 @@ function createRunExecutor(options = {}) {
       }
 
       const byId = new Map(run.nodes.map((node) => [node.nodeId, node]));
-      // What one pass is allowed to act on:
-      //   pending      — the normal case.
-      //   running      — MUST be re-observed. After a container restart this is the
-      //                  ordinary state: the row says running and this process has
-      //                  never seen the request that wrote it. Skipping it is how a
-      //                  lane hangs forever with a completed agent upstream.
-      //   gate (parked)     — reconsidered, because its verdict lives in the graph.
-      //   approval (parked) — only once a decision exists; nothing else can move it,
-      //                  and re-asking would spin.
-      const actionable = lanePlan.order
-        .map((id) => byId.get(id))
-        .filter((node) => node && (node.status === 'pending' || node.status === 'running'
-          || (node.status === 'waiting_approval' && (node.kind === 'gate' || (node.kind === 'approval' && node.decision)))));
+      // A cancel is a STOP, not a pause. Once one is requested nothing NEW may be
+      // dialled and no step may park the lane again — otherwise "cancel" would start
+      // an agent turn nobody asked for, or hold the row in `waiting_approval` behind
+      // a sign-off that is now moot. Only a step this row already has a task id for
+      // is worth acting on, because that is the evidence of whether the upstream
+      // actually stopped.
+      const cancelling = run.status === 'cancelling';
+      if (cancelling) {
+        for (const node of run.nodes) {
+          if (node.status !== 'running' && !NODE_SETTLED.includes(node.status)) {
+            settleControl(runId, node, {
+              status: 'cancelled',
+              reason: 'lane_cancelled',
+              detail: 'the lane was stopped before this step ran',
+            });
+          }
+        }
+      }
+      const actionable = cancelling
+        ? run.nodes.filter((node) => node.status === 'running')
+        : lanePlan.order
+          .map((id) => byId.get(id))
+          // What one pass is allowed to act on:
+          //   pending      — the normal case.
+          //   running      — MUST be re-observed. After a container restart this is the
+          //                  ordinary state: the row says running and this process has
+          //                  never seen the request that wrote it. Skipping it is how a
+          //                  lane hangs forever with a completed agent upstream.
+          //   gate (parked)     — reconsidered, because its verdict lives in the graph.
+          //   approval (parked) — only once a decision exists; nothing else can move it,
+          //                  and re-asking would spin.
+          .filter((node) => node && (node.status === 'pending' || node.status === 'running'
+            || (node.status === 'waiting_approval' && (node.kind === 'gate' || (node.kind === 'approval' && node.decision)))));
 
       let acted = false;
       let waitingOn = null;
@@ -697,6 +718,11 @@ function createRunExecutor(options = {}) {
     const namespace = (binding && binding.namespace) || cfg.namespace;
     const plan = planRun({ workflow, binding, persona, grants, namespace });
     if (!plan.ok) return { ok: false, reason: plan.reason, detail: plan.detail };
+    // Recorded on the row because it is a fact about the transcript this run is about
+    // to create: under `asserted` the identity kagent files the session under is a name
+    // THIS gateway claimed, not one an IdP verified, so the controller-A2A NetworkPolicy
+    // is the only thing policing it. An operator reading the run later must be able to
+    // see that with no cluster access and no log to correlate.
     const run = withinScope(scope, () => runs.createWorkflowRun({
       workflowId: workflow.id,
       graphRevision: workflow.revision || null,
@@ -706,6 +732,7 @@ function createRunExecutor(options = {}) {
       userEmail,
       status: 'running',
       authModeAtStart: cfg.a2aMode,
+      principalIsSelfAsserted: isAssertedMode(cfg.a2aMode),
       input: { text: String(text || ''), truncated: String(text || '').length > runs.MAX_INPUT_CHARS },
       unmetNodes: plan.unmet,
       nodes: plan.nodes,
@@ -732,11 +759,14 @@ function createRunExecutor(options = {}) {
     return withinScope(run.scope, () => drive(runId, { workflow, plan, persona, grants }));
   }
 
-  function decideApproval(runId, { decision, actor }) {
+  function decideApproval(runId, { decision, actor, nodeId = null } = {}) {
     const run = runs.getWorkflowRun(runId);
     if (!run) return { ok: false, reason: 'not_found' };
     if (runs.isTerminal(run.status)) return { ok: false, reason: 'run_settled' };
-    const node = run.nodes.find((item) => item.status === 'waiting_approval' && item.kind === 'approval');
+    if (!['approved', 'rejected'].includes(String(decision))) return { ok: false, reason: 'unknown_decision' };
+    // A lane can hold more than one sign-off, so a targeted decision is honoured by
+    // id; the untargeted form answers the first open one, which is what the UI shows.
+    const node = run.nodes.find((item) => item.status === 'waiting_approval' && item.kind === 'approval' && (!nodeId || item.nodeId === nodeId));
     if (!node) return { ok: false, reason: 'not_paused' };
     const patched = runs.patchWorkflowRun(runId, {
       status: 'running',
