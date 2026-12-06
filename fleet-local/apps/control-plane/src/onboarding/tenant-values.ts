@@ -95,6 +95,27 @@ export interface ByoRuntimeSpec {
 const isByoRuntime = (runtime: string | undefined): runtime is ByoRuntime =>
   runtime !== undefined && (BYO_RUNTIMES as readonly string[]).includes(runtime);
 
+// The catalog rows whose model name a BYOK-wired release asks LiteLLM for: a BYO row (its model id
+// reaches the API request verbatim, so renaming it is a routing decision) whose alias is an
+// OpenRouter one.
+//
+// A kagent-bound row is excluded on purpose: `claude`/`codex` read the ModelConfig's model id
+// through the controller's own translation, and the sidecar sends that id back as the metering
+// label, so a prefixed value would rename the usage row Flexprice bills against. Wiring those
+// runtimes means routing the translated name to the proxy, not renaming it here — the follow-up is
+// item 6 of docs/NEXT-ACTIONS.md's 2026-12-06b section. Note the predicate is per ROW: a kagent row
+// that happens to name the same alias as a BYO one stays bare, because it is the runtime dialing
+// that decides, not the string.
+//
+// Exported because the proxy deployment set (onboarding/byok.ts) is built from exactly this list:
+// the render and the router are two halves of one name, and a name the release dials that the
+// proxy never got a row for silently falls through to the platform key.
+const isByokDial = (m: ModelCatalogEntry): boolean => isLiteLlmOpenRouterAlias(m.model) && isByoRuntime(m.runtime);
+
+export function byokPrefixedModels(catalog: readonly ModelCatalogEntry[]): string[] {
+  return [...new Set(catalog.filter(isByokDial).map((m) => m.model))];
+}
+
 export interface TenantValuesConfig {
   snapshotRoot: string;
   litellmUrl: string;
@@ -230,17 +251,10 @@ export function buildTenantValues(input: TenantValuesInput) {
   // The telemetry grant is keyed on BYO presence rather than on which model name a row
   // asks LiteLLM for.
   const hasByo = BYO_RUNTIMES.some(byoPresent);
-  // The row whose model name carries the org's prefix: a BYO row (its model id reaches
-  // the API request verbatim, so renaming it is a routing decision) whose alias is an
-  // OpenRouter one, and only for a tenant whose own credential is wired.
-  //
-  // A kagent-bound row is excluded on purpose: `claude`/`codex` read the ModelConfig's
-  // model id through the controller's own translation, and the sidecar sends that id back
-  // as the metering label, so a prefixed value would rename the usage row Flexprice bills
-  // against. Wiring those runtimes means routing the translated name to the proxy, not
-  // renaming it here — the follow-up is item 6 of docs/NEXT-ACTIONS.md's 2026-12-06b section.
-  const byokRow = (m: ModelCatalogEntry): boolean =>
-    cfg.openRouterByok && isLiteLlmOpenRouterAlias(m.model) && isByoRuntime(m.runtime);
+  // The row whose model name carries the org's prefix: one of `byokPrefixedModels`, and only for
+  // a tenant whose own credential is wired. The predicate lives above so the proxy rows wiring
+  // creates are the same set this document dials.
+  const byokRow = (m: ModelCatalogEntry): boolean => cfg.openRouterByok === true && isByokDial(m);
   // claude-mem is opt-in via the URL, so a disabled deployment renders nothing. The
   // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
   // reference, so the CR carries a name/key and never the value, and the guard derives

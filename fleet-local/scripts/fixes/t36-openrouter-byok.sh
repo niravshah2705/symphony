@@ -7,12 +7,16 @@
 # on) the shared credential — the pasted key was write-only.
 #
 # The reader is LiteLLM's own credential store. apps/control-plane/src/onboarding/byok.ts puts the
-# key in one credential row named byok-<orgToken> and routes one wildcard deployment named
-# <orgToken>/openrouter/* at it; the tenant's ModelConfig asks for that prefixed name, and the
-# router — anchored, so no other org's row can answer it — substitutes the org's key and strips
-# the prefix before the upstream call. The call still crosses the proxy, so the Langfuse trace, the
-# team budget and the Flexprice `ai.usage` row all survive the switch. That is why this is not an
-# EgressPolicy: a direct dial loses all three.
+# key in one credential row named byok-<orgToken> and routes one deployment row per catalog model at
+# it, each named <orgToken>/openrouter/<author>/<model> — the exact name that tenant's ModelConfig
+# asks for (tenant-values.ts `byokRow`). The router resolves that name to this org's row and dials
+# the vendor with the row's bare alias, so the prefix never reaches openrouter.ai. The call still
+# crosses the proxy, so the Langfuse trace, the team budget and the Flexprice `ai.usage` row all
+# survive the switch. That is why this is not an EgressPolicy: a direct dial loses all three.
+#
+# One row per model rather than one wildcard, because the proxy gives no choice: live on 1.108.14 a
+# `*` in `model_name` is EXPANDED into one row per catalogued upstream model with the provider
+# segment dropped, so a wildcard deployment is 21 rows none of which is the name the agent dials.
 #
 # So this script creates no rows of its own. It calls the SAME function the Credentials tab's POST
 # calls — src/onboarding/byok.ts, in the BFF pod — which reads the installed release back with
@@ -27,7 +31,10 @@
 #              IN THE POD and stored as the credential, then pruned from the Secret — one place per
 #              key, which is the invariant this feature had violated. An org with no pasted key is
 #              left alone unless MINT=1, which asks the platform to create the org's OpenRouter
-#              workspace and mint one scoped key into it.
+#              workspace and mint one scoped key into it. A stored value that is not an OpenRouter
+#              key at all — two tenants hold a `pt-…` string, a LiteLLM proxy key pasted into the
+#              vendor field — is refused on shape and reports `skipped`, and the legacy copy stays in
+#              the Secret because nothing was wired to replace it.
 #
 # Preconditions:
 #   1) the BFF image is built from this tree (scripts/fixes/rebuild-bff.sh): byok.js must exist in
@@ -58,7 +65,10 @@ fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
 ORG_FILTER=${ORG_FILTER:-}
 # One line per org: identity, catalog restriction, dedicated pool, and its projects
 # (id:slug:agent_namespace) — the same triple wireOpenRouter derives release names from.
-rows=$(fp "select o.slug||'|'||o.id||'|'||o.dedicated_pool||'|'||coalesce(array_to_string(o.agent_ids,','),'')||'|'||coalesce(string_agg(p.id||':'||p.slug||':'||coalesce(p.agent_namespace,''),';' order by p.created_at),'') from orgs o left join projects p on p.org_id=o.id group by o.id, o.slug, o.dedicated_pool, o.agent_ids;")
+# dedicated_pool is cast to 't'/'f' because the pod script tests for exactly "t", and text
+# concatenation of a boolean yields 'true'/'false' — the difference silently renders a dedicated-pool
+# org's release under the shared namespace, which the wiring then reports as `unowned`.
+rows=$(fp "select o.slug||'|'||o.id||'|'||case when o.dedicated_pool then 't' else 'f' end||'|'||coalesce(array_to_string(o.agent_ids,','),'')||'|'||coalesce(string_agg(p.id||':'||p.slug||':'||coalesce(p.agent_namespace,''),';' order by p.created_at),'') from orgs o left join projects p on p.org_id=o.id group by o.id, o.slug, o.dedicated_pool, o.agent_ids;")
 [ -n "$rows" ] || { echo "no org rows — nothing to do"; exit 0; }
 
 BYOK_SCRIPT='
@@ -93,7 +103,11 @@ BYOK_SCRIPT='
     }
     console.log(JSON.stringify({
       org: orgId, status: status.source, wired: status.wired, mintable: status.mintable,
-      legacy_secret_key: Boolean(legacy), detail: status.detail,
+      // The family, not the value: `legacy_secret_key: true` with family `pt` means the Secret
+      // holds a LiteLLM token in the vendor field — which wire mode refuses on shape, so the
+      // operator needs to know it here rather than discover it by running a write.
+      legacy_secret_key: Boolean(legacy), legacy_key_family: legacy ? `${(legacy.match(/^[a-z]+/i) || ["unrecognized"])[0]}-…` : null,
+      detail: status.detail,
       release: names ? `${names.namespace}/${names.release}` : "none", rows_asking_prefix: dialed,
     }));
   } else {
@@ -124,13 +138,26 @@ while IFS='|' read -r slug orgId dedicated agentIds projects; do
   if [ -n "$ORG_FILTER" ] && [ "$slug" != "$ORG_FILTER" ]; then echo "skip org $slug (ORG_FILTER=$ORG_FILTER)"; continue; fi
   echo "== org $slug =="
   # The pod answers with a status and a reason; both are value-free by construction.
-  out=$(BYOK_MODE="$([ "$MODE" = --status ] && echo status || echo wire)" BYOK_MINT="$MINT" \
-    k -n fleet-system exec -i "$BFF_TARGET" -- env BYOK_MODE BYOK_MINT node --input-type=module -e "$BYOK_SCRIPT" \
+  #
+  # Each value is re-spelled for `env NAME=value`: kubectl exec does not forward the caller's
+  # environment into the container, and a bare `env BYOK_MODE node` is not "pass this variable
+  # through" — with no `=` it names the program to run, so the pod answers
+  # "env: 'BYOK_MODE': No such file or directory" and every org fails the same way.
+  byok_mode=$([ "$MODE" = --status ] && echo status || echo wire)
+  out=$(k -n fleet-system exec -i "$BFF_TARGET" -- env "BYOK_MODE=$byok_mode" "BYOK_MINT=$MINT" \
+    node --input-type=module -e "$BYOK_SCRIPT" \
     "$orgId" "$slug" "$dedicated" "$agentIds" "$projects" </dev/null)
   outcome=$(jq -r '.status // .outcome // "error"' <<<"$out")
   detail=$(jq -r '.detail // ""' <<<"$out")
   echo "  $outcome${detail:+: $detail}"
-  if [ "$MODE" != "--status" ]; then
+  if [ "$MODE" = "--status" ]; then
+    # The two facts `wired` alone cannot give an operator. `legacy_secret_key` marks an org whose
+    # key is still the write-only copy in the tenant Secret; `rows_asking_prefix` is the release
+    # side of the wiring — a credential and a grant that are both perfect, with no ModelConfig
+    # asking for the prefixed name, is a key that exists and is never used. That is risk 1, and it
+    # is only visible here.
+    echo "    release: $(jq -r '.release // "none"' <<<"$out")  rows_asking_prefix: $(jq -r '.rows_asking_prefix // "?"' <<<"$out")  legacy secret key: $(jq -r '.legacy_secret_key // false' <<<"$out")$(jq -r 'if .legacy_key_family then " (" + .legacy_key_family + ")" else "" end' <<<"$out")  mintable: $(jq -r '.mintable // false' <<<"$out")"
+  else
     echo "  releases: $(jq -r '(.releases // []) | join(",")' <<<"$out")  grants: $(jq -r '(.grants // []) | length' <<<"$out")  legacy key pruned: $(jq -r '.pruned_legacy_key // false' <<<"$out")"
     [ "$outcome" = "wired" ] && wired=$((wired + 1))
   fi

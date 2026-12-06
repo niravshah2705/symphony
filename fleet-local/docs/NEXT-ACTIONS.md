@@ -367,25 +367,39 @@ against 1.108.14, live:
 |---|---|
 | team-scoped deployment | refused — "You must be a LiteLLM Enterprise user", before the store check was reached |
 | shared alias + access groups | **hijack**: `get_model_list` consults wildcards only when the literal list is empty, and the group filter passes candidates through when no group intersects — so one org's literal row answered for them all |
-| anchored wildcard prefix routing | **works** (the shipped design), including prefix stripping by `set_deployment_model_name` and restart survival from the DB |
+| anchored prefix routing | **works** for a *grant* pattern; **not** as a stored `model_name` — see the correction below |
 | `store_model_in_db` | required at *values-file* time: a runtime `/config/field/update` persists but does not flip the live process |
 
-So the org's **uuid token** is the isolation boundary: credential `byok-<orgToken>`, deployment
-`<orgToken>/openrouter/*`, `PatternMatchRouter.route()` matching with anchored `re.match`. Nothing
+**The wildcard half was falsified on the first live wire (2026-12-07).** `POST /model/new` does not
+store `<token>/openrouter/*` as one row: it *expands* a `*` in `model_name` into one row per
+catalogued upstream model and drops the provider segment, so the org got 21 rows named
+`<token>/<author>/<model>` — none of which is the name the agent dials. The read-back in
+`wireOpenRouter` caught it (`… the org prefix does not resolve to it`), which is exactly what the
+check is for. The shipped shape is therefore **one explicit deployment row per catalog model**
+(`model_name = <token>/<model>`, `litellm_params.model = <model>`) and the `*` survives only inside a
+key **grant**, where no expansion happens. `set_deployment_model_name()` is no longer on the path.
+
+So the org's **uuid token** is the isolation boundary: credential `byok-<orgToken>`, one deployment
+per model under `<token>/openrouter/`, isolation by exact name rather than by a matcher. Nothing
 Enterprise-gated, no team object to keep in sync, and the render delta collapses to one field —
 `model` — which is why there is no new `EgressPolicy` and no deployment switch any more.
 
-**Landed** (`apps/control-plane` 380/380, `packages/shared` 44/44, sidecar 34/34 python, both `tsc`
+**Landed** (`apps/control-plane` 395/395, `packages/shared` 45/45, sidecar 37/37 python, both `tsc`
 clean):
-- `src/onboarding/names.ts` — `byokModelPrefix` / `byokCredentialName` / `byokWorkspaceSlug` /
-  `byokModelName` / `byokKeyGrants`, all derived from the immutable org uuid, never the slug (a rename
+- `src/onboarding/names.ts` — `byokModelDir` (the row directory) / `byokModelPrefix` (the *grant*
+  pattern only) / `byokCredentialName` / `byokWorkspaceSlug` / `byokModelName` / `byokKeyGrants`, all
+  derived from the immutable org uuid, never the slug (a rename
   must not orphan a workspace).
 - `src/clients/litellm.ts` — credential + deployment + `key/list?key_alias` calls; `src/clients/openrouter.ts`
   — new management client (workspaces, scoped inference keys, revoke by hash), the key read per call
   from `secret/litellm-fleet-admin` and never returned to a route.
 - `src/onboarding/byok.ts` replaces `rewire.ts` (deleted): `ensureOpenRouterCredential` (credential
-  strictly before the deployment that names it), `grantOpenRouterPrefix`, `mergeByokModels` (names
-  only), `wireOpenRouter`, `unwireOpenRouter`, `byokStatus`.
+  strictly before the rows that name it, then a reconcile — replace stale, create missing, re-list
+  rather than subtract what the API claimed to accept), `grantOpenRouterPrefix`, `mergeByokModels`
+  (names only), `wireOpenRouter`, `unwireOpenRouter` (reports by re-listing, since one
+  `/model/delete` under the prefix can clear the whole family), `byokStatus`. The single predicate
+  `byokPrefixedModels(catalog)` in `tenant-values.ts` decides which rows get prefixed at render time
+  *and* which the wiring creates, so the two cannot drift.
 - `deploy/litellm/values-base.yaml` — `store_model_in_db: true`; `scripts/setup/s03-litellm.sh` —
   generates `LITELLM_SALT_KEY` (without it, credentials encrypt under the master key and a master-key
   rotation silently orphans every tenant's BYOK row) and creates the **empty**

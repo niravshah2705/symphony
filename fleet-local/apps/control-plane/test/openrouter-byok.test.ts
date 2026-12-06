@@ -14,7 +14,7 @@ import {
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import { config } from '../src/config.ts';
-import { buildTenantValues, type ByoRuntimeSpec, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
+import { buildTenantValues, byokPrefixedModels, type ByoRuntimeSpec, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
 import { resolveNaming } from '../src/onboarding/names.ts';
 import {
   byokStatus,
@@ -26,7 +26,7 @@ import {
   wireOpenRouter,
   type ByokSettings,
 } from '../src/onboarding/byok.ts';
-import { byokCredentialName, byokKeyGrants, byokModelName, byokModelPrefix, byokWorkspaceSlug, keyAlias } from '../src/onboarding/names.ts';
+import { byokCredentialName, byokKeyGrants, byokModelDir, byokModelName, byokModelPrefix, byokWorkspaceSlug, keyAlias } from '../src/onboarding/names.ts';
 import { withFakeCluster } from './fake-cluster.ts';
 
 // The contract these tests hold is the one deploy/litellm/scripts/byok-probe.py verified live
@@ -72,14 +72,21 @@ const baseCfg = {
   claudeMemUrl: '',
 } satisfies Omit<TenantValuesConfig, 'openRouterByok'>;
 
-// A catalog with the three shapes that must not be confused: an alias row on a LiteLLM-dialing
-// runtime (gets prefixed), an alias row on a kagent-bound runtime (must not), and a plain model
-// on a BYO runtime (must not).
+// A catalog with the shapes that must not be confused: two alias rows on LiteLLM-dialing BYO
+// runtimes (each needs its own deployment, which is the whole point of the per-model rows), an
+// alias row on a kagent-bound runtime (must not be prefixed), and a plain model on a BYO runtime
+// (must not be prefixed).
+const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+const LLAMA = 'openrouter/meta-llama/llama-4/x';
+// The name an agent dials and the row it must resolve to: the token over the bare alias.
+const NEMOTRON_ROW = `${TOKEN}/${NEMOTRON}`;
+const LLAMA_ROW = `${TOKEN}/${LLAMA}`;
 const catalog: ModelCatalogEntry[] = [
   ...DEFAULT_MODEL_CATALOG,
   { ...QODER_CATALOG_ENTRY },
   { ...DEEPAGENT_CATALOG_ENTRY },
   { ...OPENCODE_CATALOG_ENTRY },
+  { id: 'opencode-llama', label: 'Llama (OpenCode runtime)', model: LLAMA, runtime: 'opencode' },
   { id: 'plain-opencode', label: 'GPT-4o (OpenCode runtime)', model: 'gpt-4o', runtime: 'opencode' },
 ];
 
@@ -106,10 +113,13 @@ const installed = (): Record<string, unknown> =>
 
 interface World {
   credentials: Map<string, { info: Record<string, unknown>; value: string }>;
-  deployments: Map<string, { id: string; credential: string }>;
+  deployments: Map<string, { id: string; model: string; credential: string }>;
   /** Models are stored but /model/info does not list them: the shape of a proxy that never
    *  reloaded its router, which is what `store_model_in_db` is there to prevent. */
   deploymentsInvisible?: boolean;
+  /** What 1.108.14 did when the rows shared an org prefix: the first delete by id took the
+   *  siblings with it and every later call answered 400. Teardown has to read that as done. */
+  cascadeDeletes?: boolean;
   keys: Map<string, { alias: string; models: string[] }>;
   workspaces: { id: string; slug: string; name: string }[];
   minted: Record<string, unknown>[];
@@ -235,25 +245,39 @@ function route(world: World, call: Call): Reply {
       data: [...world.deployments.entries()].map(([model_name, d]) => ({
         model_name,
         model_info: { id: d.id },
-        litellm_params: { model: 'openrouter/*', litellm_credential_name: d.credential },
+        litellm_params: { model: d.model, litellm_credential_name: d.credential },
       })),
     });
   }
   if (u.pathname === '/model/new' && call.method === 'POST') {
     const params = body.litellm_params as { model?: string; litellm_credential_name?: string } | undefined;
-    // The router strips the prefix because the DEPLOYMENT's model is the bare wildcard; a row
-    // that carried the prefix in both places would dial openrouter.ai/<token>/openrouter/... .
-    if (params?.model !== 'openrouter/' + '*' || !params.litellm_credential_name) {
-      return reply(400, { error: 'litellm_params.model must be openrouter/* with a credential name' });
+    const name = String(body.model_name);
+    // The live 1.108.14 behaviour this client is written around: a `*` in `model_name` is EXPANDED
+    // into one row per catalogued upstream model with the provider segment dropped, so the name the
+    // tenant dials never exists. The fake refuses a wildcard outright — a regression that reintroduces
+    // one fails here instead of half-working against a real proxy.
+    if (name.includes('*')) return reply(400, { error: 'model_name may not contain a wildcard: /model/new expands it' });
+    if (!name.startsWith(`${TOKEN}/openrouter/`)) return reply(400, { error: 'model_name must be this org’s prefixed alias' });
+    // The upstream half stays bare: prefixed in both places and LiteLLM dials openrouter.ai/<token>/… .
+    if (!params?.model || params.model.startsWith(`${TOKEN}/`) || !isLiteLlmOpenRouterAlias(params.model)) {
+      return reply(400, { error: 'litellm_params.model must be the bare openrouter alias' });
     }
-    world.deployments.set(String(body.model_name), {
+    if (!params.litellm_credential_name) return reply(400, { error: 'litellm_params.litellm_credential_name is required' });
+    // The order the code is required to keep: a row naming a credential the store does not have is
+    // a route every call fails on, and nothing but a delete can repoint it.
+    if (!world.credentials.has(params.litellm_credential_name)) return reply(400, { error: 'unknown credential' });
+    world.deployments.set(name, {
       id: `dep-${world.nextId++}`,
+      model: params.model,
       credential: params.litellm_credential_name,
     });
     return reply(200, { added: true });
   }
   if (u.pathname === '/model/delete' && call.method === 'POST') {
-    for (const [name, d] of world.deployments) if (d.id === body.id) world.deployments.delete(name);
+    const hit = [...world.deployments.entries()].find(([, d]) => d.id === body.id);
+    if (hit === undefined) return reply(400, { error: 'model not found' });
+    if (world.cascadeDeletes) world.deployments.clear();
+    else world.deployments.delete(hit[0]);
     return reply(200, { deleted: true });
   }
   if (u.pathname === '/key/list' && call.method === 'GET') {
@@ -281,6 +305,7 @@ const modelRow = (values: Record<string, unknown>, name: string) =>
 // --- names ---
 
 test('every BYOK name derives from the org uuid, so a rename cannot orphan a row', () => {
+  assert.equal(byokModelDir(ORG), `${TOKEN}/openrouter/`);
   assert.equal(byokModelPrefix(ORG), `${TOKEN}/openrouter/*`);
   assert.equal(byokCredentialName(ORG), `byok-${TOKEN}`);
   assert.equal(byokWorkspaceSlug(ORG), `fleet-${TOKEN}`);
@@ -289,7 +314,22 @@ test('every BYOK name derives from the org uuid, so a rename cannot orphan a row
   assert.equal(TOKEN, resolveNaming({ orgId: ORG, orgSlug: ORG }).token);
 });
 
+// The render and the router are two halves of one name. `byokPrefixedModels` is the seam both
+// read, so what a wired release dials is exactly what wiring created a deployment for — a model in
+// one list and not the other is a turn that silently bills the platform key.
+test('byokPrefixedModels is the BYO alias set, deduped, with no kagent or plain row', () => {
+  assert.deepEqual(byokPrefixedModels(catalog), [NEMOTRON, LLAMA]);
+  // Two BYO rows on the same alias collapse: one name, one deployment, one row to retire.
+  assert.deepEqual(byokPrefixedModels([{ id: 'a', model: NEMOTRON, runtime: 'deepagent' }, { id: 'b', model: NEMOTRON, runtime: 'opencode' }]), [NEMOTRON]);
+  // A kagent row dials the bare alias on purpose (metering label), and a qoder row dials Qoder.
+  assert.deepEqual(byokPrefixedModels([{ id: 'c', model: NEMOTRON, runtime: 'kagent' }]), []);
+  assert.deepEqual(byokPrefixedModels([{ id: 'd', model: NEMOTRON, runtime: undefined }]), []);
+  assert.deepEqual(byokPrefixedModels([{ id: 'e', model: 'gpt-4o', runtime: 'opencode' }]), []);
+  assert.deepEqual(byokPrefixedModels([]), []);
+});
+
 test('only an OpenRouter alias is renamed, and only onto the org prefix', () => {
+  assert.equal(byokModelName(ORG, NEMOTRON), NEMOTRON_ROW);
   assert.equal(byokModelName(ORG, 'openrouter/nvidia/x:free'), `${TOKEN}/openrouter/nvidia/x:free`);
   assert.equal(byokModelName(ORG, 'gpt-4o'), 'gpt-4o');
   assert.equal(byokModelName(ORG, 'openrouter/'), 'openrouter/');
@@ -306,32 +346,81 @@ test('a key grant list names the org prefix only when the catalog has an alias r
 
 // --- the proxy writes ---
 
-test('a pasted key is stored before the deployment that names it, and nothing dials the vendor', async (t) => {
+test('a pasted key is stored before the rows that name it, one per model, and nothing dials the vendor', async (t) => {
   const world = newWorld();
   const calls = stubNetwork(t, world);
-  const out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', pastedKey: PASTED });
+  const out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: byokPrefixedModels(catalog), pastedKey: PASTED });
 
-  assert.deepEqual(out, { credential: `byok-${TOKEN}`, prefix: `${TOKEN}/openrouter/*`, source: 'pasted' });
+  assert.deepEqual(out, {
+    credential: `byok-${TOKEN}`,
+    dir: `${TOKEN}/openrouter/`,
+    source: 'pasted',
+    rows: [LLAMA_ROW, NEMOTRON_ROW].sort(),
+  });
   assert.equal(world.credentials.get(`byok-${TOKEN}`)?.value, PASTED);
-  assert.deepEqual([...world.deployments.keys()], [`${TOKEN}/openrouter/*`]);
-  // Order is the design: a deployment with a dangling credential reference is a row every call
+  assert.deepEqual([...world.deployments.keys()].sort(), [LLAMA_ROW, NEMOTRON_ROW].sort());
+  // Order is the design: a row with a dangling credential reference is a deployment every call
   // fails on, and the proxy offers no way to repoint one.
   assert.ok(
     calls.findIndex((c) => c.url.endsWith('/credentials')) < calls.findIndex((c) => c.url.endsWith('/model/new')),
     'credential first, deployment second',
   );
   assert.deepEqual(world.vendorCalls, [], 'a pasted key never touches the management API');
-  const modelNew = calls.find((c) => c.url.endsWith('/model/new'))!;
-  assert.deepEqual(JSON.parse(modelNew.body), {
-    model_name: `${TOKEN}/openrouter/*`,
-    litellm_params: { model: 'openrouter/*', litellm_credential_name: `byok-${TOKEN}` },
-  });
+  const bodies = calls.filter((c) => c.url.endsWith('/model/new')).map((c) => JSON.parse(c.body));
+  assert.equal(bodies.length, 2, 'one explicit row per catalog model — a wildcard row is what /model/new expands into nothing usable');
+  assert.deepEqual(
+    bodies.map((b) => [b.model_name, b.litellm_params.model]).sort(),
+    [
+      [LLAMA_ROW, LLAMA],
+      [NEMOTRON_ROW, NEMOTRON],
+    ].sort(),
+  );
+  for (const b of bodies) {
+    assert.equal(b.litellm_params.litellm_credential_name, `byok-${TOKEN}`);
+    // The token is a routing name only: it must not reach the upstream id, or openrouter.ai is
+    // asked for a model nobody published.
+    assert.equal(b.litellm_params.model.startsWith(`${TOKEN}/`), false);
+  }
+});
+
+// The other half of the one-predicate claim: a catalog row that the render does NOT prefix must
+// not get a deployment, and one it does must not be missing.
+test('wiring creates a row for exactly the names a wired release dials', async (t) => {
+  const world = newWorld();
+  stubNetwork(t, world);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: byokPrefixedModels(catalog), pastedKey: PASTED });
+  const values = buildTenantValues({
+    orgId: ORG,
+    naming,
+    projectId: PROJECT.projectId,
+    catalog,
+    cfg: { ...baseCfg, openRouterByok: true },
+  }) as unknown as { models: { model: string }[] };
+  const dialed = new Set(values.models.map((m) => m.model).filter((model) => model.startsWith(`${TOKEN}/`)));
+  assert.deepEqual([...dialed].sort(), [...world.deployments.keys()].sort(), 'the proxy resolves every name the release asks for, and no others');
+});
+
+// A catalog that gains a model after the first paste: re-running wiring adds the row without
+// re-creating or re-deleting the ones already correct, which is what makes a retry cheap.
+test('a re-run adds only the row the catalog gained', async (t) => {
+  const world = newWorld();
+  const calls = stubNetwork(t, world);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [NEMOTRON], pastedKey: PASTED });
+  assert.equal(calls.filter((c) => c.url.endsWith('/model/delete') || c.url.endsWith('/model/new')).length, 1);
+
+  const mark = calls.length;
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [NEMOTRON, LLAMA], pastedKey: PASTED });
+  const writes = calls.slice(mark).filter((c) => c.url.endsWith('/model/new') || c.url.endsWith('/model/delete'));
+  assert.equal(writes.length, 1, 'the gained model is the only write: a row that is already right is not churned');
+  assert.equal(writes[0].url.endsWith('/model/new'), true);
+  assert.equal(JSON.parse(writes[0].body).model_name, LLAMA_ROW);
+  assert.deepEqual([...world.deployments.keys()].sort(), [LLAMA_ROW, NEMOTRON_ROW].sort());
 });
 
 test('a second paste rotates the credential in place rather than failing the rewire', async (t) => {
   const world = newWorld({ credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'sk-or-v1-old' }]]) });
   const calls = stubNetwork(t, world);
-  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', pastedKey: PASTED });
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: byokPrefixedModels(catalog), pastedKey: PASTED });
   const patch = calls.find((c) => c.method === 'PATCH');
   assert.ok(patch, 'a 409 on create must become a PATCH /credentials/{name}');
   // The 422 trap: a rotation body without credential_info is refused, and reads as a bad key.
@@ -339,16 +428,23 @@ test('a second paste rotates the credential in place rather than failing the rew
   assert.equal(world.credentials.get(`byok-${TOKEN}`)?.value, PASTED);
 });
 
-test('a deployment that names another credential is replaced, not left to route elsewhere', async (t) => {
+test('a row that names another credential or no longer has a catalog model is replaced', async (t) => {
   const world = newWorld({
     credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: '' }]]),
-    deployments: new Map([[`${TOKEN}/openrouter/*`, { id: 'dep-9', credential: 'byok-stale' }]]),
+    deployments: new Map([
+      [NEMOTRON_ROW, { id: 'dep-9', model: NEMOTRON, credential: 'byok-stale' }],
+      [`${TOKEN}/openrouter/retired/model`, { id: 'dep-10', model: 'openrouter/retired/model', credential: `byok-${TOKEN}` }],
+    ]),
   });
   const calls = stubNetwork(t, world);
-  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', pastedKey: PASTED });
-  const del = calls.find((c) => c.url.endsWith('/model/delete'));
-  assert.deepEqual(JSON.parse(del!.body), { id: 'dep-9' });
-  assert.equal(world.deployments.get(`${TOKEN}/openrouter/*`)?.credential, `byok-${TOKEN}`);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [NEMOTRON], pastedKey: PASTED });
+  const dels = calls.filter((c) => c.url.endsWith('/model/delete')).map((c) => JSON.parse(c.body).id);
+  // Both are removed: one repoints at this org's credential, the other belongs to no catalog row
+  // and would otherwise stay as a route to this org's key under a name nothing derives.
+  assert.deepEqual(dels.sort(), ['dep-10', 'dep-9']);
+  assert.equal(world.deployments.get(`${TOKEN}/openrouter/retired/model`), undefined);
+  assert.deepEqual([...world.deployments.keys()], [NEMOTRON_ROW]);
+  assert.equal(world.deployments.get(NEMOTRON_ROW)?.credential, `byok-${TOKEN}`);
 });
 
 test('the mint path keeps provenance with the credential and the plaintext with nothing else', async (t) => {
@@ -356,7 +452,7 @@ test('the mint path keeps provenance with the credential and the plaintext with 
   const calls = stubNetwork(t, world);
   let out: Awaited<ReturnType<typeof ensureOpenRouterCredential>> | undefined;
   const cluster = await withFakeCluster(t, { resources: secretWorld() }, async () => {
-    out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo Ventures' });
+    out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo Ventures', models: byokPrefixedModels(catalog) });
   });
   assert.equal(out!.source, 'workspace');
   // Flat workspace body, slug from the uuid token so a rename cannot strand it.
@@ -386,7 +482,7 @@ test('a re-run for an org that already has a workspace converges on it', async (
   stubNetwork(t, world);
   let out: Awaited<ReturnType<typeof ensureOpenRouterCredential>> | undefined;
   await withFakeCluster(t, { resources: secretWorld() }, async () => {
-    out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', pastedKey: '' });
+    out = await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: byokPrefixedModels(catalog), pastedKey: '' });
   });
   assert.equal(out!.source, 'workspace');
   // The conflict handler found it by slug, so the mint went to the workspace that already exists
@@ -427,11 +523,13 @@ test('byokStatus answers from the proxy, not from anything this app remembers', 
     assert.equal(none.mintable, false);
     assert.match(none.detail, /cannot mint one/);
 
-    await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', pastedKey: PASTED });
+    await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: byokPrefixedModels(catalog), pastedKey: PASTED });
     const pasted = await byokStatus({ orgId: ORG, catalog });
     assert.equal(pasted.source, 'pasted');
     assert.equal(pasted.wired, true);
-    assert.match(pasted.detail, new RegExp(`${TOKEN}/openrouter/\\*`));
+    // The answer names the row set, not a wildcard that was never created.
+    assert.match(pasted.detail, new RegExp(`${TOKEN}/openrouter/`));
+    assert.match(pasted.detail, /2 deployment row\(s\)/);
   });
   // One presence probe per status read, and the argv never carries a value: `mintable` is the
   // only thing this app learns from the Secret.
@@ -441,7 +539,7 @@ test('byokStatus answers from the proxy, not from anything this app remembers', 
   const withWs = newWorld();
   stubNetwork(t, withWs);
   withWs.credentials.set(`byok-${TOKEN}`, { info: { openrouter_workspace_id: 'ws-1' }, value: 'x' });
-  withWs.deployments.set(`${TOKEN}/openrouter/*`, { id: 'dep-1', credential: `byok-${TOKEN}` });
+  withWs.deployments.set(NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: `byok-${TOKEN}` });
   await withFakeCluster(t, { resources: secretWorld() }, async () => {
     const status = await byokStatus({ orgId: ORG, catalog });
     assert.equal(status.source, 'workspace');
@@ -449,15 +547,25 @@ test('byokStatus answers from the proxy, not from anything this app remembers', 
   });
 });
 
-// A deployment naming a credential that was deleted is the state that silently 401s every turn,
-// so `wired` requires both halves.
-test('a deployment whose credential is gone is not wired', async (t) => {
-  const world = newWorld({ deployments: new Map([[`${TOKEN}/openrouter/*`, { id: 'dep-1', credential: `byok-${TOKEN}` }]]) });
-  stubNetwork(t, world);
+// Two states that are both "the proxy has rows, and none of them are this org's key": a credential
+// that was deleted (every turn 401s) and a row left pointing at someone else's credential. `wired`
+// requires both halves to agree, because the release cannot tell the difference from a failure.
+test('rows whose credential is gone or is not this org’s are not wired', async (t) => {
+  const gone = newWorld({ deployments: new Map([[NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: `byok-${TOKEN}` }]]) });
+  stubNetwork(t, gone);
   const status = await byokStatus({ orgId: ORG, catalog });
   assert.equal(status.wired, false);
   assert.equal(status.source, 'none');
   assert.match(status.detail, /no longer exists/);
+
+  const foreign = newWorld({
+    credentials: new Map([['byok-other', { info: {}, value: 'x' }]]),
+    deployments: new Map([[NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: 'byok-other' }]]),
+  });
+  stubNetwork(t, foreign);
+  const other = await byokStatus({ orgId: ORG, catalog });
+  assert.equal(other.wired, false);
+  assert.match(other.detail, /name byok-other rather than/);
 });
 
 test('grants go to every project key the org minted', async (t) => {
@@ -481,7 +589,10 @@ test('grants go to every project key the org minted', async (t) => {
     projects: [{ projectId: 'p1' }, { projectId: 'p2' }],
     catalog,
   });
-  assert.deepEqual(done.sort(), [...grantAliases('p1'), ...grantAliases('p2')].sort());
+  // p1 reports all its aliases (each has a key); p2 reports ONLY the bare one, because a
+  // mid-migration org has runtime aliases with no key behind them yet and counting those as
+  // granted is what made a live wire claim seven grants where the proxy held one key.
+  assert.deepEqual(done.sort(), [...grantAliases('p1'), keyAlias(ORG, 'p2')].sort());
   const expected = byokKeyGrants(ORG, catalog);
   for (const [, key] of world.keys) assert.deepEqual(key.models, expected, 'the grant list is recomputed from the catalog, not merged');
   assert.ok(expected.includes(byokModelPrefix(ORG)), 'every one of them carries the org prefix');
@@ -550,9 +661,14 @@ test('wiring an org renames its alias rows and leaves every other fact of the re
   assert.equal(result.outcome, 'wired');
   assert.equal(result.source, 'pasted');
   assert.deepEqual(result.releases, [naming.release]);
-  assert.deepEqual([...result.grants!].sort(), [...grantAliases(PROJECT.projectId)].sort());
+  // The fixture holds only the legacy bare key, so that is the only alias reported: an alias with
+  // no key behind it is skipped, not counted (see the grants test for multi-key coverage).
+  assert.deepEqual(result.grants, [keyAlias(ORG, PROJECT.projectId)]);
 
-  assert.equal(world.deployments.get(`${TOKEN}/openrouter/*`)?.credential, `byok-${TOKEN}`);
+  // One row per dialed model, every one of them this org’s credential — and no wildcard row, which
+  // is the shape /model/new silently expands into names nothing asks for.
+  assert.deepEqual([...world.deployments.keys()].sort(), [LLAMA_ROW, NEMOTRON_ROW].sort());
+  for (const [, d] of world.deployments) assert.equal(d.credential, `byok-${TOKEN}`);
   // The bare legacy key is the only one this world minted, and it is granted; the per-runtime
   // aliases are addressed too, so a tenant running on `key-<runtime>` reaches its own prefix.
   assert.deepEqual(world.keys.get(`token-${keyAlias(ORG, PROJECT.projectId)}`)!.models, byokKeyGrants(ORG, catalog));
@@ -602,6 +718,22 @@ test('an org with nothing to route is skipped before any write, and a mismatched
   assert.deepEqual(world.vendorCalls, []);
   assert.equal(calls.length, 0, 'a catalog with no openrouter row writes nothing');
 
+  // A kagent-only alias catalog is the same answer for a different reason: those rows dial the
+  // bare name on purpose (the sidecar returns it as the metering label), so a credential here
+  // would be a vendor key stored for a name no agent ever asks for.
+  const kagentOnly = await wireOpenRouter({
+    orgId: ORG,
+    orgName: 'Demo',
+    orgSlug: ORG,
+    dedicatedPool: false,
+    projects: [PROJECT],
+    pastedKey: PASTED,
+    settings: settings({ modelCatalog: [{ id: 'claude', label: 'Claude', model: NEMOTRON, runtime: 'kagent' }] }),
+  });
+  assert.equal(kagentOnly.outcome, 'skipped');
+  assert.match(kagentOnly.detail, /prefixed name/);
+  assert.equal(calls.length, 0, 'and it writes nothing either');
+
   const empty = await wireOpenRouter({
     orgId: ORG,
     orgName: 'Demo',
@@ -613,6 +745,40 @@ test('an org with nothing to route is skipped before any write, and a mismatched
   });
   assert.equal(empty.outcome, 'unowned');
   assert.equal(empty.detail.includes('no project'), true);
+});
+
+// The proxy stores any string as a credential, so a value pasted from the wrong console used to be
+// accepted here and fail hundreds of turns later as an upstream auth error — which is how two live
+// tenants came to hold a `pt-…` string in this field. Refusing on shape costs nothing and says
+// what to paste instead. The family is reported, never the value.
+test('a pasted value that is not an OpenRouter key is refused before anything is stored', async (t) => {
+  const { world, calls } = wiredProxy(t);
+  const wrong = await wireOpenRouter({
+    orgId: ORG,
+    orgName: 'Demo',
+    orgSlug: ORG,
+    dedicatedPool: false,
+    projects: [PROJECT],
+    pastedKey: 'pt-0123456789abcdef0123456789abcdef',
+    settings: settings(),
+  });
+  assert.equal(wrong.outcome, 'skipped');
+  assert.match(wrong.detail, /is not an OpenRouter key \(pt-…\)/);
+  assert.equal(wrong.detail.includes('0123456789'), false, 'the detail names the family, never the value');
+  assert.equal(calls.length, 0, 'a refused paste writes no credential and no row');
+  assert.equal(world.credentials.size, 0);
+
+  // Too short to be one either: a truncated paste is the other way this field gets poisoned.
+  const short = await wireOpenRouter({
+    orgId: ORG,
+    orgName: 'Demo',
+    orgSlug: ORG,
+    dedicatedPool: false,
+    projects: [PROJECT],
+    pastedKey: 'sk-or-v1-short',
+    settings: settings(),
+  });
+  assert.equal(short.outcome, 'skipped');
 });
 
 // The proxy state being right while the cluster objects are not this org's derivation is the
@@ -635,14 +801,16 @@ test('a release in a namespace this org does not derive is never upgraded', asyn
   assert.equal(cluster.upgrades.length, 0);
   // The credential is still wired: the org's key is stored and routed, so the operator's fix is
   // the release names, not a new key.
-  assert.ok(world.deployments.has(`${TOKEN}/openrouter/*`));
-  assert.deepEqual([...out!.grants!].sort(), [...grantAliases(PROJECT.projectId)].sort());
+  assert.ok(world.deployments.has(NEMOTRON_ROW));
+  assert.deepEqual([...world.deployments.keys()].sort(), [LLAMA_ROW, NEMOTRON_ROW].sort());
+  assert.deepEqual(out!.grants, [keyAlias(ORG, PROJECT.projectId)]);
 });
 
-// The state a proxy whose model store did not reload would leave: the write was accepted, the
-// read path says the prefix resolves to nothing. Reported as failed rather than wired, because a
+// The state a proxy whose model store did not reload would leave: the writes were accepted, the
+// read path resolves the org's names to nothing. Reported as failed rather than wired, because a
 // tenant that was told "your key is live" and then authenticates against the platform key is the
-// failure this whole feature exists to remove.
+// failure this whole feature exists to remove. This is exactly what the wildcard deployment did
+// against the real 1.108.14 proxy, caught here rather than in a billing gap months later.
 test('a credential the proxy accepts but cannot resolve reports failed with the half that broke', async (t) => {
   const world = newWorld({ deploymentsInvisible: true });
   stubNetwork(t, world);
@@ -656,7 +824,7 @@ test('a credential the proxy accepts but cannot resolve reports failed with the 
     settings: settings(),
   });
   assert.equal(out.outcome, 'failed');
-  assert.match(out.detail, /does not resolve/);
+  assert.match(out.detail, new RegExp(`no deployment under "${TOKEN}/openrouter/" resolves to it`));
   // Nothing downstream of the read-back ran, so a re-run after the operator fixes the proxy
   // starts from the same clean slate: no grants, no release touched.
   assert.equal(out.grants, undefined);
@@ -668,7 +836,10 @@ test('a credential the proxy accepts but cannot resolve reports failed with the 
 test('offboarding revokes the minted key by the hash stored beside the credential', async (t) => {
   const world = newWorld({
     credentials: new Map([[`byok-${TOKEN}`, { info: { openrouter_workspace_id: 'ws-9', openrouter_key_hash: 'hash-9' }, value: 'x' }]]),
-    deployments: new Map([[`${TOKEN}/openrouter/*`, { id: 'dep-1', credential: `byok-${TOKEN}` }]]),
+    deployments: new Map([
+      [NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: `byok-${TOKEN}` }],
+      [LLAMA_ROW, { id: 'dep-2', model: LLAMA, credential: `byok-${TOKEN}` }],
+    ]),
   });
   stubNetwork(t, world);
   // Revocation is a management-key call, so it needs the Secret the mint needed.
@@ -676,11 +847,40 @@ test('offboarding revokes the minted key by the hash stored beside the credentia
   await withFakeCluster(t, { resources: secretWorld() }, async () => {
     out = await unwireOpenRouter(ORG);
   });
-  assert.deepEqual(out!.removed, ['deployment 60c90971/openrouter/*', 'openrouter key', 'openrouter workspace', `credential byok-${TOKEN}`]);
+  assert.deepEqual(out!.removed, [
+    `deployment ${NEMOTRON_ROW}`,
+    `deployment ${LLAMA_ROW}`,
+    'openrouter key',
+    'openrouter workspace',
+    `credential byok-${TOKEN}`,
+  ]);
   assert.deepEqual(world.revoked, ['hash-9']);
   assert.deepEqual(world.vendorCalls, ['DELETE /keys/hash-9', 'DELETE /workspaces/ws-9']);
   assert.equal(world.credentials.has(`byok-${TOKEN}`), false);
+  assert.deepEqual(world.deployments.size, 0);
   assert.deepEqual(out!.notes, []);
+});
+
+// Observed live on 1.108.14: the first `/model/delete` under a prefix took its sibling rows with
+// it and every later call answered 400. A teardown that read those 400s as failures would park an
+// offboarding run on a step that had in fact finished, so the re-list is the only judge.
+test('a delete that clears the whole prefix family is success, not four failures', async (t) => {
+  const world = newWorld({
+    cascadeDeletes: true,
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([
+      [NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: `byok-${TOKEN}` }],
+      [LLAMA_ROW, { id: 'dep-2', model: LLAMA, credential: `byok-${TOKEN}` }],
+    ]),
+  });
+  const calls = stubNetwork(t, world);
+  const out = await unwireOpenRouter(ORG);
+  assert.deepEqual(world.deployments.size, 0);
+  assert.equal(out.notes.length, 0, 'a row that went with a sibling is not a note');
+  assert.deepEqual(out.removed, [`deployment ${NEMOTRON_ROW}`, `deployment ${LLAMA_ROW}`, `credential byok-${TOKEN}`]);
+  // Reported once per row even though the second delete was refused, and no third pass at ids that
+  // are gone: the listing is what says the prefix is empty.
+  assert.equal(calls.filter((c) => c.url.endsWith('/model/delete')).length, 2);
 });
 
 // A pasted key has no workspace and no hash: there is nothing to revoke at the vendor, and the
@@ -688,11 +888,11 @@ test('offboarding revokes the minted key by the hash stored beside the credentia
 test('teardown of a pasted key removes only the proxy rows', async (t) => {
   const world = newWorld({
     credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
-    deployments: new Map([[`${TOKEN}/openrouter/*`, { id: 'dep-1', credential: `byok-${TOKEN}` }]]),
+    deployments: new Map([[NEMOTRON_ROW, { id: 'dep-1', model: NEMOTRON, credential: `byok-${TOKEN}` }]]),
   });
   stubNetwork(t, world);
   const out = await unwireOpenRouter(ORG);
-  assert.deepEqual(out.removed, ['deployment 60c90971/openrouter/*', `credential byok-${TOKEN}`]);
+  assert.deepEqual(out.removed, [`deployment ${NEMOTRON_ROW}`, `credential byok-${TOKEN}`]);
   assert.deepEqual(world.vendorCalls, []);
 });
 

@@ -1690,32 +1690,42 @@ direct-dial `EgressPolicy` design was built, reviewed, and is now the rejected a
 replaced it resolves the key **inside LiteLLM**:
 
 ```
-byok-<orgToken>                  ← one credential row in the proxy's encrypted store
-<orgToken>/openrouter/*          ← one wildcard deployment naming it (orgToken = 8 hex of the ORG UUID)
+byok-<orgToken>                                ← one credential row in the proxy's encrypted store
+<orgToken>/openrouter/<author>/<model>         ← one deployment row per catalog alias (orgToken =
+<orgToken>/openrouter/<author>/<other>            8 hex of the ORG UUID), every one naming it
 ```
 
-The tenant's `ModelConfig` asks for the prefixed name. `PatternMatchRouter.route()` matches with
+The tenant's `ModelConfig` asks for that prefixed name. `PatternMatchRouter.route()` matches with
 `re.match` — anchored — so the platform's `openrouter/*` can never see a prefixed request and no
-other org's deployment can answer one; `set_deployment_model_name()` strips the prefix before the
-upstream call, so the vendor sees `openrouter/<author>/<model>`. No `team_id`, no `access_groups`:
+other org's row can answer one; the row's `litellm_params.model` is the bare alias, so the vendor
+sees `openrouter/<author>/<model>` and never the token. No `team_id`, no `access_groups`:
 team scoping was the planned mechanism and **LiteLLM 1.108.14 refuses it on the OSS build**
 ("You must be a LiteLLM Enterprise user"), and the shared-alias + access-group fallback let one
 org's literal row answer for them all. Every one of those falsifications is reproduced by
 `deploy/litellm/scripts/byok-probe.py`, which is also the pre-flight for this feature.
+
+Not one wildcard deployment per org, despite how it reads: a `*` in `model_name` is **expanded** by
+`/model/new` into one row per catalogued upstream model with the provider segment dropped, so the
+prefixed name the agent dials never comes into existence (this is what the first live wiring caught
+— `wired: false`, `failed`, "no deployment under … resolves to it"). A `*` is only legal in a key's
+**grant** list. Two more live facts on 1.108.14: `/model/delete` takes `{"id": …}` and nothing else
+(`{"model_name": …}` is a 422), and one delete under a prefix has been seen to clear its siblings
+while the later calls answer 400 — so `unwireOpenRouter` decides from a re-list, not from a status
+code, and each call rides a router reload that takes tens of seconds.
 
 **Four things must ALL hold.** `GET /api/orgs/:orgId/secure-credential` reports each one
 separately, and the tab only says "in use" for the last:
 
 | Field | Means | If it is wrong |
 |---|---|---|
-| `mode` | `pasted` / `workspace` / `none` — whose key the prefix resolves to, read from the proxy's `credential_info` | `none` = nothing is wired, whatever the Secret says |
-| `wired` | the `<orgToken>/openrouter/*` deployment exists **and** the credential it names exists | a deployment naming a deleted credential is a route that cannot authenticate — never claim `wired` on one half |
+| `mode` | `pasted` / `workspace` / `none` — whose key the org's rows resolve to, read from the proxy's `credential_info` | `none` = nothing is wired, whatever the Secret says |
+| `wired` | at least one deployment row under `<orgToken>/openrouter/`, **all** of them naming `byok-<orgToken>`, **and** that credential exists | a row naming a deleted credential is a route that cannot authenticate — never claim `wired` on one half |
 | `mintable` | `secret/litellm-fleet-admin` in ns `litellm` holds an ORGANIZATION-scoped `OPENROUTER_MANAGEMENT_KEY` | `false` ⇒ the "mint a workspace key" button is not offered, because it would fail on the click. An *inference*-scoped key is refused by the workspace API |
 | `source` | `'tenant'` / `'platform'` / `'none'` — where the bytes came from | kept for qoder, whose path is still an `EgressPolicy` substitution |
 
 **Fix / read it back:** the Credentials POST calls the same `wireOpenRouter()` that
 `scripts/fixes/t36-openrouter-byok.sh` drives, so a mid-life paste wires live tenants without a
-full catalog sync. It stores the credential, creates the deployment, grants each project key the
+full catalog sync. It stores the credential, creates the rows, grants each project key the
 org's pattern, then upgrades each release with **only the model names moved** — `helm get values`
 read back and `mergeByokModels` selecting the `model` field out of it, so a canary Harness image,
 a hand-added egress destination, or a model row the tenant never provisioned survive a credential
@@ -1725,9 +1735,11 @@ paste (t26's lesson, recorded in that script's header):
 # What the cluster thinks, per org, writing nothing:
 bash scripts/fixes/t36-openrouter-byok.sh --status
 #   {"status":"workspace","wired":true,"mintable":true,"legacy_secret_key":true,
-#    "release":"tenant-common/kagent-60c90971","rows_asking_prefix":"3"}
-# `legacy_secret_key: true` is the old paste still sitting in the tenant Secret; `rows_asking_prefix`
-# being 0 while `wired` is true is the exact bug this page is about — a key that exists and is never used.
+#    "legacy_key_family":"sk-or-…","release":"tenant-common/kagent-60c90971","rows_asking_prefix":"3"}
+# `legacy_secret_key: true` is the old paste still sitting in the tenant Secret, and the family names
+# what it actually is: a live run on 2026-12-07 reported `pt-…` — a LiteLLM token in the vendor field,
+# which wire mode then refuses rather than storing. `rows_asking_prefix` being 0 while `wired` is true
+# is the exact bug this page is about — a key that exists and is never used.
 
 # One tenant, or every tenant. Idempotent; it prunes the legacy Secret key only after the proxy
 # confirms the wiring, and MINT=1 asks the platform to create the org's workspace and key.
@@ -1736,11 +1748,14 @@ ORG_FILTER=<org-slug> MINT=1 bash scripts/fixes/t36-openrouter-byok.sh
 # The proxy's own answer (values are masked by the endpoint; never paste the response into a log):
 kubectl -n litellm exec deploy/litellm -- python -c "…GET /credentials/by_name/byok-<orgToken>…"
 kubectl -n litellm port-forward svc/litellm 14000:4000 &
-curl -s -H "Authorization: Bearer $MK" "localhost:14000/model/info?page_size=200" \
+curl -s -H "Authorization: Bearer $MK" "localhost:14000/model/info?page_size=500" \
   | jq -r '.data[].model_info.id, .data[].model' | grep -c "^<orgToken>/openrouter"
 ```
 
-Outcomes: `wired` (routed), `skipped` (this org's catalog has no `openrouter/*` row, or nobody
+Outcomes: `wired` (routed), `skipped` (no catalog row this org dials by a prefixed name — only an
+`openrouter/…` alias on a BYO-capable runtime is, so a catalog of qoder or bare-vendor models has
+nothing to wire; or the pasted value
+is not an OpenRouter key at all; or nobody
 pasted a key and `MINT=1` was not set / no management key exists), `unowned` (the proxy state is
 right but no Helm release matches what this org's rows derive — it refuses rather than writing one
 org's objects under another's decorations), `failed` (which half did not happen: stored-but-
@@ -1758,6 +1773,23 @@ ungranted and accepted-but-unrouted need different fixes).
   platform key expired cluster-wide on 2026-12-06. `providerCredentialAdvice()` in
   `src/a2a/contract.ts` says which of the two to fix, and only for a credential-shaped reason
   (401/402/`insufficient quota`/…), never for an unrelated crash.
+
+**Whose key was dialed is a queryable fact, not an inference.** The proxy writes the credential it
+used into the spend row, so the answer survives the call and does not depend on the vendor:
+
+```bash
+PGPW=$(kubectl -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+  psql -U flexprice -d litellm -tAc \
+  "select status||' | '||model_group||' | '||model||' | '||left(request_tags::text,120)
+     from \"LiteLLM_SpendLogs\" order by \"startTime\" desc limit 3;"
+```
+
+`request_tags` carrying `Credential: byok-<orgToken>` is the org's key; the absence of that tag with
+`model_group` still prefixed means the row exists but resolved to no credential. `model_group` is the
+*requested* (prefixed) name and `model` the bare upstream alias — seeing the pair is the cheapest
+confirmation that the org token never reached openrouter.ai. A 200 on a prefixed call is also proof
+when the platform key is dead: it can only have come from the tenant's own credential.
 
 **The billing consequence is the opposite of the rejected design:** a BYO turn still transits the
 proxy, so the Flexprice callback fires, the team budget accrues, and `fleet.actor_compute` is
