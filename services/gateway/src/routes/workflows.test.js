@@ -511,6 +511,9 @@ test('GET /:id/chat-agents answers for the caller persona, not the request', asy
     assert.equal(asBuilder.body.persona, 'builder');
     assert.equal(asBuilder.body.revision, created.body.revision);
     assert.equal(asBuilder.body.agents[0].crdName, 'pick-flow-s1');
+    assert.equal(typeof asBuilder.body.agents[0].sequence, 'number', 'rows carry the waterfall rank the composer orders by');
+    assert.ok(Array.isArray(asBuilder.body.agents[0].intents), 'rows carry the intent mapping the composer selects by');
+    assert.equal(asBuilder.body.excluded.find((a) => a.nodeId === 's2').sequence, 1, 'a step behind the gate ranks one past it, on excluded rows too');
     assert.ok(!asBuilder.body.excluded.some((a) => a.nodeId === 's4'), 'an un-offered node is silent');
 
     state.identity = IDENTITIES.admin;

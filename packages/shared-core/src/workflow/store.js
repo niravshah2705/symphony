@@ -649,6 +649,49 @@ function graphPersonaViolations(graph, persona, grants = personaGrants()) {
 // ------------------------------------------------------------- chat agents
 
 /**
+ * Waterfall position per node: longest-path depth over the DAG (sources at 0,
+ * every other node one past its deepest predecessor). Gate and approval nodes
+ * count in the chain, so an agent downstream of two stages ranks higher than
+ * one downstream of a single card. Derived from the edges and never stored —
+ * same reasoning as the gate dependency in chatAgentsForWorkflow below. Stored
+ * graphs are acyclic by normalization; a node left in a cycle (hand-edited
+ * data) falls back to its array index rather than an unreachable rank.
+ */
+function workflowSequence(nodes, edges) {
+  const rank = new Map();
+  const incoming = new Map();
+  const outgoing = new Map();
+  for (const node of nodes) {
+    if (!node || !node.id) continue;
+    rank.set(node.id, 0);
+    incoming.set(node.id, 0);
+  }
+  for (const edge of edges) {
+    if (!edge || !incoming.has(edge.source) || !incoming.has(edge.target) || edge.source === edge.target) continue;
+    incoming.set(edge.target, incoming.get(edge.target) + 1);
+    if (!outgoing.has(edge.source)) outgoing.set(edge.source, []);
+    outgoing.get(edge.source).push(edge.target);
+  }
+  const queue = [...incoming.keys()].filter((id) => incoming.get(id) === 0);
+  let visited = 0;
+  while (queue.length) {
+    const id = queue.shift();
+    visited += 1;
+    for (const next of outgoing.get(id) || []) {
+      rank.set(next, Math.max(rank.get(next), rank.get(id) + 1));
+      incoming.set(next, incoming.get(next) - 1);
+      if (incoming.get(next) === 0) queue.push(next);
+    }
+  }
+  if (visited < rank.size) {
+    nodes.forEach((node, index) => {
+      if (node && node.id && incoming.get(node.id) > 0) rank.set(node.id, index);
+    });
+  }
+  return rank;
+}
+
+/**
  * The agents one stored workflow offers in the chat picker, and why the ones
  * that are missing do not appear.
  *
@@ -673,11 +716,14 @@ function chatAgentsForWorkflow(workflow, { persona, grants = personaGrants() } =
   if (!workflow || !Array.isArray(workflow.nodes)) return { agents, excluded };
   const edges = Array.isArray(workflow.edges) ? workflow.edges : [];
   const profiles = byId(listAgentProfiles());
+  const sequence = workflowSequence(workflow.nodes, edges);
   const describe = (node, profile) => ({
     nodeId: node.id,
     name: node.name || (profile ? profile.name : node.id),
     profileId: profile ? profile.id : null,
     category: profile ? profile.category : 'Custom',
+    intents: model.intentsForCategory(profile ? profile.category : 'Custom'),
+    sequence: sequence.get(node.id) ?? 0,
     backend: node.backend || 'substrate',
     harness: node.harness || '',
     modelFamily: node.modelFamily || '',

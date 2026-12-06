@@ -592,6 +592,23 @@ const DEFAULT_PERSONA_GRANTS = Object.freeze({
   'org-admin': null,
 });
 
+// The composer's intent-aware suggestions map each omnibox intent onto the
+// agent categories that can serve it, using the DEFAULT_PERSONA_GRANTS
+// vocabulary. 'Custom' is deliberately unmapped: a tenant-authored profile with
+// the fallback category is reachable through the chat-agent rail directly, not
+// claimed by an intent.
+const INTENT_CATEGORIES = Object.freeze({
+  knowledge: Object.freeze(['Research', 'Source verification', 'Knowledge publishing']),
+  business: Object.freeze(['Ideation', 'Commercial strategy', 'Pricing', 'Launch']),
+  troubleshooting: Object.freeze(['Incident triage', 'Support', 'Observability', 'Monitoring']),
+  implementation: Object.freeze(['Planning', 'Coding', 'Engineering', 'Testing', 'Quality', 'Security']),
+});
+
+function intentsForCategory(category) {
+  const text = String(category || 'Custom');
+  return Object.keys(INTENT_CATEGORIES).filter((intent) => INTENT_CATEGORIES[intent].includes(text));
+}
+
 // The designer once carried its own category vocabulary that did not match the
 // grant list above, so a profile saved from it ("Operations") resolved to a
 // category no persona held and quietly disappeared from the picker. The grants
@@ -658,6 +675,8 @@ module.exports = {
   migrateV1ToV2,
   allowedCategoriesForPersona,
   personaAllowsCategory,
+  INTENT_CATEGORIES,
+  intentsForCategory,
   normalizeCategory,
   CATEGORY_SYNONYMS,
   pathExists,
