@@ -154,6 +154,49 @@ test('the chat picker lists offered agents, and nothing the author did not offer
   });
 });
 
+// The chat filter and the run filter are different questions: `chat: true` is the
+// author opting a step into the picker, not a permission. Reusing the picker's
+// list as the lane runner's authorization refuses the canonical `full-lifecycle`
+// graph, whose nodes never set `chat`. Both must read ONE authority for what
+// "allowed for this caller" means, so the reasons below are asserted to be
+// identical to the chat path's rather than a second implementation that agrees
+// by accident today.
+test('node access is authorized without the chat-offer filter, from one authority', () => {
+  inOrg('node-access', () => {
+    wf.seedTenantFromDefaults();
+    const { workflow } = wf.putWorkflow(CHAT_GRAPH(), { actor: 'dev@t.test' });
+
+    // a4 is a real, category-granted agent the author simply never offered.
+    assert.equal(wf.chatAgentsForWorkflow(workflow, { persona: 'org-admin' }).agents
+      .some((agent) => agent.nodeId === 'a4'), false, 'the picker must still hide an un-offered step');
+    const unoffered = wf.nodeAccessFor(workflow, 'a4', { persona: 'org-admin' });
+    assert.equal(unoffered.ok, true, 'an un-offered step is runnable, merely not pickable');
+    assert.equal(unoffered.item.crdName, 'chat-flow-a4', 'the same derived runtime identity');
+
+    // The refusals are byte-identical to the chat path's, because they are the
+    // same code.
+    for (const [nodeId, persona] of [['a2', 'builder'], ['a5', 'builder'], ['a3', 'builder']]) {
+      const single = wf.nodeAccessFor(workflow, nodeId, { persona });
+      const fromList = (wf.chatAgentsForWorkflow(workflow, { persona }).excluded.find((row) => row.nodeId === nodeId) || {});
+      assert.equal(single.ok, false, `${nodeId} must not be authorized for ${persona}`);
+      assert.equal(single.item.reason, fromList.reason);
+      assert.equal(single.item.detail, fromList.detail);
+    }
+
+    // Not an agent node, or not in this graph: null, so the route can choose
+    // 404 versus 403 rather than guess from a refusal string.
+    assert.equal(wf.nodeAccessFor(workflow, 'g1', { persona: 'org-admin' }), null);
+    assert.equal(wf.nodeAccessFor(workflow, 'nope', { persona: 'org-admin' }), null);
+    assert.equal(wf.nodeAccessFor(null, 'a1', { persona: 'org-admin' }), null);
+
+    // A passed gate unlocks it for both readers at once.
+    const graph = CHAT_GRAPH();
+    graph.nodes[0].gateConfig = gateCards(95);
+    const passed = wf.putWorkflow(graph, { actor: 'dev@t.test' }).workflow;
+    assert.equal(wf.nodeAccessFor(passed, 'a2', { persona: 'builder' }).ok, true);
+  });
+});
+
 test('a passed gate unlocks every agent downstream of it, transitively', () => {
   inOrg('chat-gate-pass', () => {
     wf.seedTenantFromDefaults();
