@@ -2314,7 +2314,7 @@ export async function renderWorkflows(view) {
         el('summary', {}, 'Advanced profile'),
         el('div', { class: 'workflow-advanced-body' }, [
           field('Runtime', runtime), field('Model preference', model), field('Tools', tools, 'Names only; no arguments.'), field('Skills', skills),
-          el('p', { class: 'workflow-secret-warning' }, 'Do not enter credentials, executable code, HTML, or tool arguments. This prototype does not execute profiles.'),
+          el('p', { class: 'workflow-secret-warning' }, 'Do not enter credentials, executable code, HTML, or tool arguments. A profile is stored as graph data and read back by the lane runner, which resolves its secrets from the organization vault.'),
         ]),
       ]),
       el('div', { class: 'workflow-form-actions' }, [
@@ -2548,11 +2548,14 @@ export async function renderWorkflows(view) {
     designer = el('div', { class: 'workflow-designer' }, [paletteHost, canvasHost, inspectorHost]);
     const header = el('header', { class: 'workflow-header' }, [
       el('div', { class: 'workflow-header-copy' }, [
-        el('span', { class: 'workflow-eyebrow' }, demoView ? 'Demo workflow' : 'Local ADLC prototype'),
+        el('span', { class: 'workflow-eyebrow' }, demoView ? 'Demo workflow' : 'ADLC designer'),
         el('div', { class: 'workflow-title-row' }, [
           el('h1', { class: 'workflow-title' }, organization ? `${organization.name} workflows` : 'Platform workflow'),
           scopeBadge,
-          el('span', { class: 'workflow-prototype-badge' }, 'Does not execute'),
+          el('span', {
+            class: 'workflow-prototype-badge',
+            title: 'This page draws and saves the graph. A lane runs from the Lane tab of the Agent page, against the published kagent runtime.',
+          }, 'Design only'),
         ]),
         el('p', {}, demoView
           ? 'One agent — Games Archagentix — builds a small browser game in the demo repository and ships a playable preview on the deepagent harness, shown read-only. Sign in to compose your own lane.'
