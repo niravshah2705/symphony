@@ -14,6 +14,16 @@ export function tailWords(text: string, count = 6): string {
   return `${words.length > count ? '… ' : ''}${words.slice(-count).join(' ')}`;
 }
 
+/** The opening of a result, cut at a word: the row quotes what came back from
+     the start, so a short read never reads as a sentence with its head missing. */
+export function headWords(text: string, width = 48): string {
+  const one = text.trim().replace(/\s+/g, ' ');
+  if (one.length <= width) return one;
+  const cut = one.slice(0, width);
+  const at = cut.lastIndexOf(' ');
+  return `${(at > 24 ? cut.slice(0, at) : cut).replace(/[,.;:]$/, '')}…`;
+}
+
 const MAX_TOOL_JSON = 4000;
 
 export function prettyToolJson(value: string): string {
@@ -43,12 +53,17 @@ export function argsSketch(argsText: string): string {
   return argsText.length > 60 ? `${argsText.slice(0, 60)}…` : argsText;
 }
 
-/** `2 Edit · 2 Read · 1 Bash` — per-tool counts in first-seen order. */
+/** `2 Edit, 2 Read, 1 Bash` — per-tool counts in first-seen order. The ledger's
+ *  caption reads it as a sentence, so the joiner is a comma, not a separator
+ *  glyph dressed up as a divider. */
 export function toolHistogram(calls: ToolCallView[]): string {
   const counts = new Map<string, number>();
   for (const call of calls) counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
-  return [...counts.entries()].map(([name, n]) => `${n} ${name}`).join(' · ');
+  return [...counts.entries()].map(([name, n]) => `${n} ${name}`).join(', ');
 }
+
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export function shortName(url: string): string {
   try {

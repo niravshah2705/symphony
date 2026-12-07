@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { QueuedPrompt } from './usePromptQueue';
+import { kbd, num } from '../ui/controls';
 
 interface Props {
   running: boolean;
@@ -8,8 +9,9 @@ interface Props {
   queued: readonly QueuedPrompt[];
 }
 
-// The design's live strip at the foot of the transcript: the run's elapsed
-// seconds with the Esc affordance, plus the prompts waiting behind it.
+// The live strip at the foot of the transcript: how long this run has gone on,
+// how to stop it, and what is waiting behind it. The elapsed figure is the
+// status; a pulsing dot that says nothing is not.
 export function QueueStrip({ running, startedAt, queued }: Props) {
   const [now, setNow] = useState(() => Date.now());
 
@@ -24,24 +26,39 @@ export function QueueStrip({ running, startedAt, queued }: Props) {
   const seconds = running && startedAt !== null ? Math.max(0, Math.round((now - startedAt) / 1000)) : 0;
 
   return (
-    <div className="rounded bg-surface-container-low border border-outline-variant px-gutter-md py-gutter-sm flex flex-col gap-gutter-sm">
-      <div className="flex items-center justify-between gap-gutter-sm">
-        <div className="flex items-center gap-gutter-sm">
-          <span className={`w-2 h-2 rounded-full bg-warning ${running ? 'animate-pulse' : ''}`} aria-hidden="true" />
-          <span className="font-mono text-mono-sm text-warning">{running ? `Generating… · ${seconds}s` : 'Idle'}</span>
-          {running ? <span className="font-mono text-mono-sm text-on-surface-variant">(Esc to cancel)</span> : null}
-        </div>
-        <span className="font-mono text-mono-sm text-info">Queue ({queued.length})</span>
+    <div className="border-t border-outline-variant pt-gutter-sm flex flex-col gap-gutter-sm">
+      <div className="flex flex-wrap items-center gap-gutter-md">
+        {running ? (
+          <span className="inline-flex items-center gap-gutter-xs font-label text-label-lg text-on-surface">
+            <span className="material-symbols-outlined text-body-md text-cobalt-accent motion-safe:animate-spin" aria-hidden="true">
+              progress_activity
+            </span>
+            Running
+            <span className={num}>for {seconds}s</span>
+          </span>
+        ) : (
+          <span className="font-label text-label-lg text-on-surface-variant">Idle</span>
+        )}
+        {running ? (
+          <span className="inline-flex items-center gap-gutter-xs font-body text-body-sm text-on-surface-variant">
+            <kbd className={kbd}>Esc</kbd> to stop
+          </span>
+        ) : null}
+        <span className="ml-auto font-label text-label-sm text-on-surface-variant">Queued ({queued.length})</span>
       </div>
       {queued.length > 0 ? (
-        <div className="flex flex-col gap-gutter-xs border-t border-outline-variant pt-gutter-xs">
+        <ol className="flex flex-col">
           {queued.map((prompt, index) => (
-            <div key={prompt.id} className="flex items-center justify-between gap-gutter-sm">
-              <span className="font-mono text-mono-sm text-on-surface-variant truncate">{index + 1}. {prompt.text}</span>
-              <span className="font-label text-label-sm text-primary shrink-0">Queued</span>
-            </div>
+            <li
+              key={prompt.id}
+              className="flex items-baseline gap-gutter-sm py-gutter-xs border-b border-outline-variant last:border-b-0 min-w-0"
+            >
+              <span className={`${num} text-on-surface-variant shrink-0`}>{index + 1}</span>
+              <span className="font-body text-body-sm text-on-surface truncate">{prompt.text}</span>
+              <span className="ml-auto shrink-0 font-label text-label-sm text-on-surface-variant">Queued</span>
+            </li>
           ))}
-        </div>
+        </ol>
       ) : null}
     </div>
   );

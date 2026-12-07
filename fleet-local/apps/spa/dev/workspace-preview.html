@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Workspace preview (dev)</title>
+    <script>
+      // ?theme=light|dark wins, then the stored choice, then dark: the same order
+      // index.html applies, so a screenshot of either palette matches the product.
+      const wanted = new URLSearchParams(location.search).get('theme');
+      const dark = wanted ? wanted !== 'light' : localStorage.getItem('fleet-theme') !== 'light';
+      document.documentElement.classList.toggle('dark', dark);
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/dev/workspacePreview.tsx"></script>
+  </body>
+</html>

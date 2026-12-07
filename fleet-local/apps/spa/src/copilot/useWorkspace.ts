@@ -108,8 +108,8 @@ export function useWorkspace(org: Org) {
   const readyState: WorkspaceReady = ready
     ? { state: 'ready', detail: 'BYOM and connected tools' }
     : org.status !== 'active'
-      ? { state: 'blocked', detail: `Organisation is ${org.status} — agent calls are off.` }
-      : { state: 'pending', detail: 'No agent attached to this project — finish onboarding.' };
+      ? { state: 'blocked', detail: `Organisation is ${org.status}, so agent calls are off.` }
+      : { state: 'pending', detail: 'No agent is attached to this project yet.' };
 
   return {
     org,

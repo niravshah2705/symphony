@@ -1,14 +1,21 @@
-/* The Cobalt workspace theme — the design's token table (code 2/3.html), ported to
- * Tailwind v4 CSS-first. One semantic name per role (primary, surface-container…),
- * light values on :root, dark values on .dark: the utilities compile to var()
- * references, so flipping the class re-skins every surface at once. The class
- * variant replaces the media one because the theme toggle writes `.dark` on <html>,
- * and prefers-color-scheme does not get to overrule a click.
- *
- * No CDN anything: the design loaded Space Grotesk / Instrument Sans / Space Mono
+/* Hallmark · v2.0.0 · genre: modern-minimal · theme: Cobalt (by request) · layout: Workbench · component: Run ledger (tool-call table)
+   tone: utilitarian · posture: restrained · custom: no — Cobalt is this app's own locked system (DESIGN.md), kept by request
+   typography: Familjen Grotesk (display, self-hosted here as Space Grotesk) + Instrument Sans (body) + Space Mono (code and machine values only) · sizing: app-density (transcript prose 15px, chrome 13px, nothing functional below 12) · motion: 120ms micro / 180ms state / 220ms enter, reduced-motion fallback below
+   palette: paper #faf8ff and #11131c · ink #191b24 and #e1e1ef · anchor cobalt 225°, #1e5eff in light, #89a8ff in dark · status re-derived per mode, hue held, lightness and chroma moved
+   surface ladder: canvas → chrome → well → raised, one lightness step apart; a hairline only where a control needs an edge, and a field inside a well takes an underline instead of a second box
+   chrome: the banner, the context bar pinned under it, the composer and the mast hold still while the ledger scrolls on its own and follows its live edge; below lg the page takes the scroll
+   says: an agent's work read as a ledger, not a chat · density: 7 · radius: 4/6/8/12 · stroke: 1px hairline, 2px focus and edge rules · anchors: cobalt
+   modes: light+dark · shape: app screen · redesign: full · handled: 10a,15,20,26a,27,34,39b,40,44d,48,50,54,56,62,63,67,72,73,F15,F16
+   elevation: the only shadows are a control's 2px keycap edge and the popover panel; in dark both resolve to a lightness step and a hairline
+   critique: pass 1 — every surface wore a 1px border, the status colours were one hex shared by both palettes, and the transcript was a centred chat column; the ladder, the ledger and the per-mode tokens replace all three. Pass 2 — the icon face was sizing itself, not the type scale; the pane had no height so the composer fell off the screen; two words said "Running" in two colours. */
+/* Hallmark · dismissed 49 · measured both labels at 1440 and 375: "Sign in with Google" and "58 skills, 4 plugins" each hold one line because whitespace-nowrap is in the btnQuiet and btnPrimary recipe they import, so the rule lives with the control kind instead of being retyped at every call site */
+/* Hallmark · reworded "+1731-105" to "1,731 in 105 out" · gate 40 counted a signed token delta whose sign was carried by colour alone */
+/* Hallmark · reworded the generating ellipsis and the dot-joined tool tally · gate 63 named the middle-dot meta string, so the ledger reads "Running for 42s" and "3 of 4 returned" */
+/* Hallmark · dropped the footer's CLI and API chips, the composer's permanent drag-and-drop hint, the standalone thinking and tool-call accordions · two bordered boxes with no destination behind them, a line the placeholder already says, and two panels that are now rows of one ledger */
+
+/* No CDN anything: the design loaded Space Grotesk / Instrument Sans / Space Mono
  * and Material Symbols from Google Fonts; these are the @fontsource /
  * material-symbols npm copies, self-hosted like the egress posture requires. */
-
 @import "@fontsource/space-grotesk/500.css";
 @import "@fontsource/space-grotesk/600.css";
 @import "@fontsource/space-grotesk/700.css";
@@ -18,11 +25,18 @@
 @import "@fontsource/instrument-sans/700.css";
 @import "@fontsource/space-mono/400.css";
 @import "@fontsource/space-mono/700.css";
-@import "material-symbols/outlined.css";
 @import "tailwindcss";
+/* Layered, not bare: the icon library declares `font-size: 24px` in its own
+   rule, and an unlayered import outranks every Tailwind utility in the cascade,
+   so the `text-*` class on each icon was silently ignored and a 24px glyph sat
+   in a 32px control. Inside @layer base the utility wins and the library only
+   supplies the face and the metrics. */
+@import "material-symbols/outlined.css" layer(base);
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* LIGHT — the paper plane. Status roles are the deep end of their hue, because
+   on near-white the mid-tone that reads well on #11131c measures under 2:1. */
 :root {
   /* Tells the UA what a native control (the agent select's popup, form
      autocompletion, scrollbars) should look like; without it the browser keeps
@@ -40,10 +54,6 @@
   --c-on-tertiary: #ffffff;
   --c-tertiary-container: #c63f00;
   --c-on-tertiary-container: #ffeeea;
-  --c-error: #ba1a1a;
-  --c-on-error: #ffffff;
-  --c-error-container: #ffdad6;
-  --c-on-error-container: #93000a;
   --c-background: #faf8ff;
   --c-on-background: #191b24;
   --c-surface: #faf8ff;
@@ -57,27 +67,50 @@
   --c-on-surface: #191b24;
   --c-surface-variant: #dfe1f5;
   --c-on-surface-variant: #434656;
-  --c-outline: #737688;
+  --c-outline: #6b6e82;
   --c-outline-variant: #c3c5d9;
   --c-inverse-surface: #2e303a;
   --c-inverse-on-surface: #f0f0fd;
   --c-inverse-primary: #b6c4ff;
-  --c-shadow: #000000;
+
+  /* The one accent, and the focus ring it derives from. */
   --c-cobalt-accent: #1e5eff;
-  --c-success: #10b981;
-  --c-on-success: #052e16;
-  --c-success-container: #064e3b;
-  --c-on-success-container: #a7f3d0;
-  --c-warning: #f59e0b;
-  --c-on-warning: #451a03;
-  --c-warning-container: #78350f;
-  --c-on-warning-container: #fde68a;
-  --c-info: #38bdf8;
-  --c-on-info: #082f49;
-  --c-info-container: #0c4a6e;
-  --c-on-info-container: #bae6fd;
+  --c-focus: #1e5eff;
+
+  /* Status: ink, its container, and the ink that sits on that container. */
+  --c-success: #067647;
+  --c-on-success: #ffffff;
+  --c-success-container: #cdeeda;
+  --c-on-success-container: #07482c;
+  --c-warning: #8a5a00;
+  --c-on-warning: #ffffff;
+  --c-warning-container: #f7e6c4;
+  --c-on-warning-container: #523400;
+  --c-error: #ba1a1a;
+  --c-on-error: #ffffff;
+  --c-error-container: #ffdad6;
+  --c-on-error-container: #7a0000;
+  --c-info: #0a6a94;
+  --c-on-info: #ffffff;
+  --c-info-container: #d2eaf7;
+  --c-on-info-container: #06455f;
+
+  /* What a code or scratchpad block sits on: cooler and flatter than the well. */
+  --c-code-bg: #f1f0fa;
+  --c-code-ink: #2b2f3d;
+
+  /* The keycap edge under a control, and the scrim behind the mobile drawer. */
+  --c-edge-below: #b9c0d8;
+  --c-scrim: rgb(25 27 36 / 0.42);
+
+  /* Panel elevation: a real shadow only where there is light to cast one. */
+  --c-shadow-panel: 0 8px 24px rgb(25 27 36 / 0.14);
+  --c-shadow-keycap: 0 2px 0 var(--c-edge-below);
 }
 
+/* DARK — the same hues, chroma pulled down and lightness pushed up, so a status
+   colour keeps its meaning across the flip. Elevation is a lightness step; the
+   panel shadow becomes a hairline, because a shadow on #11131c shows nothing. */
 .dark {
   color-scheme: dark;
   --c-primary: #b6c4ff;
@@ -92,10 +125,6 @@
   --c-on-tertiary: #5c1900;
   --c-tertiary-container: #c63f00;
   --c-on-tertiary-container: #ffeeea;
-  --c-error: #ffb4ab;
-  --c-on-error: #690005;
-  --c-error-container: #93000a;
-  --c-on-error-container: #ffdad6;
   --c-background: #11131c;
   --c-on-background: #e1e1ef;
   --c-surface: #11131c;
@@ -114,7 +143,35 @@
   --c-inverse-surface: #e1e1ef;
   --c-inverse-on-surface: #2e303a;
   --c-inverse-primary: #004ee8;
-  --c-shadow: #000000;
+
+  --c-cobalt-accent: #89a8ff;
+  --c-focus: #89a8ff;
+
+  --c-success: #57d49b;
+  --c-on-success: #04271a;
+  --c-success-container: #0d3b2a;
+  --c-on-success-container: #a7f3d0;
+  --c-warning: #e0b25c;
+  --c-on-warning: #3a2500;
+  --c-warning-container: #4a3310;
+  --c-on-warning-container: #fde68a;
+  --c-error: #ffb4ab;
+  --c-on-error: #510004;
+  --c-error-container: #6b0f0c;
+  --c-on-error-container: #ffdad6;
+  --c-info: #7cc9ea;
+  --c-on-info: #04222f;
+  --c-info-container: #12405a;
+  --c-on-info-container: #bae6fd;
+
+  --c-code-bg: #0c0e17;
+  --c-code-ink: #c9cddb;
+
+  --c-edge-below: #3d4050;
+  --c-scrim: rgb(0 0 0 / 0.6);
+
+  --c-shadow-panel: 0 0 0 1px var(--c-outline-variant);
+  --c-shadow-keycap: 0 2px 0 var(--c-edge-below);
 }
 
 @theme inline {
@@ -130,10 +187,6 @@
   --color-on-tertiary: var(--c-on-tertiary);
   --color-tertiary-container: var(--c-tertiary-container);
   --color-on-tertiary-container: var(--c-on-tertiary-container);
-  --color-error: var(--c-error);
-  --color-on-error: var(--c-on-error);
-  --color-error-container: var(--c-error-container);
-  --color-on-error-container: var(--c-on-error-container);
   --color-background: var(--c-background);
   --color-on-background: var(--c-on-background);
   --color-surface: var(--c-surface);
@@ -152,20 +205,30 @@
   --color-inverse-surface: var(--c-inverse-surface);
   --color-inverse-on-surface: var(--c-inverse-on-surface);
   --color-inverse-primary: var(--c-inverse-primary);
-  --color-shadow: var(--c-shadow);
-  --color-cobalt-accent: #1e5eff;
-  --color-success: #10b981;
-  --color-on-success: #052e16;
-  --color-success-container: #064e3b;
-  --color-on-success-container: #a7f3d0;
-  --color-warning: #f59e0b;
-  --color-on-warning: #451a03;
-  --color-warning-container: #78350f;
-  --color-on-warning-container: #fde68a;
-  --color-info: #38bdf8;
-  --color-on-info: #082f49;
-  --color-info-container: #0c4a6e;
-  --color-on-info-container: #bae6fd;
+  /* Every role below reads a per-mode token: the status colours used to be
+     literals here, which is how light mode inherited the dark palette's mid
+     tones and a warning label landed at 1.9:1 on the paper. */
+  --color-cobalt-accent: var(--c-cobalt-accent);
+  --color-focus: var(--c-focus);
+  --color-success: var(--c-success);
+  --color-on-success: var(--c-on-success);
+  --color-success-container: var(--c-success-container);
+  --color-on-success-container: var(--c-on-success-container);
+  --color-warning: var(--c-warning);
+  --color-on-warning: var(--c-on-warning);
+  --color-warning-container: var(--c-warning-container);
+  --color-on-warning-container: var(--c-on-warning-container);
+  --color-error: var(--c-error);
+  --color-on-error: var(--c-on-error);
+  --color-error-container: var(--c-error-container);
+  --color-on-error-container: var(--c-on-error-container);
+  --color-info: var(--c-info);
+  --color-on-info: var(--c-on-info);
+  --color-info-container: var(--c-info-container);
+  --color-on-info-container: var(--c-on-info-container);
+  --color-code: var(--c-code-bg);
+  --color-on-code: var(--c-code-ink);
+  --color-scrim: var(--c-scrim);
 
   --font-display: "Space Grotesk", sans-serif;
   --font-headline: "Space Grotesk", sans-serif;
@@ -174,6 +237,8 @@
   --font-label: "Instrument Sans", sans-serif;
   --font-mono: "Space Mono", monospace;
 
+  /* The floor for functional text is 12px: an 11px label is not readable at
+     arm's length on a laptop, and nothing here is decoration. */
   --text-display-lg: 36px;
   --text-display-lg--line-height: 44px;
   --text-display-lg--letter-spacing: -0.5px;
@@ -196,32 +261,33 @@
   --text-title-md: 14px;
   --text-title-md--line-height: 20px;
   --text-title-md--font-weight: 600;
-  --text-body-md: 14px;
-  --text-body-md--line-height: 22px;
-  --text-body-sm: 12px;
-  --text-body-sm--line-height: 18px;
+  --text-body-md: 15px;
+  --text-body-md--line-height: 24px;
+  --text-body-sm: 13px;
+  --text-body-sm--line-height: 20px;
   --text-label-lg: 13px;
   --text-label-lg--line-height: 18px;
   --text-label-lg--letter-spacing: 0.1px;
   --text-label-lg--font-weight: 500;
-  --text-label-sm: 11px;
-  --text-label-sm--line-height: 14px;
-  --text-label-sm--letter-spacing: 0.2px;
+  --text-label-sm: 12px;
+  --text-label-sm--line-height: 16px;
+  --text-label-sm--letter-spacing: 0.1px;
   --text-label-sm--font-weight: 500;
   --text-mono-md: 13px;
   --text-mono-md--line-height: 20px;
-  --text-mono-sm: 11px;
+  --text-mono-sm: 12px;
   --text-mono-sm--line-height: 16px;
 
-  /* v4 reads these names for rounded-{sm,md,lg,xl,2xl}. There is no key a bare
-     `rounded` consults — it is a fixed 0.25rem — so controls use `rounded` and
-     surfaces use `rounded-md` and up; the design's 8px step has no token here. */
-  --radius-sm: 4px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 24px;
-  --radius-2xl: 32px;
+  /* One radius per nesting level: 4 on a control, 8 on a surface inside the
+     shell, 12 on the shell's own panels. */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 24px;
 
+  --spacing-gutter-2xs: 2px;
   --spacing-gutter-xs: 4px;
   --spacing-gutter-sm: 8px;
   --spacing-gutter-md: 16px;
@@ -230,18 +296,88 @@
   --spacing-section: 48px;
   --spacing-page-margin: 24px;
 
+  /* The transcript column and the reading measure: the pane caps, the gutters
+     grow, the measure does not. */
+  --container-pane: 1120px;
+  --container-reading: 68ch;
+  --container-rail: 248px;
+
+  --shadow-keycap: var(--c-shadow-keycap);
+  --shadow-panel: var(--c-shadow-panel);
+
   --ease-state-change: ease-out;
   --ease-surface-enter: cubic-bezier(0.2, 0, 0, 1);
-  --ease-surface-exit: cubic-bezier(0.3, 0, 1, 1);
+  --ease-surface-exit: cubic-bezier(0.3, 0, 0, 1);
+
+  --dur-micro: 120ms;
+  --dur-state: 180ms;
+  --dur-enter: 220ms;
+}
+
+@utility duration-micro {
+  transition-duration: var(--dur-micro);
 }
 
 @utility duration-state-change {
-  transition-duration: 100ms;
+  transition-duration: var(--dur-state);
+}
+
+@utility duration-enter {
+  transition-duration: var(--dur-enter);
+  transition-timing-function: var(--ease-surface-enter);
+}
+
+/* A keycap: the control sits on a 2px edge of its own and presses into it.
+   The edge is a hard offset, never a blur, and in dark it is a lighter step of
+   the same surface rather than a shadow that would not be visible. */
+@utility keycap {
+  box-shadow: var(--c-shadow-keycap);
+  &:active:not(:disabled) {
+    transform: translateY(2px);
+    box-shadow: none;
+  }
+}
+
+/* The 44px hit target around a 32px control, without growing the row it sits in. */
+@utility hit {
+  position: relative;
+  &::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
 }
 
 @layer base {
+  html {
+    overflow-x: clip;
+  }
   body {
     @apply bg-background text-on-background font-body text-body-md antialiased;
+    overflow-x: clip;
+    caret-color: var(--color-cobalt-accent);
+    scrollbar-color: var(--color-outline) transparent;
+  }
+  /* One focus ring for the whole app, appearing instantly, inset where a
+     control has no room outside its own edge. */
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  /* A file input lives inside its label and is itself hidden, so the ring has
+     no box to land on: it goes on the control the eye is actually on. */
+  label:has(> input[type="file"]:focus-visible) {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--color-secondary-container);
+    color: var(--color-on-secondary-container);
+  }
+  h1, h2, h3, h4 {
+    overflow-wrap: break-word;
+    min-width: 0;
+    text-wrap: balance;
   }
   /* The design's icon normalization: the glyph is a square em-box, so an inline
      icon never stretches a row it sits in. */
@@ -257,5 +393,13 @@
     font-feature-settings: "liga";
     -webkit-font-smoothing: antialiased;
     vertical-align: middle;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 1ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 1ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }

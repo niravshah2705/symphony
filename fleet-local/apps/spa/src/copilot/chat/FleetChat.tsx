@@ -13,6 +13,7 @@ import { api } from '../../api';
 import type { PendingInterrupt, ThreadMessage } from '../../types';
 import { useWorkspaceValue } from '../workspaceContext';
 import { MessageList } from './MessageList';
+import { InterruptCard } from './InterruptCard';
 import { useCustomEvents } from './useCustomEvents';
 import { Composer } from '../composer/Composer';
 import { QueueStrip } from '../composer/QueueStrip';
@@ -234,6 +235,7 @@ function ChatSurface() {
         store={store}
         seeding={seeding || !isReady}
         errorText={errorText}
+        agentLabel={modelOption?.label ?? ws.model}
         queue={<QueueStrip running={running} startedAt={runStartedAt} queued={queue} />}
         interrupts={interruptSlot}
       />
@@ -333,55 +335,4 @@ function toTranscriptMessages(history: ThreadMessage[]): Message[] {
     }
   }
   return out;
-}
-
-function InterruptCard({
-  auth,
-  question,
-  onAnswer,
-  onCancel,
-}: {
-  auth: boolean;
-  question: string;
-  onAnswer: (text: string) => void;
-  onCancel: () => void;
-}) {
-  const [text, setText] = useState('');
-  return (
-    <div className="rounded-lg border border-warning/50 bg-warning-container/20 dark:bg-warning-container/30 px-gutter-md py-gutter-md flex flex-col gap-gutter-sm">
-      <div className="flex items-center gap-gutter-sm font-label text-label-lg text-on-surface">
-        <span className="material-symbols-outlined text-body-md text-warning" aria-hidden="true">
-          {auth ? 'lock' : 'help'}
-        </span>
-        {auth ? 'Authentication required' : 'The agent is waiting for your answer'}
-      </div>
-      <p className="font-body text-body-sm text-on-surface whitespace-pre-wrap">{question}</p>
-      <div className="flex flex-wrap items-center gap-gutter-sm">
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && text.trim() !== '') onAnswer(text.trim());
-          }}
-          placeholder={auth ? 'Paste the confirmation and press Enter' : 'Type your answer'}
-          className="flex-1 min-w-40 rounded bg-surface-container-lowest dark:bg-surface-container border border-outline-variant px-gutter-sm py-1 font-body text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-cobalt-accent/60"
-        />
-        <button
-          type="button"
-          disabled={text.trim() === ''}
-          onClick={() => onAnswer(text.trim())}
-          className="rounded px-gutter-md py-1 font-label text-label-lg bg-primary text-on-primary disabled:opacity-40 transition-opacity duration-state-change"
-        >
-          Answer
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="rounded px-gutter-md py-1 font-label text-label-lg border border-outline-variant text-on-surface-variant hover:bg-surface-container transition-colors duration-state-change"
-        >
-          Cancel run
-        </button>
-      </div>
-    </div>
-  );
 }

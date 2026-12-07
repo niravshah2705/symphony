@@ -8,6 +8,7 @@ import { McpPopover } from './McpPopover';
 import { SkillsPopover } from './SkillsPopover';
 import { TelemetryRow } from './TelemetryRow';
 import { useVoiceMic } from './useVoiceMic';
+import { btnDanger, btnPressed, btnPrimary, btnQuiet, btnSecondary, btnSquare, num } from '../ui/controls';
 
 interface Props {
   /** Transcript still seeding or the runtime agent not synced yet. */
@@ -32,18 +33,14 @@ interface Props {
 
 type Popover = 'commands' | 'mcp' | 'skills' | null;
 
-const chipClass =
-  'inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded bg-surface-container border border-outline-variant text-on-surface hover:border-cobalt-accent transition-colors duration-state-change cursor-pointer';
-const squareClass =
-  'inline-flex items-center justify-center w-8 h-8 rounded bg-surface-container border border-outline-variant text-on-surface-variant hover:text-on-surface cursor-pointer transition-colors duration-state-change';
-
-// The full composer of the design: drag-and-drop attachments (the CopilotKit
-// useAttachments state — validated against the BFF's MIME allowlist and 5 MB
-// cap, consumed into AG-UI content parts on send), the preloaded /commands
-// palette with caret insertion, capability-count chips opening the MCP and
-// skills popovers, the queue-aware Enter/Send/Queue behavior, and the model +
-// token telemetry row. The mic renders only when the mount advertises
-// transcription; Esc stops a live run.
+// The composer: one well for the input, one toolbar inside it for the actions,
+// one quiet line under it for the commands, the capabilities and the telemetry.
+// The full capability set is unchanged — drag-and-drop attachments (the
+// CopilotKit useAttachments state, validated against the BFF's MIME allowlist
+// and 5 MB cap, consumed into AG-UI content parts on send), the /commands
+// palette with caret insertion and Tab completion, the MCP and skills popovers,
+// the queue-aware Enter/Send/Queue behaviour, dictation when the mount
+// advertises transcription, and Esc to stop a live run.
 export function Composer({
   disabled,
   running,
@@ -161,9 +158,11 @@ export function Composer({
     return true;
   }
 
+  const over = text.length > MAX_INPUT_CHARS;
+
   return (
-    <div ref={containerRef} className="border-t border-outline-variant bg-surface-container-lowest px-gutter-md py-gutter-md">
-      <div className="max-w-3xl mx-auto flex flex-col gap-gutter-sm relative">
+    <div ref={containerRef} className="sticky bottom-0 z-10 shrink-0 border-t border-outline-variant bg-surface-container-low px-gutter-md lg:px-gutter-lg py-gutter-md">
+      <div className="max-w-pane flex flex-col gap-gutter-sm relative">
         {popover === null ? null : (
           <button
             type="button"
@@ -180,99 +179,54 @@ export function Composer({
           <SkillsPopover open={popover === 'skills'} onClose={() => setPopover(null)} capabilities={capabilities} />
         ) : null}
 
-        {blocked ? <p className="font-label text-label-lg text-warning">{blockedDetail}</p> : null}
+        {blocked ? (
+          <p role="status" className="border-l-2 border-warning pl-gutter-sm font-body text-body-md text-on-surface">
+            {blockedDetail}
+          </p>
+        ) : null}
         {notice ? (
-          <div className="flex items-center justify-between gap-gutter-sm rounded bg-error-container/40 px-gutter-sm py-gutter-xs">
-            <p className="font-body text-body-sm text-on-error-container">{notice}</p>
-            <button type="button" onClick={() => setNotice('')} aria-label="Dismiss" className="text-on-error-container cursor-pointer">
-              <span className="material-symbols-outlined text-body-sm" aria-hidden="true">close</span>
+          <div role="alert" className="border-l-2 border-error pl-gutter-sm flex items-start justify-between gap-gutter-sm">
+            <p className="font-body text-body-md text-on-surface">{notice}</p>
+            <button type="button" onClick={() => setNotice('')} aria-label="Dismiss message" className="hit inline-flex items-center justify-center w-8 h-8 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container active:bg-surface-container-high transition-colors duration-micro cursor-pointer">
+              <span className="material-symbols-outlined text-body-md" aria-hidden="true">close</span>
             </button>
           </div>
         ) : null}
-
-        <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-          <div className="flex flex-wrap items-center gap-gutter-xs">
-            {capabilities ? (
-              <>
-                <button type="button" onClick={() => setPopover((p) => (p === 'mcp' ? null : 'mcp'))} className={chipClass}>
-                  <span className="w-2 h-2 rounded-full bg-success" aria-hidden="true" />
-                  <span className="font-mono text-mono-sm">{capabilities.counts.mcpServers} MCP servers</span>
-                </button>
-                <button type="button" onClick={() => setPopover((p) => (p === 'skills' ? null : 'skills'))} className={chipClass}>
-                  <span className="material-symbols-outlined text-body-md text-info" aria-hidden="true">extension</span>
-                  <span className="font-mono text-mono-sm">
-                    {capabilities.counts.skills} skills · {capabilities.counts.plugins} plugins
-                  </span>
-                </button>
-              </>
-            ) : null}
-            <button
-              type="button"
-              aria-pressed={allowQueue}
-              onClick={onToggleAllowQueue}
-              className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border cursor-pointer transition-colors duration-state-change ${
-                allowQueue ? 'bg-primary-container/25 border-cobalt-accent/40 text-on-surface' : 'bg-surface-container border-outline-variant text-on-surface-variant'
-              }`}
-            >
-              <span className="material-symbols-outlined text-body-md text-primary" aria-hidden="true">queue</span>
-              <span className="font-mono text-mono-sm">Allow Queue: {allowQueue ? 'ON' : 'OFF'}</span>
-            </button>
-          </div>
-          <TelemetryRow model={model} contextWindow={contextWindow} usage={usage} />
-        </div>
-
-        <div className="flex flex-wrap items-center gap-gutter-xs">
-          <button
-            type="button"
-            onClick={() => setPopover((p) => (p === 'commands' ? null : 'commands'))}
-            className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border cursor-pointer transition-colors duration-state-change ${
-              popover === 'commands' ? 'bg-primary-container/25 border-cobalt-accent/40 text-primary' : 'bg-surface-container border-outline-variant text-on-surface hover:border-cobalt-accent'
-            }`}
-          >
-            <span className="material-symbols-outlined text-body-sm" aria-hidden="true">terminal</span>
-            <span className="font-mono text-mono-sm">/commands</span>
-          </button>
-          {QUICK_COMMANDS.map((command) => (
-            <button key={command} type="button" onClick={() => pickCommand(`${command} `)} className={chipClass}>
-              <span className="font-mono text-mono-sm">{command}</span>
-            </button>
-          ))}
-        </div>
 
         <div
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={(event) => void handleDrop(event)}
-          className={`rounded-md bg-surface-container-low border p-gutter-md flex flex-col gap-gutter-sm transition-colors duration-state-change focus-within:border-cobalt-accent ${
-            dragOver ? 'border-cobalt-accent' : 'border-outline-variant'
+          className={`rounded-lg bg-surface-container p-gutter-md flex flex-col gap-gutter-sm transition-colors duration-micro motion-reduce:transition-none ${
+            dragOver ? 'ring-2 ring-cobalt-accent' : ''
           }`}
         >
-          <div className="flex flex-wrap items-center gap-gutter-xs">
-            {attachments.map((att) => (
-              <span
-                key={att.id}
-                className="inline-flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs rounded bg-surface-container-high border border-outline-variant text-on-surface"
-              >
-                <span className="material-symbols-outlined text-body-md text-info" aria-hidden="true">
-                  {att.type === 'image' ? 'image' : att.type === 'audio' ? 'graphic_eq' : 'description'}
-                </span>
-                <span className="font-mono text-mono-sm">
-                  {att.filename ?? 'file'} {att.status === 'ready' ? '(linked)' : '(linking…)'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => removeAttachment(att.id)}
-                  aria-label={`Remove ${att.filename ?? 'attachment'}`}
-                  className="inline-flex items-center justify-center text-on-surface-variant hover:text-on-surface cursor-pointer"
+          {attachments.length === 0 ? null : (
+            <ul className="flex flex-wrap gap-gutter-sm">
+              {attachments.map((att) => (
+                <li
+                  key={att.id}
+                  className="inline-flex items-center gap-gutter-xs rounded-sm bg-surface-container-high px-gutter-xs py-gutter-2xs max-w-full"
                 >
-                  <span className="material-symbols-outlined text-body-sm" aria-hidden="true">close</span>
-                </button>
-              </span>
-            ))}
-            {attachments.length === 0 ? (
-              <span className="font-body text-body-sm text-on-surface-variant">Drag &amp; drop images or files to link in chat</span>
-            ) : null}
-          </div>
+                  <span className="material-symbols-outlined text-body-sm text-on-surface-variant" aria-hidden="true">
+                    {att.type === 'image' ? 'image' : att.type === 'audio' ? 'graphic_eq' : 'description'}
+                  </span>
+                  <span className={`truncate ${num} text-on-surface`}>{att.filename ?? 'file'}</span>
+                  <span className="font-label text-label-sm text-on-surface-variant">
+                    {att.status === 'ready' ? 'linked' : 'linking'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(att.id)}
+                    aria-label={`Remove ${att.filename ?? 'attachment'}`}
+                    className="hit inline-flex items-center justify-center w-8 h-8 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container active:bg-surface-container-high transition-colors duration-micro cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-body-sm" aria-hidden="true">close</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
 
           <textarea
             ref={textareaRef}
@@ -299,27 +253,18 @@ export function Composer({
             disabled={disabled || blocked}
             placeholder={
               blocked
-                ? 'Organisation cannot run agents right now'
+                ? 'This organisation cannot run agents right now'
                 : disabled
-                  ? 'Connecting…'
-                  : 'Type /command, @path/to/file, or drag an image here…'
+                  ? 'Connecting to the agent'
+                  : 'Type a prompt, /command, or @path/to/file. Drop an image to link it.'
             }
-            className="w-full resize-none bg-transparent border-0 p-0 focus:outline-none font-body text-body-md text-on-surface placeholder:text-on-surface-variant"
+            aria-label="Message the agent"
+            className="w-full resize-none bg-transparent border-b border-outline pb-gutter-xs p-0 font-body text-body-md text-on-surface placeholder:text-on-surface-variant disabled:cursor-not-allowed"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-gutter-sm pt-gutter-xs">
-            <span className={`font-mono text-mono-sm ${text.length > MAX_INPUT_CHARS ? 'text-warning' : 'text-on-surface-variant'}`}>
-              {text.length.toLocaleString()} / {MAX_INPUT_CHARS.toLocaleString()}
-            </span>
-            <div className="flex items-center gap-gutter-sm">
-              <span className="hidden sm:inline font-body text-body-sm text-on-surface-variant">
-                {running && allowQueue
-                  ? 'Enter to queue · Shift+Enter for a new line'
-                  : running
-                    ? 'Run in progress — stop it or turn on Allow Queue'
-                    : 'Enter to send · Shift+Enter for a new line'}
-              </span>
-              <label className={`${squareClass} ${disabled || blocked ? 'opacity-40 pointer-events-none' : ''}`} title="Attach a file (5 MB max)">
+            <div className="flex flex-wrap items-center gap-gutter-xs">
+              <label className={`${btnSquare} ${disabled || blocked ? 'opacity-50 pointer-events-none' : ''}`} title="Attach a file (5 MB max)">
                 <span className="material-symbols-outlined text-title-md" aria-hidden="true">attach_file</span>
                 <input
                   ref={fileInputRef}
@@ -334,33 +279,51 @@ export function Composer({
                 <button
                   type="button"
                   onClick={voice.toggle}
-                  aria-label={voice.recording ? 'Stop dictation' : 'Voice input'}
-                  title={voice.recording ? 'Stop dictation' : 'Voice input'}
-                  className={`${squareClass} ${voice.recording ? 'border-cobalt-accent text-primary' : ''}`}
+                  aria-label={voice.recording ? 'Stop dictation' : 'Dictate'}
+                  aria-pressed={voice.recording}
+                  title={voice.recording ? 'Stop dictation' : 'Dictate'}
+                  className={`${btnSquare} ${voice.recording ? btnPressed : ''}`}
                 >
                   <span className="material-symbols-outlined text-title-md" aria-hidden="true">
                     {voice.recording ? 'stop_circle' : 'mic'}
                   </span>
                 </button>
               ) : null}
+              <button
+                type="button"
+                aria-pressed={allowQueue}
+                onClick={onToggleAllowQueue}
+                className={`${btnQuiet} ${allowQueue ? btnPressed : ''}`}
+                title="Let a prompt typed during a run wait and send itself after it"
+              >
+                <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                  {allowQueue ? 'checklist' : 'playlist_add'}
+                </span>
+                Queue next prompts
+              </button>
+              <span className={`${num} ${over ? 'text-warning' : 'text-on-surface-variant'}`}>
+                {text.length.toLocaleString()} / {MAX_INPUT_CHARS.toLocaleString()}
+                {over ? ' over' : ''}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-gutter-sm">
+              <span className="hidden lg:inline font-body text-body-sm text-on-surface-variant">
+                {running && allowQueue
+                  ? 'Enter queues this prompt, Shift+Enter adds a line'
+                  : running
+                    ? 'Turn on Queue next prompts, or stop the run to send'
+                    : 'Enter sends, Shift+Enter adds a line'}
+              </span>
               {running ? (
                 <>
                   {allowQueue ? (
-                    <button
-                      type="button"
-                      onClick={enqueue}
-                      disabled={disabled || text.trim() === ''}
-                      className="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity duration-state-change disabled:opacity-40"
-                    >
-                      <span className="font-label text-label-lg">Queue</span>
+                    <button type="button" onClick={enqueue} disabled={disabled || text.trim() === ''} className={btnSecondary}>
+                      Queue
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    onClick={onStop}
-                    className="inline-flex items-center gap-gutter-xs rounded px-gutter-md py-1 font-label text-label-lg bg-error text-on-error hover:opacity-90 transition-opacity duration-state-change"
-                  >
-                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">stop_circle</span>
+                  <button type="button" onClick={onStop} className={btnDanger}>
+                    <span className="material-symbols-outlined text-body-md" aria-hidden="true">stop_circle</span>
                     Stop
                   </button>
                 </>
@@ -369,13 +332,58 @@ export function Composer({
                   type="button"
                   onClick={submit}
                   disabled={disabled || blocked || uploading || (text.trim() === '' && attachments.filter((a) => a.status === 'ready').length === 0)}
-                  className="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary hover:opacity-90 transition-opacity duration-state-change disabled:opacity-40"
+                  className={btnPrimary}
                 >
-                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">send</span>
-                  <span className="font-label text-label-lg">Send</span>
+                  <span className="material-symbols-outlined text-body-md" aria-hidden="true">send</span>
+                  Send
                 </button>
               )}
             </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-gutter-md">
+          <div className="flex flex-wrap items-center gap-gutter-xs">
+            <button
+              type="button"
+              onClick={() => setPopover((p) => (p === 'commands' ? null : 'commands'))}
+              aria-expanded={popover === 'commands'}
+              className={`${btnQuiet} ${popover === 'commands' ? 'bg-surface-container-high text-on-surface' : ''}`}
+            >
+              <span className="material-symbols-outlined text-body-md" aria-hidden="true">terminal</span>
+              Commands
+            </button>
+            {QUICK_COMMANDS.map((command) => (
+              <button key={command} type="button" onClick={() => pickCommand(`${command} `)} className={`${btnQuiet} ${num}`}>
+                {command}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-gutter-md">
+            {capabilities ? (
+              <div className="flex flex-wrap items-center gap-gutter-xs">
+                <button
+                  type="button"
+                  onClick={() => setPopover((p) => (p === 'mcp' ? null : 'mcp'))}
+                  aria-expanded={popover === 'mcp'}
+                  className={`${btnQuiet} ${popover === 'mcp' ? 'bg-surface-container-high text-on-surface' : ''}`}
+                >
+                  <span className="material-symbols-outlined text-body-md" aria-hidden="true">hub</span>
+                  <span className="font-label text-label-sm">{capabilities.counts.mcpServers} MCP servers</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPopover((p) => (p === 'skills' ? null : 'skills'))}
+                  aria-expanded={popover === 'skills'}
+                  className={`${btnQuiet} ${popover === 'skills' ? 'bg-surface-container-high text-on-surface' : ''}`}
+                >
+                  <span className="material-symbols-outlined text-body-md" aria-hidden="true">extension</span>
+                  <span className="font-label text-label-sm">{capabilities.counts.skills} skills, {capabilities.counts.plugins} plugins</span>
+                </button>
+              </div>
+            ) : null}
+            <TelemetryRow model={model} contextWindow={contextWindow} usage={usage} />
           </div>
         </div>
       </div>
