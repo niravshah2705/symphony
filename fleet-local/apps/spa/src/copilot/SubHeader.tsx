@@ -3,8 +3,6 @@ import type { ModelOption, Session } from '../types';
 
 interface Props {
   projectName: string;
-  workflowVisible: boolean;
-  onToggleWorkflow: () => void;
   models: ModelOption[];
   model: string;
   onModel: (model: string) => void;
@@ -16,7 +14,7 @@ interface Props {
   onNewChat: () => void;
 }
 
-export function SubHeader({ projectName, workflowVisible, onToggleWorkflow, models, model, onModel, modelLocked, sessions, activeThreadId, onResume, onNewChat }: Props) {
+export function SubHeader({ projectName, models, model, onModel, modelLocked, sessions, activeThreadId, onResume, onNewChat }: Props) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   return (
     <div className="border-b border-outline-variant px-gutter-lg py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-container-low/50">
@@ -34,7 +32,7 @@ export function SubHeader({ projectName, workflowVisible, onToggleWorkflow, mode
           aria-label="Agent"
           className="rounded bg-surface-container border border-outline-variant px-gutter-sm py-gutter-xs font-label text-label-sm text-on-surface focus:outline-none focus:border-cobalt-accent/60 disabled:opacity-50"
         >
-          {models.length === 0 ? <option value={model}>mock-gpt</option> : null}
+          {models.length === 0 ? <option value="">No agent attached yet</option> : null}
           {models.map((m) => (
             <option key={m.id} value={m.id} title={m.hitl ? 'This agent pauses for your approval before it uses an outside tool.' : undefined}>
               {m.label}
@@ -93,25 +91,6 @@ export function SubHeader({ projectName, workflowVisible, onToggleWorkflow, mode
             </>
           ) : null}
         </div>
-        <span className="ml-gutter-sm inline-flex items-center px-gutter-sm py-0.5 rounded bg-surface-container-high border border-outline-variant">
-          <span className="font-mono text-mono-sm text-primary dark:text-info">LiteLLM topic governance</span>
-        </span>
-      </div>
-
-      <div className="flex items-center gap-gutter-sm">
-        <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded bg-success-container text-on-success-container">
-          <span className="w-1.5 h-1.5 rounded-full bg-success" aria-hidden="true" />
-          <span className="font-label text-label-sm">Reviewed docs only</span>
-        </span>
-        <button
-          type="button"
-          onClick={onToggleWorkflow}
-          aria-pressed={workflowVisible}
-          className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded bg-surface-container border border-outline-variant text-on-surface hover:border-cobalt-accent transition-colors duration-state-change cursor-pointer"
-        >
-          <span className="material-symbols-outlined text-body-md" aria-hidden="true">schema</span>
-          <span className="font-label text-label-sm">{workflowVisible ? 'Hide workflow' : 'Show workflow'}</span>
-        </button>
       </div>
     </div>
   );

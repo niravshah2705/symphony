@@ -28,11 +28,8 @@ export function TopHeader({ user, connected, onSignIn, onSignOut, onToggleNav }:
         </div>
       </div>
 
-      <div className="hidden md:flex items-center gap-gutter-xs text-on-surface-variant">
-        <span className="font-body text-body-sm">Workspace</span>
-        <span className="material-symbols-outlined text-body-sm" aria-hidden="true">chevron_right</span>
-        <span className="font-label text-label-lg text-on-surface">Agent workspace</span>
-      </div>
+      {/* No breadcrumb here: the sub-header one row below already reads
+          "Workspace > <project>", and the rail marks the current view. */}
 
       <div className="flex items-center gap-gutter-sm">
         {user ? (

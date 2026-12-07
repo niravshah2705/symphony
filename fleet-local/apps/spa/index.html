@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Fleet — KAgent control plane</title>
+    <!-- Apply the stored palette before the first paint. The theme is a class on
+         <html>, so without this every load flashes light and every tab that does
+         not mount the toggle (onboarding, costs) would stay light forever.
+         'fleet-theme' and the dark default must match useTheme() in
+         src/copilot/ThemeToggle.tsx. -->
+    <script>
+      try {
+        document.documentElement.classList.toggle('dark', localStorage.getItem('fleet-theme') !== 'light');
+      } catch {
+        document.documentElement.classList.add('dark');
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

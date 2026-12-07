@@ -1,37 +1,56 @@
+/* The house palette IS the Cobalt palette: every var reads a theme token, so the
+   one `.dark` class on <html> re-skins the tabs that have not been redesigned
+   (onboarding, costs, credentials) instead of leaving them stuck in the old dark
+   theme while the chat flips. Status colors keep hand-tuned pairs because the
+   tokens ship one value per role, and #10b981 on near-white is not a readable
+   badge. */
 :root {
-  --bg: #0f1115;
-  --panel: #171a21;
-  --panel-2: #1f242e;
-  --border: #2a3140;
-  --text: #e6e9ef;
-  --muted: #9aa4b2;
+  --bg: var(--c-background);
+  --panel: var(--c-surface-container-low);
+  --panel-2: var(--c-surface-container);
+  --border: var(--c-outline-variant);
+  --text: var(--c-on-surface);
+  --muted: var(--c-on-surface-variant);
+  --accent: var(--c-cobalt-accent);
+  --ok: #067647;
+  --warn: #8a5a00;
+  --err: #ba1a1a;
+  --radius: 10px;
+}
+
+.dark {
   --accent: #4f8cff;
   --ok: #3fb950;
   --warn: #d29922;
   --err: #f85149;
-  --radius: 10px;
 }
 
 * {
   box-sizing: border-box;
 }
 
+/* Typography belongs to the theme (theme/tokens.css sets the body face from the
+   type scale); this rule only resets the UA margin. */
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
 }
 
-h1, h2, h3 {
+/* Element defaults for the tabs that still use the house markup. They stop at the
+   two redesigned surfaces: `.aui-root` (the assistant-ui thread) and `.cobalt`
+   (the CopilotKit workspace), whose components carry their own theme utilities —
+   unlayered element rules outrank every Tailwind utility, so without the
+   exclusion the workspace renders as dark admin controls on a light page. */
+h1:not(.cobalt *), h2:not(.cobalt *), h3:not(.cobalt *) {
   margin: 0 0 8px;
   font-weight: 600;
 }
 
-h2 { font-size: 18px; }
-h3 { font-size: 15px; margin-top: 20px; }
+h2:not(.cobalt *) { font-size: 18px; }
+h3:not(.cobalt *) { font-size: 15px; margin-top: 20px; }
 
-a { color: var(--accent); }
+a:not(.cobalt *) { color: var(--accent); }
 
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
@@ -62,9 +81,11 @@ a { color: var(--accent); }
   gap: 12px;
 }
 
-/* The house control styles stop at the chat: inside `.aui-root` the vendored
-   stylesheet owns every control (see assistant-ui/ui/aui-theme.css). */
-button:not(.aui-root *), .button {
+/* The house control styles stop at the two redesigned surfaces: inside
+   `.aui-root` the vendored stylesheet owns every control (see
+   assistant-ui/ui/aui-theme.css), and inside `.cobalt` the workspace's own
+   theme utilities do. */
+button:not(.aui-root *):not(.cobalt *), .button {
   font: inherit;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -76,7 +97,7 @@ button:not(.aui-root *), .button {
   display: inline-block;
 }
 
-button:not(.aui-root *):disabled { opacity: 0.5; cursor: not-allowed; }
+button:not(.aui-root *):not(.cobalt *):disabled { opacity: 0.5; cursor: not-allowed; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.ghost, .ghost { background: transparent; }
 button.link { background: none; border: none; color: var(--accent); padding: 0; cursor: pointer; }
@@ -86,7 +107,7 @@ button.link { background: none; border: none; color: var(--accent); padding: 0; 
 button.danger { background: transparent; color: var(--err); border-color: var(--err); }
 button.danger:not(:disabled):hover { background: rgba(248, 81, 73, 0.14); }
 
-input:not(.aui-root *), select:not(.aui-root *), textarea:not(.aui-root *) {
+input:not(.aui-root *):not(.cobalt *), select:not(.aui-root *):not(.cobalt *), textarea:not(.aui-root *):not(.cobalt *) {
   font: inherit;
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -190,7 +211,7 @@ th { color: var(--muted); font-weight: 500; font-size: 12px; }
 
 .trace-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .trace-list li { display: flex; gap: 12px; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
-code:not(.aui-root *) { background: var(--panel-2); padding: 1px 6px; border-radius: 4px; }
+code:not(.aui-root *):not(.cobalt *) { background: var(--panel-2); padding: 1px 6px; border-radius: 4px; }
 
 @media (max-width: 800px) {
   .chat { grid-template-columns: 1fr; }

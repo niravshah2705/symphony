@@ -133,6 +133,38 @@ export function Shell({
   if (owner && activeOrg?.status !== 'offboarding') tabs.push('credentials');
   if (owner || activeOrg?.status === 'offboarding') tabs.push('offboard');
 
+  function selectOrg(id: string) {
+    setActiveOrgId(id);
+    setConfirmDelete(false);
+    setConfirmName('');
+    setError('');
+  }
+
+  // The chat owns the whole window: its shell carries the header, the workspace
+  // switcher, the sign-out and the theme toggle, so the admin chrome above it
+  // would be a second of each. Its rail links back to the tabs below.
+  if (activeOrg && tab === 'chat') {
+    return (
+      <Workspace
+        key={activeOrg.id}
+        org={activeOrg}
+        orgs={orgs}
+        onSelectOrg={selectOrg}
+        user={user.email}
+        onSignIn={() => undefined}
+        onSignOut={() => void onLogout()}
+        destinations={tabs.filter((t) => t !== 'chat').map((t) => ({ id: t, label: TAB_LABEL[t] }))}
+        activeDestination={tab}
+        onSelectDestination={(id) => {
+          const next = tabs.find((t) => t === id);
+          if (next) openTab(next);
+        }}
+      >
+        <FleetChat />
+      </Workspace>
+    );
+  }
+
   return (
     <div className="shell">
       <header className="topbar">
@@ -141,12 +173,7 @@ export function Shell({
           <select
             className="org-select"
             value={activeOrg?.id ?? ''}
-            onChange={(e) => {
-              setActiveOrgId(e.target.value);
-              setConfirmDelete(false);
-              setConfirmName('');
-              setError('');
-            }}
+            onChange={(e) => selectOrg(e.target.value)}
           >
             {orgs.map((o) => (
               <option key={o.id} value={o.id}>
@@ -273,24 +300,6 @@ export function Shell({
           </nav>
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
-            {tab === 'chat' ? (
-              <Workspace
-                key={activeOrg.id}
-                org={activeOrg}
-                orgs={orgs}
-                onSelectOrg={(id) => {
-                  setActiveOrgId(id);
-                  setConfirmDelete(false);
-                  setConfirmName('');
-                  setError('');
-                }}
-                user={user.email}
-                onSignIn={() => undefined}
-                onSignOut={() => void onLogout()}
-              >
-                <FleetChat />
-              </Workspace>
-            ) : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (
