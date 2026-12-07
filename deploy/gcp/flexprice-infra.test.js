@@ -380,20 +380,18 @@ test('chart and digest inputs are pinned and validated', () => {
     `VERSION must record the chart this module installs (${chartVersion})`);
   assert.match(pinned, /patched_chart_sha256=[0-9a-f]{64}/,
     'VERSION must record the digest of the patched tree, or the patch is unauditable');
-  assert.match(pinned, /patched_chart_source=internal\/ee\/infrastructure\/helm\/flexprice/);
+  assert.match(pinned, /patched_chart_source=flexprice\/infrastructure\/helm\/flexprice/,
+    'the cloud chart must be staged from the repo-tracked copy — the chart the kind install runs');
   assert.match(workflow, /record this in deploy\/flexprice\/VERSION/i,
     'CI prints the sha it pushed; the record has to be updated in the same change');
 });
 
 // The format of the recorded digest is checkable anywhere; its VALUE is only
-// checkable against the tree it was derived from. That checkout is a workstation
-// artifact (`npm run billing:flexprice:bootstrap` creates it), so this skips in CI
-// rather than pretending — and runs, and catches a stale sha, on the machine where
-// someone just bumped the pin.
-const CHART_SRC = path.join(process.env.FLEXPRICE_CHECKOUT
-  || path.join(ROOT, 'deploy', 'flexprice', 'checkout'), 'internal', 'ee', 'infrastructure', 'helm', 'flexprice');
-test('the recorded patched-chart digest reproduces from the pinned checkout',
-  { skip: fs.existsSync(path.join(CHART_SRC, 'Chart.yaml')) ? false : 'no FlexPrice checkout on this machine' }, () => {
+// checkable against the tree it was derived from. That tree is now the
+// repo-tracked chart — always present — so this test never skips, and a chart
+// edit that forgets to re-record the sha fails on the spot.
+const CHART_SRC = path.join(ROOT, 'flexprice', 'infrastructure', 'helm', 'flexprice');
+test('the recorded patched-chart digest reproduces from the tracked chart', () => {
     const chartVersion = block(variablesTf, 'variable "chart_version"').match(/default\s+=\s+"([^"]+)"/)[1];
     const recorded = read('deploy', 'flexprice', 'VERSION').match(/patched_chart_sha256=([0-9a-f]{64})/)[1];
     const out = execFileSync('node', [path.join(ROOT, 'scripts', 'flexprice-stage-chart.js'),
@@ -402,8 +400,8 @@ test('the recorded patched-chart digest reproduces from the pinned checkout',
     const derived = out.match(/chart sha256: ([0-9a-f]{64})/);
     assert.ok(derived, `staging printed no digest:\n${out}`);
     assert.equal(derived[1], recorded,
-      `VERSION records ${recorded} but the pinned tree stages to ${derived[1]}`);
-  });
+      `VERSION records ${recorded} but the tracked chart stages to ${derived[1]}`);
+});
 
 // --- Secrets ------------------------------------------------------------------
 
@@ -488,6 +486,48 @@ test('base.yaml disables the apps and renders the stores itself, in-cluster', ()
   assert.equal(values.temporalConfig.address, 'flexprice-temporal-frontend:7233');
   assert.equal(values.ingress.enabled, false);
   assert.equal(values.networkPolicy.enabled, false);
+});
+
+test('base.yaml is the env-identical cloud twin of values-kind.yaml', () => {
+  const kindValues = YAML.parse(read('deploy', 'flexprice', 'helm', 'values-kind.yaml'));
+
+  // The env block IS the application configuration: one FLEXPRICE_* key per leaf
+  // of the baked config, and a key missing on one side does not fail — it
+  // silently takes the image default (FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED
+  // is exactly that shape of failure: the rollup consumer never subscribes,
+  // meter_usage stays empty, usage invoices read zero, /health stays green).
+  // So the two env maps are pinned key-for-key and value-for-value; anything
+  // genuinely environment-specific must be a values key elsewhere in the file
+  // (sizes, images, storage), not an env divergence.
+  const kindEnv = kindValues.env;
+  const cloudEnv = values.env;
+  assert.deepEqual(Object.keys(cloudEnv).sort(), Object.keys(kindEnv).sort(),
+    'kind and cloud env key sets diverged — a missing key silently takes the image default');
+  for (const key of Object.keys(kindEnv)) {
+    assert.equal(cloudEnv[key], kindEnv[key], `env value drift on ${key}`);
+  }
+
+  // The load-bearing trio this parity exists to keep.
+  assert.equal(cloudEnv.FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED, 'true',
+    'without the bulk rollup switch every fleet event (all via /v1/events/bulk) is metered as zero');
+  assert.equal(values.meterUsageTracking.enabled, true);
+  assert.equal(kindValues.meterUsageTracking.enabled, true);
+
+  // Both files widen the same probe windows through the chart's values seam,
+  // so an upgrade renders what is already running instead of cold-restarting
+  // four databases.
+  for (const [name, v] of [['values-kind', kindValues], ['base.yaml', values]]) {
+    for (const c of ['postgres', 'kafka', 'redis', 'clickhouse']) {
+      for (const p of ['liveness', 'readiness']) {
+        assert.deepEqual(v.infra.probes[c][p], { timeoutSeconds: 20, failureThreshold: 6 },
+          `${name} does not widen ${c} ${p} to 20/6`);
+      }
+    }
+  }
+
+  // Same secret channel on both sides, so a renamed Secret key is a plan-time
+  // failure rather than a pod with an unset env var.
+  assert.deepEqual(values.secretEnv, kindValues.secretEnv);
 });
 
 test('PodSecurity enforces baseline, because restricted refuses the databases', () => {

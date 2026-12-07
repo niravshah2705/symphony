@@ -3,7 +3,9 @@
 The Phase 0 billing spike's dependency: a real FlexPrice install, on this laptop,
 reachable at `http://127.0.0.1:18080`. Nothing here is deployed — that path is
 [`../gcp/terraform-flexprice/`](../gcp/terraform-flexprice/README.md), which
-reconciles the same pinned chart from Terraform state — and nothing here is merged
+reconciles the same pinned chart from Terraform state (the step-by-step mapping of
+this directory's scripts onto that GKE stack, and the deliberate deviations, is
+[`docs/FLEXPRICE_LOCAL_TO_GKE.md`](../../docs/FLEXPRICE_LOCAL_TO_GKE.md)) — and nothing here is merged
 into the root [`compose.yaml`](../../compose.yaml): that file models the Cloud Run
 loopback topology and keeps `npm start` at zero containers. This is a separate
 compose project (`fleet-flexprice`) with its own volumes.

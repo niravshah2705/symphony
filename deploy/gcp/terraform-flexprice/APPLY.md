@@ -37,33 +37,40 @@ terraform apply -target=google_artifact_registry_repository.flexprice_app \
 Then build and push, then apply the rest. CI does exactly this: the job's
 "ensure repos" step is a targeted apply ahead of the image and chart steps.
 
-## 1. Chart and image, from the pinned commit
+## 1. Chart and image
 
-`deploy/flexprice/VERSION` names the commit everything is derived from. Both
-artifacts are built, not pulled — `ghcr.io/flexprice/flexprice` is a private
-package and the chart OCI repo answers 401 to an anonymous token request.
+`deploy/flexprice/VERSION` pins the upstream commit the **image** builds from.
+The **chart** is staged from this repo's tracked copy
+(`flexprice/infrastructure/helm/flexprice`) — the same chart
+`scripts/flexprice-helm.js` installs into kind locally — so the template set the
+dev stack was measured on and the one GKE installs are one artifact. Both are
+built, not pulled — `ghcr.io/flexprice/flexprice` is a private package and the
+chart OCI repo answers 401 to an anonymous token request.
 
 ```bash
-git clone https://github.com/flexprice/flexprice /tmp/flexprice && cd /tmp/flexprice
-git checkout 2152453032098000f8b76b07bc869013313ff338
-
+# From the repo root. The staging strips the un-vendored subchart dependencies,
+# verifies the infra.probes seam (chart 1.12.1+: probe windows are VALUES, not a
+# template patch — see values/base.yaml), and injects placement into the three
+# templates that expose none. It prints the staged tree's sha256.
 node scripts/flexprice-stage-chart.js \
-  --source /tmp/flexprice/internal/ee/infrastructure/helm/flexprice \
-  --out /tmp/staged/flexprice --version 1.10.0+fleet.1        # prints the sha256
-helm lint /tmp/staged/flexprice                       # chart structure
+  --source flexprice/infrastructure/helm/flexprice \
+  --out /tmp/staged/flexprice --version 1.12.1+fleet.1        # prints the sha256
+helm lint /tmp/staged/flexprice --values values/base.yaml     # lint WITH the cloud values
 helm package /tmp/staged/flexprice -d /tmp/pkg
-helm push /tmp/pkg/flexprice-1.10.0+fleet.1.tgz \
+
+# Registry login BEFORE push. Artifact Registry pairs the credential kind with
+# the username: an access token must be presented as `oauth2accesstoken`
+# (`_json_key` only accepts a full service-account key file and 401s on a token).
+gcloud auth print-access-token | helm registry login oci://asia-south1-docker.pkg.dev \
+  --username=oauth2accesstoken --password-stdin
+helm push "/tmp/pkg/flexprice-1.12.1+fleet.1.tgz" \
   oci://asia-south1-docker.pkg.dev/adlc-9e72f/flexprice-chart
 
-helm registry login oci://asia-south1-docker.pkg.dev \
-  --username=_json_key --password="$(gcloud auth print-access-token)"   # before push, not after
-```
-
-The image is a plain Docker build of that checkout, tagged with something
-**meaningful** rather than left to a digest alone:
-
-```bash
-docker build -t asia-south1-docker.pkg.dev/adlc-9e72f/flexprice-app/flexprice-app:v2.1.48-fleet1 .
+# The image is a plain Docker build of the pinned checkout, tagged with something
+# **meaningful** rather than left to a digest alone:
+git clone https://github.com/flexprice/flexprice /tmp/flexprice
+git -C /tmp/flexprice checkout 2152453032098000f8b76b07bc869013313ff338
+docker build -t asia-south1-docker.pkg.dev/adlc-9e72f/flexprice-app/flexprice-app:v2.1.48-fleet1 /tmp/flexprice
 docker push  ...same tag...
 ```
 
@@ -109,8 +116,19 @@ helm template flexprice-infra /tmp/staged/flexprice -n flexprice \
 ```
 
 Expect: four `storageClassName: "<var.storage_class_name>"`, a nodeSelector +
-toleration in all four StatefulSets, and no `timeoutSeconds: 5`/`3` left in the
-infra probes.
+toleration in all four StatefulSets, and every infra probe rendering
+`timeoutSeconds: 20` / `failureThreshold: 6` — values-driven through
+`infra.probes` in `values/base.yaml`, not a template patch. A rendered `5`/`3`
+here means the values widening was lost or the chart moved off the seam.
+
+**After an upgrade from the pre-1.11 chart** (a stack that ran `1.10.0+fleet.1`):
+ClickHouse renames the old unbounded system-log tables to `<name>_0` rather than
+converting them, and they keep their monthly partitions in the merge queue. Drop
+the orphans once, from a `clickhouse-client` against `flexprice-clickhouse`:
+`metric_log_0`, `asynchronous_metric_log_0`, `text_log_0`, `part_log_0`,
+`error_log_0`, `processors_profile_log_0`, `opentelemetry_span_log_0`, plus
+`trace_log` / `query_thread_log` if present. A greenfield install needs none of
+this — the logs are bounded from first boot.
 
 ## 3. Apply, and what the ordering buys
 
@@ -178,10 +196,14 @@ release from what Terraform's state believes.
 * **Changing `storage_class_name` or `static_ip_name` after the first apply.**
   Both are create-before-destroy in effect; renaming the class orphans the PVCs
   that reference the old name. Treat these as immutable.
-* **A chart version bump.** Re-run the staging build, re-record the sha256, and
-  then check the two things the chart may silently stop doing: rendering the
-  namespace bootstrap Job (see the README) and exposing the placement keys the
-  patch assumes.
+* **A chart version bump.** Re-run the staging build from the tracked copy,
+  re-record the sha256, and then check the three things the chart may silently
+  stop doing: rendering the namespace bootstrap Job (see the README), exposing
+  the placement keys the patch assumes, and keeping the `infra.probes` seam the
+  values file relies on — staging fails on a *partial* seam, but a fully
+  reverted seam (literals back in the templates) would stage clean and deploy
+  the fragile windows anyway. That last one is what the `helm template` probe in
+  §2 is for.
 
 ## 6. Destroy
 

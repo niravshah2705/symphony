@@ -51,17 +51,21 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 
 # --- What the GKE stack installs (deploy/gcp/terraform-flexprice) --------------
 #
-# The cloud root installs two artifacts this repo builds from the commit above,
-# and a patched chart is not the upstream chart, so both identities are recorded
-# here rather than inferred.
+# The cloud root installs two artifacts this repo builds — the image from the
+# commit above, the chart from the repo-tracked copy (same 1.12.1 chart the
+# local kind install runs) — and a patched chart is not the upstream chart, so
+# both identities are recorded here rather than inferred.
 #
 # * The chart is staged by `npm run billing:flexprice:stage`
-#   (scripts/flexprice-stage-chart.js): the four un-vendored subchart
-#   dependencies and Chart.lock are dropped (Helm refuses to install a chart
-#   whose deps are not packaged), the hardcoded infra probe timings in
-#   templates/infra/{postgres,kafka,clickhouse,redis}.yaml are widened, and a
-#   global nodeSelector/tolerations block is injected into the three templates
-#   that expose no placement keys. Reasoning in
+#   (scripts/flexprice-stage-chart.js) from `flexprice/infrastructure/helm/flexprice`:
+#   the un-vendored subchart dependencies and Chart.lock are dropped (Helm
+#   refuses to install a chart whose deps are not packaged), and a global
+#   nodeSelector/tolerations block is injected into the three templates
+#   (postgres/kafka/redis) that expose no placement keys. The infra probe
+#   timings are NOT template-patched any more: chart 1.12.1 moved them into
+#   `.Values.infra.probes`, staging detects the seam, leaves the templates
+#   alone, and the widening lives in
+#   deploy/gcp/terraform-flexprice/values/base.yaml. Reasoning in
 #   deploy/gcp/terraform-flexprice/README.md, "What we patch, and why it is
 #   honest".
 # * `patched_chart_sha256` is the digest of the whole staged tree — sorted
@@ -70,13 +74,13 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 #   either the chart or the patch changed and the diff must be re-read, not
 #   re-pushed.
 # * `chart_version` carries a `+fleet.1` build metadata suffix so the staged
-#   chart can never be confused with an upstream `1.10.0` pulled from elsewhere.
+#   chart can never be confused with an upstream chart pulled from elsewhere.
 #   `helm_release.version` pins it exactly.
 # * The image is built into Artifact Registry from the commit above. Its digest
 #   is a `terraform plan` input (`var.image_digest`), is passed on the command
 #   line by the `flexprice_reconcile` job, and is NOT committed here — it is a
 #   registry string, not a source pin, and the `image=` line above stays the
 #   record of what the local stack ran.
-patched_chart_source=internal/ee/infrastructure/helm/flexprice
-patched_chart_version=1.10.0+fleet.1
-patched_chart_sha256=8a07dd6a0b7989d0c563a36537643981d96f8f82ace7cfed4e38eccfbe5728ca
+patched_chart_source=flexprice/infrastructure/helm/flexprice
+patched_chart_version=1.12.1+fleet.1
+patched_chart_sha256=3e6ca1c34951e64d38456744e91cd21c808b1c94edb3632ee99abb52df056fd2
