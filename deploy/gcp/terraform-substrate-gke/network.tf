@@ -57,16 +57,24 @@ resource "google_compute_subnetwork" "subnet" {
 # outside a node, which is why a ClusterIP is undialable from Cloud Run at all.
 #
 # The first /24 of the primary range is set aside for those VIPs so the reservation happens
-# before a node or a pod alias range claims the address. cidrsubnet(…, 12, 0) derives it from
-# var.subnet_primary_cidr rather than hardcoding 10.10.0.0/24: the carve must be inside the
-# range it is carved from, and a literal copied from a defaults-only reading stops being true
-# the moment someone moves the cluster. With the default /20 that is 10.10.0.0/24, of which
-# GCP itself keeps .0-.1 and the last address, so front IPs are allocated from .16 upward.
+# before a node or a pod alias range claims the address. Deriving it from
+# var.subnet_primary_cidr rather than hardcoding 10.10.0.0/24 is the point: a literal copied
+# from a defaults-only reading stops being inside the range the moment someone moves the
+# cluster. With the default /20 that is 10.10.0.0/24, of which GCP itself keeps .0-.1, the
+# gateway, and the broadcast address, so front IPs are allocated from .16 upward.
+#
+# cidrsubnet(…, 4, 0) is NOT the derivation, even though it reads like one: its second argument
+# is bits ADDED to the parent prefix, so 4 gives a /24 only while the parent is a /20 and a /26
+# at /22 — a carve whose size silently changes when someone resizes the subnet is worse than a
+# literal, because it still plans. cidrhost(parent, 0) is the parent's own base address, which
+# for any prefix no longer than /24 is /24-aligned, so appending a fixed /24 yields a range
+# that is both /24-sized and inside the parent. The check below holds the parent at /22 or
+# larger, which is what makes that containment arithmetic rather than a hope.
 #
 # Nothing reserves an address here yet: the fronts themselves are a later phase, and each
 # google_compute_address must be created before the Service that names it.
 locals {
-  front_ip_carve = cidrsubnet(var.subnet_primary_cidr, 12, 0)
+  front_ip_carve = "${cidrhost(var.subnet_primary_cidr, 0)}/24"
 }
 
 # A check rather than a precondition: this constrains an operator-supplied CIDR, and a warning
@@ -76,7 +84,7 @@ locals {
 check "front_ip_carve" {
   assert {
     condition     = try(tonumber(split("/", var.subnet_primary_cidr)[1]) <= 22, false)
-    error_message = "Carving ${local.front_ip_carve} for internal front VIPs leaves little of the ${var.subnet_primary_cidr} primary range for nodes and Direct VPC egress source IPs; a /22 or larger is the floor this was sized against."
+    error_message = "Carving ${local.front_ip_carve} for internal front VIPs leaves little of the ${var.subnet_primary_cidr} primary range for nodes and Direct VPC egress source IPs; a /22 or larger is the floor this was sized against, and it must be no longer than /24 for the carve to sit inside it."
   }
 }
 

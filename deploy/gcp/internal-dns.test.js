@@ -103,7 +103,7 @@ test('both switches are off by themselves, and the suffix is a zone name', () =>
 test('front VIPs are derived from the primary range instead of hardcoded', () => {
   // The literal 10.10.0.0/24 is what the defaults imply, but a carve copied out of a
   // defaults-only reading stops being inside the range as soon as someone moves the cluster.
-  assert.match(gkeNetworkTf, /front_ip_carve = cidrsubnet\(var\.subnet_primary_cidr, 12, 0\)/);
+  assert.match(gkeNetworkTf, /front_ip_carve = "\$\{cidrhost\(var\.subnet_primary_cidr, 0\)\}\/24"/);
   assert.doesNotMatch(gkeNetworkCode, /front_ip_carve\s*=\s*"10\./, 'the carve must not be a literal');
   // A check, not a precondition: this warns about an operator-supplied CIDR instead of
   // refusing a plan nobody broke.
@@ -111,3 +111,57 @@ test('front VIPs are derived from the primary range instead of hardcoded', () =>
   assert.ok(check, 'the carve needs the check that reads it, or it is a local nothing consumes');
   assert.match(check[1], /local\.front_ip_carve/);
 });
+
+// The shape of the carve is arithmetic, and no regex over HCL can tell a /24 from a /32. This
+// reimplements the two Terraform functions involved well enough to catch the class of mistake
+// that actually happened here: cidrsubnet's second argument is bits ADDED to the parent, so the
+// obvious-looking derivation silently changes the carve's SIZE with the subnet's size.
+const ipToInt = (ip) => ip.split('.').reduce((acc, octet) => (acc << 8) + Number(octet), 0) >>> 0;
+const intToIp = (n) => [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.');
+/** cidrhost(cidr, 0): the parent's own base address. */
+const cidrHost0 = (cidr) => {
+  const [base, mask] = [cidr.split('/')[0], Number(cidr.split('/')[1])];
+  return intToIp(ipToInt(base) & (0xffffffff << (32 - mask)) >>> 0);
+};
+/** cidrsubnet(cidr, newbits, 0): a block with newbits MORE prefix bits than the parent. */
+const cidrSubnet0 = (cidr, newbits) => `${cidrHost0(cidr)}/${Number(cidr.split('/')[1]) + newbits}`;
+/** What network.tf computes: a fixed /24 taken from the parent's base address. */
+const frontCarve = (cidr) => `${cidrHost0(cidr)}/24`;
+/** A range is inside its parent only if the parent is at least as wide and shares the base. */
+const inside = (child, parent) =>
+  Number(child.split('/')[1]) >= Number(parent.split('/')[1]) && cidrHost0(child) === cidrHost0(parent);
+
+test('the carve is a /24 on every parent size the check permits', () => {
+  for (const parent of ['10.10.0.0/20', '10.10.0.0/21', '10.10.0.0/22', '10.10.8.0/22']) {
+    assert.equal(frontCarve(parent).split('/')[1], '24', `${parent} must still yield a /24`);
+    assert.ok(inside(frontCarve(parent), parent), `${frontCarve(parent)} must sit inside ${parent}`);
+  }
+  // The default, spelled out: this is the address range the front phase allocates from.
+  assert.equal(frontCarve('10.10.0.0/20'), '10.10.0.0/24');
+});
+
+test('the derivation that looks canonical is the one that silently shrinks', () => {
+  // cidrsubnet(…, 4, 0) reads like "carve a /24" and is one on a /20 — which is exactly why it
+  // survives review. On a /22 it is a /26: 64 addresses, still plans, and the fronts that
+  // exhaust it fail at apply with a quota error that names the address, not the arithmetic.
+  assert.equal(cidrSubnet0('10.10.0.0/20', 4), '10.10.0.0/24');
+  assert.equal(cidrSubnet0('10.10.0.0/22', 4), '10.10.0.0/26');
+  // And the number that was actually committed first is worse than either: 12 bits on a /20 is
+  // a host route, so the carve holds a single address for every front in the fleet.
+  assert.equal(cidrSubnet0('10.10.0.0/20', 12), '10.10.0.0/32');
+});
+
+test('the check floor is what keeps the carve inside the range', () => {
+  // Below the floor the check warns; the /24 still fits, so the check is about capacity and not
+  // correctness — which is the right severity for an operator-supplied value.
+  assert.ok(inside(frontCarve('10.10.0.0/24'), '10.10.0.0/24'));
+  // At /25 and beyond the parent is narrower than the carve, and nothing but the check's floor
+  // stands between that and a reservation Terraform happily creates outside the subnet.
+  assert.equal(inside(frontCarve('10.10.0.0/25'), '10.10.0.0/25'), false);
+  const floor = /tonumber\(split\("\/", var\.subnet_primary_cidr\)\[1\]\) <= (\d+)/.exec(checkCondition());
+  assert.ok(Number(floor[1]) <= 24, 'the floor must be at most /24, or the carve can escape the parent');
+});
+
+function checkCondition() {
+  return /check "front_ip_carve" \{([\s\S]*?)\n\}/.exec(gkeNetworkTf)[1];
+}
