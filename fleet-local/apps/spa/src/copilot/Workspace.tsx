@@ -53,6 +53,14 @@ export function Workspace({ org, orgs, onSelectOrg, user, onSignIn, onSignOut, c
             projectName={ws.project?.name ?? 'No project'}
             workflowVisible={workflowVisible}
             onToggleWorkflow={() => setWorkflowVisible((v) => !v)}
+            models={ws.models}
+            model={ws.model}
+            onModel={ws.setModel}
+            modelLocked={ws.started || Boolean(ws.active)}
+            sessions={ws.sessions}
+            activeThreadId={ws.threadId}
+            onResume={ws.resume}
+            onNewChat={ws.newChat}
           />
           <div className="flex-1 min-w-0 min-h-0">
             <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>
