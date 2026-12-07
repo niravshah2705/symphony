@@ -1,122 +1,83 @@
-import { Fragment, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { Message } from '@ag-ui/client';
-import { ThinkingAccordion } from './ThinkingAccordion';
-import { ToolCallsAccordion } from './ToolCallsAccordion';
-import { shortName, type ToolCallView } from './format';
+import { TurnLedger, buildTurns } from './TurnLedger';
+import { isRecord, shortName } from './format';
 import type { FleetEventStore } from './useCustomEvents';
+import { num } from '../ui/controls';
 
 interface Props {
   messages: readonly Message[];
   /** True while a run streams into this thread: the trailing call reads Running. */
   running: boolean;
   store: FleetEventStore;
+  /** The journal read has not come back yet: the transcript shows its shape. */
   seeding: boolean;
   errorText: string;
+  /** Names the agent on the turn heads; the transcript has no per-message author. */
+  agentLabel: string;
   /** The live generating/queued strip, at the foot of the transcript. */
   queue: ReactNode;
   /** Interrupt cards (live or restored), placed at the foot of the transcript. */
   interrupts: ReactNode;
 }
 
-interface Turn {
-  key: string;
-  reasoning: { id: string; text: string }[];
-  toolCalls: ToolCallView[];
-  texts: string[];
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-// One assistant turn = every message between two user messages. The AG-UI
-// transcript splits a turn across a reasoning message, assistant messages that
-// carry the tool calls, tool messages that carry the results, and the answer
-// text, so they are grouped back before the design's accordions get them.
-function buildTurns(messages: readonly Message[]): (Turn | Extract<Message, { role: 'user' }>)[] {
-  const out: (Turn | Extract<Message, { role: 'user' }>)[] = [];
-  let turn: Turn | undefined;
-  const callsById = new Map<string, ToolCallView>();
-  const flush = () => {
-    turn = undefined;
-  };
-  const openTurn = (key: string): Turn => {
-    if (!turn) {
-      turn = { key, reasoning: [], toolCalls: [], texts: [] };
-      out.push(turn);
-    }
-    return turn;
-  };
-
-  for (const message of messages) {
-    if (message.role === 'user') {
-      flush();
-      out.push(message);
-      continue;
-    }
-    if (message.role === 'reasoning') {
-      openTurn(message.id).reasoning.push({ id: message.id, text: message.content });
-      continue;
-    }
-    if (message.role === 'assistant') {
-      const t = openTurn(message.id);
-      if (typeof message.content === 'string' && message.content !== '') t.texts.push(message.content);
-      for (const call of message.toolCalls ?? []) {
-        const view: ToolCallView = {
-          id: call.id,
-          name: call.function.name,
-          argsText: call.function.arguments ?? '',
-        };
-        // One streaming row per tool-call id: later assistant fragments of the
-        // same call extend it instead of duplicating the accordion row.
-        const known = callsById.get(call.id);
-        if (known) {
-          known.argsText = view.argsText || known.argsText;
-          known.name = view.name || known.name;
-        } else {
-          callsById.set(call.id, view);
-          t.toolCalls.push(view);
-        }
-      }
-      continue;
-    }
-    if (message.role === 'tool') {
-      const view = callsById.get(message.toolCallId);
-      if (view) view.result = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '');
-      continue;
-    }
-    // system / developer / activity messages are not part of the transcript design.
-  }
-  return out;
-}
-
-export function MessageList({ messages, running, store, seeding, errorText, queue, interrupts }: Props) {
+export function MessageList({ messages, running, store, seeding, errorText, agentLabel, queue, interrupts }: Props) {
   const items = buildTurns(messages);
   const lastTurnKey = [...items].reverse().find((item) => 'key' in item)?.key;
+  const pane = useRef<HTMLDivElement | null>(null);
+
+  // The pane is the scroll container, so the live edge follows the reader: the
+  // newest turn, the waiting interrupt, the failure line. It lets go the moment
+  // the reader scrolls up, and picks the ledger back up at the bottom.
+  useEffect(() => {
+    const el = pane.current;
+    const content = el?.firstElementChild;
+    if (!el || !content) return;
+    let atEdge = true;
+    const onScroll = () => {
+      atEdge = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const follow = () => {
+      if (atEdge) el.scrollTop = el.scrollHeight;
+    };
+    const resize = new ResizeObserver(follow);
+    resize.observe(content);
+    follow();
+    return () => {
+      resize.disconnect();
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, []);
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto px-gutter-md lg:px-gutter-lg py-gutter-lg">
-      <div className="max-w-3xl mx-auto flex flex-col gap-gutter-md">
-        {items.length === 0 ? (
-          <EmptyTranscript seeding={seeding} />
-        ) : null}
+    <div ref={pane} className="flex-1 min-h-0 overflow-y-auto px-gutter-md lg:px-gutter-lg py-gutter-lg">
+      {/* Left-aligned and capped: the measure holds at 1920 and the gutter takes
+          the rest, instead of a narrow column marooned in the middle. */}
+      <div className="max-w-pane flex flex-col gap-gutter-lg">
+        {items.length > 0 ? null : seeding ? <TranscriptSkeleton /> : <EmptyTranscript />}
+
         {items.map((item) =>
           'key' in item ? (
-            <AssistantTurn
+            <TurnLedger
               key={item.key}
               turn={item}
               live={running && item.key === lastTurnKey}
               thinkingSeconds={store.thinkingSeconds}
+              agentLabel={agentLabel}
             />
           ) : (
-            <UserBubble key={item.id} message={item} />
+            <UserTurn key={item.id} message={item} />
           ),
         )}
-        {store.files.length > 0 || store.sources.length > 0 ? <ArtifactsStrip store={store} /> : null}
+
+        {store.files.length > 0 || store.sources.length > 0 ? <Artifacts store={store} /> : null}
         {queue}
         {interrupts}
         {errorText ? (
-          <div className="rounded-lg border border-error/40 bg-error-container/40 dark:bg-error-container/30 px-gutter-md py-gutter-sm font-label text-label-lg text-on-error-container">
-            {errorText}
+          <div role="status" aria-live="polite" className="border-l-2 border-error pl-gutter-md py-gutter-xs flex items-center gap-gutter-sm">
+            <span className="material-symbols-outlined text-body-md text-error" aria-hidden="true">error</span>
+            <p className="font-body text-body-md text-on-surface">{errorText}</p>
           </div>
         ) : null}
       </div>
@@ -124,46 +85,62 @@ export function MessageList({ messages, running, store, seeding, errorText, queu
   );
 }
 
-function EmptyTranscript({ seeding }: { seeding: boolean }) {
+// The loading state in the shape of the thing that replaces it: a prompt row,
+// then a turn with its ledger. Visible without any script, and it never reads
+// as a spinner parked in an empty room.
+function TranscriptSkeleton() {
   return (
-    <div className="flex flex-col items-center justify-center gap-gutter-sm py-section text-center">
-      <span className="material-symbols-outlined text-[40px] text-outline" aria-hidden="true">
-        terminal
-      </span>
-      <p className="font-headline text-headline-md text-on-surface">{seeding ? 'Reloading conversation…' : 'Ask the agent'}</p>
-      {!seeding ? (
-        <p className="font-body text-body-sm text-on-surface-variant max-w-sm">
-          Plan, code, review or debug against this project. Tool calls and thinking stream in below.
-        </p>
-      ) : null}
+    <div aria-hidden="true" className="flex flex-col gap-gutter-lg motion-safe:animate-pulse">
+      <div className="border-l-2 border-outline pl-gutter-md flex flex-col gap-gutter-sm py-gutter-xs">
+        <span className="h-3 w-16 rounded-sm bg-surface-container-high" />
+        <span className="h-3 w-3/4 rounded-sm bg-surface-container-high" />
+      </div>
+      <div className="border-l-2 border-cobalt-accent/50 pl-gutter-md flex flex-col gap-gutter-sm py-gutter-xs">
+        <span className="h-3 w-40 rounded-sm bg-surface-container-high" />
+        <span className="h-3 w-full rounded-sm bg-surface-container-high" />
+        <span className="h-3 w-5/6 rounded-sm bg-surface-container-high" />
+        <span className="h-3 w-2/3 rounded-sm bg-surface-container-high" />
+      </div>
     </div>
   );
 }
 
-function UserBubble({ message }: { message: Extract<Message, { role: 'user' }> }) {
+function EmptyTranscript() {
+  return (
+    <div className="flex flex-col gap-gutter-xs py-section max-w-reading">
+      <h2 className="font-headline text-headline-md text-on-surface">No turns in this conversation yet</h2>
+      <p className="font-body text-body-md text-on-surface-variant">
+        The first prompt below starts a run. Its thinking, its tool calls and its answer land here as one record.
+      </p>
+    </div>
+  );
+}
+
+function UserTurn({ message }: { message: Extract<Message, { role: 'user' }> }) {
   const parts = typeof message.content === 'string' ? [{ kind: 'text' as const, text: message.content }] : splitParts(message.content);
   return (
-    <div className="self-end max-w-[85%] rounded-lg border border-cobalt-accent/40 bg-surface-container-low dark:bg-primary-container/20 px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">
+    <article className="border-l-2 border-outline pl-gutter-md flex flex-col gap-gutter-sm py-gutter-xs">
+      <header className="font-title text-title-md text-on-surface-variant">You</header>
       {parts.map((part, index) =>
         part.kind === 'text' ? (
           part.text ? (
-            <p key={index} className="font-body text-body-md text-on-surface whitespace-pre-wrap">
+            <p key={index} className="max-w-reading font-body text-body-md text-on-surface whitespace-pre-wrap [text-wrap:pretty]">
               {part.text}
             </p>
           ) : null
         ) : (
           <span
             key={index}
-            className="inline-flex items-center gap-gutter-xs self-start px-gutter-xs py-0.5 rounded bg-surface-container-high dark:bg-surface-container font-mono text-mono-sm text-on-surface-variant"
+            className="self-start inline-flex items-center gap-gutter-xs rounded-sm bg-surface-container px-gutter-xs py-gutter-2xs max-w-full"
           >
-            <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+            <span className="material-symbols-outlined text-body-sm text-on-surface-variant" aria-hidden="true">
               {part.kind === 'image' ? 'image' : part.kind === 'document' ? 'description' : 'graphic_eq'}
             </span>
-            {part.label}
+            <span className={`truncate ${num} text-on-surface-variant`}>{part.label}</span>
           </span>
         ),
       )}
-    </div>
+    </article>
   );
 }
 
@@ -190,95 +167,54 @@ function splitParts(content: Exclude<UserContent, string>): RenderedPart[] {
   return out;
 }
 
-function AssistantTurn({
-  turn,
-  live,
-  thinkingSeconds,
-}: {
-  turn: Turn;
-  live: boolean;
-  thinkingSeconds: Record<string, number>;
-}) {
-  const lastReasoning = turn.reasoning.length - 1;
-  return (
-    <div className="flex flex-col gap-gutter-sm">
-      {turn.reasoning.map((reasoning, index) => (
-        <ThinkingAccordion
-          key={reasoning.id}
-          text={reasoning.text}
-          seconds={thinkingSeconds[reasoning.id]}
-          running={live && index === lastReasoning && turn.toolCalls.length === 0 && turn.texts.length === 0}
-        />
-      ))}
-      <ToolCallsAccordion calls={turn.toolCalls} />
-      {turn.texts.map((text, index) => (
-        <p key={index} className="font-body text-body-md text-on-surface whitespace-pre-wrap">
-          {text}
-        </p>
-      ))}
-      {live && turn.toolCalls.length === 0 && turn.texts.length === 0 && turn.reasoning.length === 0 ? (
-        <RunningPlaceholder />
-      ) : null}
-    </div>
-  );
-}
-
-function RunningPlaceholder() {
-  return (
-    <div className="flex items-center gap-gutter-sm font-mono text-mono-sm text-on-surface-variant">
-      <span className="material-symbols-outlined text-[16px] animate-spin" aria-hidden="true">
-        progress_activity
-      </span>
-      working…
-    </div>
-  );
-}
-
 // Files and citations arrive on fleet.dev/* CUSTOM events, which never enter
-// the message list, so they surface here at the foot of the transcript.
-function ArtifactsStrip({ store }: { store: FleetEventStore }) {
+// the message list, so they surface here as the record's own definitions.
+function Artifacts({ store }: { store: FleetEventStore }) {
   return (
-    <div className="rounded-lg border border-outline-variant bg-surface-container-low px-gutter-md py-gutter-sm flex flex-col gap-gutter-sm">
+    <dl className="border-t border-outline-variant pt-gutter-md grid gap-gutter-sm">
       {store.files.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-gutter-xs">
-          <span className="font-label text-label-sm text-on-surface-variant uppercase tracking-wide">Files</span>
-          {store.files.map((file, index) => (
-            <Fragment key={index}>
-              <span className="inline-flex items-center gap-1 px-gutter-xs py-0.5 rounded bg-surface-container-high font-mono text-mono-sm text-on-surface">
-                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+        <div className="grid sm:grid-cols-[6rem_1fr] gap-x-gutter-md gap-y-gutter-xs items-baseline">
+          <dt className="font-label text-label-sm text-on-surface-variant">Files</dt>
+          <dd className="flex flex-wrap gap-gutter-sm">
+            {store.files.map((file, index) => (
+              <span key={index} className="inline-flex items-center gap-gutter-xs min-w-0">
+                <span className="material-symbols-outlined text-body-sm text-on-surface-variant" aria-hidden="true">
                   insert_drive_file
                 </span>
-                {file.name ?? file.mimeType ?? file.uri ?? 'file'}
+                <span className={`truncate ${num} text-on-surface`}>{file.name ?? file.mimeType ?? file.uri ?? 'file'}</span>
+                {file.uri ? (
+                  <a href={file.uri} target="_blank" rel="noreferrer" className="font-label text-label-sm text-primary whitespace-nowrap underline-offset-2 hover:underline active:opacity-70 transition-opacity duration-micro">
+                    Open
+                  </a>
+                ) : null}
               </span>
-              {file.uri ? (
-                <a href={file.uri} target="_blank" rel="noreferrer" className="font-mono text-mono-sm text-primary hover:underline">
-                  open
-                </a>
-              ) : null}
-            </Fragment>
-          ))}
+            ))}
+          </dd>
         </div>
       ) : null}
       {store.sources.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-gutter-xs">
-          <span className="font-label text-label-sm text-on-surface-variant uppercase tracking-wide">Sources</span>
-          {store.sources.map((source) => (
-            <a
-              key={source.url}
-              href={source.url}
-              target="_blank"
-              rel="noreferrer"
-              title={source.title ?? source.url}
-              className="inline-flex items-center gap-1 px-gutter-xs py-0.5 rounded bg-surface-container-high font-mono text-mono-sm text-primary hover:bg-surface-container-highest transition-colors duration-state-change"
-            >
-              <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
-                link
-              </span>
-              {source.title ?? shortName(source.url)}
-            </a>
-          ))}
+        <div className="grid sm:grid-cols-[6rem_1fr] gap-x-gutter-md gap-y-gutter-xs items-baseline">
+          <dt className="font-label text-label-sm text-on-surface-variant">Sources</dt>
+          <dd>
+            <ul className="flex flex-col gap-gutter-xs">
+              {store.sources.map((source) => (
+                <li key={source.url} className="min-w-0">
+                  <a
+                    href={source.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={source.url}
+                    className="inline-flex items-baseline gap-gutter-xs font-body text-body-sm text-primary underline-offset-2 hover:underline active:opacity-70 transition-opacity duration-micro"
+                  >
+                    <span className="material-symbols-outlined text-body-sm self-center" aria-hidden="true">link</span>
+                    <span className="truncate">{source.title ?? shortName(source.url)}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </dd>
         </div>
       ) : null}
-    </div>
+    </dl>
   );
 }

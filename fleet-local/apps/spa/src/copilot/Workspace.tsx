@@ -40,7 +40,7 @@ export function Workspace({
   const [navOpen, setNavOpen] = useState(false);
 
   return (
-    <div className="cobalt min-h-screen flex flex-col bg-surface text-on-background">
+    <div className="cobalt min-h-dvh lg:h-dvh lg:overflow-hidden flex flex-col bg-surface text-on-background">
       <TopHeader
         user={user}
         connected={ws.ready}
@@ -49,9 +49,9 @@ export function Workspace({
         onToggleNav={() => setNavOpen((v) => !v)}
       />
 
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)]">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[var(--container-rail)_minmax(0,1fr)]">
         {navOpen ? (
-          <div className="lg:hidden fixed inset-0 z-40 bg-black/40" onClick={() => setNavOpen(false)} aria-hidden="true" />
+          <div className="lg:hidden fixed inset-0 z-40 bg-scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
         ) : null}
         <NavRail
           orgName={org.name}
@@ -65,7 +65,7 @@ export function Workspace({
           onSelectDestination={onSelectDestination}
         />
 
-        <main className="flex flex-col bg-surface min-w-0">
+        <main className="flex flex-col bg-surface min-w-0 min-h-0">
           <SubHeader
             projectName={ws.project?.name ?? 'No project'}
             models={ws.models}

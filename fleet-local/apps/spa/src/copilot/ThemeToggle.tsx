@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { btnSquare } from './ui/controls';
 
 // The theme is a class, not a media query: the design ships both palettes and a
 // header toggle, and a click must outrank the OS preference. `dark` is the
@@ -28,9 +29,11 @@ export function ThemeToggle() {
   return (
     <button
       type="button"
-      aria-label="Theme settings"
+      aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      aria-pressed={theme === 'dark'}
+      title={theme === 'dark' ? 'Light palette' : 'Dark palette'}
       onClick={toggle}
-      className="inline-flex items-center justify-center w-8 h-8 rounded bg-surface-container border border-outline-variant text-on-surface hover:border-cobalt-accent transition-colors duration-state-change cursor-pointer"
+      className={btnSquare}
     >
       <span className="material-symbols-outlined text-title-md" aria-hidden="true">
         {theme === 'dark' ? 'dark_mode' : 'light_mode'}
