@@ -68,7 +68,7 @@ spec:
     a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/graphify-plugin@sha256:d7e8d32e01a5d17e37a7c1c96c0f30a0af335816d357ab5988e40163b9b4a9d0'
+      oci: 'ghcr.io/niravshah2705/symphony/graphify-plugin@sha256:7310597849fb4a8178852ab99f66779ef9e3a2eff026d7e35b08a9374a483f35'
     skills:
     - graphify
 ---

@@ -76,7 +76,7 @@ spec:
     file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/egm-plugin@sha256:ffe974eba239f91c0e38d2868e65799e737031f9d9bb1194de1211f9994f1d0b'
+      oci: 'ghcr.io/niravshah2705/symphony/egm-plugin@sha256:422b350cf2aa91bc0b809ec8861195dae417066ae585f62f712458e67d6d2f65'
     skills:
     - 'egm-bootstrap'
     - 'egm-brainstorm'

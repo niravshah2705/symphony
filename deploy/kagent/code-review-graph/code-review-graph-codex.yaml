@@ -72,7 +72,7 @@ spec:
     credential into a file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/code-review-graph-plugin@sha256:daa6ecaa598ff9d494a233d21196b8efdc3006a28e9fe9a83caae4e69cd36a26'
+      oci: 'ghcr.io/niravshah2705/symphony/code-review-graph-plugin@sha256:1ac7bd989818fd8d862ac7a39720a305108caab3f9664bda6bdf1970d5c6f89d'
     skills:
     - 'build-graph'
     - 'debug-issue'
