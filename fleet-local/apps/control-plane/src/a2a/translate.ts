@@ -269,6 +269,12 @@ export interface WireFrame {
    * (tool-approval or ask-user request). Read for the interrupt in encode.ts.
    */
   hitl?: Record<string, unknown>;
+  /**
+   * Token counts the task reports on completion (A2A Task.usageMetadata). The
+   * AG-UI encoder re-speaks this as the CUSTOM usage event; a frame that carries
+   * none is normal (stdout harnesses) and the event is then simply not written.
+   */
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   rpcError?: { code?: unknown; message?: unknown };
 }
 
@@ -308,6 +314,33 @@ function locateFrame(payload: unknown): { view: FrameView; node: Obj } | undefin
   // it or the pause it is fetching reads as "no frame".
   if (str(payload.id) && isObj(payload.status)) return { view: 'task', node: payload };
   return undefined;
+}
+
+// Token counts as the two proto-JSON spellings emit them: the A2A field is
+// `usageMetadata` with camelCase keys, a Go zeroer or the REST binding can leave
+// snake_case. Anything non-numeric is dropped rather than coerced; a frame with
+// no usable count reads as no usage at all, so the encoder emits no event.
+function usageOf(node: Obj): WireFrame['usage'] | undefined {
+  const raw = isObj(node.usageMetadata)
+    ? node.usageMetadata
+    : isObj(node.usage_metadata)
+      ? node.usage_metadata
+      : isObj(node.usage)
+        ? node.usage
+        : undefined;
+  if (!raw) return undefined;
+  const count = (camel: string, snake: string): number | undefined => {
+    const value = raw[camel] ?? raw[snake];
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  };
+  const usage: NonNullable<WireFrame['usage']> = {};
+  const inputTokens = count('inputTokens', 'input_tokens');
+  const outputTokens = count('outputTokens', 'output_tokens');
+  const totalTokens = count('totalTokens', 'total_tokens');
+  if (inputTokens !== undefined) usage.inputTokens = inputTokens;
+  if (outputTokens !== undefined) usage.outputTokens = outputTokens;
+  if (totalTokens !== undefined) usage.totalTokens = totalTokens;
+  return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
 export function inspectFrame(raw: string): WireFrame | undefined {
@@ -374,6 +407,8 @@ export function inspectFrame(raw: string): WireFrame | undefined {
   const statusMessage = status && isObj(status.message) ? status.message : undefined;
   const hitl = parseHitlPayload(statusMessage?.metadata) ?? parseHitlPayload(node.metadata);
   if (hitl) frame.hitl = hitl;
+  const usage = usageOf(node);
+  if (usage) frame.usage = usage;
   return frame;
 }
 

@@ -90,11 +90,37 @@ function envelope(method: string, params: Record<string, unknown>) {
   return { jsonrpc: '2.0', id: 1, method, params };
 }
 
+// The read side of a Task: what GetTask/ListTasks answer, which the write-side
+// A2AMessage/A2APart deliberately do not model. A history message can carry the
+// agent's role, and a part can carry structured `data` (the function_call /
+// function_response objects) — none of which this facade ever sends.
+export interface A2AReadPart extends A2APart {
+  data?: unknown;
+}
+
+export interface A2AReadMessage {
+  messageId?: string;
+  /** The proto enum spelling: ROLE_USER / ROLE_AGENT. */
+  role?: string;
+  parts?: A2AReadPart[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface A2ATaskUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
 export interface A2ATask {
   id: string;
   contextId: string;
-  status?: { state?: string };
-  artifacts?: { artifactId: string; parts?: { text?: string }[] }[];
+  status?: { state?: string; message?: A2AReadMessage };
+  artifacts?: { artifactId: string; name?: string; parts?: A2AReadPart[] }[];
+  // The journal read: kagent's task store carries every message of the task.
+  // Absent on a store that prunes it — history.ts then falls back to artifacts.
+  history?: A2AReadMessage[];
+  usageMetadata?: A2ATaskUsage;
   metadata?: Record<string, unknown>;
 }
 

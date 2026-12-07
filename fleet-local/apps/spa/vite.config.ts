@@ -1,10 +1,13 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 // Dev: vite serves the SPA and proxies API/auth to the BFF on :8080. In the
 // cluster the BFF serves the built SPA itself (SPA_ROOT), behind oauth2-proxy.
+// Tailwind v4 runs as the vite plugin: the theme lives in src/theme/tokens.css,
+// no tailwind.config file.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
     proxy: {

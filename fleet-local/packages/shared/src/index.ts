@@ -147,6 +147,10 @@ export interface ModelCatalogEntry {
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
   experimental?: boolean;
+  // The model's context window in tokens. Absent means unknown, and the UI then
+  // shows token counts without a percentage; present is what turns the per-turn
+  // usage event into the ctx-fill readout.
+  contextWindow?: number;
 }
 
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
@@ -185,6 +189,9 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     }
     if (m.experimental !== undefined && typeof m.experimental !== 'boolean') {
       throw new Error(`FLEET_MODELS entry experimental must be a boolean: ${JSON.stringify(m)}`);
+    }
+    if (m.contextWindow !== undefined && (!Number.isInteger(m.contextWindow) || m.contextWindow <= 0)) {
+      throw new Error(`FLEET_MODELS entry contextWindow must be a positive integer: ${JSON.stringify(m)}`);
     }
     if (m.hitl !== undefined && !HITL_MODES.includes(m.hitl)) {
       throw new Error(`FLEET_MODELS entry hitl must be ${HITL_MODES.join('|')}: ${JSON.stringify(m)}`);

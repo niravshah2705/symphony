@@ -17,9 +17,16 @@
     "@assistant-ui/react-ag-ui": "^0.1.12",
     "@assistant-ui/react-markdown": "^0.14.26",
     "@assistant-ui/react-ui": "^0.2.1",
+    "@copilotkit/react-core": "^1.91.0",
+    "@fontsource/instrument-sans": "^5.3.1",
+    "@fontsource/space-grotesk": "^5.3.1",
+    "@fontsource/space-mono": "^5.3.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "material-symbols": "^0.50.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "remark-gfm": "^4.0.1",
+    "tailwindcss": "^4.3.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {

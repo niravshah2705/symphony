@@ -10,7 +10,9 @@ import type {
   ReconciledCosts,
   Session,
   States,
+  ThreadTranscript,
   User,
+  WorkspaceCapabilities,
 } from './types';
 
 export class ApiError extends Error {
@@ -124,6 +126,17 @@ export const api = {
     json<{ interrupt: PendingInterrupt | null }>(
       `/api/agui/orgs/${orgId}/projects/${projectId}/threads/${encodeURIComponent(threadId)}/interrupt`,
     ),
+  // The whole conversation, rebuilt from kagent's task journal, for the resume:
+  // a thread reloaded after the stream closed gets its old chat back instead of
+  // an empty transcript that silently starts mid-conversation.
+  threadMessages: (orgId: string, projectId: string, threadId: string) =>
+    json<ThreadTranscript>(
+      `/api/agui/orgs/${orgId}/projects/${projectId}/threads/${encodeURIComponent(threadId)}/messages`,
+    ),
+  // What the workspace counts: skills, plugins, and MCP servers bound on this
+  // project's agents. An unreachable cluster answers zeros, never an error.
+  capabilities: (orgId: string, projectId: string) =>
+    json<WorkspaceCapabilities>(`/api/agui/orgs/${orgId}/projects/${projectId}/capabilities`),
   // Owner-only secure credentials. The value is collected client-side-encrypted at
   // secrets.archagentix.com and posted here as {shareId, keyMaterial}; the server
   // decrypts, burns, and stores it. Status is masked to 'tenant' | 'platform' | 'none';

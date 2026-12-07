@@ -46,3 +46,22 @@ test('a body the endpoint cannot read is refused before the conversation is touc
   assert.ok(!String(res.headers['content-type']).includes('event-stream'), 'no run opened');
   await app.close();
 });
+
+// The two reads the redesigned SPA dials: registered under the same scope, and
+// refused as JSON when anonymous — a 404 here would mean a page that silently
+// shows an empty transcript instead of saying "not signed in".
+test('the transcript and capabilities reads are mounted on the scope', async () => {
+  const app = Fastify();
+  await app.register(cookie);
+  await app.register(aguiRoutes);
+  await app.ready();
+  for (const url of [
+    '/api/agui/orgs/org-1/projects/proj-1/threads/thread-1/messages',
+    '/api/agui/orgs/org-1/projects/proj-1/capabilities',
+  ]) {
+    const res = await app.inject({ method: 'GET', url });
+    assert.notEqual(res.statusCode, 404, `${url} is mounted`);
+    assert.equal(res.statusCode, 401);
+  }
+  await app.close();
+});

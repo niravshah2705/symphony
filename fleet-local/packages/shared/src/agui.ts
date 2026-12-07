@@ -46,6 +46,12 @@ export const UI_CUSTOM_EVENT = 'fleet.dev/ui';
 // verified live 2026-12 — and the SPA rebuilds the surface via a2ui/toolSurface.ts.
 export const A2UI_CUSTOM_EVENT = 'fleet.dev/a2ui';
 
+// The CUSTOM event carrying the run's token usage as the terminal task reported it.
+// AG-UI has no usage event, and the telemetry strip under the composer needs the
+// per-turn token deltas; `value` is `{inputTokens?, outputTokens?, totalTokens?}`
+// with at least one key present. The BFF writes it, the SPA sums it.
+export const USAGE_CUSTOM_EVENT = 'fleet.dev/usage';
+
 export interface UiSpec {
   kind: string;
   props: Record<string, unknown>;

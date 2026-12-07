@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { a2aFacadeBase } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { requireAuth } from '../auth/plugin.ts';
@@ -8,6 +8,8 @@ import { A2ARequestError, type ErrorInfo } from '../a2a/contract.ts';
 import type { FacadeContext } from '../a2a/facade.ts';
 import { aguiRun } from '../agui/server.ts';
 import { pendingInterrupt } from '../agui/pending.ts';
+import { threadTranscript } from '../agui/history.ts';
+import { workspaceCapabilities } from '../agui/capabilities.ts';
 
 // The AG-UI run endpoint. One URL, because that is all the protocol's core
 // operation needs: a run is POSTed and answered as a stream of events.
@@ -18,6 +20,23 @@ import { pendingInterrupt } from '../agui/pending.ts';
 // instead of the reason.
 const SCOPE = '/api/agui/orgs/:orgId/projects/:projectId';
 const BASE = `${SCOPE}/agent`;
+
+// Every route here dials kagent on the member's behalf, so every route needs the
+// BFF's own bearer off the cookie — the same context, built the same way, once.
+function facadeCtx(request: FastifyRequest, orgId: string, projectId: string): FacadeContext {
+  const bearer = request.cookies[config.sessionCookie];
+  if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
+  const user = request.fleetUser!;
+  return {
+    orgId,
+    projectId,
+    userId: user.id,
+    email: user.email,
+    bearer,
+    facadeBase: a2aFacadeBase(config.publicOrigin, orgId, projectId),
+    log: (message, extra) => request.log.info(extra ?? {}, message),
+  };
+}
 
 export async function aguiRoutes(app: FastifyInstance): Promise<void> {
   app.setErrorHandler((err, request, reply) => {
@@ -54,19 +73,7 @@ export async function aguiRoutes(app: FastifyInstance): Promise<void> {
     },
     handler: async (request, reply) => {
       const { orgId, projectId } = request.params as { orgId: string; projectId: string };
-      const bearer = request.cookies[config.sessionCookie];
-      if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
-      const user = request.fleetUser!;
-      const ctx: FacadeContext = {
-        orgId,
-        projectId,
-        userId: user.id,
-        email: user.email,
-        bearer,
-        facadeBase: a2aFacadeBase(config.publicOrigin, orgId, projectId),
-        log: (message, extra) => request.log.info(extra ?? {}, message),
-      };
-      await aguiRun(ctx, request, reply, request.body);
+      await aguiRun(facadeCtx(request, orgId, projectId), request, reply, request.body);
       return reply;
     },
   });
@@ -85,19 +92,43 @@ export async function aguiRoutes(app: FastifyInstance): Promise<void> {
     },
     handler: async (request) => {
       const { orgId, projectId, threadId } = request.params as { orgId: string; projectId: string; threadId: string };
-      const bearer = request.cookies[config.sessionCookie];
-      if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
-      const user = request.fleetUser!;
-      const ctx: FacadeContext = {
-        orgId,
-        projectId,
-        userId: user.id,
-        email: user.email,
-        bearer,
-        facadeBase: a2aFacadeBase(config.publicOrigin, orgId, projectId),
-        log: (message, extra) => request.log.info(extra ?? {}, message),
-      };
-      return { interrupt: await pendingInterrupt(ctx, threadId) };
+      return { interrupt: await pendingInterrupt(facadeCtx(request, orgId, projectId), threadId) };
+    },
+  });
+
+  // The transcript of this thread, rebuilt from kagent's task journal, for the
+  // client that arrives after the stream closed. Same gating as the interrupt
+  // read beside it: this is a reload of a conversation that exists, not a new
+  // turn, so an org temporarily disabled must still be able to read its history.
+  app.route({
+    method: 'GET',
+    url: `${SCOPE}/threads/:threadId/messages`,
+    preHandler: async (request, reply) => {
+      await requireAuth(request, reply);
+      const { orgId } = request.params as { orgId: string };
+      await assertMember(orgId, request.fleetUser!.id);
+    },
+    handler: async (request) => {
+      const { orgId, projectId, threadId } = request.params as { orgId: string; projectId: string; threadId: string };
+      const transcript = await threadTranscript(facadeCtx(request, orgId, projectId), threadId);
+      return transcript;
+    },
+  });
+
+  // What the workspace can count: skills, plugins, and MCP servers bound on this
+  // project's agents. Read-only inventory, so the same member check and no org
+  // gate; the resolver never throws — an unreachable cluster is an empty list.
+  app.route({
+    method: 'GET',
+    url: `${SCOPE}/capabilities`,
+    preHandler: async (request, reply) => {
+      await requireAuth(request, reply);
+      const { orgId } = request.params as { orgId: string };
+      await assertMember(orgId, request.fleetUser!.id);
+    },
+    handler: async (request) => {
+      const { projectId } = request.params as { projectId: string };
+      return workspaceCapabilities(projectId);
     },
   });
 }

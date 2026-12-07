@@ -4,7 +4,8 @@ import { AGENT_CHOICES } from '../agentChoices';
 import type { Org, OrgStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
-import { Thread } from '../assistant-ui/Thread';
+import { Workspace } from '../copilot/Workspace';
+import { FleetChat } from '../copilot/chat/FleetChat';
 import { Costs } from './Costs';
 import { Credentials } from './Credentials';
 
@@ -272,7 +273,24 @@ export function Shell({
           </nav>
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
-            {tab === 'chat' ? <Thread key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'chat' ? (
+              <Workspace
+                key={activeOrg.id}
+                org={activeOrg}
+                orgs={orgs}
+                onSelectOrg={(id) => {
+                  setActiveOrgId(id);
+                  setConfirmDelete(false);
+                  setConfirmName('');
+                  setError('');
+                }}
+                user={user.email}
+                onSignIn={() => undefined}
+                onSignOut={() => void onLogout()}
+              >
+                <FleetChat />
+              </Workspace>
+            ) : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (

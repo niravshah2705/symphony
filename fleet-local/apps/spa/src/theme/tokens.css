@@ -1,0 +1,254 @@
+/* The Cobalt workspace theme — the design's token table (code 2/3.html), ported to
+ * Tailwind v4 CSS-first. One semantic name per role (primary, surface-container…),
+ * light values on :root, dark values on .dark: the utilities compile to var()
+ * references, so flipping the class re-skins every surface at once. The class
+ * variant replaces the media one because the theme toggle writes `.dark` on <html>,
+ * and prefers-color-scheme does not get to overrule a click.
+ *
+ * No CDN anything: the design loaded Space Grotesk / Instrument Sans / Space Mono
+ * and Material Symbols from Google Fonts; these are the @fontsource /
+ * material-symbols npm copies, self-hosted like the egress posture requires. */
+
+@import "@fontsource/space-grotesk/500.css";
+@import "@fontsource/space-grotesk/600.css";
+@import "@fontsource/space-grotesk/700.css";
+@import "@fontsource/instrument-sans/400.css";
+@import "@fontsource/instrument-sans/500.css";
+@import "@fontsource/instrument-sans/600.css";
+@import "@fontsource/instrument-sans/700.css";
+@import "@fontsource/space-mono/400.css";
+@import "@fontsource/space-mono/700.css";
+@import "material-symbols/outlined.css";
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --c-primary: #0047d3;
+  --c-on-primary: #ffffff;
+  --c-primary-container: #1e5eff;
+  --c-on-primary-container: #f0f0ff;
+  --c-secondary: #465aa2;
+  --c-on-secondary: #ffffff;
+  --c-secondary-container: #9cb0fe;
+  --c-on-secondary-container: #2b4087;
+  --c-tertiary: #9c3000;
+  --c-on-tertiary: #ffffff;
+  --c-tertiary-container: #c63f00;
+  --c-on-tertiary-container: #ffeeea;
+  --c-error: #ba1a1a;
+  --c-on-error: #ffffff;
+  --c-error-container: #ffdad6;
+  --c-on-error-container: #93000a;
+  --c-background: #faf8ff;
+  --c-on-background: #191b24;
+  --c-surface: #faf8ff;
+  --c-surface-dim: #d9d9e6;
+  --c-surface-bright: #faf8ff;
+  --c-surface-container-lowest: #ffffff;
+  --c-surface-container-low: #f3f2ff;
+  --c-surface-container: #ededfa;
+  --c-surface-container-high: #e7e7f4;
+  --c-surface-container-highest: #e1e1ef;
+  --c-on-surface: #191b24;
+  --c-surface-variant: #dfe1f5;
+  --c-on-surface-variant: #434656;
+  --c-outline: #737688;
+  --c-outline-variant: #c3c5d9;
+  --c-inverse-surface: #2e303a;
+  --c-inverse-on-surface: #f0f0fd;
+  --c-inverse-primary: #b6c4ff;
+  --c-shadow: #000000;
+  --c-cobalt-accent: #1e5eff;
+  --c-success: #10b981;
+  --c-on-success: #052e16;
+  --c-success-container: #064e3b;
+  --c-on-success-container: #a7f3d0;
+  --c-warning: #f59e0b;
+  --c-on-warning: #451a03;
+  --c-warning-container: #78350f;
+  --c-on-warning-container: #fde68a;
+  --c-info: #38bdf8;
+  --c-on-info: #082f49;
+  --c-info-container: #0c4a6e;
+  --c-on-info-container: #bae6fd;
+}
+
+.dark {
+  --c-primary: #b6c4ff;
+  --c-on-primary: #00277f;
+  --c-primary-container: #1e5eff;
+  --c-on-primary-container: #f0f0ff;
+  --c-secondary: #b6c4ff;
+  --c-on-secondary: #112a71;
+  --c-secondary-container: #2f448b;
+  --c-on-secondary-container: #a3b5ff;
+  --c-tertiary: #ffb59c;
+  --c-on-tertiary: #5c1900;
+  --c-tertiary-container: #c63f00;
+  --c-on-tertiary-container: #ffeeea;
+  --c-error: #ffb4ab;
+  --c-on-error: #690005;
+  --c-error-container: #93000a;
+  --c-on-error-container: #ffdad6;
+  --c-background: #11131c;
+  --c-on-background: #e1e1ef;
+  --c-surface: #11131c;
+  --c-surface-dim: #11131c;
+  --c-surface-bright: #373943;
+  --c-surface-container-lowest: #0c0e17;
+  --c-surface-container-low: #191b24;
+  --c-surface-container: #1d1f28;
+  --c-surface-container-high: #282933;
+  --c-surface-container-highest: #32343e;
+  --c-on-surface: #e1e1ef;
+  --c-surface-variant: #434656;
+  --c-on-surface-variant: #c3c5d9;
+  --c-outline: #8d90a2;
+  --c-outline-variant: #434656;
+  --c-inverse-surface: #e1e1ef;
+  --c-inverse-on-surface: #2e303a;
+  --c-inverse-primary: #004ee8;
+  --c-shadow: #000000;
+}
+
+@theme inline {
+  --color-primary: var(--c-primary);
+  --color-on-primary: var(--c-on-primary);
+  --color-primary-container: var(--c-primary-container);
+  --color-on-primary-container: var(--c-on-primary-container);
+  --color-secondary: var(--c-secondary);
+  --color-on-secondary: var(--c-on-secondary);
+  --color-secondary-container: var(--c-secondary-container);
+  --color-on-secondary-container: var(--c-on-secondary-container);
+  --color-tertiary: var(--c-tertiary);
+  --color-on-tertiary: var(--c-on-tertiary);
+  --color-tertiary-container: var(--c-tertiary-container);
+  --color-on-tertiary-container: var(--c-on-tertiary-container);
+  --color-error: var(--c-error);
+  --color-on-error: var(--c-on-error);
+  --color-error-container: var(--c-error-container);
+  --color-on-error-container: var(--c-on-error-container);
+  --color-background: var(--c-background);
+  --color-on-background: var(--c-on-background);
+  --color-surface: var(--c-surface);
+  --color-surface-dim: var(--c-surface-dim);
+  --color-surface-bright: var(--c-surface-bright);
+  --color-surface-container-lowest: var(--c-surface-container-lowest);
+  --color-surface-container-low: var(--c-surface-container-low);
+  --color-surface-container: var(--c-surface-container);
+  --color-surface-container-high: var(--c-surface-container-high);
+  --color-surface-container-highest: var(--c-surface-container-highest);
+  --color-on-surface: var(--c-on-surface);
+  --color-surface-variant: var(--c-surface-variant);
+  --color-on-surface-variant: var(--c-on-surface-variant);
+  --color-outline: var(--c-outline);
+  --color-outline-variant: var(--c-outline-variant);
+  --color-inverse-surface: var(--c-inverse-surface);
+  --color-inverse-on-surface: var(--c-inverse-on-surface);
+  --color-inverse-primary: var(--c-inverse-primary);
+  --color-shadow: var(--c-shadow);
+  --color-cobalt-accent: #1e5eff;
+  --color-success: #10b981;
+  --color-on-success: #052e16;
+  --color-success-container: #064e3b;
+  --color-on-success-container: #a7f3d0;
+  --color-warning: #f59e0b;
+  --color-on-warning: #451a03;
+  --color-warning-container: #78350f;
+  --color-on-warning-container: #fde68a;
+  --color-info: #38bdf8;
+  --color-on-info: #082f49;
+  --color-info-container: #0c4a6e;
+  --color-on-info-container: #bae6fd;
+
+  --font-display: "Space Grotesk", sans-serif;
+  --font-headline: "Space Grotesk", sans-serif;
+  --font-title: "Instrument Sans", sans-serif;
+  --font-body: "Instrument Sans", sans-serif;
+  --font-label: "Instrument Sans", sans-serif;
+  --font-mono: "Space Mono", monospace;
+
+  --text-display-lg: 36px;
+  --text-display-lg--line-height: 44px;
+  --text-display-lg--letter-spacing: -0.5px;
+  --text-display-lg--font-weight: 700;
+  --text-display-lg-mobile: 28px;
+  --text-display-lg-mobile--line-height: 34px;
+  --text-display-lg-mobile--letter-spacing: -0.25px;
+  --text-display-lg-mobile--font-weight: 700;
+  --text-headline-lg: 24px;
+  --text-headline-lg--line-height: 32px;
+  --text-headline-lg--letter-spacing: -0.25px;
+  --text-headline-lg--font-weight: 600;
+  --text-headline-md: 18px;
+  --text-headline-md--line-height: 24px;
+  --text-headline-md--letter-spacing: -0.15px;
+  --text-headline-md--font-weight: 600;
+  --text-title-lg: 16px;
+  --text-title-lg--line-height: 22px;
+  --text-title-lg--font-weight: 600;
+  --text-title-md: 14px;
+  --text-title-md--line-height: 20px;
+  --text-title-md--font-weight: 600;
+  --text-body-md: 14px;
+  --text-body-md--line-height: 22px;
+  --text-body-sm: 12px;
+  --text-body-sm--line-height: 18px;
+  --text-label-lg: 13px;
+  --text-label-lg--line-height: 18px;
+  --text-label-lg--letter-spacing: 0.1px;
+  --text-label-lg--font-weight: 500;
+  --text-label-sm: 11px;
+  --text-label-sm--line-height: 14px;
+  --text-label-sm--letter-spacing: 0.2px;
+  --text-label-sm--font-weight: 500;
+  --text-mono-md: 13px;
+  --text-mono-md--line-height: 20px;
+  --text-mono-sm: 11px;
+  --text-mono-sm--line-height: 16px;
+
+  --radius-sm: 4px;
+  --radius-DEFAULT: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+  --radius-2xl: 32px;
+
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 48px;
+  --spacing-page-margin: 24px;
+
+  --ease-state-change: ease-out;
+  --ease-surface-enter: cubic-bezier(0.2, 0, 0, 1);
+  --ease-surface-exit: cubic-bezier(0.3, 0, 1, 1);
+}
+
+@utility duration-state-change {
+  transition-duration: 100ms;
+}
+
+@layer base {
+  body {
+    @apply bg-background text-on-background font-body text-body-md antialiased;
+  }
+  /* The design's icon normalization: the glyph is a square em-box, so an inline
+     icon never stretches a row it sits in. */
+  .material-symbols-outlined {
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    line-height: 1 !important;
+    box-sizing: content-box;
+    overflow: hidden;
+    white-space: nowrap;
+    direction: ltr;
+    font-feature-settings: "liga";
+    -webkit-font-smoothing: antialiased;
+    vertical-align: middle;
+  }
+}
