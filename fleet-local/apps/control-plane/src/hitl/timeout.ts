@@ -16,7 +16,7 @@
 // ask_user_request) is cancelled rather than answered for.
 
 import { randomUUID } from 'node:crypto';
-import { HITL_EXTENSION_URI } from '@fleet-local/shared';
+import { HITL_EXTENSION_URI, a2aFacadeBase } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { harnessFor, identityHeaders, type FacadeContext } from '../a2a/facade.ts';
 import { claimExpiredApprovals, rearmApprovalDeadline, settleTurn, type SessionRow } from '../db/sessions.ts';
@@ -75,7 +75,10 @@ async function contextFor(session: SessionRow, log: FacadeContext['log']): Promi
     userId: user.id,
     email: user.email,
     bearer,
-    facadeBase: config.publicOrigin,
+    // The project's facade base, not the bare origin: `facadeBase` is the value an agent
+    // card gets rewritten to, and the two route legs (a2a, agui) both name the per-project
+    // path. A card minted from here pointing at `/` would be an unusable endpoint.
+    facadeBase: a2aFacadeBase(config.publicOrigin, session.org_id, session.project_id),
     log,
   };
 }

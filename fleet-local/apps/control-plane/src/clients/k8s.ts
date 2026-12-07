@@ -2,34 +2,114 @@ import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { config } from '../config.ts';
+import { holdsClusterAccess } from '../roles.ts';
+import { fetchJson } from './http.ts';
 
 // Thin, injection-safe wrappers around the helm/kubectl binaries bundled in the
 // BFF image. Arguments are passed as an array (no shell), so tenant-derived names
 // never become shell metacharacters. Manifests go in over stdin.
+//
+// Under role=edge these same wrappers cross the network instead of the process boundary. The
+// chokepoint is the point: `run()` is the only place a binary is invoked, so the twelve modules
+// importing this file keep their exact call sites when the BFF moves to Cloud Run. A
+// per-function delegation shim would have to be written, reviewed and kept in sync sixteen
+// times, and the drift would surface as the one onboarding step that still tried to exec.
 
 export interface RunResult {
   stdout: string;
   stderr: string;
 }
 
-function run(cmd: string, args: string[], stdin?: string): Promise<RunResult> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(`${cmd} ${args.join(' ')} failed: ${stderr || err.message}`));
-        return;
-      }
-      resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
-    });
-    if (stdin !== undefined && child.stdin) {
-      child.stdin.write(stdin);
-      child.stdin.end();
-    }
-  });
+export interface RunOptions {
+  stdin?: string;
+  // Bytes that must reach the binary as a FILE rather than as an argument: `kubectl patch` has
+  // no stdin form, and run() echoes argv on failure, so a credential passed as an argument is a
+  // credential in a log line. Keys are names the args refer to as `@file:<name>`; each value is
+  // written 0600 next to the invocation and the placeholder replaced with its real path — on the
+  // provisioner's filesystem when the call is delegated, which is why it cannot be a path here.
+  files?: Record<string, string>;
 }
 
-export const kubectl = (args: string[], stdin?: string) => run('kubectl', args, stdin);
-export const helm = (args: string[], stdin?: string) => run('helm', args, stdin);
+const FILE_ARG = '@file:';
+// A name, not a path: `/` and `..` would let a delegated request write outside the temp dir.
+const FILE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function assertFileNames(files: Record<string, string>): void {
+  for (const name of Object.keys(files)) {
+    if (!FILE_NAME.test(name)) throw new Error(`invalid cluster file name "${name}"`);
+  }
+}
+
+function resolveArgs(args: string[], dir: string): string[] {
+  return args.map((arg) => (arg.startsWith(FILE_ARG) ? join(dir, arg.slice(FILE_ARG.length)) : arg));
+}
+
+// The failure text is built here, on both paths, in one shape: `waitForGone` sniffs "timed out"
+// and `helmUninstall` sniffs "release: not found" out of the message. Wrapping a delegated
+// failure in an HttpError turns those sniffs into silent misclassifications — a release that is
+// gone reads as an uninstall failure, and a namespace that finished deleting reads as a
+// namespace that did not — so the provisioner answers 200 and carries this string instead.
+function execFailure(cmd: string, args: string[], stderr: string, cause?: string): Error {
+  return new Error(`${cmd} ${args.join(' ')} failed: ${stderr || cause || 'unknown error'}`);
+}
+
+async function execLocal(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
+  let dir: string | undefined;
+  if (opts.files) {
+    assertFileNames(opts.files);
+    dir = mkdtempSync(join(tmpdir(), 'fleet-'));
+    for (const [name, contents] of Object.entries(opts.files)) {
+      writeFileSync(join(dir, name), contents, { mode: 0o600 });
+    }
+    args = resolveArgs(args, dir);
+  }
+  try {
+    return await new Promise<RunResult>((resolve, reject) => {
+      const child = execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) {
+          reject(execFailure(cmd, args, stderr, err.message));
+          return;
+        }
+        resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
+      });
+      if (opts.stdin !== undefined && child.stdin) {
+        child.stdin.write(opts.stdin);
+        child.stdin.end();
+      }
+    });
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+interface ExecResponse {
+  stdout?: string;
+  stderr?: string;
+  failure?: string;
+}
+
+async function execRemote(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
+  if (opts.files) assertFileNames(opts.files);
+  const url = `${config.provisionerUrl.replace(/\/+$/, '')}/internal/cluster/exec`;
+  const res = await fetchJson<ExecResponse>(url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${config.provisionerToken}` },
+    body: { cmd, args, stdin: opts.stdin, files: opts.files },
+    timeoutMs: config.provisionerTimeoutMs,
+  });
+  if (res.failure) throw new Error(res.failure);
+  return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+}
+
+export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
+  return holdsClusterAccess(config.role) ? execLocal(cmd, args, opts) : execRemote(cmd, args, opts);
+}
+
+export const kubectl = (args: string[], stdin?: string, files?: Record<string, string>) =>
+  run('kubectl', args, { stdin, files });
+export const helm = (args: string[], stdin?: string, files?: Record<string, string>) =>
+  run('helm', args, { stdin, files });
 
 export async function applyManifest(yaml: string): Promise<void> {
   await kubectl(['apply', '-f', '-'], yaml);
@@ -126,14 +206,11 @@ export async function patchSecret(
   const body: Record<string, unknown> = {};
   if (patch.data) body.data = patch.data;
   if (patch.annotations) body.metadata = { annotations: patch.annotations };
-  const dir = mkdtempSync(join(tmpdir(), 'fleet-patch-'));
-  try {
-    const file = join(dir, 'patch.json');
-    writeFileSync(file, JSON.stringify(body), { mode: 0o600 });
-    await kubectl(['patch', 'secret', name, '-n', namespace, '--type', 'merge', '--patch-file', file]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  await kubectl(
+    ['patch', 'secret', name, '-n', namespace, '--type', 'merge', '--patch-file', `${FILE_ARG}patch.json`],
+    undefined,
+    { 'patch.json': JSON.stringify(body) },
+  );
 }
 
 // Remove keys from a Secret, leaving every other key alone. The BYOK migration needs this: once a
@@ -225,18 +302,12 @@ export async function helmUpgradeInstall(opts: {
   const args = ['upgrade', '--install', opts.release, opts.chart, '-n', opts.namespace, '--wait=false'];
   if (opts.version) args.push('--version', opts.version);
   if (opts.reuseValues) args.push('--reuse-values');
-  let dir: string | undefined;
-  try {
-    if (opts.values) {
-      dir = mkdtempSync(join(tmpdir(), 'fleet-helm-'));
-      const file = join(dir, 'values.json');
-      writeFileSync(file, JSON.stringify(opts.values));
-      args.push('-f', file);
-    }
+  if (!opts.values) {
     await helm(args);
-  } finally {
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    return;
   }
+  args.push('-f', `${FILE_ARG}values.json`);
+  await helm(args, undefined, { 'values.json': JSON.stringify(opts.values) });
 }
 
 // Current user-supplied values of a release (for read-modify-write patches such

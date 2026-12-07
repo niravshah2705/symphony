@@ -2,15 +2,21 @@
 # GCP service APIs
 # ---------------------------------------------------------------------------
 
-resource "google_project_service" "required_apis" {
-  for_each = toset([
+locals {
+  # Cloud DNS arrives with the zone that needs it rather than with the cluster: enabling an
+  # API is a project-wide side effect that outlives a destroy of this root.
+  required_apis = concat([
     "container.googleapis.com",
     "compute.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "iam.googleapis.com",
     "iamcredentials.googleapis.com",
-  ])
+  ], var.internal_dns_enabled ? ["dns.googleapis.com"] : [])
+}
+
+resource "google_project_service" "required_apis" {
+  for_each = toset(local.required_apis)
 
   project            = var.project_id
   service            = each.key
@@ -43,7 +49,71 @@ resource "google_compute_subnetwork" "subnet" {
 }
 
 # ---------------------------------------------------------------------------
-# Cloud Router + Cloud NAT (private node egress)
+# Reserved addresses for internal load-balancer fronts, and the names that point at them
+# ---------------------------------------------------------------------------
+# A workload off-node — a Cloud Run service on Direct VPC egress is the one this exists for —
+# reaches a cluster Service through an internal LB whose VIP comes from the SUBNET'S PRIMARY
+# range. Not from `pods`, not from `services`: those two secondary ranges are never routed
+# outside a node, which is why a ClusterIP is undialable from Cloud Run at all.
+#
+# The first /24 of the primary range is set aside for those VIPs so the reservation happens
+# before a node or a pod alias range claims the address. cidrsubnet(…, 12, 0) derives it from
+# var.subnet_primary_cidr rather than hardcoding 10.10.0.0/24: the carve must be inside the
+# range it is carved from, and a literal copied from a defaults-only reading stops being true
+# the moment someone moves the cluster. With the default /20 that is 10.10.0.0/24, of which
+# GCP itself keeps .0-.1 and the last address, so front IPs are allocated from .16 upward.
+#
+# Nothing reserves an address here yet: the fronts themselves are a later phase, and each
+# google_compute_address must be created before the Service that names it.
+locals {
+  front_ip_carve = cidrsubnet(var.subnet_primary_cidr, 12, 0)
+}
+
+# A check rather than a precondition: this constrains an operator-supplied CIDR, and a warning
+# that prints the arithmetic is more useful than a plan that stops. The primary range has to
+# carry node IPs, Cloud Run's DVE source IPs (blocks of 16, held 20 minutes after release) and
+# the fronts' VIPs at the same time.
+check "front_ip_carve" {
+  assert {
+    condition     = try(tonumber(split("/", var.subnet_primary_cidr)[1]) <= 22, false)
+    error_message = "Carving ${local.front_ip_carve} for internal front VIPs leaves little of the ${var.subnet_primary_cidr} primary range for nodes and Direct VPC egress source IPs; a /22 or larger is the floor this was sized against."
+  }
+}
+
+# A Cloud Run instance on the VPC asks the subnetwork's DNS server (169.254.169.164), which
+# knows nothing about `*.svc.cluster.local` — that name only exists inside kube-dns. So a
+# front that a hosted edge dials has to be published here, in a private zone bound to this
+# network, or the edge's first cluster call fails with SERVFAIL on a plan that succeeded.
+#
+# Off by default: kind has no Cloud DNS, and a zone nothing dials is billable name servers
+# plus a second answer to keep in sync with the front IPs. The suffix is deliberately not
+# `svc.cluster.local.`: claiming that in the VPC would make every in-VPC resolver answer for
+# names that belong to whichever cluster it happens to be pointing at.
+resource "google_dns_managed_zone" "fleet_internal" {
+  count = var.internal_dns_enabled ? 1 : 0
+
+  project     = var.project_id
+  name        = "fleet-internal"
+  dns_name    = var.internal_dns_suffix
+  visibility  = "private"
+  description = "Internal front addresses for the fleet control plane (no public records)."
+  # The records are added by hand or by the front phase, and a destroy of this root is a
+  # teardown of the whole cluster — so the zone goes with them rather than stranding the
+  # stack on "zone is not empty".
+  force_destroy = true
+
+  private_visibility_config {
+    networks {
+      # The VPC is pre-existing (this root only creates the subnetwork), so there is no
+      # resource to reference — and Cloud DNS wants a full URL, not the bare name
+      # var.vpc_name holds. A wrong name fails at apply with "Invalid value for field
+      # 'resource.networks[0].networkUrl'", which names itself.
+      network_url = "https://www.googleapis.com/compute/v1/projects/${var.project_id}/global/networks/${var.vpc_name}"
+    }
+  }
+
+  depends_on = [google_project_service.required_apis]
+}
 # ---------------------------------------------------------------------------
 
 resource "google_compute_router" "router" {

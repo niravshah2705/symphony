@@ -57,6 +57,33 @@ variable "services_cidr" {
   default     = "10.24.0.0/20"
 }
 
+variable "internal_dns_enabled" {
+  description = <<-EOT
+    Create the private Cloud DNS zone that publishes internal front addresses to the VPC
+    (network.tf). Off by default: kind has no Cloud DNS, and on GKE the zone is only worth
+    its name servers once a workload outside the cluster — a Cloud Run control plane on
+    Direct VPC egress — has to dial a Service by name.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "internal_dns_suffix" {
+  description = <<-EOT
+    Zone suffix the fronts are published under, with its trailing dot ("fleet.internal." →
+    front names like provisioner.fleet.internal). Deliberately not "svc.cluster.local.":
+    claiming that in the VPC would make every in-VPC resolver answer for names that belong to
+    whichever cluster it points at, including clusters that do not have those Services.
+  EOT
+  type        = string
+  default     = "fleet.internal."
+
+  validation {
+    condition     = endswith(var.internal_dns_suffix, ".")
+    error_message = "internal_dns_suffix must be a fully qualified zone name ending in a dot."
+  }
+}
+
 variable "cert_email" {
   description = "Email address for ACME / Let's Encrypt certificates"
   type        = string

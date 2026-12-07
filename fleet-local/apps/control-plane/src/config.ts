@@ -5,6 +5,7 @@
 import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, withClaudeHitlCatalog, type ByoRuntime } from '@fleet-local/shared';
 import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
 import type { ByoRuntimeSpec } from './onboarding/tenant-values.ts';
+import { parseRole } from './roles.ts';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -107,6 +108,20 @@ export const config = {
   host: opt('HOST', '0.0.0.0'),
   publicOrigin: opt('PUBLIC_ORIGIN', 'https://app.fleet.dev'),
   spaRoot: opt('SPA_ROOT', ''),
+
+  // Which of the three shapes this process is (see roles.ts). `all` is today's behaviour,
+  // so an unset variable leaves a running deployment byte-identical to before.
+  role: parseRole(opt('FLEET_ROLE', 'all')),
+  // The in-cluster provisioner an `edge` delegates helm/kubectl to. Both default empty
+  // because only role=edge reads them, and it refuses to boot without them (bottom of this
+  // file) — discovering a missing delegate halfway through a tenant onboarding leaves a
+  // half-rendered release behind.
+  provisionerUrl: opt('FLEET_PROVISIONER_URL', ''),
+  provisionerToken: opt('FLEET_PROVISIONER_TOKEN', ''),
+  // A delegated call must outlast the `kubectl wait --timeout` it carries, or the edge
+  // aborts a helm upgrade that the provisioner goes on to succeed at — which is worse than
+  // a failure, because the release exists and the onboarding step reports that it does not.
+  provisionerTimeoutMs: Number(opt('FLEET_PROVISIONER_TIMEOUT_MS', '300000')),
 
   // fleet_control lives on the shared flexprice postgres (db created in P0).
   databaseUrl: req('FLEET_DATABASE_URL'),
@@ -308,6 +323,21 @@ for (const model of config.modelCatalog) {
         `so that "${model.id}" fits a shared-mode tenant name`,
     );
   }
+}
+
+// An edge with no delegate is a BFF that creates an org row and then cannot render it. Boot
+// refusal is the only honest failure: without it the first helm call throws mid-onboarding,
+// after the namespace and the tenant Secret already exist.
+if (config.role === 'edge' && (!config.provisionerUrl || config.provisionerToken.length < 32)) {
+  throw new Error(
+    'role=edge needs FLEET_PROVISIONER_URL and FLEET_PROVISIONER_TOKEN (at least 32 characters) — ' +
+      'without a delegate every cluster mutation fails halfway through onboarding, after the namespace exists',
+  );
+}
+// A delegated wait shorter than the kubectl --timeout it forwards is a step that reports
+// failure on work that then succeeds, so the floor is checked rather than assumed.
+if (config.role === 'edge' && config.provisionerTimeoutMs <= 150_000) {
+  throw new Error(`FLEET_PROVISIONER_TIMEOUT_MS must exceed 150000 — waitForGone waits up to ${120_000}s by default`);
 }
 
 export type Config = typeof config;

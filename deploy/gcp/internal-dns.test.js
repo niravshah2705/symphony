@@ -1,0 +1,113 @@
+'use strict';
+
+// P0 of moving fleet-bff to Cloud Run: the network prerequisites, none of which are
+// exercised until the stack is on the VPC — and a plan that succeeds proves nothing about a
+// packet being answered.
+//
+// Two roots are involved, and the split is the point of the file: the Cloud Run service lives
+// in `terraform/` and reads its facts from variables, while the subnetwork, the reserved front
+// VIPs and the private DNS zone live in `terraform-substrate-gke/`, which owns the VPC objects.
+// A name the edge dials therefore has to be published by the root that can, and the
+// region/network agreement has to be checked where the subnet actually is.
+//
+// Also pinned here: what DVE does NOT need. Direct VPC egress is the connector-less path, so
+// `vpcaccess.googleapis.com` is not a prerequisite — enabling it buys a project-wide API nothing
+// consumes, and it survives a destroy.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const read = (...parts) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
+// The prose in these files is load-bearing — several of them explain what NOT to enable — so
+// the negative assertions run on code lines only.
+const strip = (text) => text.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+const apisTf = strip(read('terraform', 'apis.tf'));
+const cloudRunTf = read('terraform', 'cloud_run.tf');
+const gkeNetworkTf = read('terraform-substrate-gke', 'network.tf');
+const gkeNetworkCode = strip(gkeNetworkTf);
+const gkeVariablesTf = read('terraform-substrate-gke', 'variables.tf');
+
+/** Body of `variable "<name>" { … }`, or null. */
+function gkeVarBlock(name) {
+  const m = new RegExp(`variable "${name}" \\{([\\s\\S]*?)\\n\\}`).exec(gkeVariablesTf);
+  return m ? m[1] : null;
+}
+
+// ---------------------------------------------------------------------------
+// Which APIs the egress path actually needs
+// ---------------------------------------------------------------------------
+
+test('the API that Direct VPC egress resolves the network through is enabled', () => {
+  assert.match(apisTf, /"compute\.googleapis\.com"/);
+  // …and the connector API is not, on purpose. If a future change wants a paid
+  // connector, that is a different decision with a different cost line.
+  assert.doesNotMatch(apisTf, /vpcaccess\.googleapis\.com/, 'DVE is connector-less; nothing here should enable the VPC Access API');
+  assert.doesNotMatch(gkeNetworkCode, /vpcaccess\.googleapis\.com/);
+});
+
+test('Cloud DNS is enabled with the zone that needs it, not with the cluster', () => {
+  // The gke root's API list is unconditional, so a plain addition would enable Cloud DNS for
+  // every cluster deploy — including kind-era stacks that never publish a front.
+  const list = /locals \{\s*\n(?:[^\n]*\n)*?\s*required_apis = concat\(\[([\s\S]*?)\], (var\.[a-z_]+) \? \["dns\.googleapis\.com"\] : \[\]\)/.exec(gkeNetworkTf);
+  assert.ok(list, 'dns.googleapis.com must arrive through a concat gated on a variable');
+  assert.equal(list[2], 'var.internal_dns_enabled');
+  assert.match(gkeNetworkTf, /for_each = toset\(local\.required_apis\)/);
+});
+
+// ---------------------------------------------------------------------------
+// The subnet the edge takes its source IPs from
+// ---------------------------------------------------------------------------
+
+test('the egress subnet is read from the API and validated, not trusted from a string', () => {
+  const block = /data "google_compute_subnetwork" "vpc_egress" \{([\s\S]*?)\n\}/.exec(cloudRunTf);
+  assert.ok(block, 'the DVE subnet must be resolved so its region, network and range are facts');
+  // Gated, so a stack that never turns egress on does not need Compute read access to plan.
+  assert.match(block[1], /count\s*=\s*var\.gateway_vpc_egress_enabled \? 1 : 0/);
+  assert.match(block[1], /region\s*=\s*var\.region/);
+  assert.match(block[1], /name\s*=\s*var\.vpc_subnet/);
+  // A wrong region is a not-found on this read; a wrong network is not, so it needs the
+  // precondition below rather than the data source.
+  const gateway = /resource "google_cloud_run_v2_service" "gateway" \{([\s\S]*?)\n\}\n/.exec(cloudRunTf)[1];
+  assert.match(gateway, /local\.vpc_egress_subnet == null \|\| endswith\(local\.vpc_egress_subnet\.network, "\/\$\{var\.vpc_network\}"\)/);
+  // Cloud Run reserves /28 blocks and holds a released one for 20 minutes.
+  assert.match(gateway, /tonumber\(split\("\/", local\.vpc_egress_subnet\.ip_cidr_range\)\[1\]\) <= 26/);
+  // null while the switch is off, so neither precondition indexes an empty list.
+  assert.match(cloudRunTf, /vpc_egress_subnet = try\(data\.google_compute_subnetwork\.vpc_egress\[0\], null\)/);
+});
+
+// ---------------------------------------------------------------------------
+// The private zone, the carve, and the defaults that keep both dark
+// ---------------------------------------------------------------------------
+
+test('the internal zone is private, opt-in, and bound to the network this root uses', () => {
+  const zone = /resource "google_dns_managed_zone" "fleet_internal" \{([\s\S]*?)\n\}/.exec(gkeNetworkTf);
+  assert.ok(zone, 'the private zone the edge resolves fronts through is missing');
+  assert.match(zone[1], /count\s*=\s*var\.internal_dns_enabled \? 1 : 0/);
+  assert.match(zone[1], /visibility\s*=\s*"private"/);
+  assert.match(zone[1], /force_destroy\s*=\s*true/);
+  assert.match(zone[1], /dns_name\s*=\s*var\.internal_dns_suffix/);
+  assert.match(zone[1], /networks \{[\s\S]*?network_url\s*=\s*"https:\/\/www\.googleapis\.com\/compute\/v1\/projects\/\$\{var\.project_id\}\/global\/networks\/\$\{var\.vpc_name\}"/);
+  assert.doesNotMatch(gkeNetworkCode, /svc\.cluster\.local/, 'claiming cluster.local in the VPC shadows every cluster on it');
+});
+
+test('both switches are off by themselves, and the suffix is a zone name', () => {
+  assert.match(gkeVarBlock('internal_dns_enabled'), /default\s*=\s*false/);
+  const suffix = gkeVarBlock('internal_dns_suffix');
+  assert.match(suffix, /default\s*=\s*"fleet\.internal\."/);
+  // A missing trailing dot is a zone that silently matches nothing.
+  assert.match(suffix, /validation \{[\s\S]*endswith\(var\.internal_dns_suffix, "\."\)[\s\S]*\}/);
+});
+
+test('front VIPs are derived from the primary range instead of hardcoded', () => {
+  // The literal 10.10.0.0/24 is what the defaults imply, but a carve copied out of a
+  // defaults-only reading stops being inside the range as soon as someone moves the cluster.
+  assert.match(gkeNetworkTf, /front_ip_carve = cidrsubnet\(var\.subnet_primary_cidr, 12, 0\)/);
+  assert.doesNotMatch(gkeNetworkCode, /front_ip_carve\s*=\s*"10\./, 'the carve must not be a literal');
+  // A check, not a precondition: this warns about an operator-supplied CIDR instead of
+  // refusing a plan nobody broke.
+  const check = /check "front_ip_carve" \{([\s\S]*?)\n\}/.exec(gkeNetworkTf);
+  assert.ok(check, 'the carve needs the check that reads it, or it is a local nothing consumes');
+  assert.match(check[1], /local\.front_ip_carve/);
+});

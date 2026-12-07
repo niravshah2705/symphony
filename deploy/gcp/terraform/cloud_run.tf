@@ -198,6 +198,25 @@ locals {
   gateway_vpc_access = var.gateway_vpc_egress_enabled ? [1] : []
 }
 
+# `var.vpc_subnet` is a bare name, and two of its properties decide whether egress works at
+# all: the region (a regional subnetwork is only addressable from a service in that region)
+# and the network it belongs to. Read them instead of trusting the operator's spelling —
+# a wrong one plans successfully and leaves the instance with no route, which reads downstream
+# as a refused connection rather than as a misconfiguration. Gated on the same switch as the
+# egress block: a stack that never uses DVE should not need Compute read access to plan.
+data "google_compute_subnetwork" "vpc_egress" {
+  count   = var.gateway_vpc_egress_enabled ? 1 : 0
+  project = var.project_id
+  region  = var.region
+  name    = var.vpc_subnet
+}
+
+locals {
+  # null while DVE is off, so the preconditions below read as satisfied rather than as an
+  # index into an empty list.
+  vpc_egress_subnet = try(data.google_compute_subnetwork.vpc_egress[0], null)
+}
+
 resource "google_cloud_run_v2_service" "gateway" {
   project  = var.project_id
   name     = var.gateway_service_name
@@ -220,6 +239,14 @@ resource "google_cloud_run_v2_service" "gateway" {
     precondition {
       condition     = !var.gateway_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
       error_message = "gateway_vpc_egress_enabled needs both vpc_network and vpc_subnet; with either empty the service would keep its current (no-VPC) configuration while reading as switched on."
+    }
+    precondition {
+      condition     = local.vpc_egress_subnet == null || endswith(local.vpc_egress_subnet.network, "/${var.vpc_network}")
+      error_message = "vpc_subnet is not on vpc_network: the two names describe different resources, so Cloud Run would attach an interface to the subnet's own network while the config claims the other one."
+    }
+    precondition {
+      condition     = local.vpc_egress_subnet == null || try(tonumber(split("/", local.vpc_egress_subnet.ip_cidr_range)[1]) <= 26, false)
+      error_message = "Direct VPC egress needs a primary range of /26 or larger: Cloud Run reserves addresses in /28 blocks and holds a released block for up to 20 minutes, so a smaller range exhausts on the second revision."
     }
   }
 

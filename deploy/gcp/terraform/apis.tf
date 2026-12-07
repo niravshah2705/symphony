@@ -23,6 +23,12 @@ locals {
     "identitytoolkit.googleapis.com",
     # Cloud SQL for PostgreSQL — the agent memory store (memory.tf).
     "sqladmin.googleapis.com",
+    # Direct VPC egress (var.gateway_vpc_egress_enabled, cloud_run.tf:290) resolves and
+    # attaches the named network/subnet through the Compute API. NOT
+    # vpcaccess.googleapis.com: that one backs paid Serverless VPC Access *connectors*,
+    # which this stack deliberately does not use. Enabling it would buy an API nothing
+    # here consumes, project-wide, past a destroy.
+    "compute.googleapis.com",
   ]
 }
 
