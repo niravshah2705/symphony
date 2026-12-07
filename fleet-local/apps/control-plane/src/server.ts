@@ -7,6 +7,7 @@ import { orgRoutes } from './routes/orgs.ts';
 import { chatRoutes } from './routes/chat.ts';
 import { a2aRoutes } from './routes/a2a.ts';
 import { aguiRoutes } from './routes/agui.ts';
+import { copilotKitMount } from './copilot/mount.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
 import { startApprovalTimeoutSweep } from './hitl/timeout.ts';
@@ -37,6 +38,10 @@ async function build() {
   // The AG-UI leg speaks to the same conversations as the facade above; it is a
   // separate scope because its error body is plain JSON, not an A2AError.
   await app.register(aguiRoutes);
+  // The CopilotKit v2 mount bridges the redesigned workspace chat to the AG-UI
+  // route above; its own scope because it installs a buffer-everything body
+  // parser that no other route should inherit.
+  await app.register(copilotKitMount);
 
   if (config.spaRoot) {
     await app.register(fastifyStatic, { root: config.spaRoot, prefix: '/' });

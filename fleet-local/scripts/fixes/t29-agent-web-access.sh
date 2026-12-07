@@ -4,8 +4,9 @@
 # transport all three speak; codex/claude reject SSE).
 #
 # Steps (idempotent):
-#   1) build + kind-load the webfetch image (mcp-server-fetch behind
-#      supergateway, streamableHttp on :8087)
+#   1) build + kind-load the webfetch image (mcp-server-fetch serving
+#      streamable-http itself on :8087 — no supergateway, it leaked zombies;
+#      see docs/TROUBLESHOOTING.md T-16.1)
 #   2) apply deploy/webfetch/webfetch.yaml (Deployment + Service in ns kagent
 #      + the SSRF egress NetworkPolicy: public 80/443 + DNS only)
 #   3) prove the SSRF posture at the socket layer from the pod itself
@@ -64,7 +65,8 @@ const parse = (t) => { const m = t.match(/(^|\n)(data: )?(\{.*\})\s*$/m); return
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t29", version: "1" } } }) });
   const itext = await init.text();
   if (!/"result"/.test(itext)) { console.error("initialize failed", init.status, itext.slice(0, 200)); process.exit(1); }
-  // supergateway streamableHttp is stateless by default: no mcp-session-id is normal.
+  // A session-less initialize used to be normal (stateless supergateway); the
+  // direct fetch server sessions every initialize, so a missing id now means broken.
   const sid = init.headers.get("mcp-session-id");
   console.log("initialize OK (session:", sid || "stateless", ")");
   const hh = sid ? { ...H, "mcp-session-id": sid } : H;

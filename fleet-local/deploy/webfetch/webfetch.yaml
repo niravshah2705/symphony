@@ -1,4 +1,6 @@
-# webfetch: streamable-HTTP MCP server (mcp-server-fetch behind supergateway).
+# webfetch: streamable-HTTP MCP server — mcp-server-fetch serving the transport
+# itself (no supergateway: it leaked a zombie child pair per stateless POST,
+# see deploy/webfetch/Dockerfile + docs/TROUBLESHOOTING.md T-16).
 # Built + loaded by scripts/fixes/t29-agent-web-access.sh (imagePullPolicy
 # Never — the image only exists inside kind).
 apiVersion: apps/v1

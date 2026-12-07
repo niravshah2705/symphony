@@ -463,19 +463,29 @@ export function buildTenantValues(input: TenantValuesInput) {
       // and the guard derives the pinned project from that token instead of from the
       // payload. Without this entry the hooks reach the guard with a placeholder and every
       // capture path answers 401, so capture stays off rather than unattributed.
+      // In shared-pool mode the substitution is skipped and the origin stays a plain
+      // grant: every tenant in the one atespace authenticates the SAME origin with a
+      // DIFFERENT MEMORY_GUARD_TOKEN, and kagent refuses to pick — EgressGrantConflict
+      // holds every new grant in that atespace, not just this one (measured 2026-12-07:
+      // qoder turns died "Signature invalid" until the guard credentials came off).
+      // A plain allow keeps the network path open (recall, and a guard that could learn
+      // to accept unattributed writes); capture is off in shared mode until the guard
+      // carries a pool-wide credential.
       ...(memoryHooks && memoryTarget
         ? [
             {
               name: CLAUDE_MEM_MCP_NAME,
               destinations: [
-                {
-                  origin: memoryTarget.origin,
-                  authentication: {
-                    header: memoryGuardHeader,
-                    prefix: 'Bearer ',
-                    secretRef: { name: secretName, key: memoryGuardSecretKey },
-                  },
-                },
+                naming.mode === 'shared'
+                  ? { origin: memoryTarget.origin }
+                  : {
+                      origin: memoryTarget.origin,
+                      authentication: {
+                        header: memoryGuardHeader,
+                        prefix: 'Bearer ',
+                        secretRef: { name: secretName, key: memoryGuardSecretKey },
+                      },
+                    },
               ],
             },
           ]

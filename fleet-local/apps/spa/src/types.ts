@@ -50,6 +50,33 @@ export interface ModelOption {
   /** Which kind of pause this row can produce; absent means the run never asks.
    *  Mirrors ModelCatalogEntry.hitl in packages/shared/src/index.ts. */
   hitl?: 'durable' | 'live';
+  /** Tokens the ctx-fill readout divides by; absent means the catalog never said. */
+  contextWindow?: number;
+}
+
+/** Mirrors ThreadMessage in apps/control-plane/src/agui/history.ts: one replayed
+ *  line of a conversation, rebuilt from kagent's task journal on a resume. */
+export interface ThreadMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  attachments?: { name?: string; mimeType?: string }[];
+  toolCalls?: { id: string; name: string; done: boolean }[];
+}
+
+/** Mirrors ThreadTranscript: the replay plus whether the journal could answer at
+ *  all — false means "earlier messages are no longer available", not "empty chat". */
+export interface ThreadTranscript {
+  messages: ThreadMessage[];
+  journalAvailable: boolean;
+}
+
+/** Mirrors WorkspaceCapabilities in apps/control-plane/src/agui/capabilities.ts. */
+export interface WorkspaceCapabilities {
+  skills: { name: string; description?: string }[];
+  plugins: { name: string; description?: string }[];
+  mcpServers: { name: string; description?: string }[];
+  counts: { skills: number; plugins: number; mcpServers: number };
 }
 
 /** Mirrors PendingInterrupt in apps/control-plane/src/agui/pending.ts: what this

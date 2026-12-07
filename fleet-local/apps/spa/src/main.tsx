@@ -7,6 +7,10 @@ import { App } from './App';
 import '@assistant-ui/react-ui/styles/index.css';
 import '@assistant-ui/react-ui/styles/markdown.css';
 import './assistant-ui/ui/aui-theme.css';
+// Cobalt workspace theme (Tailwind v4): loaded BEFORE styles.css so the house
+// rules of the tabs that are not redesigned (onboarding, costs) still win where
+// they say the same element.
+import './theme/tokens.css';
 import './styles.css';
 
 const root = document.getElementById('root');

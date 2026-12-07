@@ -34,6 +34,7 @@ import {
   FILE_CUSTOM_EVENT,
   SOURCES_CUSTOM_EVENT,
   UI_CUSTOM_EVENT,
+  USAGE_CUSTOM_EVENT,
   sourcesFromToolResult,
   uiSpecFor,
   type UiSpec,
@@ -194,6 +195,11 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   let ui: UiSpec | undefined;
   const uiEvent = (): AgUiEvent[] => (ui ? [{ type: EventType.CUSTOM, name: UI_CUSTOM_EVENT, value: ui }] : []);
 
+  // Token counts are cumulative on the task, so the last frame that carried any
+  // is the terminal one — recording each overwrite leaves the run's final total.
+  let usage: WireFrame['usage'];
+  const usageEvent = (): AgUiEvent[] => (usage ? [{ type: EventType.CUSTOM, name: USAGE_CUSTOM_EVENT, value: usage }] : []);
+
   const fileEvents = (file: WireFile): AgUiEvent[] => {
     const key = fileKey(file);
     if (fileIds.has(key)) return [];
@@ -315,6 +321,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
       if (closed) return [];
       if (frame.statusMessage) statusMessage = frame.statusMessage;
       if (frame.hitl) hitl = frame.hitl;
+      if (frame.usage) usage = frame.usage;
       const out: AgUiEvent[] = [];
       // The task frame is the assembled turn, not a chunk: its artifacts and its
       // status.message carry everything the streamed frames already said.
@@ -408,7 +415,7 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
         if (taskId) result.taskId = taskId;
         // Citations land under the answer, once, after the text is closed — a
         // chip list mid-sentence would split the message the human is reading.
-        return [...closing, ...sourcesEvent(), ...uiEvent(), ...finishWith({ type: 'success' }, result)];
+        return [...closing, ...sourcesEvent(), ...uiEvent(), ...usageEvent(), ...finishWith({ type: 'success' }, result)];
       }
 
       // failed / rejected / upstream_error / no_events: the reason is the payload, and a

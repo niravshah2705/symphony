@@ -92,6 +92,21 @@ export async function listJson<T = unknown>(kind: string, labelSelector: string)
   }
 }
 
+// Every object of a kind in one namespace. `listJson` above spans the cluster by
+// label; the reader of a tenant's own CRs (which templates, which MCP servers) is
+// already scoped by the namespace the project row names, and needs no label.
+// Absence reads as empty, never as an error: a cluster this BFF cannot reach is a
+// capability list of nothing, not a failed request.
+export async function listInNamespace<T = unknown>(kind: string, namespace: string): Promise<T[]> {
+  try {
+    const { stdout } = await kubectl(['get', kind, '-n', namespace, '-o', 'json']);
+    const parsed = JSON.parse(stdout) as { items?: T[] };
+    return parsed.items ?? [];
+  } catch {
+    return [];
+  }
+}
+
 // Merge-patch a Secret's data and annotations. applyManifest is deliberately not
 // used for this: `kubectl apply -f` submits a whole object, so a manifest that
 // lists two keys silently deletes every other key in the Secret — including the

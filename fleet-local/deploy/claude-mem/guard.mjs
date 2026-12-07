@@ -8,7 +8,7 @@
 // server can read or write another org's memory by naming its project.
 //
 // This sidecar turns that convention into a server-side rule. It is the only port
-// on the Service; supergateway listens on loopback inside the pod, so every
+// on the Service; the recall server binds loopback inside the pod, so every
 // request here carries a verified caller identity and the identity — not the
 // request body — decides the project.
 //
@@ -50,7 +50,7 @@
 // Env:
 //   CLAUDE_MEM_GUARD_SECRET    HS256 key (required, >=32 chars). Missing => exit 1.
 //   GUARD_PORT                 listen port (default 3124)
-//   GUARD_UPSTREAM             supergateway MCP URL (default http://127.0.0.1:3123/mcp)
+//   GUARD_UPSTREAM             recall MCP URL (default http://127.0.0.1:3123/mcp)
 //   GUARD_WORKER               worker base URL (default http://127.0.0.1:3125)
 //   MEMORY_WORKER_INGEST_TOKEN the worker's own bearer, guard => worker only. Missing
 //                              => capture paths answer 503 rather than unauthenticated.
@@ -339,7 +339,7 @@ async function readBody(req, limit) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-// The only headers supergateway ever sees. Everything else stays with the caller —
+// The only headers the recall server ever sees. Everything else stays with the caller —
 // notably x-claude-mem-cwd, claude-mem's own per-request cwd override.
 const forwardHeaders = (req) => {
   const out = { accept: req.headers.accept ?? 'application/json, text/event-stream' };
@@ -414,7 +414,7 @@ export function startGuard(cfg = guardConfigFromEnv()) {
     const denyRpc = (status, code, message, reason, extra) =>
       deny(status, reason, rpcError(null, code, message), extra);
 
-    // Relay a loopback reply as it arrives: supergateway answers tools/call in SSE
+    // Relay a loopback reply as it arrives: the recall server answers tools/call in SSE
     // frames and a buffered proxy would add latency to every recall call, and the
     // worker's ingest ack must reach the hook client unchanged.
     const relay = async (up, fields) => {

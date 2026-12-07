@@ -32,6 +32,9 @@ export function chatModels(catalog: readonly ModelCatalogEntry[], available?: st
       // equivalent. Undefined means the run never asks. The runtime itself stays
       // server-side (see the comment above).
       ...(m.hitl ? { hitl: m.hitl } : {}),
+      // The context window the telemetry strip divides the running token count by.
+      // Absent means the catalog never said, and the UI shows counts, not a fill.
+      ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
     }));
   if (!defaultModel) return rows;
   const chosen = rows.some((r) => r.id === defaultModel) ? defaultModel : rows[0]?.id;

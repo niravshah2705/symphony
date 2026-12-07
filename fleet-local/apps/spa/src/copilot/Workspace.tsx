@@ -1,0 +1,88 @@
+import { useState, type ReactNode } from 'react';
+import type { Org } from '../types';
+import { useWorkspace } from './useWorkspace';
+import { WorkspaceContext } from './workspaceContext';
+import { TopHeader } from './TopHeader';
+import { NavRail, type WorkspaceDestination } from './NavRail';
+import { SubHeader } from './SubHeader';
+import { Footer } from './Footer';
+
+interface Props {
+  org: Org;
+  orgs: { id: string; name: string }[];
+  onSelectOrg: (id: string) => void;
+  user: string | null;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  /** The app's other surfaces, reachable from the rail: this shell is the whole
+   *  window when it is open, so the legacy tab strip is not rendered above it. */
+  destinations: WorkspaceDestination[];
+  activeDestination: string;
+  onSelectDestination: (id: string) => void;
+  /** The chat surface (FleetChat), which reads this shell's workspace state
+   *  through WorkspaceContext instead of re-deriving projects and sessions. */
+  children: ReactNode;
+}
+
+export function Workspace({
+  org,
+  orgs,
+  onSelectOrg,
+  user,
+  onSignIn,
+  onSignOut,
+  destinations,
+  activeDestination,
+  onSelectDestination,
+  children,
+}: Props) {
+  const ws = useWorkspace(org);
+  const [navOpen, setNavOpen] = useState(false);
+
+  return (
+    <div className="cobalt min-h-screen flex flex-col bg-surface text-on-background">
+      <TopHeader
+        user={user}
+        connected={ws.ready}
+        onSignIn={onSignIn}
+        onSignOut={onSignOut}
+        onToggleNav={() => setNavOpen((v) => !v)}
+      />
+
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)]">
+        {navOpen ? (
+          <div className="lg:hidden fixed inset-0 z-40 bg-black/40" onClick={() => setNavOpen(false)} aria-hidden="true" />
+        ) : null}
+        <NavRail
+          orgName={org.name}
+          orgs={orgs}
+          activeOrgId={org.id}
+          onSelectOrg={onSelectOrg}
+          ready={ws.readyState}
+          open={navOpen}
+          destinations={destinations}
+          activeDestination={activeDestination}
+          onSelectDestination={onSelectDestination}
+        />
+
+        <main className="flex flex-col bg-surface min-w-0">
+          <SubHeader
+            projectName={ws.project?.name ?? 'No project'}
+            models={ws.models}
+            model={ws.model}
+            onModel={ws.setModel}
+            modelLocked={ws.started || Boolean(ws.active)}
+            sessions={ws.sessions}
+            activeThreadId={ws.threadId}
+            onResume={ws.resume}
+            onNewChat={ws.newChat}
+          />
+          <div className="flex-1 min-w-0 min-h-0">
+            <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>
+          </div>
+          <Footer />
+        </main>
+      </div>
+    </div>
+  );
+}
