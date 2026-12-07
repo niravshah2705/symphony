@@ -22,11 +22,15 @@
 # =============================================================================
 
 nameOverride: ""
-# fullnameOverride, exactly as the kind values file does: `<fullname>-postgres`
-# must be the literal `flexprice-postgres` that the `env` block below names.
+# fullnameOverride, exactly as the kind values file does: it fixes every rendered
+# name to `flexprice-*`, which is what the `env` block below and the Temporal Service
+# in extras.tf name. Note what no longer depends on it: `<fullname>-postgres` used to
+# be the database address, and this stack does not create that Service any more —
+# Postgres is the shared `fleet-postgres` in `shared-stores`, injected through the
+# overlays from var.postgres_host. The override stays because the OTHER names
+# (flexprice-api, -temporal-frontend, -secrets) are still what everything dials.
 # The three releases have different NAMES (flexprice-infra/-migration/-app) but
-# the same fullname, so the in-cluster addresses are identical to the local
-# stack's and the release split is invisible to anything talking to the API.
+# the same fullname, so the release split is invisible to anything talking to the API.
 fullnameOverride: flexprice
 
 # ── Infrastructure probe windows ─────────────────────────────────────────────
@@ -42,6 +46,11 @@ fullnameOverride: flexprice
 # the chart chose them, and kafka's startupProbe was never part of the widening.
 infra:
   probes:
+    # Inert while `postgres.external.enabled` is true: the template these widen
+    # renders nothing. It stays so a revert to a chart-owned Postgres keeps the
+    # widened windows instead of rediscovering the exec-probe race (the `staging`
+    # script still verifies the seam exists for all four, and the sibling root
+    # sizes the shared instance's own probes in its stores.tf).
     postgres:
       liveness: { timeoutSeconds: 20, failureThreshold: 6 }
       readiness: { timeoutSeconds: 20, failureThreshold: 6 }
@@ -202,40 +211,37 @@ secrets:
   # auth-secret, encryption-key, api-key-keys.
   existingSecret: flexprice-secrets
 
-# ── PostgreSQL (hand-rolled in-cluster) ──────────────────────────────────────
+# ── PostgreSQL: the SHARED fleet-postgres, not a chart-owned one ─────────────
+# `external.enabled: true` is not a preference here, it is the off-switch:
+# templates/infra/postgres.yaml renders its Service + StatefulSet only when BOTH
+# `postgres.external.enabled` and `postgresql.enabled` are false. With the flag off,
+# this stack re-creates a database that ../terraform-litellm/stores.tf already
+# created, and two StatefulSets named `*-postgres` in two namespaces is two owners of
+# one credential with two rotation paths.
+#
+# The server lives in the `shared-stores` namespace and is shared with LiteLLM: one
+# metadata Postgres for both applications, which is why `postgres.internal` is absent
+# entirely rather than merely unused — a values block nobody renders is a block that
+# still gets read by a future reader. Its size, image and volume class are the other
+# root's variables (var.postgres_size there); nothing here needs them.
+#
+# The HOST is deliberately NOT in this file. templates/_helpers.tpl's
+# `flexprice.postgresHost` prefers `.Values.env.FLEXPRICE_POSTGRES_HOST` over
+# `postgres.host`, and that same helper is what the migration Job's wait-for-postgres
+# init containers dial — so ONE env pair, injected from `var.postgres_host` in the
+# Terraform overlays of all three releases, re-points the app, the migration and the
+# hand-rolled extras together. Leaving the address in this file as a literal is how the
+# two halves would silently disagree after an override.
 postgres:
   external:
-    enabled: false
+    enabled: true
   user: flexprice
   dbname: flexprice
   # Empty by design: `flexprice.postgresPassword` falls through to the Secret key
-  # `postgres-password`.
+  # `postgres-password`, whose value CI mirrors from the SHARED Secret Manager
+  # container `fleet-postgres-password` (secrets.tf).
   password: ""
   sslmode: disable
-  internal:
-    image:
-      repository: postgres
-      tag: "15.3"
-    persistence:
-      enabled: true
-      size: 5Gi
-      # Empty = the chart's Retain class via `flexprice.componentStorageClass`.
-      # A literal here would bypass it and lose the Retain reclaim policy.
-      storageClass: ""
-    resources:
-      requests:
-        cpu: 250m
-        memory: 256Mi
-      limits:
-        cpu: 2
-        memory: 1Gi
-      # The CPU limit is a survival knob, not fairness. templates/infra/postgres.yaml
-      # hardcodes a `pg_isready` liveness probe at timeoutSeconds 5 /
-      # failureThreshold 3 with no values key, and an exec probe that is
-      # CPU-throttled does not answer in 5s — a killed postgres mid-migration then
-      # fails the whole install with `connection reset by peer` at backoffLimit 0.
-      # The staged chart widens those timings (see README "What we patch and
-      # why"); this limit is the belt to that brace.
 
 # ── ClickHouse (hand-rolled standalone) ──────────────────────────────────────
 clickhouse:
@@ -436,9 +442,12 @@ env:
   FLEXPRICE_SERVER_ADDRESS: ":8080"
 
   # ── Postgres ──
-  FLEXPRICE_POSTGRES_HOST: flexprice-postgres
+  # FLEXPRICE_POSTGRES_HOST and FLEXPRICE_POSTGRES_READER_HOST are absent HERE on
+  # purpose and present in every rendered release: they come from `var.postgres_host`
+  # through the Terraform overlay (see the postgres section above for why one env pair
+  # is the only correct lever). The kind twin spells them inline because there the
+  # database is in-namespace and owned by this same chart.
   FLEXPRICE_POSTGRES_PORT: "5432"
-  FLEXPRICE_POSTGRES_READER_HOST: flexprice-postgres
   FLEXPRICE_POSTGRES_USER: flexprice
   FLEXPRICE_POSTGRES_DBNAME: flexprice
   FLEXPRICE_POSTGRES_SSLMODE: disable

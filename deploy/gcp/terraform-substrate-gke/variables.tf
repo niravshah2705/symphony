@@ -394,7 +394,7 @@ variable "agentgateway_ingress_hostname" {
 }
 
 variable "agentgateway_llm_upstream_host" {
-  description = "Bare host of the LiteLLM proxy agentgateway forwards to (no scheme, no path), e.g. the in-cluster litellm.litellm.svc.cluster.local (the fleet Cloud Run gateway was removed 2026-12). The egress boundary depends on this being the only LLM target the gateway knows."
+  description = "Bare host of the LiteLLM proxy agentgateway forwards to (no scheme, no path), e.g. the in-cluster litellm.litellm.svc.cluster.local — the Service ../terraform-litellm creates (its `litellm_service_fqdn` output; the fleet Cloud Run gateway was removed 2026-12). Empty keeps the front dark, which is why the default is empty rather than this host: pointing at a proxy that has not been applied is a route that 503s with no owner. The egress boundary depends on this being the only LLM target the gateway knows."
   type        = string
   default     = ""
 

@@ -337,8 +337,14 @@ test('storage is chart-owned Retain/pd-ssd, and Terraform does not also declare 
     'one StorageClass with two owners is a conflicting field manager');
   // base.yaml keeps the local shape's opt-out: per-component storageClass "" so
   // the chart's helper resolves to the Retain class rather than the pool default.
-  assert.equal(values.postgres.internal.persistence.storageClass, '');
+  // Postgres has no such key any more — with the store external, the chart renders
+  // neither the StatefulSet nor its claim, so the class here serves ClickHouse,
+  // Kafka and Redis only (and the shared Postgres has its own, in the litellm root).
   assert.equal(values.clickhouse.standalone.persistence.storageClass, '');
+  assert.equal(values.kafkaConfig.internal.persistence.storageClass, '');
+  assert.equal(values.redisConfig.internal.persistence.storageClass, '');
+  assert.doesNotMatch(readAllTf(), /fleet-retained/,
+    'flexprice must not reference the litellm root\'s StorageClass: an out-of-namespace class name is how a claim waits on a provisioner nobody installed here');
 });
 
 test('every image is pulled, never assumed present', () => {
@@ -405,24 +411,49 @@ test('the recorded patched-chart digest reproduces from the tracked chart', () =
 
 // --- Secrets ------------------------------------------------------------------
 
-test('five secret containers, no versions, no material in state', () => {
-  const ids = block(secretsTf, 'flexprice_secret_ids = {');
-  const expected = [
-    ['postgres-password', 'flexprice-postgres-password'],
+test('four owned secret containers plus one shared, no versions, no material in state', () => {
+  const owned = [
     ['clickhouse-password', 'flexprice-clickhouse-password'],
     ['auth-secret', 'flexprice-auth-secret'],
     ['encryption-key', 'flexprice-encryption-key'],
     ['api-key-keys', 'flexprice-api-key-keys'],
   ];
-  for (const [key, id] of expected) {
+  const shared = [['postgres-password', 'fleet-postgres-password']];
+  // Sliced by brace rather than by block(): both maps sit in the same `locals`, so
+  // block()'s next-top-level-paragraph cut would run to the end of the file and the
+  // "not owned here" assertion below would match the shared map against itself.
+  const mapOf = (name) => {
+    const m = secretsTf.match(new RegExp(`${name} = \\{([\\s\\S]*?)\\n {2}\\}`));
+    assert.ok(m, `secrets.tf has no local.${name}`);
+    return m[1];
+  };
+  const ids = mapOf('flexprice_secret_ids');
+  for (const [key, id] of owned) {
     assert.match(ids, new RegExp(`${key}\\s*=\\s*"${id}"`), `missing secret container ${key} -> ${id}`);
   }
-  // The CI mirror derives the Kubernetes key by stripping `flexprice-` from the id
-  // it lists, so a name that does not follow `<prefix><key>` silently reads a
-  // nonexistent file into `--from-file` and applies a Secret with a wrong key.
-  const ciIds = workflow.match(/SECRET_IDS:\s*([^\n]+)/)[1].trim().split(/\s+/);
-  assert.deepEqual(ciIds, expected.map(([, id]) => id),
-    'deploy.yml must mirror exactly the five ids this root creates');
+  // The Postgres password is created and IAM-granted by ../terraform-litellm, so it
+  // is READ here and never declared: a second container for one database is two
+  // rotation paths and one audit gap, and a `google_secret_manager_secret` in this
+  // root would be two owners of one object.
+  const sharedIds = mapOf('flexprice_shared_secret_ids');
+  for (const [key, id] of shared) {
+    assert.match(sharedIds, new RegExp(`${key}\\s*=\\s*"${id}"`), `missing shared secret reference ${key} -> ${id}`);
+    assert.doesNotMatch(ids, new RegExp(`\\b${key}\\s*=`), `${key} must not be owned by this root`);
+  }
+  assert.match(secretsTf, /flexprice_k8s_secret_ids = merge\(\s*local\.flexprice_secret_ids,\s*local\.flexprice_shared_secret_ids/);
+  assert.doesNotMatch(readAllTf(), /"flexprice-postgres-password"/,
+    'the retired container must not survive anywhere in this root: CI would read an empty Secret and the pod would fail on an unset env var');
+
+  // CI iterates an explicit `key=id` list, because the Kubernetes key name is what the
+  // chart's templates reference literally and one id no longer follows the `<prefix><key>`
+  // shape. The old `${id#flexprice-}` derivation produced `postgres-password` from a
+  // container that does not exist — a silently empty file into --from-file.
+  const ciPairs = workflow.match(/SECRET_KEYS:\s*([^\n]+)/)[1].trim().split(/\s+/);
+  assert.deepEqual(ciPairs, [...shared, ...owned].map(([key, id]) => `${key}=${id}`),
+    'deploy.yml must mirror exactly the key→id map this root reads, shared id first');
+  for (const [, id] of [...shared, ...owned]) {
+    assert.match(workflow, new RegExp(id.replace(/-/g, '\\-')), `CI never reads ${id}`);
+  }
   assert.match(secretsTf, /resource "google_secret_manager_secret" "flexprice"/);
   assert.doesNotMatch(readAllTf(), /resource "google_secret_manager_secret_version"/,
     'a version in state is the secret written into the state file');
@@ -471,10 +502,18 @@ test('base.yaml disables the apps and renders the stores itself, in-cluster', ()
   // The Bitnami/temporal subcharts are NOT toggled off here, because the staged
   // chart has no `dependencies:` block to toggle: scripts/flexprice-stage-chart.js
   // strips them, so `postgresql.enabled` is not even a key the chart reads. What
-  // must be pinned instead is that every store resolves to the chart's own
-  // hand-rolled in-cluster templates, and that the only externalised component is
-  // the Temporal server extras.tf owns.
-  assert.equal(values.postgres.external.enabled, false, 'postgres must render internally');
+  // must be pinned instead is which store resolves to the chart's own hand-rolled
+  // in-cluster templates and which one does not.
+  //
+  // Postgres is the exception, and it is a deliberate break from values-kind.yaml:
+  // `templates/infra/postgres.yaml` renders NOTHING under this setting, so the
+  // metadata database is the shared fleet-postgres that ../terraform-litellm owns.
+  // The gate is `external.enabled`, and the address that gate leaves unresolved
+  // comes from var.postgres_host (see the env-twin test below).
+  assert.equal(values.postgres.external.enabled, true,
+    'postgres must be external: the shared fleet-postgres has one owner (terraform-litellm), and a chart-rendered second database is the split-brain this change removes');
+  assert.equal(values.postgres.internal, undefined,
+    'the internal block must be gone, not merely disabled — its persistence/image keys are what an enabled gate would still read');
   assert.equal(values.kafkaConfig.external.enabled, false, 'kafka must render internally');
   assert.equal(values.redisConfig.external.enabled, false, 'redis must render internally');
   assert.equal(values.clickhouse.mode, 'standalone', 'altinity would render a CRD the operator for which nothing installs');
@@ -501,9 +540,42 @@ test('base.yaml is the env-identical cloud twin of values-kind.yaml', () => {
   // (sizes, images, storage), not an env divergence.
   const kindEnv = kindValues.env;
   const cloudEnv = values.env;
-  assert.deepEqual(Object.keys(cloudEnv).sort(), Object.keys(kindEnv).sort(),
+
+  // The one sanctioned divergence: the two Postgres HOSTS. Locally the chart owns
+  // the database, so the hosts are literal Service names and belong in the values
+  // file. On GKE the database is the SHARED fleet-postgres that
+  // ../terraform-litellm/stores.tf creates, and its address is an input of this
+  // root — so the host pair is injected from var.postgres_host via
+  // local.flexprice_postgres_env into all three releases rather than written here.
+  // Injected, not templated into the file, because a values file the module reads
+  // and a variable the operator overrides are two sources for one address, and the
+  // failure mode is an app booting against a database the migration never waited on.
+  // Everything else must still match key-for-key.
+  const PG_HOST_KEYS = ['FLEXPRICE_POSTGRES_HOST', 'FLEXPRICE_POSTGRES_READER_HOST'];
+  for (const key of PG_HOST_KEYS) {
+    assert.ok(key in kindEnv, `values-kind lost ${key}; the allowlist below is now stale`);
+    assert.ok(!(key in cloudEnv),
+      `${key} must come from var.postgres_host, not from base.yaml — a second spelling of the host is how the app and the migration Job end up on different servers`);
+  }
+  for (const [source, label] of [[helmInfra, 'infra'], [helmMigration, 'migration'], [helmApp, 'app']]) {
+    assert.match(source, /env\s*=\s*local\.flexprice_postgres_env/,
+      `${label} must inject the shared host pair; without it the release falls back to the chart's in-cluster name and reaches nothing`);
+  }
+  const pgEnv = readTf('main.tf').match(/flexprice_postgres_env = \{([\s\S]*?)\n {2}\}/);
+  assert.ok(pgEnv, 'main.tf no longer defines local.flexprice_postgres_env');
+  for (const key of PG_HOST_KEYS) {
+    assert.match(pgEnv[1], new RegExp(`${key}\\s*=\\s*var\\.postgres_host`),
+      `${key} must resolve to var.postgres_host — one variable for one address`);
+  }
+  assert.match(block(variablesTf, 'variable "postgres_host"'),
+    /default\s*=\s*"fleet-postgres\.shared-stores\.svc\.cluster\.local"/,
+    'the default must equal ../terraform-litellm/outputs.tf shared_postgres_host, or FlexPrice boots against a Postgres with no billing rows in it');
+
+  const cloudKeys = Object.keys(cloudEnv).sort();
+  const kindKeys = Object.keys(kindEnv).filter((k) => !PG_HOST_KEYS.includes(k)).sort();
+  assert.deepEqual(cloudKeys, kindKeys,
     'kind and cloud env key sets diverged — a missing key silently takes the image default');
-  for (const key of Object.keys(kindEnv)) {
+  for (const key of kindKeys) {
     assert.equal(cloudEnv[key], kindEnv[key], `env value drift on ${key}`);
   }
 

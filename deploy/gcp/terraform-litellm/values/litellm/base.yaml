@@ -1,0 +1,225 @@
+# ---------------------------------------------------------------------------
+# Cloud twin of fleet-local/deploy/litellm/values-base.yaml (chart
+# oci://ghcr.io/berriai/litellm-helm 1.109.1), merged with the parts of
+# values-patch.yaml that the local stack applies with `--reuse-values`.
+#
+# There is no patch file here on purpose. Locally the release values arrive in two
+# steps, and the second one has to REPEAT the first (Helm replaces lists on merge and
+# `--reuse-values` never re-reads values-base.yaml) — which is precisely how
+# `litellm-fleet-secrets` once disappeared from a running proxy. Terraform passes one
+# values list, so every key below appears exactly once and the repetition trap cannot
+# be reproduced. The parity test (deploy/gcp/litellm-infra.test.js) therefore compares
+# this file against base ⊕ patch and allowlists only the conveyance differences named
+# in docs/LITELLM_LOCAL_TO_GKE.md §3:
+#
+#   * image.repository / image.tag — Artifact Registry + a content-derived tag instead
+#     of the moving upstream `lts` pointer.
+#   * db.endpoint — fleet-postgres.shared-stores instead of the flexprice-local
+#     ExternalName alias `flexprice-postgresql.flexprice`.
+#   * envVars.REDIS_HOST — the chart's own `flexprice-redis` Service name, not the
+#     bitnami-style `flexprice-redis-master` alias the local cluster keeps for old
+#     live clusters.
+#
+# Everything else — the callback chain, the cost margins, the guardrail flags, the
+# retry cap, the QoS request — is a key-for-key copy, because those are the settings
+# that decide what a request COSTS and what it is ALLOWED to do. A drift there is a
+# different bill on the two paths, which is the whole thing this file exists to prevent.
+# ---------------------------------------------------------------------------
+
+# Mirrored by CI (see helm.tf's overlay for the repository/tag it actually renders).
+# Declared here so a reader can see the pull posture without opening Terraform:
+# IfNotPresent, never the chart default `Always` — a registry hiccup must not be able
+# to stop a proxy from booting when the node already holds the pinned bytes.
+image:
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+# Every model call in the fleet routes through this pod. 1Gi is the MEASURED working
+# set from the local stack (967Mi resident, 1.27Gi cgroup peak), not upstream's ~4Gi
+# per-worker guidance — this pod runs a single `litellm --config` process with no
+# --num_workers, so 4Gi would be a reservation nobody uses.
+#
+# Request only, no limit: fleet-local/docs/TROUBLESHOOTING.md T-12 is the measured
+# story of a memory-less proxy sitting in QoS BestEffort and being the first thing the
+# node's global OOM killed. A limit at the peak converts pressure into an OOMKill of the
+# one failure that is invisible (chat answers error, FlexPrice still bills).
+resources:
+  requests:
+    memory: 1Gi
+
+db:
+  useExisting: true
+  # Standalone off: the database is the shared fleet-postgres this root renders in
+  # stores.tf, not a bitnami subchart owned by the proxy's release.
+  deployStandalone: false
+  endpoint: fleet-postgres.shared-stores.svc.cluster.local
+  database: litellm
+  secret:
+    # Same name and keys as the local contract (CI mirrors it from the
+    # fleet-postgres-password Secret Manager container).
+    name: litellm-postgres
+    usernameKey: username
+    passwordKey: password
+
+redis:
+  # LiteLLM's cache dials the FlexPrice stack's Redis through envVars.REDIS_HOST
+  # below; the chart's own subchart stays off so there is one Redis in the cluster
+  # rather than a second cache with a second eviction policy.
+  enabled: false
+
+# Point the chart at the Secret CI mirrors from Secret Manager. Either way the pod gets
+# PROXY_MASTER_KEY from a secretKeyRef, so no master key appears in values or in state.
+masterkeySecretName: litellm-masterkey
+masterkeySecretKey: masterkey
+
+# Locally the startup budget is widened to 90 x 10s = 900s because the kind node cannot
+# cold-boot the proxy inside the chart's 300s default (`import litellm` alone measures
+# 52.7s wall on page-cache I/O wait) — T-25. On GKE a pinned image is already on the node
+# and the pool is not oversubscribed, so the chart default stands; the value is written
+# out so a reader can see the deviation was chosen rather than missed. If a cloud pod
+# ever dies at ~300s with empty logs, that is T-25 arriving and this is the key to raise.
+startupProbe:
+  failureThreshold: 30
+
+envVars:
+  # CAUTION, inherited from the local contract: the chart renders this map into the proxy
+  # Deployment AND the litellm-migrations Job, and Job.spec.template is immutable. A
+  # `helm upgrade` that changes one of these flags fails on the Job after the Deployment
+  # already applied — the release reads `failed` while the pods carry the new values.
+  # The cloud answer is var-driven values plus the migrationJob TTL below, not a
+  # helm-guard script: at `ttlSecondsAfterFinished: 120` a completed Job is gone before
+  # the next reconcile, so a re-run applies cleanly (T-26 documents the local dance).
+  PYTHONPATH: /callbacks
+  REDIS_HOST: flexprice-redis.flexprice.svc.cluster.local
+  REDIS_PORT: "6379"
+  # The shared callback defaults to the managed stack's 100-scale `token_credits`
+  # (1 credit = 100 token credits). This plan prices a token credit at ₹1 (AI Usage row
+  # amount 1, invariant 1 token credit = 1 credit = ₹1), so events must carry whole
+  # credits — ceil'd, so a non-free run never bills 0.
+  FLEXPRICE_CREDIT_SCALE: "1"
+  # --- topic governance (topic_guardrail.py) ---------------------------------
+  # Fleet chat is meant to be about building the application. These flags gate
+  # off-topic turns at the proxy instead of spending a provider call on them. All are
+  # plain config, never credentials, so they belong in envVars.
+  #
+  # OFF by default on the cloud path too: with ENABLED unset the hook returns the
+  # request unchanged, so a deployment nobody configured behaves exactly as before.
+  # Enforcement is a per-org decision measured in shadow first.
+  TOPIC_GUARDRAIL_ENABLED: "false"
+  # shadow = decide and log only (`would_block`), enforce = answer from the canned
+  # reply. Ship shadow, read the false-positive rate per harness and org, then enforce.
+  TOPIC_GUARDRAIL_MODE: "shadow"
+  # harness-list = police only the runtimes named below, so agent-side runs are never
+  # throttled by a chat policy. all = every caller, including agents.
+  TOPIC_GUARDRAIL_SCOPE: "harness-list"
+  # THESE VALUES ARE RUNTIME NAMES, NOT PRODUCT SURFACES. On the kagent -> LiteLLM leg
+  # the harness arrives as the virtual key's metadata.fleet_harness (the catalog
+  # entry's runtime), so a list of words like "chat" matches nothing and the gate sits
+  # inert with ENABLED=true. `codex` is deliberately absent: its ModelConfig runs
+  # apiFormat: responses, which _CHAT_CALL_TYPES excludes. The full reasoning, and the
+  # measured streaming-Anthropic caveat for `claude`, is in values-base.yaml.
+  TOPIC_GUARDRAIL_HARNESSES: "kagent,claude"
+  # allow = denylist semantics (only the block terms are restricted). block =
+  # allowlist semantics — the strict reading, but tune the allow rules first.
+  TOPIC_GUARDRAIL_FALLBACK: "allow"
+  # Shipped in ConfigMap/litellm-callback (callbacks.tf).
+  TOPIC_GUARDRAIL_POLICY_FILE: "/callbacks/topic-policy.json"
+  # If `mock_response` ever stops short-circuiting, the rewritten model still must not be
+  # a paid one. mock-gpt is an explicit zero in deploy/billing/credit-rates.yaml.
+  TOPIC_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
+
+environmentSecrets:
+  # litellm-fleet-admin is NOT declared here, and that omission is the security property
+  # rather than an unfinished list: it holds the OpenRouter MANAGEMENT key, which can mint
+  # and revoke every tenant's inference key but cannot make a completion call. The runtime
+  # provisioner clones every container
+  # (packages/shared/src/provisioning/containers.js), so anything mounted here also lands in
+  # pods that run model-generated code. The control plane reads that secret from the API at
+  # mint/revoke time. The cloud stack has no equivalent Secret at all (secrets.tf).
+  - litellm-fleet-secrets
+
+volumes:
+  - name: callbacks
+    configMap:
+      name: litellm-callback
+
+volumeMounts:
+  - name: callbacks
+    mountPath: /callbacks
+    readOnly: true
+
+# The migration Job: left at the chart's defaults (enabled, ttlSecondsAfterFinished 120)
+# and written out so the immutability story above has an object to point at. This Job is
+# what creates the LiteLLM tables inside the database that stores.tf created; it needs the
+# `litellm` database to exist first, which is the reason litellm_db_init is waited on
+# before the release is installed (helm.tf).
+migrationJob:
+  enabled: true
+  ttlSecondsAfterFinished: 120
+
+proxy_config:
+  general_settings:
+    master_key: os.environ/PROXY_MASTER_KEY
+    # Per-tenant BYOK credentials are DB deployments, so /model/new has to be reachable.
+    # Probed live (2026-12-06) on the local stack: the guard reads a module global that
+    # boot sets from HERE (or $STORE_MODEL_IN_DB, or the LiteLLM_Config row), and setting
+    # the row at runtime through POST /config/field/update reports source=db but does NOT
+    # flip the global in the live process. Declaring it here is what makes the flag on.
+    store_model_in_db: true
+  litellm_settings:
+    drop_params: true
+    # Must match fleet-local/deploy/litellm/config.yaml and the callback's own unit:
+    # a logged spend/response_cost is CREDITS (x100 of the base USD cost; values are
+    # fractions, not percents). A provider key REPLACES `global` rather than composing
+    # on it, which is why every provider is listed.
+    cost_margin_config:
+      global: 99.0
+      anthropic: 99.0
+      openai: 99.0
+      azure: 99.0
+      ollama: 99.0
+      huggingface: 99.0
+      openrouter: 104.5
+    callbacks:
+      # First in the chain so its decision record is written even when a later callback
+      # raises. The topic gate short-circuits an off-topic call with `mock_response`,
+      # which means flexprice_logger below then sees synthetic tokens — the marker it
+      # stamps is what keeps that call unbilled.
+      - topic_guardrail.topic_guard
+      - flexprice_callback.flexprice_logger
+      - fleet_metadata.fleet_hook
+      # `langfuse` is appended by the overlay only when var.langfuse_enabled, because the
+      # proxy fails to boot on a missing LANGFUSE_PUBLIC_KEY. It cannot be appended
+      # partially-looking-up: Helm REPLACES this list, so the overlay carries all four
+      # entries whenever it fires.
+  # One retry only. The router's default retries a failed upstream call several times,
+  # which turns one dead provider call into repeated spend and tail latency the agent
+  # already surfaces as a Retry — cap it at a single attempt.
+  router_settings:
+    num_retries: 1
+  model_list:
+    # The public slug `anthropic/claude-sonnet-4` was retired upstream and now 404s,
+    # while LiteLLM still answers /model/info with the name listed here. The model_name
+    # stays: tenant ModelConfigs already carry it, and retargeting the upstream is what
+    # heals them without re-onboarding anyone.
+    - model_name: claude-sonnet-4
+      litellm_params:
+        model: openrouter/anthropic/claude-sonnet-4.6
+        api_key: os.environ/OPENROUTER_API_KEY
+    - model_name: openrouter/*
+      litellm_params:
+        model: openrouter/*
+        api_key: os.environ/OPENROUTER_API_KEY
+    # KEPT, and it deliberately points at a Service this namespace does not have. The
+    # local stack runs an llm-mock Deployment (s03) so the gate's canned reply can be
+    # measured end to end; the cloud profile has no mock and no intent to install one.
+    # The entry survives because the guardrail answers with `mock_response` — it never
+    # dials this api_base — and because removing it would make a shadow-mode decision on
+    # the cloud path differ from the local one. If mock_response ever stops
+    # short-circuiting, the failure here is a DNS error, not a paid call.
+    - model_name: mock-gpt
+      litellm_params:
+        model: openai/mock-gpt
+        api_base: http://llm-mock:8000/v1
+        api_key: mock-key

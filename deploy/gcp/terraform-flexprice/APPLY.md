@@ -23,6 +23,16 @@ use:
 terraform init -backend-config="prefix=substrate/flexprice"
 ```
 
+**Apply `../terraform-litellm` before this root.** The metadata Postgres is not
+rendered here: `values/base.yaml` sets `postgres.external.enabled: true`, and all three
+releases dial `var.postgres_host` = `fleet-postgres.shared-stores.svc.cluster.local`,
+which that root creates (and whose password container it owns, §2). On a cluster where
+it has not been applied, the migration Job's `wait-for-postgres` init container retries
+until the release's 900s `atomic` window closes — a failed apply that names no missing
+object. The check is `terraform -chdir=../terraform-litellm output -raw
+shared_postgres_host`, and CI encodes the same ordering in
+`flexprice_reconcile`'s `needs: [changes, litellm_reconcile]`.
+
 **The chicken-and-egg in the supply chain.** The chart is installed *from*
 Artifact Registry, and Artifact Registry is created *by* this root — so the first
 run cannot install anything, because there is nothing to install from. Break it in
@@ -88,12 +98,16 @@ Job name, the new image's versioned migrations never run, and nothing complains 
 
 ## 2. Secrets, before the first apply
 
-The five Secret Manager containers exist in state with no versions. Seed each
-one out-of-band, then let CI mirror the enabled versions into the Kubernetes
-Secret `flexprice-secrets` that `secrets.existingSecret` points at:
+Four Secret Manager containers are in this root's state; the fifth,
+`fleet-postgres-password`, belongs to `../terraform-litellm` — one container for the
+database both stacks now share, so rotating the billing password is not also a LiteLLM
+change. All five exist with no versions. Seed each one out-of-band, then let CI mirror
+the enabled versions into the Kubernetes Secret `flexprice-secrets` that
+`secrets.existingSecret` points at (the KEY it fills stays `postgres-password`, whatever
+the container is called, because that is the name the chart's templates reference):
 
 ```bash
-for id in flexprice-postgres-password flexprice-clickhouse-password \
+for id in fleet-postgres-password flexprice-clickhouse-password \
           flexprice-auth-secret flexprice-encryption-key flexprice-api-key-keys; do
   gcloud secrets describe "$id" --project adlc-9e72f     # must exist
 done
@@ -138,7 +152,9 @@ terraform apply
 ```
 
 `depends_on` fixes the sequence: namespace → pool → infra release → db-init Job +
-Temporal → migration release → app release → front. The two `kubectl_manifest`
+Temporal → migration release → app release → front. The first link this root does not
+own is the database the migration waits on: `shared-stores/fleet-postgres` must already
+be `Ready` (§0). The two `kubectl_manifest`
 Jobs between infra and migration are not decoration: the chart never creates the
 `temporal` **database**, and the Temporal Deployment/Service are owned here
 because the chart's own `templates/infra/temporal.yaml` does not produce the
@@ -214,7 +230,10 @@ terraform destroy
 The databases survive by intent: `Reclaim=Retain` on the StorageClass plus
 `helm.sh/resource-policy: keep` on the PVCs and the class itself mean a destroy
 removes workloads, not billing data, and leaves PVs claiming a class name that no
-longer exists. That is recoverable (recreate the class with the same name) and it
+longer exists. The metadata **Postgres is not in this state at all**: a destroy here
+leaves `shared-stores/fleet-postgres` running with the billing rows inside it, because
+the object belongs to `../terraform-litellm` — which is the whole argument for putting
+the shared store in a third namespace rather than in `flexprice`. That is recoverable (recreate the class with the same name) and it
 is also the reason `destroy` here is not a cleanup command. Delete the disks
 explicitly if the intent is really to erase the stack, and record that a greenfield
 module has no migration *out* — there is no export path, because nothing has ever

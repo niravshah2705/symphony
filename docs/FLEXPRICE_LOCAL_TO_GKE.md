@@ -45,11 +45,12 @@ normal path is the `flexprice_reconcile` job in
 `scripts/flexprice-*`):
 
 * Three `helm_release`s of one staged chart in namespace `flexprice`:
-  `flexprice-infra` (stores + StorageClass + SA) → `kubectl_manifest` extras →
+  `flexprice-infra` (three stores + StorageClass + SA — **no Postgres**, see the
+  Stores row in §3) → `kubectl_manifest` extras →
   `flexprice-migration` (migration Job + Temporal `default`-namespace bootstrap
   Job) → `flexprice-app` (api/consumer/worker). The split exists because a
   single install deadlocks a cold cluster (migration pre-install hook ahead of
-  the Postgres Service); the local script solves the same problem by re-installing
+  the ClickHouse/Kafka Services); the local script solves the same problem by re-installing
   one release per phase. `fullnameOverride: flexprice` keeps every object name
   identical to the local stack.
 * `values/base.yaml` is the cloud twin of `values-kind.yaml` — and since this
@@ -60,7 +61,8 @@ normal path is the `flexprice_reconcile` job in
 * `node_pool.tf`: dedicated `flexprice-pool` (e2-standard-4, min 1 / max 3,
   tainted `fleet.dev/dedicated=flexprice:NoSchedule`); the staging injects
   select+tolerate into the three templates that expose no placement keys.
-* `secrets.tf`: five Secret Manager containers (no versions in state); CI mirrors
+* `secrets.tf`: four Secret Manager containers of its own, plus the shared
+  `fleet-postgres-password` it reads (no versions in state); CI mirrors
   them into the same `flexprice-secrets` Kubernetes Secret the chart is pointed at.
 * `front.tf` (only when `ingress_hostname` is set): static IP + namespaced
   Issuer + Certificate + Envoy-Gateway `Gateway`/`HTTPRoute` → `flexprice-api:80`.
@@ -74,12 +76,12 @@ normal path is the `flexprice_reconcile` job in
 | App config | `values-kind.yaml` `env` + `secretEnv` | `values/base.yaml` `env` + `secretEnv` — identical maps | **equivalent, pinned by test** (was: missing `FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED`, the silent-zero-metering switch) |
 | Infra probes | `infra.probes` values (20/6), chart 1.12.1 seam | same `infra.probes` block in `base.yaml`; staging verifies the seam rather than patching templates | equivalent |
 | ClickHouse system logs | bounded by chart 1.11.0–1.12.1 (`systemLogs` defaults on) | same chart → bounded from first boot | equivalent (was: absent on the 1.10.0 cloud chart; upgrade path in APPLY.md §2 drops the `_0` orphans) |
-| Stores | postgres 15.3, clickhouse 24.9-alpine, cp-kafka 7.7.1 (KRaft, fixed clusterId), redis 7.2-alpine, one replica each | identical images/ids; sizes per cloud (requests equal, limits raised) | equivalent |
-| Storage | `standard` (kind local-path), `retainStorage: false` — "the cluster is the backup" | chart-owned `flexprice-retained` SC (`pd-ssd`, `Reclaim=Retain`, WaitForFirstConsumer), `helm.sh/resource-policy: keep` on PVCs | deliberate deviation (durability is the point in the cloud) |
+| Stores | postgres 15.3, clickhouse 24.9-alpine, cp-kafka 7.7.1 (KRaft, fixed clusterId), redis 7.2-alpine, one replica each — all chart-owned in ns `flexprice` | **three** stores at identical images/ids (sizes per cloud: requests equal, limits raised), and the Postgres is `fleet-postgres` 15.3 in `shared-stores`, owned by [`terraform-litellm`](../deploy/gcp/terraform-litellm/README.md) and dialed through `FLEXPRICE_POSTGRES_HOST` | deliberate deviation: one metadata DB for FlexPrice + LiteLLM, with one owner |
+| Storage | `standard` (kind local-path), `retainStorage: false` — "the cluster is the backup" | chart-owned `flexprice-retained` SC (`pd-ssd`, `Reclaim=Retain`, WaitForFirstConsumer), `helm.sh/resource-policy: keep` on PVCs; the Postgres claim is 20Gi on the *other* root's `fleet-retained` class | deliberate deviation (durability is the point in the cloud) |
 | Temporal | `extras/02-temporal.yaml` (kubectl-owned) + script-registered `default` namespace | `extras.tf` Deployment/Service + chart bootstrap Job (`temporalConfig.bootstrapNamespaces` in the migration release overlay) | equivalent, different owner of the same objects |
 | temporal database | `extras/01-db-init.yaml` Job | `extras.tf` Job | equivalent |
 | Migration | script phase, one release re-installed per phase, `asHook` default | separate `flexprice-migration` release, `asHook: false`, `wait_for_jobs`; Job name hashes env+tag | equivalent (steps identical: postgresSetup/clickhouse/kafka/seed on, ent/verify off) |
-| Secrets material | `deploy/flexprice/.env` (gitignored) → `flexprice-secrets` Secret by the script | five Secret Manager containers → CI mirrors into the same Secret name/keys | equivalent shape, different custody |
+| Secrets material | `deploy/flexprice/.env` (gitignored) → `flexprice-secrets` Secret by the script | four owned plus one shared Secret Manager container → CI mirrors into the same Secret name/keys (the `postgres-password` key now comes from `fleet-postgres-password`) | equivalent shape, different custody |
 | Plane keys | `npm run billing:flexprice:provision` (writes `.env`) | operator runs `scripts/flexprice-provision.js` once the front exists (APPLY.md step 2); root stack stores them as `flexprice-api-key-ingest` / `-money` | operator step, same script |
 | Meters/plan/prices | `scripts/seed-flexprice.sh` (fleet-local PAYG plan) + `scripts/flexprice-seed-tiers.js` (dormant tier ladder) | `scripts/flexprice-provision.js` creates the meter catalog + `fleet-catalog` prices; per-org customer/wallet seeding is the billing service's path; tiers stay deliberately unenabled | equivalent intent, cloud naming per provision.js |
 | Front | nginx `Ingress` `api.flexprice.local` (+ `--resolve` in scripts) | `front.tf`: Envoy Gateway, TLS, one A record `flexprice.archagentix.com` (human creates; nothing writes Cloud DNS) | equivalent function, dark until `ingress_hostname` is set |
@@ -106,12 +108,27 @@ normal path is the `flexprice_reconcile` job in
   recorded `patched_chart_sha256` is **recomputed** by staging the tracked tree
   in-process — a chart edit that forgets to re-record the sha fails on the spot.
 * **CI mirror**: every `secretEnv` target key must be one deploy.yml writes; the
-  API-key map must name the seeded tenant.
+  API-key map must name the seeded tenant; and the `SECRET_KEYS` pair list must
+  equal `local.flexprice_k8s_secret_ids` — the merge of the four owned containers
+  and the shared `fleet-postgres-password`, so a key that quietly stops being
+  filled is a test failure rather than a pod in `CreateContainerConfigError`.
+* **no second owner of the database**: `values/base.yaml` must keep
+  `postgres.external.enabled: true` with no `postgres.internal` block, must not name
+  the sibling root's `fleet-retained` class, and `var.postgres_host` must default to
+  `fleet-postgres.shared-stores.svc.cluster.local`. The address half of that pin lives
+  in `deploy/gcp/litellm-infra.test.js`, which compares this root's default against
+  that root's rendered Service name — neither plan can see the other.
+* **the operator's input file matches the module**: `terraform.tfvars.example` may
+  name no variable this root does not declare, and every key with a non-empty default
+  must carry that default — an example that drifted behind a bump is how a copied file
+  pins the old chart. That gate is in `deploy/gcp/litellm-infra.test.js`, because it is
+  the same rule for both roots and the shared-database contract lives there.
 
 Bumping the tracked chart therefore forces, in one commit: the CI
-`FLEXPRICE_CHART_VERSION`, the `chart_version` default, the VERSION lines, and
-any values changes the new chart demands. APPLY.md §5 lists the three silent
-failures to re-check at every bump (bootstrap Job, placement keys, probes seam).
+`FLEXPRICE_CHART_VERSION`, the `chart_version` default, the copy in
+`terraform.tfvars.example`, the VERSION lines, and any values changes the new chart
+demands. APPLY.md §5 lists the three silent failures to re-check at every bump
+(bootstrap Job, placement keys, probes seam).
 
 ## 5. Declaring an environment live (sequence)
 
@@ -120,17 +137,20 @@ verify-e2e`.
 
 GKE, first time (details in APPLY.md):
 
-1. `flexprice_plan_only` dispatch → greenfield plan is creates-only.
-2. Seed the five Secret Manager containers (operator material; CI refuses to mint).
-3. Apply (CI does repos → namespace → releases, in order, `atomic` + wait).
-4. Operator: `scripts/flexprice-provision.js` against the front — mints the two
+1. `terraform-litellm` applied first — it owns the shared Postgres this stack boots
+   against (APPLY.md §0).
+2. `flexprice_plan_only` dispatch → greenfield plan is creates-only.
+3. Seed the four owned Secret Manager containers + confirm `fleet-postgres-password`
+   exists (operator material; CI refuses to mint).
+4. Apply (CI does repos → namespace → releases, in order, `atomic` + wait).
+5. Operator: `scripts/flexprice-provision.js` against the front — mints the two
    plane keys, creates meters and the `fleet-catalog` prices; stage the keys into
    `flexprice-api-key-ingest` / `flexprice-api-key-money` (root stack job).
-5. Root stack: set `flexprice_base_url` / `flexprice_environment_id` (+
+6. Root stack: set `flexprice_base_url` / `flexprice_environment_id` (+
    supplier GST fields) — billing/admin/gateway consume them; the stack boots
    with FlexPrice **on** but the **cutover gate closed** until counsel clears
    the AGPL memo.
-6. CI's "Verify the stack answers" is the GKE counterpart of the local `verify`
+7. CI's "Verify the stack answers" is the GKE counterpart of the local `verify`
    phase: rollouts, Temporal namespace describe, `/health` 200, unauthenticated
    `/v1/meters` → 401. The ingest read-back (post an event, see it through the
    meter) is `scripts/flexprice-usage-verify.js` / the spike's
@@ -142,6 +162,12 @@ GKE, first time (details in APPLY.md):
 * **No data path kind→GKE.** A fresh FlexPrice database is minted per environment;
   local volumes are dev state and stay that way. There is also no migration
   *out* of the GKE module yet (APPLY.md §6).
+* **The metadata Postgres is now a cross-root dependency.** `terraform-litellm` owns
+  it, so this root cannot be applied first on a cold cluster, and growing that volume
+  is `var.postgres_size` + a live-PVC patch over there, not a plan here (that root's
+  APPLY.md §4). For an install that already has a `flexprice-postgres` StatefulSet, the
+  move to `shared-stores` is a manual `pg_dumpall` → restore; nothing in either root
+  triggers a restore.
 * The ClickHouse `systemLogs` bounds are a chart default; `backgroundPoolSize: 2`
   assumes the cloud `limits.cpu: 2` — revisit if the CH pool sizes move.
 * Tier-ladder enablement (`flexprice-seed-tiers.js --enable`) is a product

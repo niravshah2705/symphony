@@ -26,8 +26,9 @@
 
 locals {
   # The same client as the server it talks to: `psql` and `createdb` only, no
-  # PGDATA, no writes to disk. Mirrors postgres.internal.image so there is one
-  # Postgres image in the cluster rather than two.
+  # PGDATA, no writes to disk. Same image tag as the shared fleet-postgres
+  # (../terraform-litellm/variables.tf var.postgres_image), so the client and the
+  # server in this cluster are one Postgres version rather than two.
   db_init_image = "${local.flexprice_infra_registry}postgres:15.3"
 
   temporal_image = "${local.flexprice_infra_registry}temporalio/auto-setup:1.26.2"
@@ -110,8 +111,12 @@ resource "kubectl_manifest" "flexprice_db_init" {
             command = ["/bin/sh", "-c"]
             args    = [join("\n", local.db_init_script)]
             env = [
-              { name = "PGHOST", value = "flexprice-postgres" },
-              { name = "PGPORT", value = "5432" },
+              # The SHARED server, from the same variable the app and migration
+              # overlays inject (main.tf). A literal here is how the temporal database
+              # gets created on the retired in-namespace Postgres while Temporal dials
+              # the new one.
+              { name = "PGHOST", value = var.postgres_host },
+              { name = "PGPORT", value = var.postgres_port },
               { name = "PGUSER", value = "flexprice" },
               { name = "PGDATABASE", value = "flexprice" },
               {
@@ -241,8 +246,8 @@ resource "kubectl_manifest" "flexprice_temporal" {
             ]
             env = concat([
               { name = "DB", value = "postgres12" },
-              { name = "DB_HOST", value = "flexprice-postgres" },
-              { name = "DB_PORT", value = "5432" },
+              { name = "DB_HOST", value = var.postgres_host },
+              { name = "DB_PORT", value = var.postgres_port },
               { name = "DB_NAME", value = "temporal" },
               { name = "DB_USER", value = "flexprice" },
               {
@@ -251,7 +256,7 @@ resource "kubectl_manifest" "flexprice_temporal" {
                   secretKeyRef = { name = "flexprice-secrets", key = "postgres-password" }
                 }
               },
-              { name = "POSTGRES_SEEDS", value = "flexprice-postgres" },
+              { name = "POSTGRES_SEEDS", value = var.postgres_host },
               { name = "POSTGRES_USER", value = "flexprice" },
               {
                 name = "POSTGRES_PWD"

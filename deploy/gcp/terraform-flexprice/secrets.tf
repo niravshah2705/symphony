@@ -23,13 +23,37 @@ locals {
   # These are Secret Manager ids, one per key — `flexprice-` + the key name, so
   # the mirror step in CI can read the id off the key it is filling and a
   # rotation touches one object.
+  #
+  # `postgres-password` is NOT in this map any more, and the reason is the shared
+  # database: the Postgres this stack now uses is created by
+  # ../terraform-litellm/stores.tf, so its password lives in that root's
+  # `fleet-postgres-password` container. Declaring a `flexprice-postgres-password`
+  # container alongside it would put one credential in two places with two rotation
+  # paths — the invariant CLAUDE.md states for every key in this system — and two
+  # Terraform states each believing they own the same server's password is how a
+  # rotation ends up half-applied.
   flexprice_secret_ids = {
-    postgres-password   = "flexprice-postgres-password"
     clickhouse-password = "flexprice-clickhouse-password"
     auth-secret         = "flexprice-auth-secret"
     encryption-key      = "flexprice-encryption-key"
     api-key-keys        = "flexprice-api-key-keys"
   }
+
+  # Read by this root's CI mirror step, written and IAM-granted by the litellm root.
+  # The Kubernetes Secret keeps the key name `postgres-password`, because that is what
+  # the chart's templates reference literally; only its SOURCE moved.
+  flexprice_shared_secret_ids = {
+    postgres-password = "fleet-postgres-password"
+  }
+
+  # What the `flexprice-secrets` Kubernetes Secret must contain, key -> SM id. This is
+  # the map CI iterates, and deploy/gcp/flexprice-infra.test.js asserts the workflow's
+  # SECRET_IDS equals it — a key CI does not fill is a pod in
+  # CreateContainerConfigError with a Secret-name-only clue.
+  flexprice_k8s_secret_ids = merge(
+    local.flexprice_secret_ids,
+    local.flexprice_shared_secret_ids,
+  )
 }
 
 resource "google_secret_manager_secret" "flexprice" {

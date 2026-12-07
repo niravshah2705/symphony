@@ -119,10 +119,12 @@ variable "image_tag" {
 
 variable "image_registry_prefix" {
   type = string
-  # The five infrastructure images (postgres, clickhouse-server, cp-kafka, redis,
-  # temporalio/auto-setup + admin-tools) are third-party and pull from Docker Hub
-  # by default, which is how this cluster already runs Envoy Gateway. Docker Hub
-  # throttles anonymous pulls per source IP, and GKE nodes share one, so a
+  # The infrastructure images this root pulls (clickhouse-server, cp-kafka and
+  # redis from the chart, plus the postgres:15.3 and temporalio/auto-setup
+  # clients in the extras Jobs — the first is a psql client against the shared
+  # server, not a database rendered here) are third-party and pull from Docker
+  # Hub by default, which is how this cluster already runs Envoy Gateway. Docker
+  # Hub throttles anonymous pulls per source IP, and GKE nodes share one, so a
   # rate-limited pull is a rollout that fails on the cluster's egress IP rather
   # than on its configuration. Set this to an Artifact Registry Docker-mount or
   # mirror repo prefix (e.g. "asia-south1-docker.pkg.dev/<project>/docker-mirror")
@@ -197,10 +199,33 @@ variable "storage_class_name" {
   }
 }
 
-variable "postgres_size" {
-  type        = string
-  description = "Postgres volume size. Mirrors the local shape; billing metadata is small."
-  default     = "5Gi"
+variable "postgres_host" {
+  type = string
+  # The address of the SHARED metadata database, which ../terraform-litellm creates
+  # and owns (stores.tf). This root is a client of it: the env pair in main.tf, the
+  # db-init Job and the Temporal Deployment all read this one variable, so a
+  # relocation is a single input rather than a hunt through four files.
+  #
+  # The default must equal that root's `shared_postgres_host` output;
+  # deploy/gcp/litellm-infra.test.js compares the two source strings, because a plan
+  # of one root cannot see the other and a wrong host here is not an error — it is
+  # FlexPrice booting against a Postgres that has no billing rows in it.
+  description = "Host of the shared Postgres that FlexPrice and LiteLLM both use."
+  default     = "fleet-postgres.shared-stores.svc.cluster.local"
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9\\-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9\\-]*[a-z0-9])?)+$", var.postgres_host))
+    error_message = "postgres_host must be a lowercase hostname or FQDN, without a port."
+  }
+}
+
+variable "postgres_port" {
+  type = string
+  # Not in values/base.yaml's `env` map, unlike the two hosts: the port is the same
+  # on either path (the shared server renders 5432, the kind one listens on 5432), so
+  # only the host needs to move between conveyances. Declaring it here keeps
+  # `postgres.port` and the extras' PGHOST/DB_PORT from being two different numbers.
+  description = "Port of the shared Postgres. A string because that is the shape `env` and the chart's helper both take."
+  default     = "5432"
 }
 
 variable "clickhouse_size" {

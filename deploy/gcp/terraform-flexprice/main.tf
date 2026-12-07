@@ -39,6 +39,19 @@ locals {
     fleet_dev_component  = "billing"
     fleet_dev_root       = "terraform-flexprice"
   }
+
+  # The shared database's address, in the shape the chart reads it. Only the HOSTS are
+  # injected here: the port is the same on either path and stays in
+  # values/base.yaml's env map, while extras.tf's Jobs take var.postgres_port directly.
+  # Injected into ALL THREE releases' overlays rather than written into the values
+  # file, because `flexprice.postgresHost` is the single helper that the app
+  # Deployments, the migration Job and its wait-for-postgres init containers all
+  # resolve — two spellings of the host is how a release ends up booting against a
+  # Service that the migration never waited on.
+  flexprice_postgres_env = {
+    FLEXPRICE_POSTGRES_HOST        = var.postgres_host
+    FLEXPRICE_POSTGRES_READER_HOST = var.postgres_host
+  }
 }
 
 provider "kubernetes" {

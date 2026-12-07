@@ -153,12 +153,16 @@ resource "helm_release" "flexprice_infra" {
         }
       }
 
-      postgres = {
-        internal = {
-          image       = { repository = "${local.flexprice_infra_registry}postgres" }
-          persistence = { size = var.postgres_size }
-        }
-      }
+      # There is no `postgres.internal` block here any more, and that is the whole
+      # conveyance change: values/base.yaml sets `postgres.external.enabled = true`, so
+      # templates/infra/postgres.yaml renders nothing and the database this stack used
+      # to create is the SHARED fleet-postgres that ../terraform-litellm/stores.tf
+      # owns. The two hosts below are therefore the only place this root names a
+      # Postgres address, and they are injected rather than written into the values
+      # file so an override of var.postgres_host cannot leave the app and the
+      # migration Job pointing at different servers (see main.tf).
+      env = local.flexprice_postgres_env
+
       clickhouse = {
         standalone = {
           # Reads its own placement keys and NOTHING global

@@ -78,8 +78,9 @@ standard route, byte-for-byte.
   closed at the proxy (502), never forwarding unauthenticated.
 - Model allowlisting stays in-house (settings-policy `models` cascade /
   `enforceLlmModel`) — the gateway adds spend/rate/audit control, not model
-  allowlists. The one exception is the local stack's **topic** gate
-  (`fleet-local/deploy/litellm/topic_guardrail.py`), which is a content policy, not a
+  allowlists. The one exception is the **topic** gate
+  (`fleet-local/deploy/litellm/topic_guardrail.py`, which `deploy/gcp/terraform-litellm`
+  also mounts at `/callbacks` on GKE), which is a content policy, not a
   model policy: it never chooses or permits a model, it answers an off-topic chat turn
   from a canned reply via LiteLLM's `mock_response`. It is off by default
   (`TOPIC_GUARDRAIL_ENABLED=false`) and it must not be extended into model selection —

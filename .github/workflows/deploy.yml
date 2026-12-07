@@ -15,6 +15,12 @@ name: Deploy to GCP
 #                                  the pinned upstream image + stages the chart
 #                                  and applies that module (separate state
 #                                  prefix, separate concurrency group).
+#   • deploy/gcp/terraform-litellm/** or fleet-local/deploy/litellm/** changed →
+#                                  the litellm-reconcile job mirrors the pinned
+#                                  upstream image into Artifact Registry and
+#                                  applies that module — which also owns the
+#                                  SHARED Postgres that terraform-flexprice now
+#                                  points at (separate state prefix + group).
 #   • SPA source, config, or release tooling changed → Firebase Hosting deploy.
 #   • docs / anything else → nothing runs.
 #
@@ -52,6 +58,18 @@ on:
         description: "FlexPrice only: permit a plan that deletes resources"
         type: boolean
         default: false
+      litellm_reconcile:
+        description: "Reconcile the LiteLLM gateway + shared Postgres on GKE (plan + apply)"
+        type: boolean
+        default: false
+      litellm_plan_only:
+        description: "LiteLLM only: plan without applying"
+        type: boolean
+        default: false
+      litellm_allow_destroy:
+        description: "LiteLLM only: permit a plan that deletes resources"
+        type: boolean
+        default: false
 
 # Never run two applies against the same Terraform state at once.
 concurrency:
@@ -81,6 +99,7 @@ jobs:
       run_terraform: ${{ steps.plan.outputs.run_terraform }}
       run_gke: ${{ steps.plan.outputs.run_gke }}
       run_flexprice: ${{ steps.plan.outputs.run_flexprice }}
+      run_litellm: ${{ steps.plan.outputs.run_litellm }}
     steps:
       - uses: actions/checkout@v6
 
@@ -113,6 +132,11 @@ jobs:
             # too, because the pinned commit is what the image and chart are built
             # from — not the module's own choice.
             flexprice: ['deploy/gcp/terraform-flexprice/**', 'deploy/flexprice/**', 'scripts/flexprice-*']
+            # LiteLLM + the shared stores. `fleet-local/deploy/litellm/**` is here
+            # because callbacks.tf renders those files into the ConfigMap the
+            # Deployment mounts — a guardrail fix must be able to roll the cloud
+            # pod, not only the kind one. credit-rates.yaml is in the same hash.
+            litellm:  ['deploy/gcp/terraform-litellm/**', 'fleet-local/deploy/litellm/**', 'deploy/billing/credit-rates.yaml']
             root:     ['package.json', 'package-lock.json']
             org:      ['services/org/**']
             settings: ['services/settings/**']
@@ -143,6 +167,8 @@ jobs:
           GKE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.gke_reconcile }}
           FLEXPRICE: ${{ steps.filter.outputs.flexprice }}
           FLEXPRICE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.flexprice_reconcile }}
+          LITELLM: ${{ steps.filter.outputs.litellm }}
+          LITELLM_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.litellm_reconcile }}
         run: |
           set -euo pipefail
           # A shared-code / root-deps change (or a forced run) rebuilds the Node
@@ -199,15 +225,25 @@ jobs:
           run_fp=false
           if [ "$FORCE_ALL" = "true" ] || [ "$FLEXPRICE" = "true" ] || [ "$FLEXPRICE_REQUESTED" = "true" ]; then run_fp=true; fi
 
+          # LiteLLM is its own stack for the same reasons, and it is the root that
+          # now OWNS the database FlexPrice boots against — so a litellm-path change
+          # can reconcile alone (it only ever converges the shared stores + the
+          # gateway), while a flexprice reconcile asserts the shared Postgres
+          # exists (see the verify step of that job). If the two are both pending
+          # after a `deploy_all`, run litellm first: APPLY.md §1.
+          run_ll=false
+          if [ "$FORCE_ALL" = "true" ] || [ "$LITELLM" = "true" ] || [ "$LITELLM_REQUESTED" = "true" ]; then run_ll=true; fi
+
           {
             echo "services=$services"
             echo "spa=$spa"
             echo "run_terraform=$run_tf"
             echo "run_gke=$run_gke"
             echo "run_flexprice=$run_fp"
+            echo "run_litellm=$run_ll"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  run_litellm=$run_ll"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -1159,8 +1195,17 @@ jobs:
   #    registry credentials, is CI work.
   # --------------------------------------------------------------------------
   flexprice_reconcile:
-    needs: changes
-    if: needs.changes.outputs.run_flexprice == 'true'
+    needs: [changes, litellm_reconcile]
+    # `litellm_reconcile` is a hard predecessor, not a nicety: terraform-flexprice
+    # has no database of its own any more, so an apply that runs while the shared
+    # fleet-postgres is still being created converges a release whose migration Job
+    # waits on a Service that does not exist. `skipped` is accepted so a
+    # flexprice-paths change does not wait for a stack it did not touch — on a
+    # greenfield cluster that skip is exactly the case APPLY.md §1 tells a human to
+    # run litellm first for.
+    if: >-
+      needs.changes.outputs.run_flexprice == 'true'
+      && (needs.litellm_reconcile.result == 'success' || needs.litellm_reconcile.result == 'skipped')
     runs-on: ubuntu-24.04
     name: reconcile flexprice (gke)
     concurrency:
@@ -1365,16 +1410,25 @@ jobs:
 
       - name: Mirror the Secret Manager values into the cluster
         env:
-          SECRET_IDS: flexprice-postgres-password flexprice-clickhouse-password flexprice-auth-secret flexprice-encryption-key flexprice-api-key-keys
+          SECRET_KEYS: postgres-password=fleet-postgres-password clickhouse-password=flexprice-clickhouse-password auth-secret=flexprice-auth-secret encryption-key=flexprice-encryption-key api-key-keys=flexprice-api-key-keys
         run: |
           set -euo pipefail
-          # The five containers are Terraform-owned with NO versions in state; the
-          # material is the operator's. Read each enabled version into a file (not
-          # argv, not stdout) and apply the Kubernetes Secret the chart is pointed
-          # at. Same out-of-band posture as the root stack's secret staging.
+          # Four of the five containers are Terraform-owned by THIS root with NO
+          # versions in state; the material is the operator's. The fifth,
+          # `fleet-postgres-password`, is created and IAM-granted by
+          # deploy/gcp/terraform-litellm — the shared database has one password
+          # container for both stacks, so the flexprice Kubernetes Secret keeps its
+          # `postgres-password` key and only the source id differs. That is why this is
+          # a key=id list rather than an id list with `${id#flexprice-}` derivation: the
+          # prefix trick silently produced a key named `postgres-password` from a
+          # container that no longer exists.
+          # Read each enabled version into a file (not argv, not stdout) and apply the
+          # Kubernetes Secret the chart is pointed at. Same out-of-band posture as the
+          # root stack's secret staging.
           DIR="$(mktemp -d)"; chmod 700 "$DIR"; trap 'rm -rf "$DIR"' EXIT
-          for id in $SECRET_IDS; do
-            key="${id#flexprice-}"
+          for pair in $SECRET_KEYS; do
+            key="${pair%%=*}"
+            id="${pair#*=}"
             if ! gcloud secrets versions access latest --secret="$id" --project "$PROJECT_ID" \
                  > "$DIR/$key" 2>/dev/null; then
               echo "::error::Secret Manager has no enabled version for $id. Seed it before reconciling: gcloud secrets versions add $id --data-file=... (this job never creates secret material)."
@@ -1508,9 +1562,19 @@ jobs:
           for d in flexprice-api flexprice-consumer flexprice-worker; do
             kubectl -n "$FP_NAMESPACE" rollout status "deploy/$d" --timeout=300s
           done
-          for s in flexprice-postgres flexprice-clickhouse flexprice-kafka flexprice-redis; do
+          for s in flexprice-clickhouse flexprice-kafka flexprice-redis; do
             kubectl -n "$FP_NAMESPACE" rollout status "statefulset/$s" --timeout=600s
           done
+          # Postgres is not in this namespace any more: FlexPrice runs against the
+          # shared fleet-postgres that deploy/gcp/terraform-litellm owns. Asserting it
+          # rather than skipping it is the point — an apply that "succeeds" while the
+          # database it depends on was never deployed is the failure APPLY.md §1's
+          # ordering note exists to prevent.
+          if ! kubectl -n shared-stores get statefulset fleet-postgres >/dev/null 2>&1; then
+            echo "::error::shared-stores/fleet-postgres is missing — apply deploy/gcp/terraform-litellm (the litellm_reconcile job) before this one; FlexPrice has no database of its own any more."
+            exit 1
+          fi
+          kubectl -n shared-stores rollout status statefulset/fleet-postgres --timeout=600s
           kubectl -n "$FP_NAMESPACE" rollout status deploy/flexprice-temporal --timeout=300s
 
           # The namespace registration is the silent one: a worker crashloop
@@ -1555,3 +1619,491 @@ jobs:
             echo "  \`FLEXPRICE_BILLING_CUTOVER_ENABLED\`; no organization can be billed by what"
             echo "  it installed while docs/FLEXPRICE_AGPL_MEMO.md is uncleared."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # 5. LiteLLM on GKE: the proxy release PLUS the shared Postgres that
+  #    terraform-flexprice now boots against.
+  #
+  #    Cloned from flexprice_reconcile (auth, cluster creds, the same state-prefix
+  #    shape, plan → assess → block-destroy → apply → dump → verify) with three
+  #    real differences, each of which is a step below:
+  #
+  #      * No build. There is nothing to compile: the artifact is a published
+  #        image. What this job does instead is MIRRORE it, because litellm-helm
+  #        renders `image: <repository>:<tag>` with no digest key anywhere in the
+  #        chart (verified against templates/deployment.yaml at 1.109.1) — so a
+  #        re-apply of a release pointed at `:lts` can silently run different
+  #        bytes than the ones that were probed. Resolving the upstream tag to its
+  #        digest and re-publishing those exact bytes into Artifact Registry under
+  #        a content-derived tag is the only way to pin through this chart.
+  #
+  #      * No chart staging. The FlexPrice chart is staged because its templates
+  #        are patched; litellm-helm needs no template edits (probe windows and
+  #        placement are both values-driven), so the release installs straight from
+  #        `oci://ghcr.io/berriai` — the same string s03-litellm.sh uses locally.
+  #
+  #      * It owns a database two stacks share. The secret mirror therefore writes
+  #        into TWO namespaces, and it runs before the apply rather than after: the
+  #        Postgres StatefulSet takes its password from `shared-postgres-credentials`
+  #        via secretKeyRef, so a missing Secret is a pod in CreateContainerConfigError
+  #        that `atomic` turns into a rolled-back release.
+  #
+  #    Ordering: nothing here depends on terraform-flexprice, so the dependency runs
+  #    the other way (flexprice_reconcile needs this job). See APPLY.md §1.
+  # --------------------------------------------------------------------------
+  litellm_reconcile:
+    needs: changes
+    if: needs.changes.outputs.run_litellm == 'true'
+    runs-on: ubuntu-24.04
+    name: reconcile litellm (gke)
+    concurrency:
+      group: litellm-reconcile
+      cancel-in-progress: false
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      LL_TF_DIR: deploy/gcp/terraform-litellm
+      LL_TF_STATE_PREFIX: substrate/litellm
+      LL_TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      LL_NAMESPACE: litellm
+      SHARED_NAMESPACE: shared-stores
+      AR_HOST: ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev
+      LL_IMAGE_REPO: litellm-app
+      # The chart version is pinned in TWO places by design — the module default
+      # and this input — and deploy/gcp/litellm-infra.test.js asserts the module
+      # default equals the literal s03-litellm.sh installs. A vars override is the
+      # escape hatch for testing a bump before the pin moves; leaving it unset
+      # keeps the run on the version the parity doc was written against.
+      LL_CHART_VERSION: ${{ vars.LITELLM_CHART_VERSION || '' }}
+      # Upstream channel, not a build. `lts` is what fleet-local's values-base.yaml
+      # pins, so cloud and local run the same channel; the mirror step below is what
+      # turns that moving pointer into bytes that cannot move.
+      UPSTREAM_IMAGE: ${{ vars.LITELLM_UPSTREAM_IMAGE || 'ghcr.io/berriai/litellm' }}
+      UPSTREAM_TAG: ${{ vars.LITELLM_UPSTREAM_TAG || 'lts' }}
+      # Must equal the module's var.postgres_user default for the values to match
+      # the Secret below, and CI therefore supplies it rather than reading it: on a
+      # greenfield run the state is empty when the mirror step runs, so an output
+      # would not exist yet. One shell variable feeds POSTGRES_USER in the
+      # StatefulSet and the `username` key of litellm-postgres, which is the
+      # property that actually matters.
+      PG_USER: ${{ vars.LITELLM_POSTGRES_USER || 'flexprice' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cluster credentials + registry login
+        run: |
+          set -euo pipefail
+          # Same three installs as the flexprice job. The helm OCI login is NOT
+          # needed here: the chart comes from a public GHCR repo (anonymous pull)
+          # and nothing is pushed to an OCI registry by this job. The docker login
+          # IS needed, because the mirror step below pushes into Artifact Registry.
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT_ID"
+          gcloud auth configure-docker "$AR_HOST" --quiet
+
+      - name: Terraform init
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: |
+          set -euo pipefail
+          BUCKET="${LL_TF_STATE_BUCKET:-${PROJECT_ID}-tfstate}"
+          terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="prefix=$LL_TF_STATE_PREFIX"
+          STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          if [ "$STATE_COUNT" -lt 1 ]; then
+            echo "::notice::Remote state at gs://$BUCKET/$LL_TF_STATE_PREFIX is empty — greenfield first apply. Everything in the plan is a create, including the shared Postgres that terraform-flexprice expects to find."
+          else
+            echo "State already holds $STATE_COUNT resources"
+          fi
+
+      - name: Ensure the artifacts have somewhere to land
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # The same chicken-and-egg the flexprice job records, in a sharper form:
+          # the mirrored Secrets and the callback ConfigMap need both namespaces to
+          # exist, and the namespaces need the pool (depends_on), which is the
+          # several-minutes part. Nothing that runs the Helm release is targeted
+          # here, so this cannot half-install the gateway.
+          terraform apply -input=false -auto-approve \
+            -var="project_id=$PROJECT_ID" -var="zone=$ZONE" -var="cluster_name=$CLUSTER" \
+            -var="postgres_user=$PG_USER" \
+            -target=google_project_service.litellm_apis \
+            -target=google_artifact_registry_repository.litellm_app
+          terraform apply -input=false -auto-approve \
+            -var="project_id=$PROJECT_ID" -var="zone=$ZONE" -var="cluster_name=$CLUSTER" \
+            -var="postgres_user=$PG_USER" \
+            -target=kubernetes_namespace_v1.shared_stores \
+            -target=kubernetes_namespace_v1.litellm
+
+      - name: Mirror the upstream image into Artifact Registry
+        id: image
+        run: |
+          set -euo pipefail
+          SRC="$UPSTREAM_IMAGE:$UPSTREAM_TAG"
+          DEST="$AR_HOST/$PROJECT_ID/$LL_IMAGE_REPO/litellm"
+          # The index digest of the manifest LIST, not a per-platform child: that is
+          # the identity the kubelet resolves for whatever architecture the node
+          # runs, and `imagetools create` copies the list as-is, so both children
+          # move together.
+          DIGEST="$(docker buildx imagetools inspect "$SRC" --format '{{ .Manifest.Digest }}')"
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Could not resolve a sha256 digest for $SRC (got ${DIGEST:-<empty>}). Refusing to install an image whose identity is unknown."
+            exit 1
+          fi
+          # Content-derived tag, never a copy of `lts`. The chart has no digest key,
+          # so the tag is the ONLY place this release can say which bytes it runs; a
+          # tag that describes the channel instead of the content is how a re-apply
+          # silently upgrades a billing gateway.
+          SHORT_TAG="ci-${DIGEST:7:12}"
+          docker buildx imagetools create --tag "$DEST:$SHORT_TAG" "$SRC"
+          # Read the digest back from the MIRROR: an identical re-push is a no-op, so
+          # this is the cheap check that the copy landed rather than a trust exercise.
+          PUSHED="$(docker buildx imagetools inspect "$DEST:$SHORT_TAG" --format '{{ .Manifest.Digest }}')"
+          if [ "$PUSHED" != "$DIGEST" ]; then
+            echo "::error::$DEST:$SHORT_TAG holds $PUSHED, not the upstream $DIGEST. The mirror did not copy what was asked."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "tag=$SHORT_TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Mirrored LiteLLM image"
+            echo ""
+            echo "* upstream: \`$SRC\`"
+            echo "* digest: \`$DIGEST\`"
+            echo "* mirror: \`$DEST:$SHORT_TAG\`"
+            echo ""
+            echo "The \`$UPSTREAM_TAG\` channel moves. This job pins the bytes above; a"
+            echo "later reconcile of the same channel resolves a different digest and rolls"
+            echo "the proxy deliberately, because the tag changed."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "image: $DEST:$SHORT_TAG @ $DIGEST"
+
+      - name: Smoke-render the chart
+        env:
+          CHART_VERSION: ${{ vars.LITELLM_CHART_VERSION }}
+        run: |
+          set -euo pipefail
+          # Renders the module's own values file through the REAL chart before
+          # Terraform touches the cluster. Every assertion below is a parity claim
+          # that would otherwise only surface as a 502 at the agentgateway seam or a
+          # pod that cannot find its Secret, i.e. after a rolled-back release.
+          CV="${CHART_VERSION:-1.109.1}"
+          rm -rf /tmp/ll-chart && mkdir -p /tmp/ll-chart
+          helm pull "oci://ghcr.io/berriai/litellm-helm" --version "$CV" \
+            --untar --untardir /tmp/ll-chart
+          RENDERED=/tmp/ll-render.yaml
+          helm template litellm /tmp/ll-chart/litellm-helm \
+            --namespace "$LL_NAMESPACE" \
+            --values "$LL_TF_DIR/values/litellm/base.yaml" \
+            --set "image.repository=$AR_HOST/$PROJECT_ID/$LL_IMAGE_REPO/litellm" \
+            --set "image.tag=${{ steps.image.outputs.tag }}" > "$RENDERED"
+          helm lint /tmp/ll-chart/litellm-helm --values "$LL_TF_DIR/values/litellm/base.yaml" >/dev/null
+          # The name three consumers hardcode: agentgateway.tf's default upstream,
+          # the kagent ModelConfig api_base, and kagent-litellm-tenant.test.js.
+          grep -q 'name: litellm$' "$RENDERED" || { echo "::error::The rendered Service is not named litellm; http://litellm.litellm.svc.cluster.local:4000 no longer resolves."; exit 1; }
+          grep -q 'port: 4000' "$RENDERED" || { echo "::error::The rendered Service does not listen on 4000; every hardcoded consumer is now wrong."; exit 1; }
+          # The two Secrets this root expects CI to own. If the chart ever starts
+          # rendering either one, helm and CI become two writers of the same object.
+          if grep -q 'kind: Secret' "$RENDERED"; then
+            echo "::error::The chart rendered a Secret of its own. With db.useExisting=true and masterkeySecretName set there must be none: litellm-postgres and litellm-masterkey are mirrored from Secret Manager by the step below, and a chart-created copy would win the apply race."
+            exit 1
+          fi
+          grep -q 'name: litellm-fleet-secrets' "$RENDERED" || { echo "::error::environmentSecrets did not render a secretRef for litellm-fleet-secrets; OPENROUTER_API_KEY would be unset."; exit 1; }
+          # The ConfigMap this root ships (callbacks.tf) must be the one mounted — a
+          # rename on either side leaves the proxy importing a missing directory, and
+          # the failure is silent because the module path is only read at boot.
+          grep -q 'name: litellm-callback' "$RENDERED" || { echo "::error::The Deployment does not mount ConfigMap litellm-callback; the callbacks this root renders are not the callbacks the proxy imports."; exit 1; }
+          # Scope note, so a reader does not over-trust this step: the render covers
+          # values/litellm/base.yaml plus the image the mirror step produced — NOT the
+          # overlay helm.tf merges (placement, podAnnotations, the migrationJob hook
+          # switch, the langfuse callback chain). Those are Terraform-owned, and
+          # deploy/gcp/litellm-infra.test.js asserts them from helm.tf's source,
+          # because a plan is the only other place they are ever assembled.
+          echo "chart $CV rendered: service litellm:4000, no chart-owned Secrets, fleet secrets mounted, callbacks mounted."
+
+      - name: Mirror the Secret Manager values into the cluster
+        env:
+          # Spelled from the module's own inventory (outputs litellm_secret_names /
+          # litellm_required_secret_keys) rather than re-derived here where the
+          # state is empty on a first run. The list is the same contract
+          # deploy/gcp/litellm-infra.test.js asserts against secrets.tf, so it moves
+          # in one place per change and a stale copy fails a test rather than booting
+          # a proxy with a missing key.
+          FLEET_KEYS: OPENROUTER_API_KEY FLEXPRICE_API_KEY FLEXPRICE_API_URL FLEXPRICE_ENVIRONMENT_ID LITELLM_SALT_KEY
+          LANGFUSE_KEYS: LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_HOST
+          LANGFUSE_ENABLED: ${{ vars.LITELLM_LANGFUSE_ENABLED }}
+        run: |
+          set -euo pipefail
+          # Terraform declares Secret NAMES only, never values (secrets.tf records
+          # why: anything with container.admin can read state). The material is the
+          # operator's; this step only copies an enabled version into the Kubernetes
+          # Secret the pods reference. Nothing here mints a credential.
+          DIR="$(mktemp -d)"; chmod 700 "$DIR"; trap 'rm -rf "$DIR"' EXIT
+          access() {
+            gcloud secrets versions access latest --secret="$1" --project "$PROJECT_ID" > "$DIR/$2" 2>/dev/null \
+              || { echo "::error::Secret Manager has no enabled version for $1. Seed it before reconciling: gcloud secrets versions add $1 --data-file=... (this job never creates secret material)."; exit 1; }
+            chmod 600 "$DIR/$2"
+          }
+          access fleet-postgres-password pg-password
+          access litellm-masterkey masterkey
+          access litellm-fleet-secrets fleet.json
+
+          # jq -j, not -r: a trailing newline inside an API key is invisible in every
+          # log and produces an upstream 401 that reads like a bad credential.
+          FLEET_ARGS=()
+          for k in $FLEET_KEYS; do
+            jq -e --arg k "$k" 'has($k) and (.[$k] | tostring | length > 0)' "$DIR/fleet.json" >/dev/null \
+              || { echo "::error::litellm-fleet-secrets is missing a non-empty $k. The proxy would boot and 500 on the first call that needs it."; exit 1; }
+            jq -j --arg k "$k" '.[$k]' "$DIR/fleet.json" > "$DIR/fleet-$k"; chmod 600 "$DIR/fleet-$k"
+            FLEET_ARGS+=(--from-file="$k=$DIR/fleet-$k")
+          done
+
+          # 1/4 — the shared database's password, in the namespace that owns the
+          # StatefulSet. This is the Secret the flexprice root deliberately does NOT
+          # have: one database, one password container, one Kubernetes Secret.
+          kubectl -n "$SHARED_NAMESPACE" create secret generic shared-postgres-credentials \
+            --from-file="postgres-password=$DIR/pg-password" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # 2/4 — the same password in the shape litellm-helm reads (username +
+          # password keys), because the chart builds its own DSN from a pair.
+          kubectl -n "$LL_NAMESPACE" create secret generic litellm-postgres \
+            --from-literal="username=$PG_USER" \
+            --from-file="password=$DIR/pg-password" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # 3/4 — the master key. Named to match var.masterkey_secret_name so the
+          # chart skips its own secret-masterkey render (see the smoke-render step).
+          kubectl -n "$LL_NAMESPACE" create secret generic litellm-masterkey \
+            --from-file="masterkey=$DIR/masterkey" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # 4/4 — the per-tenant inference keys + the salt that seals them.
+          kubectl -n "$LL_NAMESPACE" create secret generic litellm-fleet-secrets \
+            "${FLEET_ARGS[@]}" --dry-run=client -o yaml | kubectl apply -f -
+          if [ "$LANGFUSE_ENABLED" = "true" ]; then
+            access litellm-langfuse-keys langfuse.json
+            LANGFUSE_ARGS=()
+            for k in $LANGFUSE_KEYS; do
+              jq -e --arg k "$k" 'has($k) and (.[$k] | tostring | length > 0)' "$DIR/langfuse.json" >/dev/null \
+                || { echo "::error::litellm-langfuse-keys is missing a non-empty $k, but LITELLM_LANGFUSE_ENABLED=true mounts the Secret anyway."; exit 1; }
+              jq -j --arg k "$k" '.[$k]' "$DIR/langfuse.json" > "$DIR/lf-$k"; chmod 600 "$DIR/lf-$k"
+              LANGFUSE_ARGS+=(--from-file="$k=$DIR/lf-$k")
+            done
+            kubectl -n "$LL_NAMESPACE" create secret generic litellm-langfuse-keys \
+              "${LANGFUSE_ARGS[@]}" --dry-run=client -o yaml | kubectl apply -f -
+          fi
+          echo "Secrets mirrored: shared-postgres-credentials ($SHARED_NAMESPACE), litellm-postgres / litellm-masterkey / litellm-fleet-secrets ($LL_NAMESPACE)$([ "$LANGFUSE_ENABLED" = "true" ] && echo ' / litellm-langfuse-keys'). Values not printed."
+
+      - name: Validate configuration
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: |
+          set -euo pipefail
+          terraform validate -no-color
+          if [ -n "$(terraform fmt -check -diff -no-color)" ]; then
+            echo "::error::terraform fmt drifted; run 'terraform fmt' in $LL_TF_DIR."
+            terraform fmt -check -diff -no-color || true
+            exit 1
+          fi
+
+      - name: Plan
+        id: mode
+        working-directory: ${{ env.LL_TF_DIR }}
+        env:
+          PLAN_ONLY: ${{ inputs.litellm_plan_only }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          TAG: ${{ steps.image.outputs.tag }}
+          CHART_VERSION: ${{ vars.LITELLM_CHART_VERSION }}
+          LANGFUSE_ENABLED: ${{ vars.LITELLM_LANGFUSE_ENABLED }}
+          LANGFUSE_HOST: ${{ vars.LITELLM_LANGFUSE_HOST }}
+          REGISTRY_PREFIX: ${{ vars.LITELLM_IMAGE_REGISTRY_PREFIX }}
+          PG_SIZE: ${{ vars.LITELLM_POSTGRES_SIZE }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
+          else echo "apply=true" >> "$GITHUB_OUTPUT"; MODE="plan + apply"; fi
+          echo "$MODE" > /tmp/ll-mode
+          # vars= only where an operator actually set one: an empty -var for
+          # langfuse_enabled would not be valid HCL of type bool, and a
+          # ${VAR:+...} skip keeps the module default authoritative instead of
+          # shadowing it with a workflow-side copy of the same decision.
+          ARGS=(
+            -var="project_id=$PROJECT_ID" -var="zone=$ZONE" -var="cluster_name=$CLUSTER"
+            -var="postgres_user=$PG_USER"
+            -var="image_tag=$TAG"
+          )
+          [ -n "${CHART_VERSION:-}" ] && ARGS+=(-var="chart_version=$CHART_VERSION")
+          [ "${LANGFUSE_ENABLED:-}" = "true" ] && ARGS+=(-var="langfuse_enabled=true")
+          [ -n "${LANGFUSE_HOST:-}" ] && ARGS+=(-var="langfuse_host=$LANGFUSE_HOST")
+          [ -n "${REGISTRY_PREFIX:-}" ] && ARGS+=(-var="image_registry_prefix=$REGISTRY_PREFIX")
+          [ -n "${PG_SIZE:-}" ] && ARGS+=(-var="postgres_size=$PG_SIZE")
+          terraform plan -refresh=true -input=false "${ARGS[@]}" -out=ll.tfplan
+          terraform show -json ll.tfplan > ll.json
+          {
+            echo "## Terraform plan — LiteLLM + shared stores (GKE)"
+            echo ""
+            echo "Mode: **$MODE** · chart \`${CHART_VERSION:-1.109.1}\` · image \`$TAG\` @ \`$DIGEST\`"
+            echo ""
+            echo '```'
+            terraform show -no-color ll.tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assess the plan
+        id: plan
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: |
+          set -euo pipefail
+          ADD="$(jq '[.resource_changes[]? | select(.change.actions | index("create"))] | length' ll.json)"
+          CHANGE="$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' ll.json)"
+          DESTROY="$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' ll.json)"
+          {
+            echo "add=$ADD"
+            echo "change=$CHANGE"
+            echo "destroy=$DESTROY"
+            echo "changed=$(( ADD + CHANGE + DESTROY ))"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/ll-mode)" != "plan + apply" ]; then
+            echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the gateway is NOT converged."
+          fi
+          # A delete of the StatefulSet here is the shared database: FlexPrice's
+          # metadata, Temporal's schemas and LiteLLM's spend log all live in it.
+          if [ "$DESTROY" -gt 0 ]; then
+            echo "::warning::The plan deletes $DESTROY object(s). If that set includes kubectl_manifest.postgres_statefulset, read APPLY.md §4 first: the data survives on Retain volumes, but the re-create sequence is manual and FlexPrice is down until it completes."
+          fi
+
+      - name: Block a destroying apply
+        if: inputs.litellm_plan_only != 'true'
+        env:
+          DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
+          ALLOW_DESTROY: ${{ inputs.litellm_allow_destroy }}
+        run: |
+          set -euo pipefail
+          if [ "$DESTROY_COUNT" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::The plan destroys $DESTROY_COUNT resource(s). Refusing to apply; re-run with litellm_reconcile + litellm_allow_destroy only if that is what you expect, and read $LL_TF_DIR/APPLY.md §4."
+            exit 1
+          fi
+
+      - name: Apply
+        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: terraform apply -input=false -auto-approve ll.tfplan
+
+      - name: Dump why the cluster is unhappy
+        if: failure()
+        run: |
+          set +e
+          # atomic + cleanup_on_fail removes the failed release, and the database is
+          # in a different namespace from everything else in this root — so the dump
+          # has to cover both, or the only evidence is a helm timeout.
+          for ns in "$SHARED_NAMESPACE" "$LL_NAMESPACE"; do
+            echo "===== $ns ====="
+            kubectl -n "$ns" get pods -o wide
+            kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -60
+          done
+          kubectl -n "$SHARED_NAMESPACE" logs statefulset/fleet-postgres --tail=40 2>/dev/null
+          for job in $(kubectl -n "$SHARED_NAMESPACE" get job -o name 2>/dev/null); do
+            echo "--- $job ---"; kubectl -n "$SHARED_NAMESPACE" logs "$job" --all-containers --tail=40
+          done
+          helm -n "$LL_NAMESPACE" list
+
+      - name: Verify the gateway answers
+        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        run: |
+          set -euo pipefail
+          kubectl -n "$SHARED_NAMESPACE" rollout status statefulset/fleet-postgres --timeout=600s
+          # The litellm DATABASE is not created by initdb (only POSTGRES_DB is), so a
+          # greenfield run without the db-init Job leaves the migration hook failing
+          # with `database "litellm" does not exist` while the pod looks healthy. The
+          # Job carries ttlSecondsAfterFinished, so on a later reconcile it may already
+          # be gone: assert the database itself rather than the Job's existence.
+          if kubectl -n "$SHARED_NAMESPACE" get job -l app.kubernetes.io/name=litellm-db-init -o name | grep -q 'job.batch/'; then
+            kubectl -n "$SHARED_NAMESPACE" wait --for=condition=complete \
+              --timeout=300s job -l app.kubernetes.io/name=litellm-db-init
+          else
+            kubectl -n "$SHARED_NAMESPACE" exec statefulset/fleet-postgres -- \
+              psql -U "$PG_USER" -d litellm -Atc 'SELECT 1' >/dev/null \
+              || { echo "::error::fleet-postgres has no litellm database and no db-init Job to make one."; exit 1; }
+            echo "litellm db-init Job already expired; database verified directly."
+          fi
+          kubectl -n "$LL_NAMESPACE" rollout status deploy/litellm --timeout=300s
+          # The FQDN every consumer hardcodes must actually resolve to a ClusterIP.
+          SVC_IP="$(kubectl -n "$LL_NAMESPACE" get svc litellm -o jsonpath='{.spec.clusterIP}')"
+          [ -n "$SVC_IP" ] && [ "$SVC_IP" != "None" ] \
+            || { echo "::error::svc/litellm has no ClusterIP; http://litellm.litellm.svc.cluster.local:4000 does not resolve and agentgateway would 502."; exit 1; }
+          echo "litellm.litellm.svc.cluster.local -> $SVC_IP"
+          # The callback set the pod imports must be the set this root shipped, or the
+          # proxy is pricing from a stale ConfigMap that the mounted file already moved
+          # past (the reason helm.tf annotates the pod template with the digest).
+          MOUNTED="$(kubectl -n "$LL_NAMESPACE" get cm litellm-callback -o jsonpath='{.data}' | wc -c)"
+          kubectl -n "$LL_NAMESPACE" exec deploy/litellm -- sh -c 'ls /callbacks | sort | tr "\n" " "'
+          echo " (ConfigMap payload: $MOUNTED byte of key names)"
+          # In-cluster only: this stack has no public front by design, so the health
+          # check is over the Service. /health/liveliness answers without a key and
+          # /v1/models does not — that pair is the proof the master key boundary is
+          # enforced, not merely configured.
+          kubectl -n "$LL_NAMESPACE" port-forward svc/litellm 14000:4000 >/tmp/pf.log 2>&1 &
+          PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT
+          for i in $(seq 1 45); do curl -sf http://127.0.0.1:14000/health/liveliness >/dev/null 2>&1 && break; sleep 2; done
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:14000/health/liveliness)"
+          echo "/health/liveliness -> $CODE"
+          [ "$CODE" = "200" ] || { echo "::error::The proxy is not live (got $CODE)."; exit 1; }
+          UNAUTH="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:14000/v1/models)"
+          echo "/v1/models (no key) -> $UNAUTH"
+          case "$UNAUTH" in
+            401|403) ;;
+            *) echo "::error::/v1/models answered $UNAUTH without a key. The gateway is up but not enforcing authentication."; exit 1;;
+          esac
+          # The callback chain is what makes a call land on the billing side at all;
+          # a config that lost flexprice_logger still proxies perfectly. The chart
+          # mounts configmap-litellm.yaml at /etc/litellm/config.yaml (subPath), which
+          # is the file the running process actually read at boot.
+          kubectl -n "$LL_NAMESPACE" exec deploy/litellm -- sh -c \
+            'grep -c "flexprice_callback.flexprice_logger" /etc/litellm/config.yaml' >/dev/null \
+            || { echo "::error::The mounted litellm config does not list the flexprice callback; the proxy is not metering to the billing stack."; exit 1; }
+
+      - name: What is still the operator's job
+        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.LL_TF_DIR }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### LiteLLM: not done by this job"
+            echo ""
+            echo "* **Nothing routes here yet by its own choice.** This gateway is ClusterIP-"
+            echo "  only; the seam is ../terraform-substrate-gke/agentgateway.tf's"
+            echo "  \`agentgateway_llm_upstream_host\`, which defaults to the FQDN verified above."
+            echo "  Read \`terraform output -raw litellm_service_fqdn\` and reconcile that root if"
+            echo "  the namespace or pool was overridden."
+            echo "* **The tenant keys are operator material.** \`litellm-fleet-secrets\` is read"
+            echo "  from Secret Manager, never minted here; OPENROUTER_API_KEY and"
+            echo "  LITELLM_SALT_KEY must exist before the first apply."
+            echo "* **No llm-mock and no fleet-admin.** Locally there is a stub upstream"
+            echo "  (fleet-local/deploy/litellm/llm-mock.yaml) and an empty admin Secret for the"
+            echo "  management key; neither is installed on GKE, so the mock-gpt model in"
+            echo "  values/litellm/base.yaml resolves to nothing in the cloud and a management"
+            echo "  key has no home. Both are documented gaps, not oversights."
+            echo "* **Langfuse is off by default.** Setting vars.LITELLM_LANGFUSE_ENABLED=true"
+            echo "  adds the callback and mounts the Secret, but this root does not install"
+            echo "  Langfuse itself — APPLY.md §5 covers what to check first."
+            echo "* **FlexPrice must be reconciled after this job** so it points at the shared"
+            echo "  database: the flexprice job waits on this one and then hard-fails if"
+            echo "  shared-stores/fleet-postgres is missing."
+          } >> "$GITHUB_STEP_SUMMARY"
+          terraform output -raw shared_postgres_host | sed 's/^/shared_postgres_host = /'
+          terraform output -raw litellm_internal_url | sed 's/^/litellm_internal_url  = /'

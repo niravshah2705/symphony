@@ -45,6 +45,13 @@ ZONE="${ZONE:-asia-south1-a}"
 REGION="${REGION:-asia-south1}"
 FP_NS="${FP_NS:-flexprice}"
 POOL="${POOL:-flexprice-pool}"
+# The billing metadata database is no longer in $FP_NS: ../gcp/terraform-litellm creates
+# one shared Postgres (`fleet-postgres` in `shared-stores`) for FlexPrice and LiteLLM, and
+# the flexprice chart runs in external mode against it. Both the dump below and the
+# --destroy-pvc guard read these two, so a relocated database is an env override rather
+# than a script that quietly dumps nothing and calls it a backup.
+PG_NS="${PG_NS:-shared-stores}"
+PG_STS="${PG_STS:-fleet-postgres}"
 BACKUP_BUCKET_URL="${BACKUP_BUCKET_URL:-gs://${PROJECT}-flexprice-backup}"
 STATE_DIR="${STATE_DIR:-.flexprice-state}"
 
@@ -135,20 +142,26 @@ say "2. Backup: the billing-metadata database"
 # Postgres is the one store a dump genuinely restores (it is relational and small — the
 # variables.tf note says billing metadata is a 5Gi volume). ClickHouse/Kafka state is
 # covered by the Retain PDs above, not by a dump, so this is best-effort belt-and-braces.
-# The sts is the chart's `flexprice-postgres` (fullnameOverride: flexprice), not the
-# substrate bare `postgres`; matching on a label here would guess the chart's selector keys.
-PG_RUNNING=0
-if kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep '^flexprice-postgres-' | grep -q ' Running'; then
-  PG_RUNNING=1
+# The sts is the shared `fleet-postgres` in $PG_NS. The pre-shared-shape name
+# `flexprice-postgres` in $FP_NS is still tried, because a stack applied before this change
+# has both a chart-created database and an app pointed at it, and dumping the wrong one (or
+# none) is exactly the silent failure this script exists to avoid. Matching on a label here
+# would guess a selector key.
+PG_TARGET=""
+if kubectl -n "$PG_NS" get pods --no-headers 2>/dev/null | grep "^${PG_STS}-" | grep -q ' Running'; then
+  PG_TARGET="$PG_NS $PG_STS"
+elif kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep '^flexprice-postgres-' | grep -q ' Running'; then
+  PG_TARGET="$FP_NS flexprice-postgres"
+  note "WARNING: dumping the legacy in-namespace flexprice-postgres; the shared fleet-postgres is not running"
 fi
 if [ "$SKIP_BACKUP" = 1 ]; then
   note "--skip-backup: no dump will be taken (the Retain PDs are the recovery path)"
-elif [ "${PG_RUNNING:-0}" -ge 1 ]; then
+elif [ -n "$PG_TARGET" ]; then
   DUMP="$WORK/postgres-${STAMP}.sql.gz"
   # Read the credential INSIDE the pod, so no password passes through this shell or the log.
   if [ "$DRY_RUN" = 1 ]; then
     note "would run pg_dumpall inside the postgres pod | gzip, verify it, upload it"
-  elif kubectl -n "$FP_NS" exec statefulset/flexprice-postgres -- \
+  elif kubectl -n ${PG_TARGET%% *} exec "statefulset/${PG_TARGET##* }" -- \
          sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dumpall -U "${POSTGRES_USER:-flexprice}" --no-password' 2>/dev/null | gzip > "$DUMP"; then
     gzip -t "$DUMP" || die "the gzip is corrupt — refusing to clear anything"
     BYTES=$(wc -c <"$DUMP" | tr -d ' ')
@@ -161,7 +174,7 @@ elif [ "${PG_RUNNING:-0}" -ge 1 ]; then
     die "pg_dumpall failed — nothing will be cleared (or pass --skip-backup to rely on the Retain PDs)"
   fi
 else
-  note "skipped: no Running postgres pod. The Retain PD from step 1 is the only recovery path."
+  note "skipped: no Running postgres pod in $PG_NS or $FP_NS. The Retain PD from step 1 is the only recovery path."
 fi
 
 if [ "$DISK_SNAPSHOT" = 1 ]; then
@@ -297,6 +310,9 @@ else
   # Running pods on volumes under deletion. Retain keeps the PDs (orphaned, recoverable
   # by hand); this step is for decommissioning, not for cost-cutting.
   if [ "$DESTROY_PVC" = 1 ]; then
+    if [ "$DESTROY_PVC" = 1 ] && [ "$PG_NS" = "$FP_NS" ]; then
+      die "--destroy-pvc would delete the SHARED database's claim along with FlexPrice's: the billing DB, LiteLLM's spend rows and Temporal's schemas are all in $PG_NS. Point PG_NS somewhere else, or accept the loss explicitly."
+    fi
     run "delete all PVCs in $FP_NS" kubectl -n "$FP_NS" delete pvc --all --wait=false --force >/dev/null \
       && after "claims deleted — the Retain PDs survive as orphaned released PVs until a human deletes them"
   fi

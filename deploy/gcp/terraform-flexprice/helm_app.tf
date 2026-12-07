@@ -41,6 +41,12 @@ resource "helm_release" "flexprice_app" {
       {
         image = local.flexprice_image_ref
 
+        # Third copy of the same two keys, and it has to be here: the api/consumer/
+        # worker Deployments resolve `flexprice.postgresHost` from their own env, and a
+        # release that renders the app without the pair silently takes the chart's
+        # fallback `<release>-postgresql` — a Service this stack no longer creates.
+        env = local.flexprice_postgres_env
+
         api = { enabled = true }
         # The consumer is the sole ClickHouse writer and the sole Kafka consumer
         # group member here. Two of them would double-apply events unless Kafka
