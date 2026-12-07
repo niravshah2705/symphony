@@ -67,6 +67,7 @@ function stopRefresh() {
     workspaceStream = null;
   }
   stopGatePoll();
+  stopLanePoll();
 }
 
 function stopGatePoll() {
@@ -94,6 +95,7 @@ export function invalidate() {
   conversation = [];
   activeConversationId = null;
   resetPipelineRun();
+  resetLane();
   railState = { mode: 'setup', result: null };
   coverageCache = null;
   coverageInFlight = null;
@@ -138,6 +140,9 @@ export async function renderAgent(view) {
   pipelineRunInFlight = null;
   pipelineRunError = null;
   pipelineRunRepoTabNew = false;
+  // Same rule for a lane: it belongs to the thread this mount opens, never to the one the
+  // previous mount was watching.
+  resetLane();
 
   // The document contains this scaffold on the default route, so the composer can
   // paint before JavaScript, auth, or API data. Deep links use the same shape.
@@ -652,6 +657,7 @@ function buildRailTabs(railBody) {
   const tabs = [
     ['result', 'Result'],
     ['repo', 'Repository'],
+    ['lane', 'Lane'],
     ['activity', 'Activity'],
     ['setup', 'Setup'],
     ['coverage', 'Coverage'],
@@ -757,6 +763,8 @@ function showRailResult(host, result) {
 
 function renderCurrentRail(host) {
   syncRailTabs(host);
+  // A lane nobody is looking at does not need a reader: the poll belongs to the tab.
+  if (railState.mode !== 'lane') stopLanePoll();
   if (railState.mode === 'result') {
     if (railState.result) renderIntentRail(host, railState.result);
     else clear(host).append(emptyRail('No routed result yet', 'Use the omnibox and the result will open here.'));
@@ -768,6 +776,10 @@ function renderCurrentRail(host) {
   }
   if (railState.mode === 'repo') {
     renderRepoRail(host);
+    return;
+  }
+  if (railState.mode === 'lane') {
+    renderLaneRail(host);
     return;
   }
   if (railState.mode === 'coverage') {
@@ -2968,6 +2980,722 @@ function drawRepoRail(host) {
         ? null
         : el('p', { class: 'rail-copy' }, 'A pull request appears when the implementation stage finishes.'),
   ].filter(Boolean));
+}
+
+/* --------------------------- lane run rail --------------------------- */
+
+/**
+ * The Lane tab starts a stored graph running against kagent's A2A plane and watches it.
+ *
+ * It holds no connection. The gateway is CPU-idle and may not exist when a task finishes,
+ * so the run ROW is the state machine and this rail is one reader of it: a timer re-reads
+ * the row while the tab is open, and stops when the lane settles, the tab is left, or the
+ * view is torn down. The workspace SSE is not a shortcut — it carries
+ * agent-status/jobs/coder/gate, never the conversation channel a run publishes to, so
+ * painting from it would show a lane that is not there.
+ */
+
+const LANE_POLL_MS = 3000;
+const LANE_RUNS_SHOWN = 6;
+const lanePlural = (count, word) => `${count} ${count === 1 ? word : `${word}s`}`;
+
+const LANE_KIND_LABELS = {
+  start: 'Start',
+  end: 'End',
+  agent: 'Agent step',
+  gate: 'Decision gate',
+  approval: 'Sign-off',
+  context: 'Execution context',
+  knowledge: 'Knowledge base',
+};
+
+// Reasons the executor records that deserve a sentence. Anything unmapped is printed as
+// recorded: a paraphrased failure is a second, invented fact about a run.
+const LANE_REASON_LABELS = {
+  branch_not_taken: 'No incoming path reached this step, so it was skipped.',
+  lane_cancelled: 'The lane was stopped before this step ran.',
+  claim_expired_unobserved: 'The step could not be read back from kagent before its deadline, so it was not dialled again.',
+  unsupported_node_kind: 'This step kind does not run on the A2A runtime.',
+  backend_unsupported: 'The A2A runtime does not dial this backend.',
+  not_an_agent_node: 'This step is not an agent node.',
+  persona_denied: 'Your role is not granted this step.',
+  gate_unassessed: 'An upstream decision gate has not been scored yet.',
+  gate_not_passed: 'An upstream decision gate is below its bar.',
+  task_canceled: 'kagent reported the task as canceled.',
+  agent_awaiting_input: 'The agent asked a question and the lane is holding for an answer.',
+  observation_timeout: 'kagent did not answer the status read in time, so nothing was re-sent.',
+  control: 'Reached through the graph.',
+};
+
+/* ---- lane projections: what a run row means, with no DOM and no fetching ---- */
+
+// The store's terminal run ranks. `cancelling` is deliberately absent: the lane is still
+// being stopped, so a reader has to keep watching it.
+const LANE_CLOSED = ['succeeded', 'partial', 'failed', 'cancelled'];
+const laneIsClosed = (status) => LANE_CLOSED.includes(status);
+
+/**
+ * Rail dot colours. `warn` is its own arm because `partial` and `stale` are neither green
+ * nor red: the lane closed, but steps did not run or could not be read back, and a
+ * neutral dot beside that word is how a misleading run list gets shipped.
+ */
+function laneTone(status) {
+  if (status === 'succeeded' || status === 'completed') return 'done';
+  if (status === 'failed') return 'error';
+  if (status === 'partial' || status === 'stale') return 'warn';
+  if (status === 'waiting_approval' || status === 'waiting_input') return 'waiting';
+  if (status === 'running' || status === 'cancelling') return 'running';
+  return 'idle';
+}
+
+/**
+ * The one line under a node: server-authored text first, a known reason as a sentence,
+ * then the raw reason. The agent's own answer is never summarised here because it is
+ * never stored here — the transcript lives in the kagent session, and `artifactChars` is
+ * the only thing the row says about it.
+ */
+function laneNodeNote(node) {
+  if (!node) return '';
+  if (node.detail) return node.detail;
+  const reason = String(node.reason || '');
+  if (LANE_REASON_LABELS[reason]) return LANE_REASON_LABELS[reason];
+  if (reason.startsWith('decision:')) return `Signed off as ${reason.slice(9)}${node.decidedBy ? ` by ${node.decidedBy}` : ''}.`;
+  if (reason) return reason;
+  if (node.status === 'waiting_input') return 'The step asked for input. Its question stays in the kagent session.';
+  if (node.status === 'waiting_approval') {
+    return node.kind === 'gate' ? 'Holding until the cards on this gate are scored.' : 'Holding for a person to decide.';
+  }
+  if (node.artifactChars) return `${node.artifactChars} characters of output in the session.`;
+  return '';
+}
+
+function laneGateNote(verdict) {
+  if (!verdict || !Number.isFinite(verdict.total)) return '';
+  const parts = [`${verdict.met || 0} of ${verdict.total} cards met`];
+  if (verdict.unassessed) parts.push(`${verdict.unassessed} unassessed`);
+  parts.push(verdict.passed ? 'above the bar' : 'below the bar');
+  return parts.join(' · ');
+}
+
+/**
+ * What the lane is holding for, grouped by the action each parked step needs. Every
+ * decision names its own node, because a run can hold more than one pause and an
+ * unqualified "approve" could land on either.
+ */
+function laneParkInfo(run) {
+  const nodes = (run && run.nodes) || [];
+  const parked = nodes.filter((node) => node.status === 'waiting_approval' || node.status === 'waiting_input');
+  return parked.length ? {
+    nodes: parked,
+    signoffs: parked.filter((node) => node.status === 'waiting_approval' && node.kind === 'approval'),
+    gates: parked.filter((node) => node.status === 'waiting_approval' && node.kind === 'gate'),
+    questions: parked.filter((node) => node.status === 'waiting_input'),
+  } : null;
+}
+
+/** The two honesty lists, from whichever carrier they arrived on: a run row writes them
+ *  as `unmetNodes`/`planWarnings`, and a refusal that never wrote a row sends them as
+ *  `unmet`/`warnings`. Either way they are rendered, never folded into the status pill. */
+function laneDiagnosis(source) {
+  const row = source || {};
+  return {
+    unmet: Array.isArray(row.unmetNodes) ? row.unmetNodes : (Array.isArray(row.unmet) ? row.unmet : []),
+    warnings: Array.isArray(row.planWarnings) ? row.planWarnings : (Array.isArray(row.warnings) ? row.warnings : []),
+  };
+}
+
+/**
+ * Which lane this tab should be about. In order: a pick made in this tab, the agent the
+ * composer is scoped to, then the step the server stamped on the last answer in this
+ * thread (a restored message keeps it under `stored`, which is what survives a reload).
+ * Otherwise nothing: a graph is never guessed from a name.
+ */
+function laneWorkflowFromContext(chosen, entries) {
+  if (chosen && chosen.workflowId) return chosen.workflowId;
+  for (let index = (entries || []).length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] || {};
+    const agent = entry.agent || (entry.stored && entry.stored.agent);
+    if (agent && agent.workflowId) return agent.workflowId;
+  }
+  return null;
+}
+
+/* ---- end lane projections ---- */
+
+let laneCapability = null;
+let laneCapabilityError = null;
+let laneCapabilityInFlight = null;
+let laneGraphs = null;
+let laneGraphsInFlight = null;
+let laneWorkflowId = null;   // the stored graph this tab is bound to
+let lanePickedId = null;     // a graph chosen in this tab: an explicit human choice outranks the picker
+let laneRunId = null;        // the run being watched; null = nothing started from this tab
+let laneRun = null;
+let laneRunInFlight = null;
+let laneRunError = null;
+let laneRuns = null;         // summary rows for the bound graph
+let laneNotices = null;      // a refused start's diagnosis, when no row was written
+let laneActionError = null;
+let laneBrief = '';          // the typed brief survives its own refusal: retyping it is not feedback
+let laneHost = null;
+let laneTimer = null;
+let laneRenderSeq = 0;
+let laneBusy = false;
+
+function stopLanePoll() {
+  if (laneTimer) clearInterval(laneTimer);
+  laneTimer = null;
+}
+
+function resetLane() {
+  stopLanePoll();
+  laneCapability = null;
+  laneCapabilityError = null;
+  laneCapabilityInFlight = null;
+  laneGraphs = null;
+  laneGraphsInFlight = null;
+  laneWorkflowId = null;
+  lanePickedId = null;
+  laneRunId = null;
+  laneRun = null;
+  laneRunInFlight = null;
+  laneRunError = null;
+  laneRuns = null;
+  laneNotices = null;
+  laneActionError = null;
+  laneBrief = '';
+  laneHost = null;
+  laneRenderSeq += 1;
+  laneBusy = false;
+}
+
+/** Poll only while there is something to poll: an open Lane tab and a lane that can move. */
+function scheduleLanePoll() {
+  stopLanePoll();
+  if (!laneRunId || railState.mode !== 'lane' || !agentRouteActive()) return;
+  laneTimer = setInterval(() => {
+    if (railState.mode !== 'lane' || !agentRouteActive() || laneBusy) {
+      if (railState.mode !== 'lane' || !agentRouteActive()) stopLanePoll();
+      return;
+    }
+    void loadLaneRun(true);
+  }, LANE_POLL_MS);
+}
+
+function readLaneCapability() {
+  if (laneCapability) return Promise.resolve(laneCapability);
+  if (!laneCapabilityInFlight) {
+    laneCapabilityInFlight = api.workflowRunCapability()
+      .then((payload) => {
+        laneCapability = payload && typeof payload.configured === 'boolean' ? payload : { configured: false };
+        laneCapabilityError = null;
+        return laneCapability;
+      })
+      .catch((error) => {
+        // A capability read that failed is not a capability that is absent: say which.
+        laneCapabilityError = error && error.message ? error.message : 'The run surface could not be checked.';
+        return null;
+      })
+      .finally(() => { laneCapabilityInFlight = null; });
+  }
+  return laneCapabilityInFlight;
+}
+
+function readLaneGraphs() {
+  if (laneGraphs) return Promise.resolve(laneGraphs);
+  if (!laneGraphsInFlight) {
+    laneGraphsInFlight = api.getWorkflows()
+      .then((payload) => {
+        laneGraphs = (payload && Array.isArray(payload.workflows) ? payload.workflows : [])
+          .filter((graph) => graph && graph.id)
+          .map((graph) => ({
+            id: graph.id,
+            name: graph.name || graph.id,
+            nodeCount: (graph.nodes || []).length,
+            scope: graph.scope || null,
+          }));
+        return laneGraphs;
+      })
+      .catch(() => { laneGraphs = []; return laneGraphs; })
+      .finally(() => { laneGraphsInFlight = null; });
+  }
+  return laneGraphsInFlight;
+}
+
+function loadLaneRuns() {
+  if (!laneWorkflowId) return Promise.resolve([]);
+  return api.listWorkflowRuns(laneWorkflowId, {
+    limit: LANE_RUNS_SHOWN,
+    ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+  })
+    .then((payload) => {
+      laneRuns = payload && Array.isArray(payload.runs) ? payload.runs : [];
+      // A thread that already owns a live lane should be watched, not re-started: a
+      // second start on the same graph is a second agent turn nobody asked for.
+      if (!laneRunId) {
+        const open = laneRuns.find((row) => !laneIsClosed(row.status));
+        if (open) void adoptLaneRun(open.id);
+      }
+      return laneRuns;
+    })
+    .catch(() => { laneRuns = []; return laneRuns; });
+}
+
+function loadLaneRun(refresh = false) {
+  if (!laneRunId) return Promise.resolve(null);
+  if (laneRun && !refresh) return Promise.resolve(laneRun);
+  if (!laneRunInFlight) {
+    laneRunInFlight = api.getWorkflowRun(laneRunId)
+      .then((payload) => {
+        laneRun = payload && payload.run ? payload.run : null;
+        laneRunError = payload && !payload.run ? 'The run read came back without a row.' : null;
+        if (payload && payload.drivable === false) stopLanePoll();
+        else scheduleLanePoll();
+        if (railState.mode === 'lane' && laneHost) paintLaneRail(laneHost);
+        return laneRun;
+      })
+      .catch((error) => {
+        if (error && error.status === 404) {
+          laneRunError = 'This lane is no longer stored. The kagent session it dialled still exists there.';
+          laneRunId = null;
+          laneRun = null;
+          stopLanePoll();
+        } else {
+          laneRunError = error && error.message ? error.message : 'The lane could not be read.';
+        }
+        if (railState.mode === 'lane' && laneHost) paintLaneRail(laneHost);
+        return null;
+      })
+      .finally(() => { laneRunInFlight = null; });
+  }
+  return laneRunInFlight;
+}
+
+function adoptLaneRun(runId) {
+  laneRunId = runId;
+  laneRun = null;
+  laneRunError = null;
+  laneNotices = null;
+  return loadLaneRun(true);
+}
+
+/**
+ * Repaint wherever the rail actually stands. With no row there is nothing to watch, so a
+ * refused start has to land back on the brief with its error and its diagnosis attached —
+ * painting the run view instead would show "Loading this lane…" over a lane that never
+ * existed, which is the one state that hides the answer the operator came for.
+ */
+function repaintLane(host) {
+  if (!host) return;
+  if (laneRun) return paintLaneRail(host);
+  if (laneWorkflowId) return paintLaneIdle(host, laneCapability || {});
+  renderLaneRail(host);
+}
+
+/** Every action here is a re-entry into the row: the response is the newest truth, and a
+ *  refusal arrives with its own code so the rail can say which kind of "no" it was. */
+function runLaneAction(action, label) {
+  if (laneBusy) return Promise.resolve(false);
+  laneBusy = true;
+  laneActionError = null;
+  repaintLane(laneHost);
+  return action()
+    .then((payload) => {
+      if (payload && payload.run) {
+        laneRun = payload.run;
+        laneRunId = payload.run.id || laneRunId;
+      }
+      laneNotices = null;
+      void loadLaneRuns();
+      scheduleLanePoll();
+      return true;
+    })
+    .catch((error) => {
+      const code = error && error.code ? error.code : 'request_failed';
+      laneActionError = `${label}: ${laneActionSentence(code, error)}`;
+      // A refusal that named steps leaves the diagnosis on screen; it is the useful part.
+      if (error && error.payload && (Array.isArray(error.payload.unmet) || Array.isArray(error.payload.warnings))) {
+        laneNotices = error.payload;
+      }
+      void loadLaneRuns();
+      return false;
+    })
+    .finally(() => {
+      laneBusy = false;
+      if (railState.mode === 'lane') repaintLane(laneHost);
+    });
+}
+
+/** The run surface answers with a code, not a stack trace; each is a different no. */
+function laneActionSentence(code, error) {
+  const message = error && error.payload && error.payload.error ? error.payload.error : (error && error.message) || 'the request failed.';
+  const lead = {
+    a2a_not_configured: 'This deployment has no A2A address configured.',
+    run_not_found: 'That lane is not stored anymore.',
+    run_settled: 'The lane had already closed.',
+    not_paused: 'That step is not holding for a decision.',
+    no_runnable_nodes: 'No step in this lane is allowed to run.',
+    cyclic_graph: 'The graph contains a cycle.',
+    empty_graph: 'The graph has no steps.',
+    too_many_nodes: 'The graph is too large to run as one lane.',
+    unknown_decision: 'That decision is not one the lane records.',
+    empty_answer: 'The answer was blank.',
+    unknown_node: 'That step is not in this run.',
+    unknown_workflow: 'The workflow was not found.',
+  }[code];
+  return lead ? `${lead} ${message}` : message;
+}
+
+function renderLaneRail(host) {
+  laneHost = host;
+  const sequence = ++laneRenderSeq;
+  clear(host).append(railIntro('Lane run', 'Checking whether this deployment can dial kagent…'));
+  void readLaneCapability().then((capability) => {
+    if (sequence !== laneRenderSeq || railState.mode !== 'lane') return;
+    if (laneCapabilityError) {
+      clear(host).append(
+        railIntro('Lane run', 'The run surface could not be checked.'),
+        emptyRail('Run status unknown', laneCapabilityError),
+        laneRefreshButton(host),
+      );
+      return;
+    }
+    if (!capability || !capability.configured) {
+      paintLaneUnavailable(host, capability);
+      return;
+    }
+    // The binding follows the conversation and the picker, and an explicit choice made in
+    // this tab outranks both. When the binding moves, everything derived from it moves: a
+    // run from the previous graph is not this lane's run.
+    const bound = lanePickedId || laneWorkflowFromContext(chosenChatAgent, conversation);
+    if (bound !== laneWorkflowId) {
+      laneWorkflowId = bound;
+      laneRunId = null;
+      laneRun = null;
+      laneRunError = null;
+      laneRuns = null;
+      laneNotices = null;
+      laneActionError = null;
+      laneBrief = '';
+      stopLanePoll();
+    }
+    if (!laneWorkflowId) {
+      void readLaneGraphs().then((graphs) => {
+        if (sequence !== laneRenderSeq || railState.mode !== 'lane') return;
+        paintLanePicker(host, graphs, capability);
+      });
+      return;
+    }
+    void loadLaneRuns().then(() => {
+      if (sequence !== laneRenderSeq || railState.mode !== 'lane') return;
+      if (laneRunId) return void loadLaneRun(true);
+      paintLaneIdle(host, capability);
+    });
+  });
+}
+
+function laneRefreshButton(host) {
+  const button = el('button', { class: 'tiny-link', type: 'button' }, 'Refresh');
+  button.addEventListener('click', () => {
+    laneRun = null;
+    laneRunError = null;
+    void loadLaneRuns().then(() => (laneRunId ? loadLaneRun(true) : renderLaneRail(host)));
+  });
+  return button;
+}
+
+function laneModeNote(capability) {
+  const mode = capability && capability.mode ? capability.mode : 'unknown';
+  return `Identity mode: ${mode}${capability && capability.timeoutMs ? ` · status reads time out after ${Math.round(capability.timeoutMs / 1000)}s` : ''}.`;
+}
+
+function paintLaneUnavailable(host, capability) {
+  clear(host).append(
+    railIntro('Lane run', 'This deployment cannot dial kagent yet, so nothing here runs.'),
+    detailCard([
+      ['Run surface', 'Not configured'],
+      ['Identity mode', (capability && capability.mode) || 'not set'],
+      ['Required', 'KAGENT_A2A_URL + KAGENT_A2A_MODE on the gateway'],
+    ]),
+    el('p', { class: 'rail-copy' }, 'No step was dialled and no run was written: a start is refused before a row exists.'),
+    el('p', { class: 'rail-copy lane-setup-note' }, 'An operator sets the A2A address and mode on the gateway service, then reloads this tab.'),
+    laneRefreshButton(host),
+  );
+}
+
+function paintLanePicker(host, graphs, capability) {
+  clear(host).append(
+    railIntro('Lane run', 'Pick which stored workflow to run. Nothing executes until you press Start.'),
+  );
+  if (!graphs.length) {
+    host.append(emptyRail('No stored workflows', 'Save a lane from the workflow designer first: runs read the stored graph, not a browser draft.'));
+    host.append(el('a', { class: 'rail-action-link', href: '#/workflows' }, 'Open the workflow designer'));
+    return;
+  }
+  const select = el('select', { class: 'lane-graph-select', 'aria-label': 'Workflow to run' }, [
+    el('option', { value: '' }, 'Choose a workflow…'),
+    ...graphs.map((graph) => el('option', {
+      value: graph.id,
+      selected: graph.id === laneWorkflowId ? 'selected' : null,
+    }, `${graph.name} · ${graph.nodeCount} steps`)),
+  ]);
+  select.addEventListener('change', () => {
+    lanePickedId = select.value || null;
+    laneRunId = null;
+    laneRun = null;
+    laneRunError = null;
+    laneNotices = null;
+    laneActionError = null;
+    laneBrief = '';
+    stopLanePoll();
+    renderLaneRail(host);
+  });
+  host.append(el('div', { class: 'task-form-field' }, [el('span', {}, 'Workflow'), select]));
+  host.append(el('p', { class: 'muted' }, `A lane runs for the ${activeConversationId ? 'open conversation' : 'thread you have not saved yet'}, and the graph is frozen at the revision it started on.`));
+  host.append(el('p', { class: 'muted lane-mode-note' }, laneModeNote(capability)));
+}
+
+/** The bound graph, with no lane started yet: the brief, the Start control, history. */
+function paintLaneIdle(host, capability) {
+  const brief = el('textarea', {
+    class: 'lane-brief',
+    rows: '3',
+    maxlength: String(2000),
+    placeholder: 'Optional brief for the entry step — what should this lane do?',
+  });
+  brief.value = laneBrief;
+  brief.addEventListener('input', () => { laneBrief = brief.value; });
+  const start = el('button', { class: 'btn primary lane-start', type: 'button', disabled: laneBusy ? 'disabled' : null }, 'Start lane');
+  start.addEventListener('click', () => {
+    void runLaneAction(() => api.startWorkflowRun(laneWorkflowId, {
+      text: brief.value,
+      ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+    }).then((payload) => {
+      if (payload && payload.run) {
+        laneRunId = payload.run.id;
+        laneRun = payload.run;
+      }
+      laneNotices = null;
+      return payload;
+    }), 'Start');
+  });
+  clear(host).append(
+    railIntro('Lane run', 'Runs the stored graph on kagent over A2A. Each step is one agent turn in its own session.'),
+    detailCard([
+      ['Workflow', laneWorkflowName()],
+      ['Conversation', activeConversationId ? 'This thread' : 'Not saved yet'],
+      ['Identity mode', (capability && capability.mode) || 'unknown'],
+    ]),
+    el('div', { class: 'task-form-field' }, [el('span', {}, 'Brief for the entry step'), brief]),
+    el('div', { class: 'rail-action-row' }, [start, laneRefreshButton(host)]),
+  );
+  if (laneActionError) host.append(el('p', { class: 'lane-error' }, laneActionError));
+  if (laneNotices) host.append(...laneDiagnosisBlocks(laneNotices, null));
+  host.append(...laneHistoryBlocks(host, capability));
+}
+
+function laneWorkflowName() {
+  const graph = (laneGraphs || []).find((row) => row.id === laneWorkflowId);
+  return graph ? graph.name : laneWorkflowId || 'Not selected';
+}
+
+function laneHistoryBlocks(host, capability) {
+  const rows = laneRuns || [];
+  const blocks = [el('div', { class: 'rail-section-label' }, [
+    'Run history',
+    el('small', {}, activeConversationId ? 'this conversation' : 'this workflow'),
+  ])];
+  if (!rows.length) {
+    blocks.push(el('p', { class: 'muted' }, 'No run recorded here yet.'));
+  }
+  for (const row of rows) {
+    const counts = row.counts || {};
+    const card = el('button', { type: 'button', class: 'rail-job-card lane-history-card' }, [
+      el('span', { class: `rail-job-status status-${laneTone(row.status)}`, 'aria-hidden': 'true' }),
+      el('div', {}, [
+        el('small', {}, `${formatTime(row.startedAt)} · ${row.nodeCount} steps`),
+        el('strong', {}, row.status),
+        el('p', {}, `${counts.settled || 0} settled · ${counts.running || 0} running · ${counts.waiting || 0} holding · ${counts.pending || 0} waiting to start${row.unmetCount ? ` · ${row.unmetCount} not run` : ''}${row.warningCount ? ` · ${lanePlural(row.warningCount, 'caution')}` : ''}`),
+        row.error ? el('p', { class: 'lane-error' }, row.error) : null,
+      ]),
+    ]);
+    card.addEventListener('click', () => {
+      void adoptLaneRun(row.id).then(() => {
+        if (railState.mode === 'lane') paintLaneRail(host);
+      });
+    });
+    blocks.push(card);
+  }
+  blocks.push(el('p', { class: 'muted lane-mode-note' }, laneModeNote(capability)));
+  return blocks;
+}
+
+/** A refusal names the step by id, because that is what a plan carries. The row has the
+ *  name a few pixels below, so the table reads the name from it when the row is the carrier;
+ *  a refusal that never wrote a row can only show the id, and says that rather than guessing. */
+function laneStepLabel(source, nodeId) {
+  if (!nodeId) return 'step';
+  const node = source && Array.isArray(source.nodes)
+    ? source.nodes.find((row) => row.nodeId === nodeId)
+    : null;
+  return (node && node.name) || nodeId;
+}
+
+/** The unmet/warning tables. Always rendered when non-empty: a green lane that silently
+ *  skipped steps is the failure mode this whole surface exists to avoid. */
+function laneDiagnosisBlocks(source, tail) {
+  const { unmet, warnings } = laneDiagnosis(source);
+  const blocks = [];
+  if (unmet.length) {
+    blocks.push(el('details', { class: 'lane-unmet', open: 'open' }, [
+      el('summary', {}, `${unmet.length} step${unmet.length === 1 ? '' : 's'} will not run`),
+      el('ul', {}, unmet.map((row) => el('li', {}, [
+        el('strong', {}, laneStepLabel(source, row.nodeId)),
+        el('span', {}, ` — ${LANE_REASON_LABELS[row.reason] || row.reason || 'not runnable'}`),
+        row.detail && row.detail !== row.reason ? el('p', {}, row.detail) : null,
+      ]))),
+    ]));
+  }
+  if (warnings.length) {
+    blocks.push(el('details', { class: 'lane-warnings' }, [
+      el('summary', {}, `${warnings.length} caution${warnings.length === 1 ? '' : 's'} from the plan`),
+      el('ul', {}, warnings.map((row) => el('li', {}, [
+        el('strong', {}, row.code || 'warning'),
+        el('span', {}, row.detail ? ` — ${row.detail}` : ''),
+      ]))),
+    ]));
+  }
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
+function paintLaneRail(host) {
+  const run = laneRun;
+  if (!run) {
+    if (laneRunError) {
+      clear(host).append(railIntro('Lane run', 'The lane could not be read.'), emptyRail('Run unavailable', laneRunError));
+      return;
+    }
+    clear(host).append(railIntro('Lane run', 'Loading this lane…'));
+    return;
+  }
+  const summary = run.summary || {};
+  const counts = summary.counts || {};
+  const park = laneParkInfo(run);
+  const done = (run.nodes || []).filter((node) => ['succeeded', 'skipped'].includes(node.status)).length;
+  const progress = run.nodes && run.nodes.length ? `${done} of ${run.nodes.length} steps done` : 'no steps';
+  clear(host).append(
+    railIntro('Lane run', `${run.status} · ${progress}${run.graphRevision ? ` · graph revision ${run.graphRevision}` : ''}`),
+    el('div', { class: 'rail-summary lane-run-summary' }, [
+      summaryStat(counts.settled || 0, 'settled', 'done'),
+      summaryStat(counts.running || 0, 'running', 'running'),
+      summaryStat(counts.waiting || 0, 'holding', 'waiting'),
+      summaryStat(counts.pending || 0, 'queued', 'idle'),
+    ]),
+  );
+  if (run.error) host.append(el('p', { class: 'lane-error' }, run.error));
+  if (run.identityNote) host.append(el('p', { class: 'lane-identity-note', role: 'note' }, run.identityNote));
+  if (laneActionError) host.append(el('p', { class: 'lane-error' }, laneActionError));
+  host.append(...laneDiagnosisBlocks(run, null));
+  if (laneRunError) host.append(el('p', { class: 'lane-error' }, laneRunError));
+  host.append(laneControls(host, run, park));
+  host.append(el('div', { class: 'rail-section-label' }, 'Steps'));
+  host.append(el('div', { class: 'rail-job-list lane-node-list' }, (run.nodes || []).map((node) => laneNodeCard(node, park))));
+  host.append(el('div', { class: 'rail-action-row' }, [
+    laneRefreshButton(host),
+    el('a', { class: 'rail-action-link', href: `#/workflows/${encodeURIComponent(run.workflowId || '')}` }, 'Open the graph'),
+  ]));
+}
+
+function laneControls(host, run, park) {
+  const actions = el('div', { class: 'lane-controls' });
+  const terminal = laneIsClosed(run.status);
+  const button = (label, kind, action, title) => {
+    const item = el('button', {
+      type: 'button',
+      class: `btn tiny lane-action${kind ? ` ${kind}` : ''}`,
+      disabled: laneBusy ? 'disabled' : null,
+      title: title || null,
+    }, label);
+    item.addEventListener('click', () => { void runLaneAction(action, label); });
+    return item;
+  };
+  if (park && park.questions.length) {
+    const answer = el('textarea', {
+      class: 'lane-answer',
+      rows: '2',
+      'aria-label': 'Answer for the agent',
+      placeholder: 'Answer the step above. It goes back into the same kagent session.',
+    });
+    actions.append(
+      el('div', { class: 'task-form-field' }, [el('span', {}, `Answer for ${park.questions.map((node) => node.name).join(', ')}`), answer]),
+      button('Send answer', 'primary', () => api.answerWorkflowRun(run.id, answer.value)),
+    );
+  }
+  for (const node of park ? park.signoffs : []) {
+    actions.append(el('div', { class: 'rail-action-row' }, [
+      el('span', { class: 'lane-park-label' }, `Sign-off: ${node.name}`),
+      button('Approve', 'primary', () => api.decideWorkflowRun(run.id, { decision: 'approved', nodeId: node.nodeId })),
+      button('Reject', '', () => api.decideWorkflowRun(run.id, { decision: 'rejected', nodeId: node.nodeId })),
+    ]));
+  }
+  for (const node of park ? park.gates : []) {
+    actions.append(el('div', { class: 'rail-action-row' }, [
+      el('span', { class: 'lane-park-label' }, `Gate: ${node.name} — ${laneGateNote(node.gateVerdict) || 'verdict comes from the graph'}`),
+      button('Re-check gate', '', () => api.decideWorkflowRun(run.id, { nodeId: node.nodeId }), 'Re-reads the cards on the stored graph; score them on the workflow page first.'),
+    ]));
+  }
+  if (terminal) {
+    actions.append(button('Run again', 'primary', () => api.startWorkflowRun(run.workflowId, {
+      text: (run.input && run.input.text) || '',
+      ...(run.conversationId ? { conversationId: run.conversationId } : {}),
+    }), 'Starts a new run of the current graph revision.'));
+  } else {
+    actions.append(button('Check now', '', () => api.continueWorkflowRun(run.id), 'Re-runs one driver pass: reads kagent, never re-sends a step already dialled.'));
+    if (run.status !== 'cancelling') {
+      actions.append(button('Stop lane', '', () => api.cancelWorkflowRun(run.id), 'Stops this gateway from driving the lane and cancels the tasks it can see.'));
+    }
+  }
+  return actions;
+}
+
+function laneNodeCard(node, park) {
+  const held = park ? park.nodes.some((row) => row.nodeId === node.nodeId) : false;
+  const card = el('div', { class: `rail-job-card lane-node-card${held ? ' is-held' : ''}` }, [
+    el('span', { class: `rail-job-status status-${laneTone(node.status)}`, 'aria-hidden': 'true' }),
+    el('div', {}, [
+      el('small', {}, [
+        `${LANE_KIND_LABELS[node.kind] || node.kind || 'step'}${node.backend ? ` · ${node.backend}` : ''}`,
+        node.targetSource ? el('span', { class: 'lane-target-source' }, ` · dialled from ${node.targetSource}`) : null,
+      ].filter(Boolean)),
+      el('strong', {}, `${node.name || node.nodeId} — ${node.status}`),
+      laneNodeNote(node) ? el('p', {}, laneNodeNote(node)) : null,
+      node.gateVerdict ? el('p', { class: 'lane-gate-note' }, laneGateNote(node.gateVerdict)) : null,
+      node.verdict ? el('p', { class: 'lane-verdict' }, `verdict: ${node.verdict}`) : null,
+      node.artifactChars ? el('p', { class: 'muted' }, `${node.artifactChars} characters returned into the session`) : null,
+      node.droppedInputs && node.droppedInputs.length
+        ? el('p', { class: 'lane-dropped' }, `Upstream output not handed over: ${node.droppedInputs.join(', ')}`)
+        : null,
+      laneNodeHandles(node),
+    ]),
+  ]);
+  return card;
+}
+
+/** The handles a support conversation needs: which CR was dialled, and the session it
+ *  was filed under. Names and ids only — never a credential or a transcript. */
+function laneNodeHandles(node) {
+  if (!node.contextId && !node.taskId && !node.crdName) return null;
+  return el('details', { class: 'lane-handles' }, [
+    el('summary', {}, `Session ${node.attempts ? `· ${node.attempts} attempt${node.attempts === 1 ? '' : 's'}` : ''}`),
+    el('ul', {}, [
+      node.crdName ? el('li', {}, `runtime name: ${node.crdName}`) : null,
+      node.contextId ? el('li', {}, `context: ${node.contextId}`) : null,
+      node.taskId ? el('li', {}, `task: ${node.taskId}`) : null,
+      node.startedAt ? el('li', {}, `started: ${formatTime(node.startedAt)}`) : null,
+      node.lastObservedAt ? el('li', {}, `last read: ${formatTime(node.lastObservedAt)}`) : null,
+    ].filter(Boolean)),
+  ]);
 }
 
 function renderActivityRail(host, jobs) {

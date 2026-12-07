@@ -855,13 +855,109 @@ function intentCoverage(nodes, edges, profiles, sequence, gateState, persona, gr
 }
 
 /**
+ * Per-node authorization for one workflow, computed once and asked per node.
+ *
+ * This is the four-condition body of `chatAgentsForWorkflow` MINUS the
+ * `chat: true` filter. The filter is an *offer* decision (should the chat picker
+ * show this step?) and not an *authorization* one, so a lane runner must not
+ * inherit it — the canonical `full-lifecycle` graph never sets `chat`, and
+ * reusing the picker's list verbatim would refuse the default project's own
+ * lane. Sharing the rest keeps one authority on what "allowed" means.
+ *
+ * Returns `{ ok, item }`. `item` is the node's descriptor in every case;
+ * a refusal adds `reason` + `detail` (and `gateIds` for a gate).
+ */
+function workflowAccess(workflow, { persona, grants = personaGrants() } = {}) {
+  const nodes = workflow && Array.isArray(workflow.nodes) ? workflow.nodes : [];
+  const edges = Array.isArray(workflow.edges) ? workflow.edges : [];
+  const profiles = byId(listAgentProfiles());
+  const sequence = workflowSequence(nodes, edges);
+  const describe = (node, profile) => ({
+    nodeId: node.id,
+    name: node.name || (profile ? profile.name : node.id),
+    profileId: profile ? profile.id : null,
+    category: profile ? profile.category : 'Custom',
+    intents: model.intentsForCategory(profile ? profile.category : 'Custom'),
+    sequence: sequence.get(node.id) ?? 0,
+    backend: node.backend || 'substrate',
+    harness: node.harness || '',
+    modelFamily: node.modelFamily || '',
+    taskTier: node.taskTier || 'medium',
+    // Deterministic, so the runtime identity is derived here rather than stored:
+    // a published node becomes the CR named `${workflow}-${node}` (the graph is
+    // in the name because a bare `n1` collides across every tenant workflow).
+    crdName: workflow.id ? `${workflow.id}-${node.id}` : null,
+  });
+  const gateState = nodes
+    .filter((node) => node && node.kind === 'gate' && node.gateConfig)
+    .map((gate) => ({ id: gate.id, name: gate.name, verdict: model.gateVerdict(gate.gateConfig.cards) }));
+
+  return {
+    profiles,
+    sequence,
+    gateState,
+    edges,
+    evaluate(node) {
+      if (!node || node.kind !== 'agent') return null;
+      const profile = node.refId ? profiles.get(node.refId) : null;
+      if (!profile) {
+        return { ok: false, item: { ...describe(node, null), reason: 'profile_missing', detail: 'This step points at an agent profile that no longer exists.' } };
+      }
+      if (!model.personaAllowsCategory(persona, profile.category, grants)) {
+        return {
+          ok: false,
+          item: {
+            ...describe(node, profile),
+            reason: 'persona_denied',
+            detail: `The "${profile.category}" category is not granted to the ${persona} persona.`,
+          },
+        };
+      }
+      const upstream = gateState.filter((gate) => model.pathExists(edges, gate.id, node.id));
+      const blocking = upstream.filter((gate) => !gate.verdict.passed);
+      if (blocking.length) {
+        // Unassessed outranks below-threshold: "nobody has scored this yet" is the
+        // actionable answer, and reporting a 0% against the bar would read as a
+        // failed assessment that already happened.
+        const unassessed = blocking.find((gate) => gate.verdict.unassessed);
+        const gate = unassessed || blocking[0];
+        const verdict = gate.verdict;
+        return {
+          ok: false,
+          item: {
+            ...describe(node, profile),
+            reason: unassessed ? 'gate_unassessed' : 'gate_not_passed',
+            gateIds: blocking.map((item) => item.id),
+            detail: unassessed
+              ? `${gate.name}: ${verdict.unassessed} of ${verdict.total} cards have not been assessed.`
+              : `${gate.name}: ${verdict.total - verdict.met} of ${verdict.total} cards are below their threshold.`,
+          },
+        };
+      }
+      return { ok: true, item: { ...describe(node, profile), gateIds: upstream.map((gate) => gate.id) } };
+    },
+  };
+}
+
+/**
+ * Whether this caller may run this one node, ignoring whether the author offered
+ * it in the chat picker. Null when the node is absent or is not an agent node.
+ */
+function nodeAccessFor(workflow, nodeId, options = {}) {
+  const nodes = workflow && Array.isArray(workflow.nodes) ? workflow.nodes : [];
+  const node = nodes.find((item) => item && item.id === nodeId);
+  if (!node || node.kind !== 'agent') return null;
+  return workflowAccess(workflow, options).evaluate(node);
+}
+
+/**
  * The agents one stored workflow offers in the chat picker, and why the ones
  * that are missing do not appear.
  *
  * Four conditions, ordered to produce the most useful explanation: the author
  * opted the node in (`chat: true`), its `refId` still resolves to a profile, the
  * caller's persona is granted that profile's category, and every gate node
- * upstream of it has passed.
+ * upstream of it has passed. The last three are `workflowAccess`'s.
  *
  * The gate dependency is DERIVED from the edges and never stored. The DAG is
  * what the author drew, and a `requiresGates[]` copied off it would go stale the
@@ -881,66 +977,19 @@ function chatAgentsForWorkflow(workflow, { persona, grants = personaGrants() } =
   const agents = [];
   const excluded = [];
   if (!workflow || !Array.isArray(workflow.nodes)) return { agents, excluded, intents: {} };
-  const edges = Array.isArray(workflow.edges) ? workflow.edges : [];
-  const profiles = byId(listAgentProfiles());
-  const sequence = workflowSequence(workflow.nodes, edges);
-  const describe = (node, profile) => ({
-    nodeId: node.id,
-    name: node.name || (profile ? profile.name : node.id),
-    profileId: profile ? profile.id : null,
-    category: profile ? profile.category : 'Custom',
-    intents: model.intentsForCategory(profile ? profile.category : 'Custom'),
-    sequence: sequence.get(node.id) ?? 0,
-    backend: node.backend || 'substrate',
-    harness: node.harness || '',
-    modelFamily: node.modelFamily || '',
-    taskTier: node.taskTier || 'medium',
-    // Deterministic, so the runtime identity is derived here rather than stored:
-    // a published node becomes the CR named `${workflow}-${node}` (the graph is
-    // in the name because a bare `n1` collides across every tenant workflow).
-    crdName: workflow.id ? `${workflow.id}-${node.id}` : null,
-  });
-  const gateState = workflow.nodes
-    .filter((node) => node && node.kind === 'gate' && node.gateConfig)
-    .map((gate) => ({ id: gate.id, name: gate.name, verdict: model.gateVerdict(gate.gateConfig.cards) }));
+  const access = workflowAccess(workflow, { persona, grants });
 
   for (const node of workflow.nodes) {
     if (!node || node.kind !== 'agent' || node.chat !== true) continue;
-    const profile = node.refId ? profiles.get(node.refId) : null;
-    if (!profile) {
-      excluded.push({ ...describe(node, null), reason: 'profile_missing', detail: 'This step points at an agent profile that no longer exists.' });
-      continue;
-    }
-    if (!model.personaAllowsCategory(persona, profile.category, grants)) {
-      excluded.push({
-        ...describe(node, profile),
-        reason: 'persona_denied',
-        detail: `The "${profile.category}" category is not granted to the ${persona} persona.`,
-      });
-      continue;
-    }
-    const upstream = gateState.filter((gate) => model.pathExists(edges, gate.id, node.id));
-    const blocking = upstream.filter((gate) => !gate.verdict.passed);
-    if (blocking.length) {
-      // Unassessed outranks below-threshold: "nobody has scored this yet" is the
-      // actionable answer, and reporting a 0% against the bar would read as a
-      // failed assessment that already happened.
-      const unassessed = blocking.find((gate) => gate.verdict.unassessed);
-      const gate = unassessed || blocking[0];
-      const verdict = gate.verdict;
-      excluded.push({
-        ...describe(node, profile),
-        reason: unassessed ? 'gate_unassessed' : 'gate_not_passed',
-        gateIds: blocking.map((item) => item.id),
-        detail: unassessed
-          ? `${gate.name}: ${verdict.unassessed} of ${verdict.total} cards have not been assessed.`
-          : `${gate.name}: ${verdict.total - verdict.met} of ${verdict.total} cards are below their threshold.`,
-      });
-      continue;
-    }
-    agents.push({ ...describe(node, profile), gateIds: upstream.map((gate) => gate.id) });
+    const result = access.evaluate(node);
+    if (result.ok) agents.push(result.item);
+    else excluded.push(result.item);
   }
-  return { agents, excluded, intents: intentCoverage(workflow.nodes, edges, profiles, sequence, gateState, persona, grants) };
+  return {
+    agents,
+    excluded,
+    intents: intentCoverage(workflow.nodes, workflow.edges || [], access.profiles, access.sequence, access.gateState, persona, grants),
+  };
 }
 
 /**
@@ -1043,6 +1092,7 @@ module.exports = {
   graphPersonaViolations,
   chatAgentsForWorkflow,
   chatAgentById,
+  nodeAccessFor,
   effectiveWorkflowDefaults,
   setWorkflowDefaultsSection,
 };

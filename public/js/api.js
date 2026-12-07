@@ -439,6 +439,36 @@ export const api = {
   getWorkflowChatAgents: (workflowId) => request(
     `/workflows/${encodeURIComponent(workflowId)}/chat-agents`,
   ),
+  // ------------------------------------------------------------- lane runs
+  //
+  // The run ROW is the state machine and the gateway is scale-to-zero, so no call here
+  // "runs a workflow": start answers 202 with a row id while the first pass is in
+  // flight, and the view polls getWorkflowRun. A rejected start throws with
+  // `error.code` ('a2a_not_configured', 'no_runnable_nodes', …) and `error.payload`
+  // holding the plan's own diagnosis, which is the honesty table the tab renders.
+  workflowRunCapability: () => request('/workflows/runs/capability'),
+  startWorkflowRun: (workflowId, payload = {}) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/runs`, { method: 'POST', body: JSON.stringify(payload) },
+  ),
+  listWorkflowRuns: (workflowId, { limit = 0, conversationId = '' } = {}) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/runs?${new URLSearchParams({
+      ...(limit ? { limit: String(limit) } : {}),
+      ...(conversationId ? { conversationId } : {}),
+    }).toString()}`,
+  ),
+  getWorkflowRun: (runId) => request(`/workflows/runs/${encodeURIComponent(runId)}`),
+  // The re-entry a wedged row needs; `deferred` in the response means another container
+  // holds the lease, which is a normal answer to a concurrent poll.
+  continueWorkflowRun: (runId) => request(`/workflows/runs/${encodeURIComponent(runId)}/continue`, { method: 'POST', body: '{}' }),
+  decideWorkflowRun: (runId, { decision, nodeId } = {}) => request(
+    `/workflows/runs/${encodeURIComponent(runId)}/decision`, { method: 'POST', body: JSON.stringify({ decision, ...(nodeId ? { nodeId } : {}) }) },
+  ),
+  // Answers an agent parked in input_required. Goes back into the SAME A2A context, so
+  // it continues that session instead of opening a new conversation.
+  answerWorkflowRun: (runId, text) => request(
+    `/workflows/runs/${encodeURIComponent(runId)}/answer`, { method: 'POST', body: JSON.stringify({ text }) },
+  ),
+  cancelWorkflowRun: (runId) => request(`/workflows/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: '{}' }),
 
   // Projects
   getProjects: () => request('/projects'),

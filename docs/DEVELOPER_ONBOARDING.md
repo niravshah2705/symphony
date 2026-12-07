@@ -129,9 +129,9 @@ The SPA (`public/js/app.js`) hash-routes between workspace views; the core plann
 | **Business** | Map a "business" to a backing Linear project (OTA is pre-seeded). Jump to its Planning/Board. | `public/js/views/business.js` |
 | **Projects** | Project list + a milestone **planning timeline** per project. | `public/js/views/projects.js` |
 | **Board** | Kanban board of a project's issues by workflow state, drag-and-drop to move. | `public/js/views/board.js` |
-| **Agent** | Conversational planning workspace, local enrichment, and a five-item recent-work preview. | `public/js/views/agent.js` |
+| **Agent** | Conversational planning workspace, local enrichment, a five-item recent-work preview, and a **Lane** tab that starts, watches and answers a workflow run against the published kagent runtime. | `public/js/views/agent.js` |
 | **Agent jobs** | Complete planner and coding history with status, trace/task links, expandable steps, and cleanup controls. | `public/js/views/agent-jobs.js` |
-| **Workflows** | Organization-scoped, browser-local ADLC diagram designer with curated/custom agents, contexts, approvals, disconnected lanes, and five seeded examples. It does not execute workflows. | `public/js/views/workflows.js` |
+| **Workflows** | Organization-scoped ADLC diagram designer with curated/custom agents, contexts, approvals, disconnected lanes, and five seeded examples; saves are server-first, with preflight and finalise. It designs and validates a lane but does not drive one: the run controls live on the Agent page's **Lane** tab. | `public/js/views/workflows.js` |
 | **Settings** | Everything in §3. | `public/js/views/settings.js` |
 
 ---

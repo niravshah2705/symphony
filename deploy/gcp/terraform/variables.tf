@@ -1344,6 +1344,41 @@ variable "kagent_timeout_ms" {
   default     = 15000
 }
 
+# --- A2A + Sessions plane (running a workflow lane) --------------------------
+# A second endpoint on the same controller: the CRD API above is the Kubernetes
+# API server over TLS, this is kagent's own HTTP listener (8083 in-cluster). The
+# two are configured separately on purpose — publishing an Agent CR and dialling
+# that Agent are different abilities, and a cluster can legitimately have one.
+
+variable "kagent_a2a_url" {
+  type        = string
+  description = "Base URL of kagent's A2A listener, e.g. http://kagent-controller.kagent.svc.cluster.local:8083. Empty leaves lane execution inert: POST /api/workflows/:id/runs answers 503 kagent_a2a_not_configured and writes no row. A ClusterIP is not reachable from Cloud Run on private nodes, so on a hosted gateway this needs an internal load balancer front or an in-cluster executor — see docs/GCP_DEPLOY.md."
+  default     = ""
+}
+
+variable "kagent_a2a_mode" {
+  type        = string
+  description = "How the gateway authenticates to the A2A listener: oidc (the gateway's own Google identity; kagent sees the platform, attribution rides on x-fleet-*), service-account (the mounted Kubernetes token named by kagent_token_file), asserted (mint an UNSIGNED JWT carrying the caller's email — only valid behind a NetworkPolicy that admits the gateway, because kagent's trusted-proxy auth parses this claim WITHOUT verifying its signature), or none (NetworkPolicy is the entire access control). Deliberately has no default: an unset mode must fail closed rather than fall through to unauthenticated calls against a controller that does not check tokens."
+  default     = ""
+
+  validation {
+    condition     = contains(["", "oidc", "service-account", "asserted", "none"], var.kagent_a2a_mode)
+    error_message = "kagent_a2a_mode must be one of oidc, service-account, asserted, none, or empty to leave lane execution inert."
+  }
+}
+
+variable "kagent_a2a_audience" {
+  type        = string
+  description = "Audience claim for the oidc mode's Google ID token. A name, not a credential, so it is safe in a plaintext env map; ignored by the other modes."
+  default     = ""
+}
+
+variable "kagent_a2a_timeout_ms" {
+  type        = number
+  description = "Per-call budget for an A2A SendMessage. One call is the whole agent turn, so this is minutes — and a timeout is INCONCLUSIVE rather than a failure: the executor observes the task instead of re-sending, which is why an over-large value only delays discovery while a too-small one strands work that is genuinely running upstream."
+  default     = 180000
+}
+
 variable "environment_init_enabled" {
   type        = bool
   description = "Sign-in opens a durable environment-init run for the caller's org and walks its steps in the background (bind the org's atespace, ask the cluster for it, ensure the dedicated stack). OFF keeps a login free of infrastructure side effects. It is a separate switch from provisioning_enabled because the atespace step is useful on a substrate deployment that is not standing up a whole per-tenant stack — see substrate.tf for why the topic + provisioner must then exist anyway."

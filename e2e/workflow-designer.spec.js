@@ -648,7 +648,7 @@ test('lazy Workflows route renders the selected organization and five realistic 
   await expect(page.locator('.workflow-page')).toHaveAttribute('data-organization-id', PRIMARY_ORG.id);
   await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'true');
   await expect(page.getByRole('heading', { name: 'Acme Platform workflows' })).toBeVisible();
-  await expect(page.getByText('Does not execute', { exact: true })).toBeVisible();
+  await expect(page.getByText('Design only', { exact: true })).toBeVisible();
 
   const workflowSelect = page.getByRole('combobox', { name: 'Active workflow' });
   await expect(workflowSelect.locator('option')).toHaveCount(5);

@@ -549,6 +549,75 @@ test assembles those variable blocks plus the locals file into a scratch root wi
 no backend and no providers. Same HCL, same values, no credentials needed — and it
 proves the thing the renders were ever for, that the string crossing into
 `KAGENT_ENABLED` is one `config.js` reads as true.
+
+### Turning lane execution on (`KAGENT_A2A_*`)
+
+Publishing an Agent CR and *running* it are different abilities, so the A2A plane
+has its own gate. `services/gateway/src/kagent-a2a.js` builds a client only when an
+**address** and a **mode** are both present; with either missing,
+`POST /api/workflows/:id/runs` answers `503 kagent_a2a_not_configured` and writes no
+row. That is the shipped default, and it is the honest state of a hosted deploy
+today — see the reachability note below before promising anyone a working run.
+
+| Variable | Env name | Default |
+|---|---|---|
+| `kagent_a2a_url` | `KAGENT_A2A_URL` | `""` |
+| `kagent_a2a_mode` | `KAGENT_A2A_MODE` | `""` |
+| `kagent_a2a_audience` | `KAGENT_A2A_AUDIENCE` | `""` |
+| `kagent_a2a_timeout_ms` | `KAGENT_A2A_TIMEOUT_MS` | `180000` |
+
+The mode decides **who kagent thinks is calling**, and it is a security decision,
+not a plumbing one. kagent runs `auth.mode: trusted-proxy` with
+`userIdClaim: email` and, per
+[`fleet-local/deploy/kagent/values-patch.yaml`](../../fleet-local/deploy/kagent/values-patch.yaml),
+it reads that claim from the bearer **without verifying the signature** — the
+NetworkPolicy on `:8083` is the entire access control. So:
+
+- `oidc` — the gateway's own Google identity (`idTokenHeader(audience)`, the same
+  mint every S2S hop uses). Signed and auto-rotating, and it needs no secret in
+  this root, which is why it is the recommended mode. What kagent sees is
+  **the platform**, not the person: per-person attribution rides on `x-fleet-*`
+  alone. Note the open question — an OIDC service-account token has no `email`
+  claim, so whether kagent accepts this principal at all is unproven against a
+  live controller.
+- `service-account` — the Kubernetes token already mounted at `kagent_token_file`,
+  re-read per call because SA tokens rotate and a cached one becomes an
+  unreproducible 401.
+- `asserted` — mints an **unsigned** JWT asserting the caller's email, the shape
+  `fleet-local` delivers through oauth2-proxy. Correct behind a NetworkPolicy that
+  admits only the gateway; unsafe against any controller you have not fronted,
+  because reaching the port means *being* anyone. The client marks the result
+  `principalIsSelfAsserted` and the run row records it, so the UI can say so.
+- `none` — no bearer. Only ever what an operator chose, never a fallback.
+
+An empty or unrecognised mode resolves to no bearer and the call is refused before
+it is made. There is no `none`-by-default.
+
+**Reachability, stated plainly.** The gateway is Cloud Run on private, VPC-native
+nodes and kagent's `:8083` is a ClusterIP, which is not a VPC-routable address.
+`gateway_vpc_egress_enabled` defaults to `false` and has no kagent destination. So
+on a hosted stack this feature is inert until one of these exists:
+
+1. an internal (L7) load balancer or a PSC endpoint in front of
+   `kagent-controller:8083`, plus `gateway_vpc_egress` pointed at it, or
+2. the gateway placed in-cluster (non-suspendable, defeating scale-to-zero), or
+3. the executor moved into the orchestrator, which is already in-cluster — the
+   correct durable shape, and out of scope here. Note that moving the env there
+   without moving the *reason* fails `kagent-env.test.js` on purpose.
+
+For a cluster you can reach, admit the gateway and apply the front:
+
+```bash
+kubectl -n kagent apply -f deploy/kagent/networkpolicy-kagent-controller-a2a.yaml
+# then prove the port is actually closed to everyone else:
+kubectl -n default run probe --rm -it --image=curlimages/curl --restart=Never -- \
+  curl -sS -m 3 -o /dev/null -w '%{http_code}\n' http://kagent-controller.kagent.svc.cluster.local:8083/agents/kagent/ping
+```
+
+A `000`/timeout from a namespace that is not `kagent` or `fleet-system` is the
+evidence the policy holds; a `401`/`404` from it means the policy is not doing the
+job the mode assumes it is doing.
+
 ## Gateway Direct VPC egress (`cloud_run.tf`)
 
 Cloud Run gen2 can put a service's private traffic on a VPC without a Serverless

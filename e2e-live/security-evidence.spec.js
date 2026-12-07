@@ -176,7 +176,7 @@ async function traverseMainNavigation(page, tenantB) {
 
     if (route === 'workflows') {
       await expect(page.locator('.workflow-page')).toBeVisible();
-      await expect(page.getByText('Does not execute', { exact: true })).toBeVisible();
+      await expect(page.getByText('Design only', { exact: true })).toBeVisible();
       const selector = page.getByRole('combobox', { name: 'Active workflow' });
       await selector.selectOption({ label: 'Environment release · example' });
       for (const environment of ['Dev context', 'Beta context', 'Prod context']) {

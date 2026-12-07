@@ -18,9 +18,10 @@
  *                          offered in chat. A stale id from a tab that predates
  *                          an edit must not read as an access failure.
  * Then 501 runtime_not_bound for a kagent step: it is offered because the author
- * meant it to be, but its runtime is reached by publishing a CustomResource, and
- * nothing wires a chat message to one yet. Pretending the message was answered
- * would be the worse failure, so this says so plainly.
+ * meant it to be, but a chat message is not the road to that runtime. The step is
+ * dialled over A2A as part of a lane run, from the Lane tab of the Agent page, with
+ * the graph revision and the scope a single message does not carry. Pretending the
+ * message was answered would be the worse failure, so this says so plainly.
  */
 
 const wfStore = require('@software-factory/shared-core/workflow/store');
@@ -75,9 +76,9 @@ function authorizeChatTarget(req, res) {
   }
   if (decision.agent.backend === 'kagent') {
     res.status(501).json({
-      error: 'This step runs on kagent, and a chat message cannot reach a published runtime yet.',
+      error: 'This step runs on kagent, and a chat message does not reach that runtime.',
       code: 'runtime_not_bound',
-      detail: `Publish the step, then run it from the workflow canvas. "${decision.agent.name}" stays listed here so the graph reads honestly.`,
+      detail: `Publish the step, then start the lane from the Lane tab of the Agent page. "${decision.agent.name}" stays listed here so the graph reads honestly.`,
     });
     return null;
   }
