@@ -61,7 +61,11 @@ test('operator inputs default to the intended console access', () => {
   assert.equal(emails[1], 'niravshah2705@gmail.com');
   const domain = variablesTf.match(/variable "admin_custom_domain"[\s\S]*?default\s*=\s*"([^"]*)"/);
   assert.equal(domain[1], 'admin.archagentix.com');
-  assert.match(localsTf, /admin_ui_origin\s*=\s*var\.admin_custom_domain == "" \? "" : "https:\/\/\$\{var\.admin_custom_domain\}"/);
+  // The CORS allowlist is the whole set of origins the console is served from.
+  // Dropping the Hosting site defaults makes the page die at its first call.
+  assert.match(localsTf, /admin_ui_origins\s*=\s*concat\(\s*\[\s*"https:\/\/\$\{local\.admin_site_id\}\.web\.app",\s*"https:\/\/\$\{local\.admin_site_id\}\.firebaseapp\.com"/);
+  assert.match(localsTf, /for d in local\.admin_domains : "https:\/\/\$\{d\}"/);
+  assert.match(localsTf, /admin_ui_origin\s*=\s*join\(","\s*,\s*local\.admin_ui_origins\)/);
 });
 
 test('firebase hosting: site, domain and authorized domains all carry admin', () => {

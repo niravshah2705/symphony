@@ -158,7 +158,16 @@ locals {
   # target "admin". Its API is the standalone admin-service (admin_service.tf);
   # the domain joins Identity Platform authorized domains so the sign-in popup
   # runs on the console origin.
-  admin_site_id   = "${var.project_id}-admin"
-  admin_domains   = var.admin_custom_domain == "" ? [] : [var.admin_custom_domain]
-  admin_ui_origin = var.admin_custom_domain == "" ? "" : "https://${var.admin_custom_domain}"
+  admin_site_id = "${var.project_id}-admin"
+  admin_domains = var.admin_custom_domain == "" ? [] : [var.admin_custom_domain]
+  # The console is served from the Hosting site's own origins as well as the
+  # custom domain, and the admin service reflects only an origin listed here:
+  # booting from one that is missing kills the page at its first cross-origin
+  # call ("Boot failed: Failed to fetch"), so the site defaults are always in
+  # the list and the custom domain joins it once attached.
+  admin_ui_origins = concat(
+    ["https://${local.admin_site_id}.web.app", "https://${local.admin_site_id}.firebaseapp.com"],
+    [for d in local.admin_domains : "https://${d}"]
+  )
+  admin_ui_origin = join(",", local.admin_ui_origins)
 }

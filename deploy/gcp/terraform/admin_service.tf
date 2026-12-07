@@ -68,9 +68,9 @@ resource "google_cloud_run_v2_service" "admin" {
           # 400 at service creation, so the env name matches the other services.
           ADMIN_SERVICE_PORT   = "8080"
           ADMIN_ALLOWED_EMAILS = var.admin_allowed_emails
-          # The static UI is the only browser allowed to call this API; an
-          # unattached custom domain leaves the CORS list empty (nothing
-          # cross-origin reflects) while same-origin/dev access still works.
+          # Only the console's own origins may call this API cross-origin: the
+          # Hosting site defaults plus the custom domain once it is attached.
+          # Dev origins are appended here, never wildcarded.
           ADMIN_UI_ORIGIN = local.admin_ui_origin
           ORG_URL         = local.org_url
           SETTINGS_URL    = local.settings_url

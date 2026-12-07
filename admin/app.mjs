@@ -362,5 +362,11 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', function () {
-  boot().catch(function (err) { fail('Boot failed: ' + err.message); });
+  boot().catch(function (err) {
+    // A TypeError is the fetch itself failing, not an API response: this page's
+    // origin is not in the admin service's ADMIN_UI_ORIGIN allowlist.
+    fail(err instanceof TypeError
+      ? 'Boot failed: ' + err.message + ' — the admin service at ' + cfg.apiBase + ' does not accept requests from ' + location.origin + ' (add it to ADMIN_UI_ORIGIN).'
+      : 'Boot failed: ' + err.message);
+  });
 });

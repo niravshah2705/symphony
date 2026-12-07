@@ -13,7 +13,9 @@ service over the internal S2S boundary, and it stores nothing.
   (`src/auth.js`). An empty/unset allowlist denies **everything** — the
   opposite of the gateway's permissive default. `email_verified` is required;
   the `role` claim is recorded as a signal only, never a grant.
-- **CORS:** only `ADMIN_UI_ORIGIN` (the hosting origin) is reflected.
+- **CORS:** only `ADMIN_UI_ORIGIN` (the console's hosting origins: the
+  `<project>-admin` `web.app`/`firebaseapp.com` defaults plus the attached
+  custom domain) is reflected.
 - **Upstream:** every call carries `x-internal-token: INTERNAL_API_TOKEN`
   (org/settings/billing internal guards) and, in `MESSAGING_MODE=pubsub`, an
   OIDC ID token for Cloud Run IAM (`src/s2s.js`). No raw provider credential
