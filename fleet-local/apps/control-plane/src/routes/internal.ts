@@ -1,12 +1,24 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import { Readable } from 'node:stream';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { config } from '../config.ts';
 import { run } from '../clients/k8s.ts';
+import {
+  A2A_RELAY_BODY_LIMIT,
+  A2A_RELAY_METHODS,
+  A2A_RELAY_PATH,
+  A2A_RELAY_PATH_SHAPE,
+  a2aHeaderAllowed,
+  a2aHeaderSafe,
+} from '../kagent/relay.ts';
 
 // The cluster leg of a split control plane: the hosted BFF (role=edge) holds no kube
-// credential at all and asks this endpoint to invoke a binary on its behalf. It is therefore
-// the highest-privilege route in the system — it runs as a ServiceAccount that can create,
-// patch and delete tenant objects — so it is guarded three ways rather than one:
+// credential at all, and everything it mutates crosses one of the two routes in this file —
+// `/exec` invokes a binary on its behalf, `/a2a` performs an HTTP call it is not allowed to make
+// itself. They are the highest-privilege routes in the system: this process runs as a
+// ServiceAccount that can create, patch and delete tenant objects, and it sits inside the
+// network allow-set for kagent's unauthenticated A2A port. Both therefore take the same bearer,
+// and `/exec` is guarded three ways rather than one:
 //
 //   1. a bearer token, compared without leaking its length or contents through timing;
 //   2. an allowlist of binaries, so the body is not a general `exec`;
@@ -33,6 +45,14 @@ interface ExecBody {
   args?: unknown;
   stdin?: unknown;
   files?: unknown;
+}
+
+/** The envelope kagent/relay.ts builds: one A2A request, described rather than performed. */
+interface RelayBody {
+  method?: unknown;
+  path?: unknown;
+  headers?: unknown;
+  body?: unknown;
 }
 
 // Hashed before comparing so an absent or short token costs the same time as a long one:
@@ -101,4 +121,110 @@ export async function internalRoutes(app: FastifyInstance): Promise<void> {
       return { failure: err instanceof Error ? err.message : String(err) };
     }
   });
+
+  // The A2A relay: the hosted edge cannot reach kagent's :8083 at all, and must not be the one
+  // that authenticates to it either — the controller's trusted-proxy authenticator PARSES the
+  // Bearer JWT without verifying its signature, which is why
+  // deploy/networkpolicy/kagent-controller.yaml admits that port from three namespaces only
+  // (kagent, fleet-system, ate-system/atenet-egress). This pod is in fleet-system, so it is
+  // already inside the allow-set: the relay adds no network path that the policy does not
+  // already carry, and kagent sees the same caller it saw before the split.
+  //
+  // It is a path translator, not a proxy. The scheme, host and port come from this process's own
+  // KAGENT_CONTROLLER_URL and only the /agents/... path is the caller's, constrained to two
+  // DNS-label segments plus the card suffix. That is the whole difference between this and the
+  // MCP SNI passthrough that was rejected: an origin the caller supplies is a port scanner for
+  // anything the node can route to, and FLEET_PROVISIONER_TOKEN is deliberately a long-lived
+  // bearer with no expiry.
+  app.route({
+    method: 'POST',
+    url: A2A_RELAY_PATH,
+    bodyLimit: A2A_RELAY_BODY_LIMIT,
+    handler: async (request: FastifyRequest, reply: FastifyReply) => {
+      // Its own reason, not exec's `unauthorized`: a relay refusal and a kagent 401 forwarded
+      // through this same route must read differently at the edge, because both are 401.
+      if (!tokenAccepted(request.headers.authorization)) {
+        return rejected(reply, 401, 'delegation_unauthorized');
+      }
+      const body = (request.body ?? {}) as RelayBody;
+      const method = typeof body.method === 'string' ? body.method.toUpperCase() : '';
+      if (!A2A_RELAY_METHODS.includes(method)) {
+        return rejected(reply, 400, 'method must be GET or POST');
+      }
+      const path = typeof body.path === 'string' ? body.path : '';
+      if (!A2A_RELAY_PATH_SHAPE.test(path)) {
+        return rejected(reply, 400, 'path must be /agents/<namespace>/<name>, optionally ending in /.well-known/agent-card.json');
+      }
+      if (body.body !== undefined && typeof body.body !== 'string') {
+        return rejected(reply, 400, 'body must be a string');
+      }
+      if (method === 'GET' && body.body !== undefined) {
+        return rejected(reply, 400, 'a GET relay carries no body');
+      }
+      const forwarded: Record<string, string> = {};
+      if (body.headers !== undefined) {
+        if (typeof body.headers !== 'object' || body.headers === null || Array.isArray(body.headers)) {
+          return rejected(reply, 400, 'headers must be an object of name to value');
+        }
+        for (const [name, value] of Object.entries(body.headers as Record<string, unknown>)) {
+          if (typeof value !== 'string') {
+            return rejected(reply, 400, 'header values must be strings');
+          }
+          // Unlisted names are dropped, not refused: the caller's hop adds cookie, user-agent and
+          // sec-fetch-* on the way here, and none of them are the edge trying to smuggle a header.
+          // A listed name with a CR or LF in it is the opposite — that is request splitting — so
+          // it fails closed with a reason instead of reaching fetch().
+          if (!a2aHeaderAllowed(name)) continue;
+          if (!a2aHeaderSafe(value)) {
+            return rejected(reply, 400, 'header values must not contain CR or LF');
+          }
+          forwarded[name.toLowerCase()] = value;
+        }
+      }
+
+      // A caller that stops reading has to stop the agent. Registered before the dial, because
+      // 'close' has already fired by the time a listener is attached to a request that vanished
+      // during connect — the same shape as a2a/facade.ts watchAbort. On this hop it matters twice:
+      // the upstream stream, and the provisioner socket the relay is holding open.
+      const controller = new AbortController();
+      request.raw.once('aborted', () => controller.abort());
+      reply.raw.once('close', () => {
+        if (!reply.raw.writableEnded) controller.abort();
+      });
+
+      let upstream: Response;
+      try {
+        upstream = await fetch(`${config.kagentControllerUrl.replace(/\/+$/, '')}${path}`, {
+          method,
+          headers: forwarded,
+          ...(method === 'POST' && body.body !== undefined ? { body: body.body as string } : {}),
+          signal: controller.signal,
+        });
+      } catch {
+        // No err.message: undici puts the target URL in there, and this body is readable by
+        // whoever holds the token. The in-cluster address is ours to keep out of their log.
+        return rejected(reply, 502, 'a2a_upstream_unreachable');
+      }
+
+      // Pipe, never buffer. SendStreamingMessage is an SSE turn that runs for minutes, and
+      // a2a/facade.ts classifies a turn from the frames as they arrive — buffering here would
+      // hold the whole reply, so a stalled agent would look like a slow one and an abandoned
+      // browser would keep a provisioner instance warm for nothing.
+      reply.hijack();
+      reply.raw.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
+      if (!upstream.body) {
+        reply.raw.end();
+        return;
+      }
+      const stream = Readable.fromWeb(upstream.body as never, { signal: controller.signal });
+      stream.once('error', () => reply.raw.destroy());
+      stream.pipe(reply.raw);
+    },
+  });
+
+  // The relay is POST-only even when the call it carries is a GET: the inner verb rides in the
+  // envelope. Answering 405 here rather than letting Fastify 404 a registered path is the
+  // difference between "wrong shape" and "this route does not exist" for whoever is debugging a
+  // card fetch from the edge.
+  app.get(A2A_RELAY_PATH, (_request, reply) => rejected(reply, 405, 'the a2a relay is a POST carrying the inner method'));
 }

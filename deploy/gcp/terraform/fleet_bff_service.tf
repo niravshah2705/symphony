@@ -106,8 +106,10 @@ resource "google_service_account" "fleet_bff" {
 # --- Secrets Terraform mints --------------------------------------------------
 # Two values have no third-party owner, so Terraform generates them once and keeps them stable
 # across applies, exactly as settings does for its JWT secret. The session secret signs the
-# `_fleet_sess` cookie (config.ts requires it); the provisioner token is the bearer guarding
-# POST /internal/cluster/exec.
+# `_fleet_sess` cookie (config.ts requires it); the provisioner token is the bearer guarding both
+# delegated routes — POST /internal/cluster/exec (kubectl/helm) and POST /internal/cluster/a2a
+# (the kagent turn relay). One token, because one identity reaches the cluster: rotating it means
+# the in-cluster Secret and this value, and the rollout restarts both legs.
 resource "random_password" "fleet_bff_session_secret" {
   count   = local.fleet_bff_on ? 1 : 0
   length  = 48
@@ -292,9 +294,11 @@ resource "google_cloud_run_v2_service" "fleet_bff" {
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
     max_instance_request_concurrency = var.fleet_bff_concurrency
 
-    # The chat page streams A2A SSE through this service (routes/a2a.ts pipes the controller's
-    # body straight to the browser), and a turn is longer than Cloud Run's 300s default. Same
-    # ceiling the gateway uses for the same reason.
+    # The chat page streams A2A SSE through this service: routes/a2a.ts pipes a turn's body
+    # straight to the browser, and on the hosted shape that body arrives from the provisioner's
+    # /internal/cluster/a2a relay (kagent/relay.ts) — hop by hop, not buffered, and over an L4
+    # front rather than an L7 backend, so no proxy along the path applies a shorter limit than the
+    # one below. A turn is longer than Cloud Run's 300s default; same ceiling the gateway uses.
     timeout = "3600s"
 
     scaling {

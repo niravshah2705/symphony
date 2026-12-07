@@ -1,7 +1,9 @@
 # The cluster leg of a split control plane (roles.ts). Same image as fleet-bff — the
 # role is configuration, not a build variant, so there is one artifact to pin and one
 # Dockerfile that bundles helm and kubectl. FLEET_ROLE=cluster makes this Deployment
-# serve exactly one route: POST /internal/cluster/exec.
+# serve exactly two routes: POST /internal/cluster/exec (kubectl and helm) and POST
+# /internal/cluster/a2a (the kagent turn relay — see kagent/relay.ts for why the edge
+# cannot dial :8083 itself, and the NetworkPolicy that already admits this pod).
 #
 # It is separate from fleet-bff because it is the workload that holds the privileged
 # ServiceAccount. The hosted edge (role=edge, Cloud Run) answers browsers and holds no

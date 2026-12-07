@@ -25,6 +25,9 @@ const serverTs = read('fleet-local', 'apps', 'control-plane', 'src', 'server.ts'
 const configTs = read('fleet-local', 'apps', 'control-plane', 'src', 'config.ts');
 const sweepTs = read('fleet-local', 'apps', 'control-plane', 'src', 'jobs', 'sweep.ts');
 const advisoryTs = read('fleet-local', 'apps', 'control-plane', 'src', 'db', 'advisory.ts');
+const relayTs = read('fleet-local', 'apps', 'control-plane', 'src', 'kagent', 'relay.ts');
+const a2aTs = read('fleet-local', 'apps', 'control-plane', 'src', 'kagent', 'a2a.ts');
+const internalTs = read('fleet-local', 'apps', 'control-plane', 'src', 'routes', 'internal.ts');
 const deployYml = read('.github', 'workflows', 'deploy.yml');
 
 // Terraform comments start with `#`, TypeScript with `//`. A negative assertion must not be
@@ -391,4 +394,53 @@ test('CI builds, tags, applies and seeds the edge — and never invents a third-
   // step publishing a version of a secret nothing mounts.
   assert.match(deployYml, /if \[ -n "\$\{FLEET_BFF_SECRET_IDS\/\/\[\[:space:\]\]\/\}" \]; then fleet_ids="\$FLEET_BFF_SECRET_IDS"; fi/);
   assert.match(deployYml, /gcloud secrets versions list "\$id" --project "\$PROJECT_ID" \\\n\s+--filter=state:enabled/);
+});
+
+test('the relay the edge points at is a real route, and the edge dials nothing else', () => {
+  // fleet_bff_service.tf claims the edge reaches kagent through the provisioner's relay instead of
+  // a front. That claim is only documentation until the string is checked against both halves of
+  // the pair: a renamed route constant would leave the Terraform comment describing a 404, and a
+  // stray direct dial in the A2A facade would leave one call site failing at the NetworkPolicy
+  // while every other turn worked.
+  const route = /export const A2A_RELAY_PATH = '([^']+)'/.exec(relayTs);
+  assert.ok(route, 'the caller half must name the route once');
+  assert.equal(route[1], '/internal/cluster/a2a');
+  assert.ok(bffTf.includes(route[1]), 'the Terraform comment and the route constant are one string');
+  // The route mounts the constant, not a second copy of the string: the caller and the listener
+  // cannot then drift apart, and the only place the path is spelled twice is here and in the
+  // Terraform comment above — which is asserted against the constant rather than the reverse.
+  assert.match(internalTs, /url: A2A_RELAY_PATH/, 'the cluster leg registers the relay route');
+  assert.match(block(internalTs, "app.route({\n    method: 'POST',"), /bodyLimit: A2A_RELAY_BODY_LIMIT/);
+
+  // The path is the only part a caller controls, so it is anchored, and it cannot express an
+  // origin: no scheme, no `//`, no query, two DNS-label segments plus the card suffix.
+  const shape = /export const A2A_RELAY_PATH_SHAPE =\s*(\/\^[^;]*?\/[a-z]*);/.exec(relayTs);
+  assert.ok(shape, 'the relay must declare its path allowlist');
+  assert.ok(shape[1].startsWith('/^\\/agents\\/'), `${shape[1]} does not begin at /agents/`);
+  assert.ok(shape[1].endsWith('$/'), `${shape[1]} is not anchored at the end`);
+  // Positive and negative together: the two name classes are length-bounded literals, and there is
+  // no wildcard, no negated class and no unescaped dot anywhere a caller could park a host.
+  assert.equal((shape[1].match(/\{0,61\}/g) ?? []).length, 2, 'both segments must be bounded DNS labels');
+  assert.doesNotMatch(shape[1], /\.\*|\[\^|\(\?=/, 'a wildcard or negated class would let one segment reach anywhere');
+  assert.match(shape[1], /\\\.well-known\\/);
+
+  // Every A2A request goes through a2aFetch. This is the assertion that keeps the "cannot be
+  // fronted" note true in code rather than in prose.
+  const dials = tsOnly(a2aTs).match(/(?:^|[^A-Za-z.])fetch\(/g) ?? [];
+  assert.deepEqual(dials, [], 'a direct fetch() in the A2A facade would dial an unroutable ClusterIP from the edge');
+  assert.equal((tsOnly(a2aTs).match(/a2aFetch\(|fetch: a2aFetch/g) ?? []).length, 7, 'seven dials, seven relays');
+
+  // The edge must not be able to answer its own relay: internalRoutes is mounted only for the
+  // role that serves the cluster API, and this workload publishes the other one.
+  assert.match(serverTs, /if \(servesClusterApi\(config\.role\)\) \{[\s\S]{0,400}await app\.register\(internalRoutes\)/);
+  assert.match(bffTf, /FLEET_ROLE\s*=\s*"edge"/);
+
+  // And the reason none of this is optional, read from the policy itself: :8083 is admitted by
+  // namespace, so a Cloud Run source IP is dropped however Terraform sets vpc_access. If that
+  // policy ever admits the edge directly, the relay becomes redundant — and that is the change to
+  // argue with, not a line in this file.
+  const kagentPolicy = read('fleet-local', 'deploy', 'networkpolicy', 'kagent-controller.yaml');
+  assert.match(kagentPolicy, /name: fleet-system/);
+  assert.match(kagentPolicy, /port: 8083/);
+  assert.doesNotMatch(kagentPolicy, /ipBlock/, 'an ipBlock here would make the relay unnecessary, and would have to be said so');
 });
