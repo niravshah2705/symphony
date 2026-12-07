@@ -579,6 +579,25 @@ test('the memory egress policy substitutes the tenant guard token on the guard o
   assert.equal(v.agents.find((a) => a.name === 'mock-worker')?.egress, undefined);
 });
 
+// Shared-pool mode puts every tenant in ONE atespace. Per-tenant guard credentials on
+// the same exact origin is an EgressGrantConflict there, and a conflict holds ALL new
+// grants in that atespace — one tenant's substitution starves another's model egress
+// (measured 2026-12-07). So the shared render keeps the origin as a plain allow.
+test('shared mode grants the guard origin without a per-tenant credential', () => {
+  const shared = namings.shared;
+  const v = input({ orgId: shared.orgId, naming: shared, catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }) });
+  const policy = v.egress.find((e) => e.name === 'claude-mem');
+  assert.ok(policy, 'the grant must exist even in shared mode: removing it would also block the recall dial');
+  assert.deepEqual(policy.destinations, [{ origin: 'http://claude-mem.claude-mem.svc.cluster.local:3124' }]);
+  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'claude-mem']);
+  // Dedicated and legacy stay on the attributed path.
+  for (const naming of [namings.legacy, namings.dedicated]) {
+    const d = input({ orgId: naming.orgId, naming, catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }) })
+      .egress.find((e) => e.name === 'claude-mem');
+    assert.ok(d?.destinations[0]?.authentication, `${naming.mode} must still substitute the tenant guard token`);
+  }
+});
+
 test('an empty or unparseable memory URL renders no capture wiring at all', () => {
   const empty = input({ catalog: byoCatalog, cfg: cfg({ claudeMemUrl: '' }) });
   assert.equal(empty.egress.find((e) => e.name === 'claude-mem'), undefined);
