@@ -124,6 +124,13 @@ Optional env: `REGION`, `AR_REPO`, `IMAGE_TAG`, `FIRESTORE_LOCATION`, `SPA_ORIGI
 `LANGFUSE_PUBLIC_KEY` + `LANGFUSE_SECRET_KEY` (the agent trace sink pair — seed
 both, then add them to `var.managed_provider_secrets` so the settings service can
 resolve them; the egress sidecar, never an agent, holds the real values),
+`LANGFUSE_ENVIRONMENT` (trace partition, default `prod`), `LANGFUSE_SERVICE_NAME`
+(the OTel `service.name` every span carries, default `ai-fleet-agent`),
+`LANGFUSE_BASE_URL` (data-residency or self-hosted override; empty =
+`https://cloud.langfuse.com`), `LANGFUSE_PROJECT_ID` (empty = Analytics resolves it
+through the API). GKE never runs a Langfuse of its own: the cloud path is the hosted
+service through the sidecar's `/langfuse` route, and
+[`LANGFUSE_LOCAL_TO_GKE.md`](./LANGFUSE_LOCAL_TO_GKE.md) is the parity record.
 `LANGSMITH_API_KEY` (legacy; the dormant `/langsmith` route only — nothing traces
 to LangSmith any more), `GOOGLE_ANALYTICS_MEASUREMENT_ID` (a public GA4 `G-...`
 web-stream id; empty = disabled), `SKIP_BUILD=1` (reuse pushed images), plus

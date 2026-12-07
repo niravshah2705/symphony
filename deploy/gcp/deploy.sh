@@ -33,7 +33,9 @@
 #   Agent tracing: LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY (the managed pair the
 #   egress sidecar injects; also mount them on managed_provider_secrets),
 #   LANGFUSE_BASE_URL (data-region/self-hosted override; empty = cloud.langfuse.com),
-#   LANGFUSE_ENVIRONMENT (trace partition; default prod).
+#   LANGFUSE_ENVIRONMENT (trace partition; default prod),
+#   LANGFUSE_SERVICE_NAME (OTel service.name; default ai-fleet-agent),
+#   LANGFUSE_PROJECT_ID (optional; empty = Analytics resolves the project via API).
 #   Email delivery: EMAIL_SMTP_HOST, EMAIL_SMTP_PORT, EMAIL_SMTP_SECURE,
 #   EMAIL_SMTP_REQUIRE_TLS, EMAIL_SMTP_USER, EMAIL_SMTP_PASSWORD, EMAIL_FROM,
 #   EMAIL_PUBLIC_APP_URL. Its default is the GCS SPA entry point published here;
@@ -72,12 +74,21 @@ PIPELINE_ORCHESTRATOR_ENABLED="${PIPELINE_ORCHESTRATOR_ENABLED:-false}"
 SETTINGS_OPERATOR_INVOKER="${SETTINGS_OPERATOR_INVOKER:-}"
 # Agent tracing partition + optional origin (both non-secret; the key pair is
 # mounted on the settings service only). Empty base URL keeps cloud.langfuse.com.
+# service_name is the OTel resource attribute every trace carries — one value means
+# every workload lands in one trace directory, so set it per stack. Empty project id
+# leaves Analytics resolving the project through the API.
 LANGFUSE_ENVIRONMENT="${LANGFUSE_ENVIRONMENT:-prod}"
 LANGFUSE_BASE_URL="${LANGFUSE_BASE_URL:-}"
+LANGFUSE_SERVICE_NAME="${LANGFUSE_SERVICE_NAME:-ai-fleet-agent}"
+LANGFUSE_PROJECT_ID="${LANGFUSE_PROJECT_ID:-}"
 INTERNAL_API_TOKEN="${INTERNAL_API_TOKEN:-}"
 
 if [[ -n "$LANGFUSE_BASE_URL" && ! "$LANGFUSE_BASE_URL" =~ ^https://[^/]+$ ]]; then
   echo "ERROR: LANGFUSE_BASE_URL must be empty or a path-free HTTPS origin such as https://us.cloud.langfuse.com." >&2
+  exit 1
+fi
+if [[ ! "$LANGFUSE_SERVICE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+  echo "ERROR: LANGFUSE_SERVICE_NAME must be one OTel service token (alphanumerics plus . _ -, max 64)." >&2
   exit 1
 fi
 
@@ -138,6 +149,8 @@ TFVARS=(
   -var="pipeline_orchestrator_enabled=${PIPELINE_ORCHESTRATOR_ENABLED}"
   -var="settings_operator_invoker=${SETTINGS_OPERATOR_INVOKER}"
   -var="langfuse_environment=${LANGFUSE_ENVIRONMENT}"
+  -var="langfuse_service_name=${LANGFUSE_SERVICE_NAME}"
+  -var="langfuse_project_id=${LANGFUSE_PROJECT_ID}"
   -var="langfuse_base_url=${LANGFUSE_BASE_URL}"
   -var="marketing_custom_domain=${MARKETING_CUSTOM_DOMAIN}"
 )

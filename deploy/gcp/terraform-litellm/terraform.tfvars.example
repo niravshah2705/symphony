@@ -76,11 +76,19 @@ fleet_secrets_secret_name = "litellm-fleet-secrets"   # OPENROUTER_API_KEY, FLEX
 langfuse_keys_secret_name = "litellm-langfuse-keys"
 
 # --- Langfuse ------------------------------------------------------------------
-# This root does not install Langfuse; it only mounts the pair when a host already
-# exists. Enabling it adds the langfuse callbacks to config and the Secret to
+# This root does not install Langfuse: it only mounts the pair, and it reads it from
+# the root stack's langfuse-public-key / langfuse-secret-key containers (variables.tf's
+# langfuse_secret_ids) rather than its own — one credential, one home.
+# Enabling it adds the langfuse callback to config and the Secret to
 # environmentSecrets, which changes the /callbacks directory — the pods roll.
+#
+# There is NO in-cluster default for the host: no root in deploy/gcp creates a
+# langfuse-web Service, and the old fallback resolved to a name nothing owned while
+# the callback swallowed the failure — healthy probes, zero traces. So turning this
+# on with langfuse_host empty fails the plan by name. Leave both at the defaults for a
+# stack that proxies and bills without traces.
 langfuse_enabled = false
-langfuse_host    = ""                    # e.g. "https://langfuse.example.com"
+langfuse_host    = ""                    # required when enabled, e.g. "https://cloud.langfuse.com"
 
 # --- Placement -----------------------------------------------------------------
 # litellm-pool is deliberately NOT one of the names the substrate power workflow

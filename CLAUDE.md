@@ -242,6 +242,22 @@ outbound call.
   endpoints return `410` for this organization). Never put the pair in
   `OTEL_EXPORTER_OTLP_HEADERS` — a model-run `env` would print it; the span
   processor holds it in-process only.
+  **GKE never installs a Langfuse** — it is a client of the hosted service, while
+  fleet-local self-hosts v3 in kind; the two consumers of the same base URL are the
+  agent's OTLP sink (`CONFIG.LANGFUSE.url`, the proxied `/langfuse`, `Basic` built
+  in-process) and Analytics' REST reads (`Authorization: Basic` against the same
+  host), and conflating them is how an operator hunts a missing trace in the wrong
+  place. The pair has ONE Secret Manager home (`langfuse-public-key` /
+  `langfuse-secret-key`, created and seeded by `deploy/gcp/terraform`'s
+  `extra_secret_ids`): the `terraform-litellm` root *reads* them and must not declare a
+  container of its own. The trace dimensions are root-stack inputs —
+  `langfuse_environment`, `langfuse_service_name` (the OTel `service.name`, one value per
+  deployment), `langfuse_base_url` and `langfuse_project_id`, the last two emitted only
+  when set, because the consumer falls back on absence. In `terraform-litellm`,
+  `var.langfuse_host` has **no default and no in-cluster fallback**: `langfuse_logger`
+  swallows a failed export, so a guessed address meant healthy probes and zero traces.
+  [`docs/LANGFUSE_LOCAL_TO_GKE.md`](./docs/LANGFUSE_LOCAL_TO_GKE.md) is the parity record
+  and `deploy/gcp/langfuse-cloud.test.js` holds the invariants.
 - **Gateway stream tokens:** deployed gateways receive only the HTTPS
   `STREAM_TOKEN_SERVICE_URL`. A standalone, IAM-gated Cloud Run broker runs
   under its own service account, is the only workload allowed to read

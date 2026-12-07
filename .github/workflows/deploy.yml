@@ -1847,8 +1847,15 @@ jobs:
           # in one place per change and a stale copy fails a test rather than booting
           # a proxy with a missing key.
           FLEET_KEYS: OPENROUTER_API_KEY FLEXPRICE_API_KEY FLEXPRICE_API_URL FLEXPRICE_ENVIRONMENT_ID LITELLM_SALT_KEY
-          LANGFUSE_KEYS: LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_HOST
+          # Key -> container, both halves owned by ../terraform's extra_secret_ids. This
+          # job reads them; it no longer reads a `litellm-langfuse-keys` CONTAINER, only
+          # writes that Kubernetes Secret (one credential, one home — see secrets.tf).
+          # LANGFUSE_HOST is not here: helm.tf ships it as a plain envVars value, so a
+          # Secret key for it would be a second source for one URL.
+          LANGFUSE_KEYS: LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY
+          LANGFUSE_SECRET_IDS: langfuse-public-key langfuse-secret-key
           LANGFUSE_ENABLED: ${{ vars.LITELLM_LANGFUSE_ENABLED }}
+          LANGFUSE_HOST: ${{ vars.LITELLM_LANGFUSE_HOST }}
         run: |
           set -euo pipefail
           # Terraform declares Secret NAMES only, never values (secrets.tf records
@@ -1896,13 +1903,17 @@ jobs:
           kubectl -n "$LL_NAMESPACE" create secret generic litellm-fleet-secrets \
             "${FLEET_ARGS[@]}" --dry-run=client -o yaml | kubectl apply -f -
           if [ "$LANGFUSE_ENABLED" = "true" ]; then
-            access litellm-langfuse-keys langfuse.json
+            # Fail here rather than in the plan: the precondition in helm.tf can name
+            # the module input, not the repository variable an operator has to set.
+            [ -n "${LANGFUSE_HOST:-}" ] || { echo "::error::LITELLM_LANGFUSE_ENABLED=true but LITELLM_LANGFUSE_HOST is empty. This root installs no Langfuse, so there is no in-cluster address to fall back to; set the repo variable to the Langfuse the proxy should reach (e.g. https://cloud.langfuse.com)."; exit 1; }
+            LF_KEYS=($LANGFUSE_KEYS); LF_IDS=($LANGFUSE_SECRET_IDS)
             LANGFUSE_ARGS=()
-            for k in $LANGFUSE_KEYS; do
-              jq -e --arg k "$k" 'has($k) and (.[$k] | tostring | length > 0)' "$DIR/langfuse.json" >/dev/null \
-                || { echo "::error::litellm-langfuse-keys is missing a non-empty $k, but LITELLM_LANGFUSE_ENABLED=true mounts the Secret anyway."; exit 1; }
-              jq -j --arg k "$k" '.[$k]' "$DIR/langfuse.json" > "$DIR/lf-$k"; chmod 600 "$DIR/lf-$k"
-              LANGFUSE_ARGS+=(--from-file="$k=$DIR/lf-$k")
+            for i in "${!LF_KEYS[@]}"; do
+              # access() already fails closed when the container has no enabled version;
+              # -s catches the other half, a version seeded empty.
+              access "${LF_IDS[$i]}" "lf-${LF_KEYS[$i]}"
+              [ -s "$DIR/lf-${LF_KEYS[$i]}" ] || { echo "::error::${LF_IDS[$i]} has an enabled version that is empty, but LITELLM_LANGFUSE_ENABLED=true mounts the Secret anyway."; exit 1; }
+              LANGFUSE_ARGS+=(--from-file="${LF_KEYS[$i]}=$DIR/lf-${LF_KEYS[$i]}")
             done
             kubectl -n "$LL_NAMESPACE" create secret generic litellm-langfuse-keys \
               "${LANGFUSE_ARGS[@]}" --dry-run=client -o yaml | kubectl apply -f -
@@ -2024,6 +2035,11 @@ jobs:
 
       - name: Verify the gateway answers
         if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        env:
+          # Same source the Plan step uses, read again rather than passed between steps:
+          # these are repository variables, and a step that verifies the langfuse wiring
+          # must see the value that produced the config it is checking.
+          LANGFUSE_ENABLED: ${{ vars.LITELLM_LANGFUSE_ENABLED }}
         run: |
           set -euo pipefail
           kubectl -n "$SHARED_NAMESPACE" rollout status statefulset/fleet-postgres --timeout=600s
@@ -2076,6 +2092,19 @@ jobs:
           kubectl -n "$LL_NAMESPACE" exec deploy/litellm -- sh -c \
             'grep -c "flexprice_callback.flexprice_logger" /etc/litellm/config.yaml' >/dev/null \
             || { echo "::error::The mounted litellm config does not list the flexprice callback; the proxy is not metering to the billing stack."; exit 1; }
+          # Langfuse, when it is wired: the config must carry the callback, and the
+          # PROBE RUNS FROM THE POD because LANGFUSE_HOST is whatever the pod must reach
+          # (a hosted URL, or an address only resolvable in-cluster). This is the check
+          # the old dangling default slipped past: langfuse_logger swallows a failed
+          # export, so /health/liveliness stays green while no trace ever lands.
+          if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
+            kubectl -n "$LL_NAMESPACE" exec deploy/litellm -- sh -c \
+              'grep -c "langfuse" /etc/litellm/config.yaml' >/dev/null \
+              || { echo "::error::LITELLM_LANGFUSE_ENABLED=true but the mounted config lists no langfuse callback."; exit 1; }
+            kubectl -n "$LL_NAMESPACE" exec deploy/litellm -- python -c \
+              'import os,urllib.request as u; print("langfuse /api/public/health ->", u.urlopen(os.environ["LANGFUSE_HOST"].rstrip("/")+"/api/public/health", timeout=15).status)' \
+              || { echo "::error::The proxy pod cannot reach LANGFUSE_HOST; traces are being dropped in silence. Check LITELLM_LANGFUSE_HOST and the pod egress."; exit 1; }
+          fi
 
       - name: What is still the operator's job
         if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
@@ -2098,9 +2127,12 @@ jobs:
             echo "  management key; neither is installed on GKE, so the mock-gpt model in"
             echo "  values/litellm/base.yaml resolves to nothing in the cloud and a management"
             echo "  key has no home. Both are documented gaps, not oversights."
-            echo "* **Langfuse is off by default.** Setting vars.LITELLM_LANGFUSE_ENABLED=true"
-            echo "  adds the callback and mounts the Secret, but this root does not install"
-            echo "  Langfuse itself — APPLY.md §5 covers what to check first."
+            echo "* **Langfuse is off by default, and stays not-installed.** Setting"
+            echo "  vars.LITELLM_LANGFUSE_ENABLED=true adds the callback and mounts"
+            echo "  litellm-langfuse-keys from the root stack's langfuse-public-key /"
+            echo "  langfuse-secret-key containers; vars.LITELLM_LANGFUSE_HOST is then"
+            echo "  REQUIRED, because this root creates no Langfuse and no in-cluster"
+            echo "  address is guessed any more. APPLY.md §5 and §7 cover the checks."
             echo "* **FlexPrice must be reconciled after this job** so it points at the shared"
             echo "  database: the flexprice job waits on this one and then hard-fails if"
             echo "  shared-stores/fleet-postgres is missing."

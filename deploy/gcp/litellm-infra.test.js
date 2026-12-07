@@ -406,7 +406,7 @@ test('there is no public front: the gateway is ClusterIP and reached through age
     'the rendered address must equal the literal every kagent ModelConfig dials');
 });
 
-test('langfuse is off by default and enabling it is a named, checked step', () => {
+test('langfuse is off by default, enabling it needs a host, and nothing is guessed', () => {
   assert.match(block(variablesTf, 'variable "langfuse_enabled"'), /default\s*=\s*false/);
   // Helm REPLACES lists, so both branches must carry the complete callback chain:
   // a partial overlay would drop the billing callback and the proxy would meter
@@ -422,19 +422,52 @@ test('langfuse is off by default and enabling it is a named, checked step', () =
   assert.ok(!chain[2].includes('langfuse'), 'the disabled branch must not');
   // The Secret and the callback move together.
   assert.match(helmTf, /litellm_environment_secrets = var\.langfuse_enabled \? \[/);
+
+  // The host has no fallback. The kind cluster's langfuse-web Service is created by
+  // nothing in deploy/gcp, and langfuse_logger swallows a failed export — so a
+  // guessed default is healthy probes with every trace dropped. Checked on CODE lines
+  // only: the comments in helm.tf and variables.tf name the retired address at length,
+  // which is the point of the comment and not the point of the assertion.
+  const code = readAllTf().split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+  assert.doesNotMatch(code, /langfuse-web/,
+    'no in-cluster Langfuse exists on GKE; helm.tf must not resolve its address');
+  assert.match(helmTf, /LANGFUSE_HOST = strtrim\(trimspace\(var\.langfuse_host\), "\/"\)/);
+  // Cross-variable `validation` needs Terraform >= 1.9 and versions.tf allows 1.5,
+  // so the guard is a precondition on the release (../terraform-flexprice/front.tf
+  // makes the same choice for cert_email).
+  assert.match(block(helmTf, 'resource "helm_release" "litellm"'), /precondition \{\s*\n\s*condition\s*=\s*!var\.langfuse_enabled \|\| trimspace\(var\.langfuse_host\) != ""/);
+  assert.match(block(variablesTf, 'variable "langfuse_host"'), /^ {2}default\s*=\s*""$/m);
 });
 
 // --- Secrets ------------------------------------------------------------------
 
-test('four containers, zero versions, and no material committed', () => {
+test('three owned containers, two shared, zero versions, and no material committed', () => {
   const ids = localMap(secretsTf, 'litellm_secret_ids');
-  for (const id of ['fleet-postgres-password', 'litellm-masterkey', 'litellm-fleet-secrets', 'litellm-langfuse-keys']) {
+  for (const id of ['fleet-postgres-password', 'litellm-masterkey', 'litellm-fleet-secrets']) {
     assert.match(ids, new RegExp(`"${id}"`), `Secret Manager container ${id} is missing`);
   }
+  // The Langfuse pair has ONE Secret Manager home: ../terraform's extra_secret_ids
+  // containers, which the egress sidecar resolves for the /langfuse route. A
+  // `litellm-langfuse-keys` container here would be the same credential on a second
+  // rotation path — the invariant CLAUDE.md states, and the reason APPLY.md §8 exists.
+  assert.doesNotMatch(ids, /litellm-langfuse-keys/,
+    'this root must not create a container for a pair the root stack already owns');
+  const shared = block(variablesTf, 'variable "langfuse_secret_ids"');
+  assert.match(shared, /LANGFUSE_PUBLIC_KEY\s*=\s*"langfuse-public-key"/);
+  assert.match(shared, /LANGFUSE_SECRET_KEY\s*=\s*"langfuse-secret-key"/);
+  assert.match(secretsTf, /litellm_shared_secret_ids = var\.langfuse_enabled \? var\.langfuse_secret_ids : \{\}/,
+    'the shared read must be gated on langfuse_enabled, matching the Secret the release mounts');
+  assert.doesNotMatch(secretsTf, /resource "google_secret_manager_secret" "langfuse/,
+    'reading a container is not declaring one');
+
   assert.doesNotMatch(readAllTf(), /resource "google_secret_manager_secret_version"/,
     'a version in state is the credential written into the state file');
   assert.match(secretsTf, /roles\/secretmanager\.secretVersionManager/);
-  assert.doesNotMatch(secretsTf, /roles\/secretmanager\.admin/);
+  // The claim is about BINDINGS, not prose: the header names gh-deployer's own
+  // project-level admin (bootstrap.sh grants it) as the reason no new IAM is needed
+  // to READ the root stack's containers — which is not this root binding it.
+  assert.doesNotMatch(secretsTf, /role\s*=\s*"roles\/secretmanager\.admin"/,
+    'a writer role is the smallest grant the mirror step needs; admin here is over-privileged');
 
   // The keys CI must be able to fill, and the one that must never appear in a
   // committed file anywhere in this root.
@@ -508,6 +541,19 @@ test('CI mirrors every Secret the release reads, into both namespaces', () => {
   assert.match(body, /jq -j --arg k/, 'fleet secret values must be written without a trailing newline');
   assert.match(body, /has\(\$k\) and \(\.\[\$k\] \| tostring \| length > 0\)/,
     'an empty key must fail the mirror step by name rather than boot a proxy that 500s later');
+
+  // The langfuse half reads the root stack's containers — it does not read a
+  // `litellm-langfuse-keys` Secret Manager container, which is the shape with two
+  // rotation paths (secrets.tf, APPLY.md §8).
+  assert.doesNotMatch(body, /access litellm-langfuse-keys/,
+    'CI must read langfuse-public-key / langfuse-secret-key, not a second container for the same pair');
+  assert.match(body, /access "\$\{LF_IDS\[\$i\]\}"/, 'the shared pair must be read through the id list');
+  assert.match(body, /LANGFUSE_SECRET_IDS: langfuse-public-key langfuse-secret-key/);
+  assert.match(body, /^          LANGFUSE_KEYS: LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY$/m,
+    'LANGFUSE_HOST is not a Secret key any more: helm.tf ships it as envVars');
+  assert.match(body, /LITELLM_LANGFUSE_HOST is empty/,
+    'enabled-without-a-host must fail before the apply, naming the repo variable');
+  assert.match(body, /create secret generic litellm-langfuse-keys/);
 });
 
 test('the verify step asserts the address consumers actually dial', () => {
@@ -521,6 +567,10 @@ test('the verify step asserts the address consumers actually dial', () => {
   assert.match(step, /case "\$UNAUTH" in\n\s+401\|403\) ;;/);
   assert.match(step, /flexprice_callback\.flexprice_logger/,
     'a gateway that lost the billing callback still proxies perfectly — assert it is mounted');
+  // Same class of failure, one layer up: an unreachable LANGFUSE_HOST is invisible to
+  // every probe above, because langfuse_logger exports asynchronously and swallows.
+  assert.match(step, /LANGFUSE_ENABLED:-/, 'the verify step must know whether traces are wired');
+  assert.match(step, /api\/public\/health/, 'and then probe the host from inside the pod');
 });
 
 // --- Docs ---------------------------------------------------------------------
@@ -543,9 +593,25 @@ test('every APPLY.md / README.md section a source comment cites actually exists'
 
   assert.match(applyMd, /^## 1\. Ordering/m, 'the cross-root apply order needs its own section');
   assert.match(applyMd, /terraform-litellm\s+→\s+shared-stores\/fleet-postgres exists/);
-  for (const container of ['fleet-postgres-password', 'litellm-masterkey', 'litellm-fleet-secrets', 'litellm-langfuse-keys']) {
+  // §2's seed block lists exactly what this root creates a container for. The langfuse
+  // pair must appear in the file (it is mounted) but NOT as a `versions add` step here —
+  // that is the two-homes bug, and §8 is where retiring it is written down.
+  for (const container of ['fleet-postgres-password', 'litellm-masterkey', 'litellm-fleet-secrets']) {
     assert.ok(applyMd.includes(container), `APPLY.md §2 must list the container ${container}`);
   }
+  const seeded = applyMd.match(/gcloud secrets versions add [a-z0-9-]+/g) || [];
+  assert.deepEqual(seeded.sort(), [
+    'gcloud secrets versions add fleet-postgres-password',
+    'gcloud secrets versions add langfuse-public-key',
+    'gcloud secrets versions add langfuse-secret-key',
+    'gcloud secrets versions add litellm-fleet-secrets',
+    'gcloud secrets versions add litellm-masterkey',
+  ].sort(), 'the seed list names this root\'s three containers plus, in §8, the pair it only reads');
+  assert.match(applyMd, /^## 8\. Retiring the `litellm-langfuse-keys` container$/m,
+    'the one-home change needs the operator runbook, not a comment: the removal is a destroy CI refuses');
+  assert.match(applyMd, /terraform state rm 'google_secret_manager_secret\.litellm\["litellm-langfuse-keys"\]'/);
+  assert.match(applyMd, /^## 5\. Langfuse, if you turn it on$/m);
+  assert.match(applyMd, /no default for `var\.langfuse_host`/);
   assert.match(applyMd, /jq -j/, 'the no-trailing-newline rule is operator-facing, not just a CI detail');
   assert.match(applyMd, /data-fleet-postgres-0/, 'the destroy sequence turns on the claim name being stable');
   assert.match(applyMd, /docker buildx imagetools create/, 'the mirror step must be written down, not inferred');

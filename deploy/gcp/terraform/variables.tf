@@ -822,6 +822,23 @@ variable "langfuse_base_url" {
   }
 }
 
+variable "langfuse_service_name" {
+  type        = string
+  description = "OTel `service.name` on every trace this deployment exports (packages/shared/src/agent/langfuse.js sets it as the resource attribute). One value means planner, coder and worker spans all land in the same trace directory; set it per stack (e.g. ai-fleet-agent-staging) to separate environments rather than roles — no per-role marker exists in the agent runtime yet. Empty keeps the code default, ai-fleet-agent."
+  default     = "ai-fleet-agent"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", var.langfuse_service_name))
+    error_message = "langfuse_service_name must be a single OTel service token: alphanumerics plus . _ -, at most 64 characters."
+  }
+}
+
+variable "langfuse_project_id" {
+  type        = string
+  description = "Optional Langfuse project id to scope reads to. Empty leaves Analytics resolving the project through GET /api/public/projects (services/Analytics/lib/langfuse-server.js), which is correct for a single-project key pair and only needs setting when one key reaches several projects."
+  default     = ""
+}
+
 variable "extra_secret_ids" {
   type        = list(string)
   description = "Additional Secret Manager secret IDs to create (provider OAuth, Langfuse tracing keys, GitHub token, managed LLM keys, etc.). Versions are added out-of-band and mounted only on the settings service through managed_provider_secrets; agent identities receive no accessor role."

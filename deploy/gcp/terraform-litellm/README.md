@@ -100,7 +100,7 @@ six decisions:
 | `db.endpoint` | `flexprice-postgresql.flexprice…` | `fleet-postgres.shared-stores…` | the shared database |
 | `envVars.REDIS_HOST` | `flexprice-redis-master…` | `flexprice-redis.flexprice…` | kind's Redis is a master/replica chart; the GKE flexprice root renders a plain Service (the same alias `s03-litellm.sh` applies) |
 | `startupProbe.failureThreshold` | `90` | `30` | 90 was kind's slow-disk answer (fleet-local T-25). On pd-ssd a proxy needing 450s to become ready is broken, and masking that is worse than the restart it would have caused |
-| `environmentSecrets` + `callbacks` | langfuse included | langfuse excluded | this root does not install Langfuse; `var.langfuse_enabled` adds both halves |
+| `environmentSecrets` + `callbacks` | langfuse in both | both absent by default, both added together by `var.langfuse_enabled` | this root does not install Langfuse. When enabled it appends the `langfuse` callback (both lists are complete, never overlaid) and mounts `litellm-langfuse-keys` from the root stack's pair, with `LANGFUSE_HOST` from `var.langfuse_host` — required, no in-cluster fallback (APPLY.md §5) |
 | `migrationJob.enabled` + `ttlSecondsAfterFinished` | implicit chart defaults | pinned | APPLY.md §4 depends on the TTL: a default is not a contract |
 
 ## The image: pinned on the artifact, because the chart has nowhere to put a digest
@@ -133,15 +133,15 @@ would be a second billing surface nobody is watching, and the egress boundary in
 
 Terraform declares Secret *names* only — never values, never versions (same rule
 as `../terraform-flexprice/secrets.tf`: anything with `container.admin` can read
-state). Four Secret Manager containers, mirrored into five Kubernetes Secrets by
-CI:
+state). Three Secret Manager containers owned here, plus the two the root stack owns,
+mirrored into five Kubernetes Secrets by CI:
 
 | Container | Kubernetes Secret | Key(s) |
 |---|---|---|
 | `fleet-postgres-password` | `shared-postgres-credentials` (`shared-stores`), `litellm-postgres` (`litellm`), and `flexprice-secrets.postgres-password` (flexprice's CI job) | `postgres-password` / `username`+`password` |
 | `litellm-masterkey` | `litellm-masterkey` | `masterkey` |
 | `litellm-fleet-secrets` | `litellm-fleet-secrets` | `OPENROUTER_API_KEY`, `FLEXPRICE_API_KEY`, `FLEXPRICE_API_URL`, `FLEXPRICE_ENVIRONMENT_ID`, `LITELLM_SALT_KEY` |
-| `litellm-langfuse-keys` | `litellm-langfuse-keys` | only when `langfuse_enabled` |
+| `langfuse-public-key` / `langfuse-secret-key` — created and seeded by `../terraform`, read here | `litellm-langfuse-keys` | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`; only when `langfuse_enabled`, and `LANGFUSE_HOST` comes through `envVars`, not the Secret |
 
 Three things that are missing **on purpose**:
 
