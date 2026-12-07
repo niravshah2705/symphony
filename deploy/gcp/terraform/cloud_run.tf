@@ -202,10 +202,12 @@ locals {
 # all: the region (a regional subnetwork is only addressable from a service in that region)
 # and the network it belongs to. Read them instead of trusting the operator's spelling —
 # a wrong one plans successfully and leaves the instance with no route, which reads downstream
-# as a refused connection rather than as a misconfiguration. Gated on the same switch as the
-# egress block: a stack that never uses DVE should not need Compute read access to plan.
+# as a refused connection rather than as a misconfiguration. Gated on EITHER workload that
+# joins the VPC: the fleet BFF needs the same three preconditions (fleet_bff_service.tf) and
+# one read serves both, while a stack with neither switched on still plans without Compute
+# read access.
 data "google_compute_subnetwork" "vpc_egress" {
-  count   = var.gateway_vpc_egress_enabled ? 1 : 0
+  count   = var.gateway_vpc_egress_enabled || var.fleet_bff_enabled ? 1 : 0
   project = var.project_id
   region  = var.region
   name    = var.vpc_subnet

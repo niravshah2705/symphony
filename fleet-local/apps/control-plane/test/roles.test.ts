@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
-import { holdsClusterAccess, parseRole, runsTimers, servesBrowser, servesClusterApi, type FleetRole } from '../src/roles.ts';
+import { holdsClusterAccess, parseRole, parseSweepMode, runsTimers, servesBrowser, servesClusterApi, type FleetRole } from '../src/roles.ts';
 import { config } from '../src/config.ts';
 import { helmUninstall, kubectl, waitForGone } from '../src/clients/k8s.ts';
 import { internalRoutes } from '../src/routes/internal.ts';
@@ -82,6 +82,29 @@ test('the role matrix gives each capability exactly one owner', () => {
   // sweeper double-writes billing events).
   assert.equal(servesClusterApi('all'), false, 'an unsplit process must not mount cluster-exec');
   assert.equal(runsTimers('cluster'), false, 'the provisioner must not bill tenants');
+});
+
+// FLEET_SWEEP_MODE decides who ticks the sweeper: this process, or a Cloud Run Job. Both at
+// once double-writes flexprice.bulkEvents, which is a wrong invoice and no warning.
+test('parseSweepMode accepts the two owners of the tick and refuses anything else', () => {
+  assert.equal(parseSweepMode('interval'), 'interval');
+  assert.equal(parseSweepMode('job'), 'job');
+  for (const bad of ['', 'Job', 'jobs', 'schedule', 'interval ']) {
+    assert.throws(() => parseSweepMode(bad), /FLEET_SWEEP_MODE must be one of interval\|job/, `parseSweepMode(${JSON.stringify(bad)}) must refuse`);
+  }
+});
+
+test('job mode silences the in-process timers for every role that could run them', () => {
+  // A typo that fell back to `interval` would leave the edge ticking beside its own Jobs, so the
+  // refusal in parseSweepMode is what makes `job` safe to declare on the service and the Job.
+  assert.equal(runsTimers('all', 'job'), false, 'a scheduled tick and an interval tick must not coexist');
+  assert.equal(runsTimers('edge', 'job'), false);
+  assert.equal(runsTimers('cluster', 'job'), false);
+  assert.equal(runsTimers('all', 'interval'), true, 'kind keeps the pre-split behaviour');
+  assert.equal(runsTimers('edge', 'interval'), true);
+  assert.equal(runsTimers('cluster', 'interval'), false, 'the provisioner never owns the tick');
+  // The default argument is what an unconfigured process gets: today's behaviour, not silence.
+  assert.equal(runsTimers('edge'), true);
 });
 
 test('role=edge delegates instead of exec-ing: a PATH with no kubectl still succeeds', async (t) => {

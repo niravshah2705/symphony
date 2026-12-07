@@ -5,7 +5,7 @@
 import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, withClaudeHitlCatalog, type ByoRuntime } from '@fleet-local/shared';
 import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
 import type { ByoRuntimeSpec } from './onboarding/tenant-values.ts';
-import { parseRole } from './roles.ts';
+import { parseRole, parseSweepMode } from './roles.ts';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -216,6 +216,12 @@ export const config = {
   // unitless on purpose so nobody reads it as a budget figure.
   budgetDuration: opt('DEFAULT_BUDGET_DURATION', '30d'),
   sweeperIntervalSeconds: Number(opt('SWEEPER_INTERVAL_SECONDS', '60')),
+  // Where the three sweeps live. `interval` (the default) keeps them as timers in this process,
+  // which is right for one instance; `job` moves them to Cloud Run Jobs started by Scheduler, and
+  // this process starts none. The switch is derived from a single Terraform variable — the
+  // schedule map — so interval and job cannot both be on, and an unset name here means today's
+  // behaviour rather than a silent mode change on a redeploy.
+  sweepMode: parseSweepMode(opt('FLEET_SWEEP_MODE', 'interval')),
   // P6 model catalog (id/label/litellm model per chat-selectable model).
   // Each BYO runtime appends itself only when its runtime image is configured.
   byo: byoRuntimes,

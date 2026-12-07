@@ -448,7 +448,10 @@ test('four owned secret containers plus one shared, no versions, no material in 
   // chart's templates reference literally and one id no longer follows the `<prefix><key>`
   // shape. The old `${id#flexprice-}` derivation produced `postgres-password` from a
   // container that does not exist — a silently empty file into --from-file.
-  const ciPairs = workflow.match(/SECRET_KEYS:\s*([^\n]+)/)[1].trim().split(/\s+/);
+  // Anchored to the key position, not a substring: the fleet edge stages its own map under
+  // `FLEET_BFF_SECRET_IDS`, and an unanchored match silently reads that line instead — an
+  // assertion about the flexprice mirror that is actually checking someone else's variable.
+  const ciPairs = workflow.match(/^\s+SECRET_KEYS:\s*([^\n]+)$/m)[1].trim().split(/\s+/);
   assert.deepEqual(ciPairs, [...shared, ...owned].map(([key, id]) => `${key}=${id}`),
     'deploy.yml must mirror exactly the key→id map this root reads, shared id first');
   for (const [, id] of [...shared, ...owned]) {

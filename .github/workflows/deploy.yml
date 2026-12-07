@@ -137,6 +137,10 @@ jobs:
             # Deployment mounts — a guardrail fix must be able to roll the cloud
             # pod, not only the kind one. credit-rates.yaml is in the same hash.
             litellm:  ['deploy/gcp/terraform-litellm/**', 'fleet-local/deploy/litellm/**', 'deploy/billing/credit-rates.yaml']
+            # The fleet control plane: one image, two legs (role=edge here on Cloud Run,
+            # role=cluster as the in-cluster provisioner). Its Dockerfile builds from the
+            # fleet-local workspace root, so its lockfile is part of the trigger.
+            fleet_bff: ['fleet-local/apps/control-plane/**', 'fleet-local/packages/**', 'fleet-local/deploy/bff/Dockerfile', 'fleet-local/package-lock.json']
             root:     ['package.json', 'package-lock.json']
             org:      ['services/org/**']
             settings: ['services/settings/**']
@@ -169,6 +173,7 @@ jobs:
           FLEXPRICE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.flexprice_reconcile }}
           LITELLM: ${{ steps.filter.outputs.litellm }}
           LITELLM_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.litellm_reconcile }}
+          FLEET_BFF: ${{ steps.filter.outputs.fleet_bff }}
         run: |
           set -euo pipefail
           # A shared-code / root-deps change (or a forced run) rebuilds the Node
@@ -198,6 +203,10 @@ jobs:
           # Settings consumes the canonical shared-core harness catalog, so a
           # shared/root dependency change must rebuild it from the repo root too.
           if [ "$all" = "true" ] || [ "$SETTINGS" = "true" ]; then push settings settings-service services/settings/Dockerfile . ; fi
+          # The fleet BFF builds from the fleet-local workspace (its own lockfile and its own
+          # context), and the SAME image serves both legs — the role is env, not a build variant
+          # — so an edge-only change still rebuilds what the provisioner runs.
+          if [ "$FORCE_ALL" = "true" ] || [ "$FLEET_BFF" = "true" ]; then push fleet-bff fleet-bff fleet-local/deploy/bff/Dockerfile fleet-local ; fi
 
           spa=false
           if [ "$FORCE_ALL" = "true" ] || [ "$SPA" = "true" ]; then spa=true; fi
@@ -382,6 +391,8 @@ jobs:
         env:
           SERVICES: ${{ needs.changes.outputs.services }}
           PROVISIONING_ENABLED: ${{ vars.PROVISIONING_ENABLED || 'false' }}
+          FLEET_BFF_ENABLED: ${{ vars.FLEET_BFF_ENABLED || 'false' }}
+          FLEET_BFF_SERVICE_NAME: ${{ vars.FLEET_BFF_SERVICE_NAME || 'fleet-bff' }}
         run: |
           set -euo pipefail
           PROJECT="${{ vars.GCP_PROJECT_ID }}"
@@ -453,6 +464,10 @@ jobs:
             write_tag identity resolve identity identity-verification
             write_tag billing resolve billing billing
             write_tag admin resolve admin admin-service
+            # Optional exactly like the provisioner: while FLEET_BFF_ENABLED is false the
+            # service does not exist, so describing it would fail — the placeholder SHA is
+            # what Terraform carries on a resource with count = 0.
+            write_tag fleet_bff resolve_optional fleet-bff "$FLEET_BFF_SERVICE_NAME" "$FLEET_BFF_ENABLED"
           } >> "$GITHUB_OUTPUT"
 
       - name: Terraform init
@@ -509,6 +524,12 @@ jobs:
           CASHFREE_SECRET_KEY: ${{ secrets.CASHFREE_SECRET_KEY }}
           FLEXPRICE_API_KEY_INGEST: ${{ secrets.FLEXPRICE_API_KEY_INGEST }}
           FLEXPRICE_API_KEY_MONEY: ${{ secrets.FLEXPRICE_API_KEY_MONEY }}
+          FLEET_BFF_ENABLED: ${{ vars.FLEET_BFF_ENABLED || 'false' }}
+          FLEET_BFF_SECRET_IDS: ${{ vars.FLEET_BFF_SECRET_IDS }}
+          FLEET_DATABASE_URL: ${{ secrets.FLEET_DATABASE_URL }}
+          FLEET_LITELLM_MASTER_KEY: ${{ secrets.FLEET_LITELLM_MASTER_KEY }}
+          FLEET_FLEXPRICE_API_KEY: ${{ secrets.FLEET_FLEXPRICE_API_KEY }}
+          FLEET_LANGFUSE_SECRET_KEY: ${{ secrets.FLEET_LANGFUSE_SECRET_KEY }}
         run: |
           set -euo pipefail
           tf_vars=(
@@ -520,7 +541,19 @@ jobs:
             -var="flexprice_supplier_state_code=${{ vars.FLEXPRICE_SUPPLIER_STATE_CODE }}"
             -var="flexprice_supplier_gstin=${{ vars.FLEXPRICE_SUPPLIER_GSTIN }}"
             -var="flexprice_supplier_name=${{ vars.FLEXPRICE_SUPPLIER_NAME }}"
+            # Only two fleet names belong here: the staged plan touches the secret
+            # containers, not the service, so fleet_bff_enabled decides whether those
+            # addresses exist at all and fleet_bff_secret_ids names them. The rest of the
+            # fleet variables (urls, config, origin, client id) are only read by the
+            # service resource, which this step deliberately never evaluates.
+            -var="fleet_bff_enabled=${FLEET_BFF_ENABLED}"
           )
+          # An operator that overrode the id map must have the same map here, or the plan
+          # targets addresses Terraform never builds. Empty repo variable = use the
+          # Terraform default, which is why it is appended conditionally.
+          if [ -n "${FLEET_BFF_SECRET_IDS//[[:space:]]/}" ]; then
+            tf_vars+=(-var="fleet_bff_secret_ids=${FLEET_BFF_SECRET_IDS}")
+          fi
           # Read-only, and targeted. Read-only because a merge must never mutate
           # production: applying here is how one bad commit reaches Firestore.
           # Targeted because the var set above is an eight-variable subset of the ~45
@@ -538,6 +571,18 @@ jobs:
             -target=google_secret_manager_secret.cashfree_app_id
             -target=google_secret_manager_secret.cashfree_secret_key
           )
+          # The fleet edge's containers are created by fleet_bff_enabled, so the target list
+          # only mentions them once the switch is on — a target naming an address that count=0
+          # removed is a plan error, not a no-op. One address without an index covers every
+          # instance of the for_each map, which is what lets this work without duplicating the
+          # operator's id map here.
+          if [ "${FLEET_BFF_ENABLED}" = "true" ]; then
+            secret_targets+=(
+              -target=google_secret_manager_secret.fleet_bff_seeded
+              -target=google_secret_manager_secret.fleet_bff_session_secret
+              -target=google_secret_manager_secret.fleet_bff_provisioner_token
+            )
+          fi
           # A brand-new secret therefore has no container yet: the plan says "1 to
           # add" and the gcloud seeding below cannot write a version into it. Add the
           # container with `gcloud secrets create <id> --replication-policy=automatic`
@@ -629,6 +674,47 @@ jobs:
           seed_secret flexprice-api-key-ingest "${FLEXPRICE_API_KEY_INGEST:-}"
           seed_secret flexprice-api-key-money "${FLEXPRICE_API_KEY_MONEY:-}"
 
+          # --- fleet edge -------------------------------------------------------
+          # Four values, none of which Terraform may mint: the fleet_control DSN (its
+          # password belongs to the flexprice root's Namespace) and three upstream keys.
+          # A minted-random LiteLLM master key is permanently invalid, so `rand` is never
+          # passed and a missing value stops the run here instead of at apply time.
+          #
+          # The IDs come from the same repo variable the plan receives, so a rename
+          # cannot leave this step seeding a name nothing mounts. FLEET_SESSION_SECRET and
+          # FLEET_PROVISIONER_TOKEN are absent on purpose: fleet_bff_service.tf generates
+          # both. The provisioner leg reads the token OUT of Secret Manager (one value, two
+          # readers) — docs/AUTH-CONFIGURATION.md row 165 has the copy step.
+          fleet_ids='{}'
+          if [ -n "${FLEET_BFF_SECRET_IDS//[[:space:]]/}" ]; then fleet_ids="$FLEET_BFF_SECRET_IDS"; fi
+          if ! printf '%s' "$fleet_ids" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            echo "::error::FLEET_BFF_SECRET_IDS must be a JSON object mapping ENV name -> secret id (e.g. {\"FLEET_DATABASE_URL\":\"fleet-database-url\"})." >&2
+            exit 1
+          fi
+          fleet_secret_id() { # <ENV name> <default secret id>
+            jq -r --arg k "$1" --arg d "$2" '(.[$k] // $d)' <<<"$fleet_ids"
+          }
+          seed_fleet_secret() { # <ENV name> <default secret id> <value>
+            local id v
+            id="$(fleet_secret_id "$1" "$2")"
+            seed_secret "$id" "${3:-}"
+            v="$(gcloud secrets versions list "$id" --project "$PROJECT_ID" \
+                 --filter=state:enabled --limit=1 --format='value(name)' 2>/dev/null || true)"
+            if [ -z "$v" ]; then
+              echo "::error::$id has no enabled version and the fleet edge mounts it. Set the '$1' repository secret, or publish it by hand: gcloud secrets versions add $id --project $PROJECT_ID --data-file=-" >&2
+              exit 1
+            fi
+            echo "  $1 -> $id: enabled version present"
+          }
+          if [ "${FLEET_BFF_ENABLED}" = "true" ]; then
+            seed_fleet_secret FLEET_DATABASE_URL fleet-database-url "${FLEET_DATABASE_URL:-}"
+            seed_fleet_secret LITELLM_MASTER_KEY fleet-litellm-master-key "${FLEET_LITELLM_MASTER_KEY:-}"
+            seed_fleet_secret FLEXPRICE_API_KEY fleet-flexprice-api-key "${FLEET_FLEXPRICE_API_KEY:-}"
+            seed_fleet_secret LANGFUSE_SECRET_KEY fleet-langfuse-secret-key "${FLEET_LANGFUSE_SECRET_KEY:-}"
+          else
+            echo "  fleet edge disabled (FLEET_BFF_ENABLED != true): no fleet secrets staged"
+          fi
+
       # Last gate before the apply, independent of the seeding above: an operator
       # may publish either plane by hand, and a version can be disabled after it
       # was added. Check only that an enabled version exists; never read a value.
@@ -660,6 +746,10 @@ jobs:
           KAGENT_TOKEN_FILE: ${{ vars.KAGENT_TOKEN_FILE }}
           KAGENT_CA_FILE: ${{ vars.KAGENT_CA_FILE }}
           KAGENT_TIMEOUT_MS: ${{ vars.KAGENT_TIMEOUT_MS }}
+          FLEET_BFF_URLS: ${{ vars.FLEET_BFF_URLS }}
+          FLEET_BFF_CONFIG: ${{ vars.FLEET_BFF_CONFIG }}
+          FLEET_BFF_SECRET_IDS: ${{ vars.FLEET_BFF_SECRET_IDS }}
+          FLEET_BFF_SWEEP_SCHEDULES: ${{ vars.FLEET_BFF_SWEEP_SCHEDULES }}
         run: |
           set -euo pipefail
           PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
@@ -779,6 +869,15 @@ jobs:
             -var="kagent_api_url=${KAGENT_API_URL}"
             -var="kagent_token_file=${KAGENT_TOKEN_FILE}"
             -var="kagent_ca_file=${KAGENT_CA_FILE}"
+            # The fleet edge. Dark unless FLEET_BFF_ENABLED says otherwise, so every deploy
+            # that has not opted in applies zero fleet resources. The three maps are JSON
+            # repo variables parsed here rather than fifteen scalars: the front URLs and the
+            # non-secret BFF config change with each release, and a typo in a key name is
+            # caught by fleet_bff_service.tf's check block instead of by this file.
+            -var="fleet_bff_enabled=${{ vars.FLEET_BFF_ENABLED || 'false' }}"
+            -var="fleet_bff_public_origin=${{ vars.FLEET_BFF_PUBLIC_ORIGIN }}"
+            -var="fleet_bff_google_client_id=${{ vars.FLEET_BFF_GOOGLE_CLIENT_ID }}"
+            -var="fleet_bff_secrets_firestore_project=${{ vars.FLEET_BFF_SECRETS_FIRESTORE_PROJECT }}"
           )
           # The five names whose Terraform default is a real value are appended only
           # when the repo variable is set: substrate.tf's own rule is that a key is
@@ -802,6 +901,21 @@ jobs:
           [ -n "${{ steps.tags.outputs.identity }}" ] && apply_args+=(-var="identity_image_tag=${{ steps.tags.outputs.identity }}") || true
           [ -n "${{ steps.tags.outputs.billing }}" ] && apply_args+=(-var="billing_image_tag=${{ steps.tags.outputs.billing }}") || true
           [ -n "${{ steps.tags.outputs.admin }}" ] && apply_args+=(-var="admin_image_tag=${{ steps.tags.outputs.admin }}") || true
+          [ -n "${{ steps.tags.outputs.fleet_bff }}" ] && apply_args+=(-var="fleet_bff_image_tag=${{ steps.tags.outputs.fleet_bff }}") || true
+          # The four JSON maps are appended only when set, because `-var="fleet_bff_urls="` is
+          # not valid HCL and an empty `-var="fleet_bff_urls={}"` would override a default an
+          # operator already put in variables.tf. A malformed value fails the plan loudly.
+          for spec in "fleet_bff_urls=${FLEET_BFF_URLS}" \
+                      "fleet_bff_config=${FLEET_BFF_CONFIG}" \
+                      "fleet_bff_secret_ids=${FLEET_BFF_SECRET_IDS}" \
+                      "fleet_bff_sweep_schedules=${FLEET_BFF_SWEEP_SCHEDULES}"; do
+            name="${spec%%=*}"; value="${spec#*=}"
+            if [ -n "${value//[[:space:]]/}" ]; then
+              printf '%s' "$value" | jq -e 'type == "object"' >/dev/null \
+                || { echo "::error::$name is not a JSON object: $value" >&2; exit 1; }
+              apply_args+=(-var="${name}=${value}")
+            fi
+          done
 
           # Idempotently import pre-existing Firestore composite indexes if missing from state.
           #

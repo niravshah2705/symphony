@@ -73,7 +73,7 @@ async function main() {
   // Same interval as the metering sweep, separate timer: an approval that never gets
   // answered is a stuck task, not a billing problem, and the two must not share an error
   // boundary.
-  const timers = runsTimers(config.role)
+  const timers = runsTimers(config.role, config.sweepMode)
     ? [startSweeper(), startApprovalTimeoutSweep(), startQoderTokenLoop()]
     : [];
   await app.listen({ port: config.port, host: config.host });

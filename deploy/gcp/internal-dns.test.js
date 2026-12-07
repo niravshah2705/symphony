@@ -64,7 +64,11 @@ test('the egress subnet is read from the API and validated, not trusted from a s
   const block = /data "google_compute_subnetwork" "vpc_egress" \{([\s\S]*?)\n\}/.exec(cloudRunTf);
   assert.ok(block, 'the DVE subnet must be resolved so its region, network and range are facts');
   // Gated, so a stack that never turns egress on does not need Compute read access to plan.
-  assert.match(block[1], /count\s*=\s*var\.gateway_vpc_egress_enabled \? 1 : 0/);
+  // The disjunction is load-bearing, not a convenience: gated on the gateway alone, a stack that
+  // enables only the fleet edge has local.vpc_egress_subnet == null, and the "is this subnet on
+  // that network" precondition below `null ||` short-circuits to true — the wrong network then
+  // ships as a service that attaches somewhere else, with no plan-time complaint.
+  assert.match(block[1], /count\s*=\s*var\.gateway_vpc_egress_enabled \|\| var\.fleet_bff_enabled \? 1 : 0/);
   assert.match(block[1], /region\s*=\s*var\.region/);
   assert.match(block[1], /name\s*=\s*var\.vpc_subnet/);
   // A wrong region is a not-found on this read; a wrong network is not, so it needs the

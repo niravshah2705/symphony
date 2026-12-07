@@ -1401,3 +1401,190 @@ variable "environment_init_enabled" {
   description = "Sign-in opens a durable environment-init run for the caller's org and walks its steps in the background (bind the org's atespace, ask the cluster for it, ensure the dedicated stack). OFF keeps a login free of infrastructure side effects. It is a separate switch from provisioning_enabled because the atespace step is useful on a substrate deployment that is not standing up a whole per-tenant stack — see substrate.tf for why the topic + provisioner must then exist anyway."
   default     = false
 }
+
+# --- fleet-bff on Cloud Run (fleet_bff_service.tf) ---------------------------
+# The edge leg of the split fleet control plane. Every variable here is inert while
+# fleet_bff_enabled is false, which is the default: the fleet BFF runs in the cluster today and
+# turning this on is a deliberate, single-variable migration.
+
+variable "fleet_bff_enabled" {
+  type        = bool
+  description = "Deploy the fleet control-plane BFF as a Cloud Run service (role=edge). OFF — the default — creates nothing in fleet_bff_service.tf, so an existing deployment plans to zero diff. ON requires the substrate root's internal fronts (provisioner, litellm, langfuse, otel, prometheus) and the flexprice root's two, because a Cloud Run instance is off-node and cannot dial a ClusterIP."
+  default     = false
+}
+
+variable "fleet_bff_service_name" {
+  type        = string
+  description = "Cloud Run service name, and the Artifact Registry image name it pulls (`<artifact_repo>/<name>:<tag>`). Also the prefix for the sweep Job names."
+  default     = "fleet-bff"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,58}$", var.fleet_bff_service_name))
+    error_message = "fleet_bff_service_name must be a DNS label (lowercase letters, digits, hyphens)."
+  }
+}
+
+variable "fleet_bff_image_tag" {
+  type        = string
+  description = "Tag for the fleet-bff image. Empty falls back to var.image_tag; CI passes the run SHA, which is also what the build step pushed. The BFF image bundles helm + kubectl (deploy/bff/Dockerfile) — the cluster leg that needs them is the in-cluster provisioner, and both legs run this one artifact."
+  default     = ""
+}
+
+variable "fleet_bff_public_origin" {
+  type        = string
+  description = "The origin the SPA is served from, and the value the BFF builds facade/callback URLs against (config.publicOrigin). Required when fleet_bff_enabled: config.ts falls back to https://app.fleet.dev, which on a hosted stack would silently mint links to a cluster nobody deployed."
+  default     = ""
+
+  validation {
+    condition     = trimspace(var.fleet_bff_public_origin) == "" || can(regex("^https://[a-z0-9.-]+(:[0-9]{1,5})?$", trimspace(var.fleet_bff_public_origin)))
+    error_message = "fleet_bff_public_origin must be empty or an HTTPS origin with no path, query, or trailing slash."
+  }
+}
+
+variable "fleet_bff_google_client_id" {
+  type        = string
+  description = "OAuth Web client id whose ID tokens the BFF verifies. A public audience string, not a credential — that is why it is a plain env here rather than the Secret/google-oauth keyRef the in-cluster Deployment used. Required when fleet_bff_enabled, because config.ts calls it req() and refuses to boot without it."
+  default     = ""
+}
+
+variable "fleet_bff_urls" {
+  type        = map(string)
+  description = <<-EOT
+  Upstream addresses that differ from the in-cluster DNS defaults in fleet-local's config.ts.
+  On a hosted stack these are the internal front URLs exported by the substrate and flexprice
+  roots (e.g. FLEET_PROVISIONER_URL = http://provisioner.fleet.internal:8080). A name set to ""
+  is omitted, so the config.ts default survives; an unknown key is refused by a check in
+  fleet_bff_service.tf rather than shipped as an env nobody reads.
+  EOT
+  default     = {}
+
+  validation {
+    condition     = alltrue([for k, v in var.fleet_bff_urls : v == "" || can(regex("^https?://[^[:space:]]+$", v))])
+    error_message = "Every fleet_bff_urls value must be empty or an http(s) URL."
+  }
+}
+
+variable "fleet_bff_config" {
+  type        = map(string)
+  description = <<-EOT
+  Non-secret BFF configuration that has no code default worth trusting on a hosted stack:
+  FLEET_SHARED_NAMESPACE, LANGFUSE_PUBLIC_KEY, FLEXPRICE_ENVIRONMENT_ID, FLEXPRICE_PLAN_NAME,
+  FLEET_MODELS, DEFAULT_ORG_TOPUP_CREDITS, DEFAULT_PROJECT_BUDGET_CREDITS, FLEET_HITL_TIMEOUT_MIN,
+  and the digest-pinned *_RUNTIME_IMAGE entries. This is ConfigMap/fleet-bff-config's role; it is
+  a map rather than fifteen variables because the values are operator/release data that changes
+  with the model catalog, not infrastructure.
+  EOT
+  default     = {}
+
+  validation {
+    condition     = alltrue([for k in keys(var.fleet_bff_config) : can(regex("^[A-Z][A-Z0-9_]*$", k))])
+    error_message = "fleet_bff_config keys must be upper-snake env names."
+  }
+}
+
+variable "fleet_bff_secret_ids" {
+  type        = map(string)
+  description = <<-EOT
+  ENV name -> Secret Manager id for every credential the edge reads (config.ts's req() set plus
+  the optional ones): FLEET_DATABASE_URL, LITELLM_MASTER_KEY, FLEXPRICE_API_KEY,
+  LANGFUSE_SECRET_KEY. Terraform CREATES each id empty and grants the edge access; the VERSION is
+  seeded out-of-band by the CI secret-staging step, which refuses to generate a third-party key.
+  Point a value at an existing platform secret id to share one rather than copying its bytes.
+  FLEET_SESSION_SECRET and FLEET_PROVISIONER_TOKEN are absent by design: Terraform mints both.
+  EOT
+  default = {
+    FLEET_DATABASE_URL  = "fleet-database-url"
+    LITELLM_MASTER_KEY  = "fleet-litellm-master-key"
+    FLEXPRICE_API_KEY   = "fleet-flexprice-api-key"
+    LANGFUSE_SECRET_KEY = "fleet-langfuse-secret-key"
+  }
+
+  validation {
+    condition = alltrue([
+      for k, v in var.fleet_bff_secret_ids :
+      can(regex("^[A-Z][A-Z0-9_]*$", k)) && can(regex("^[a-z0-9_-]{3,128}$", v))
+    ])
+    error_message = "fleet_bff_secret_ids keys must be upper-snake env names and values valid Secret Manager ids (lowercase alphanumeric, hyphen, underscore; 3-128 chars)."
+  }
+}
+
+variable "fleet_bff_secrets_firestore_project" {
+  type        = string
+  description = "Project hosting the `secret_shares` collection the Credentials tab consumes (BYOK intake). Empty publishes an empty SECRETS_FIRESTORE_PROJECT, which is the off state — it cannot simply be omitted, because config.ts falls back to the GOOGLE_CLOUD_PROJECT that Cloud Run always injects and the tab would then read an ungranted collection in this stack. A value naming ANOTHER project still needs roles/datastore.user granted there by hand — google_project_iam_member cannot cross projects — so this root grants it only when it is this one."
+  default     = ""
+}
+
+variable "fleet_bff_concurrency" {
+  type        = number
+  description = "Max concurrent requests per instance. 40 is the ceiling a 2-vCPU gen2 container may carry; the number that matters is concurrent open SSE streams, since one browser chat holds an instance for the length of a turn. A check in fleet_bff_service.tf refuses above 80 without a pg-pool review."
+  default     = 40
+
+  validation {
+    condition     = var.fleet_bff_concurrency >= 1 && var.fleet_bff_concurrency <= 100
+    error_message = "fleet_bff_concurrency must be between 1 and 100 (Cloud Run's gen2 ceiling)."
+  }
+}
+
+variable "fleet_bff_cpu" {
+  type        = string
+  description = "vCPU per instance. 2 because the request budget is 40 concurrent and SSE holds each one open; a 1-vCPU instance with 40 open streams spends its time in the Fastify event loop, not in billing math."
+  default     = "2"
+
+  validation {
+    condition     = contains(["1", "2"], var.fleet_bff_cpu)
+    error_message = "fleet_bff_cpu must be 1 or 2 vCPU."
+  }
+}
+
+variable "fleet_bff_memory" {
+  type        = string
+  description = "Memory per instance. 1Gi matches the in-cluster Deployment's limit, and is what the pg pool (max 10) plus buffered stream chunks fit inside. 2 vCPU requires at least 1Gi, so the smallest legal value is also the one already proven on kind."
+  default     = "1Gi"
+
+  validation {
+    condition     = contains(["1Gi", "2Gi", "4Gi"], var.fleet_bff_memory)
+    error_message = "fleet_bff_memory must be 1Gi, 2Gi, or 4Gi."
+  }
+}
+
+variable "fleet_bff_min_instances" {
+  type        = number
+  description = "Minimum instances. 1 by default: it keeps the postgres pool warm (a scale-from-zero BFF reopens 10 connections on the first request after a quiet period) and removes cold start from the chat page. Set 0 to trade first-byte latency for cost once the sweeps run as Jobs."
+  default     = 1
+
+  validation {
+    condition     = var.fleet_bff_min_instances >= 0 && var.fleet_bff_min_instances <= 10
+    error_message = "fleet_bff_min_instances must be 0-10."
+  }
+}
+
+variable "fleet_bff_max_instances" {
+  type        = number
+  description = "Maximum instances. This is a control plane, not a public API: the ceiling bounds pg connections (max_instances x pool 10 against one postgres) far before it bounds throughput, and a fleet whose org count grows gets a bigger database, not more BFF replicas."
+  default     = 3
+
+  validation {
+    condition     = var.fleet_bff_max_instances >= 1 && var.fleet_bff_max_instances <= 20
+    error_message = "fleet_bff_max_instances must be 1-20."
+  }
+}
+
+variable "fleet_bff_sweep_schedules" {
+  type        = map(string)
+  description = <<-EOT
+  sweep name -> cron, for running the metering, approval-expiry, and Qoder-token sweeps as
+  Cloud Run Jobs instead of in-process timers. EMPTY is the default and the dark state: the
+  service starts the timers itself (FLEET_SWEEP_MODE=interval), which is correct while it is a
+  single instance. Adding any entry flips the service to job mode, so interval and job cannot
+  both run from this one variable. Names must be among metering, approvals, qoder-tokens.
+  EOT
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for k, v in var.fleet_bff_sweep_schedules :
+      contains(["metering", "approvals", "qoder-tokens"], k) && can(regex("^[0-9*][^ ]*( [^ ]*){4,5}$", trimspace(v)))
+    ])
+    error_message = "fleet_bff_sweep_schedules keys must be metering, approvals or qoder-tokens, and each value a 5- or 6-field cron expression."
+  }
+}

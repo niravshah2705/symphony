@@ -16,6 +16,21 @@
 
 export type FleetRole = 'all' | 'edge' | 'cluster';
 
+// Where the single-writer sweeps run: in this process, or as Cloud Run Jobs.
+export type SweepMode = 'interval' | 'job';
+
+const SWEEP_MODES: readonly SweepMode[] = ['interval', 'job'];
+
+// Unknown is a refusal, same rule as FLEET_ROLE. A typo here is otherwise invisible from
+// outside: the service boots, and either nothing bills (timers off, no Jobs) or two things
+// bill (timers on, Jobs scheduled) — and the second one is silent until an invoice is wrong.
+export function parseSweepMode(raw: string): SweepMode {
+  if (!SWEEP_MODES.includes(raw as SweepMode)) {
+    throw new Error(`FLEET_SWEEP_MODE must be one of ${SWEEP_MODES.join('|')} (got "${raw}")`);
+  }
+  return raw as SweepMode;
+}
+
 const ROLES: readonly FleetRole[] = ['all', 'edge', 'cluster'];
 
 // Unknown is a refusal, not a fallback to `all`. A typo in a Deployment's env would otherwise
@@ -43,10 +58,11 @@ export function holdsClusterAccess(role: FleetRole): boolean {
   return role !== 'edge';
 }
 
-// The metering sweep, the approval-expiry sweep and the Qoder rotation are single-writer
-// jobs. The provisioner must not start them (it has no business billing tenants), and when
-// the edge scales past one instance these move to Cloud Run Jobs behind FLEET_SWEEP_MODE —
-// two sweepers double-write flexprice.bulkEvents, which is a wrong invoice, not a warning.
-export function runsTimers(role: FleetRole): boolean {
-  return role !== 'cluster';
+// True when this process may start the sweep timers itself. The provisioner must not
+// (it has no business billing tenants). Under `job` mode even the edge stays silent: a Cloud Run
+// Job owns the tick, and two sweepers double-write flexprice.bulkEvents — a wrong invoice, not
+// a warning. The advisory lock in db/advisory.ts is what covers the window where a rollout
+// leaves an interval-mode revision running beside a scheduled Job.
+export function runsTimers(role: FleetRole, sweepMode: SweepMode = 'interval'): boolean {
+  return role !== 'cluster' && sweepMode === 'interval';
 }
