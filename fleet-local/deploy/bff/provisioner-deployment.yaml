@@ -68,9 +68,12 @@ kind: Service
 metadata:
   name: fleet-provisioner
   namespace: fleet-system
-  # ClusterIP is correct for in-cluster callers and unreachable from Cloud Run. The
-  # hosted edge reaches this through the internal LB front added in the next phase of
-  # the migration plan; until then only role=all and `kubectl port-forward` work.
+  # ClusterIP is correct for in-cluster callers and unreachable from Cloud Run: the secondary
+  # ranges are never routed off-node. The hosted edge reaches this through
+  # `fleet-provisioner-internal`, created by deploy/gcp/terraform-substrate-gke/internal_fronts.tf
+  # (front key `provisioner`, VIP .16 of the carve, published as provisioner.fleet.internal).
+  # This Service is NOT edited by that front — the front is a second object with the same
+  # selector, so kind keeps working and rollback destroys one object.
 spec:
   selector:
     app: fleet-provisioner

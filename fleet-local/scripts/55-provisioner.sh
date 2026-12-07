@@ -55,5 +55,12 @@ provisioner OK.
   To move the BFF to the edge role, read the token out of the same Secret —
   kubectl -n fleet-system get secret fleet-bff-env -o jsonpath='{.data.FLEET_PROVISIONER_TOKEN}' | base64 -d
   — and set it on the edge along with FLEET_ROLE=edge. A Cloud Run edge cannot reach a
-  ClusterIP; the internal LB front for this Service is the next migration phase.
+  ClusterIP, so it dials the internal LB front instead:
+
+                    FLEET_PROVISIONER_URL=http://provisioner.fleet.internal:8080
+
+  That front (Service fleet-provisioner-internal, VIP .16 of the front carve) is created by
+  deploy/gcp/terraform-substrate-gke/internal_fronts.tf and only exists on a hosted GKE with
+  internal_fronts_enabled and internal_dns_enabled set; kind provisions no LoadBalancer, so
+  on this cluster port-forward above is the only off-node path.
 EOF
