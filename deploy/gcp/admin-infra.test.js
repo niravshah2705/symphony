@@ -62,8 +62,11 @@ test('operator inputs default to the intended console access', () => {
   const domain = variablesTf.match(/variable "admin_custom_domain"[\s\S]*?default\s*=\s*"([^"]*)"/);
   assert.equal(domain[1], 'admin.archagentix.com');
   // The CORS allowlist is the whole set of origins the console is served from.
-  // Dropping the Hosting site defaults makes the page die at its first call.
-  assert.match(localsTf, /admin_ui_origins\s*=\s*concat\(\s*\[\s*"https:\/\/\$\{local\.admin_site_id\}\.web\.app",\s*"https:\/\/\$\{local\.admin_site_id\}\.firebaseapp\.com"/);
+  // Both halves come from local.admin_site_hosts so CORS and authorized_domains
+  // cannot drift; dropping a host from CORS kills boot, dropping it from the
+  // auth list lets the page load and then refuses sign-in.
+  assert.match(localsTf, /admin_site_hosts\s*=\s*\[\s*"\$\{local\.admin_site_id\}\.web\.app",\s*"\$\{local\.admin_site_id\}\.firebaseapp\.com"\s*\]/);
+  assert.match(localsTf, /admin_ui_origins\s*=\s*concat\(\s*\[\s*for h in local\.admin_site_hosts : "https:\/\/\$\{h\}"/);
   assert.match(localsTf, /for d in local\.admin_domains : "https:\/\/\$\{d\}"/);
   assert.match(localsTf, /admin_ui_origin\s*=\s*join\(","\s*,\s*local\.admin_ui_origins\)/);
 });
@@ -71,7 +74,7 @@ test('operator inputs default to the intended console access', () => {
 test('firebase hosting: site, domain and authorized domains all carry admin', () => {
   assert.match(firebaseTf, /resource "google_firebase_hosting_site" "admin"[\s\S]*?site_id\s*=\s*local\.admin_site_id/);
   assert.match(firebaseTf, /resource "google_firebase_hosting_custom_domain" "admin"/);
-  assert.match(firebaseTf, /authorized_domains = concat\(\[[\s\S]*?local\.admin_domains\)/);
+  assert.match(firebaseTf, /authorized_domains = concat\(\[[\s\S]*?local\.admin_domains, local\.admin_site_hosts\)/);
   // The gateway's custom-domain join lists admin too (single source of the set).
   assert.ok(cloudRunTf.includes('local.admin_domains'));
 });

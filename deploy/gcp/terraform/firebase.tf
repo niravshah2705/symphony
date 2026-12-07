@@ -161,7 +161,9 @@ resource "google_firebase_hosting_custom_domain" "admin" {
 
 # Identity Platform (Firebase Authentication) project config. Manages the
 # authorized domains that sign-in popups are allowed to run on. The list mirrors
-# the live config (incl. legacy GCS origins from before the Firebase-Hosting move).
+# the live config (incl. legacy GCS origins from before the Firebase-Hosting
+# move) and must cover every origin a site's page signs in from: local.admin_site_hosts
+# carries the admin console's own hosting domains, not just its custom domain.
 resource "google_identity_platform_config" "default" {
   provider = google-beta
   project  = var.project_id
@@ -172,7 +174,7 @@ resource "google_identity_platform_config" "default" {
     "${var.project_id}.web.app",
     "storage.googleapis.com",
     "${var.spa_bucket_name}.storage.googleapis.com",
-  ], local.custom_domains, local.marketing_domains, local.secrets_domains, local.admin_domains)
+  ], local.custom_domains, local.marketing_domains, local.secrets_domains, local.admin_domains, local.admin_site_hosts)
 
   depends_on = [google_project_service.services]
 }

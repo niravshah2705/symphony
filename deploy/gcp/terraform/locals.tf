@@ -160,13 +160,16 @@ locals {
   # runs on the console origin.
   admin_site_id = "${var.project_id}-admin"
   admin_domains = var.admin_custom_domain == "" ? [] : [var.admin_custom_domain]
-  # The console is served from the Hosting site's own origins as well as the
-  # custom domain, and the admin service reflects only an origin listed here:
-  # booting from one that is missing kills the page at its first cross-origin
-  # call ("Boot failed: Failed to fetch"), so the site defaults are always in
-  # the list and the custom domain joins it once attached.
+  # The Hosting site's own domains, present whether or not a custom domain is
+  # attached. They are ONE set read by two gates: the admin service's CORS
+  # allowlist below and Identity Platform's authorized_domains (firebase.tf).
+  # Dropping a host from the first kills boot at the API call; dropping it from
+  # the second lets the page load and then refuses sign-in.
+  admin_site_hosts = ["${local.admin_site_id}.web.app", "${local.admin_site_id}.firebaseapp.com"]
+  # The console is served from these origins as well as the custom domain, and
+  # the admin service reflects only an origin listed here.
   admin_ui_origins = concat(
-    ["https://${local.admin_site_id}.web.app", "https://${local.admin_site_id}.firebaseapp.com"],
+    [for h in local.admin_site_hosts : "https://${h}"],
     [for d in local.admin_domains : "https://${d}"]
   )
   admin_ui_origin = join(",", local.admin_ui_origins)
