@@ -62,10 +62,11 @@ RUN cd /opt/claude-mem/plugin \
  && ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install --omit=dev --legacy-peer-deps \
  && npm cache clean --force
 
-# supergateway v4 ONLY: v2's CLI has no streamable-HTTP output (--outputTransport
-# is stdio|sse|ws) and silently serves SSE, so the agent-side POST /mcp 404s.
-# Identical constraint as deploy/webfetch.
-RUN npm install -g --omit=dev supergateway@4
+# supergateway is deliberately NOT installed: it fronted this server until
+# 2026-12, leaked one unreaped child per streamable-HTTP session (5,112 zombies
+# measured in the live pod), and the pinned tag runs the SAME transport natively
+# via CLAUDE_MEM_MCP_HTTP — one process, nothing to reap. Identical defect and
+# identical fix as deploy/webfetch.
 
 # Non-root: the pod runs as uid/gid 10001 and the PVC is chowned to it via the
 # Deployment's fsGroup, so the SQLite DB under /data is writable. HOME points at
@@ -76,6 +77,11 @@ RUN useradd -u 10001 -m -d /home/cm cm \
 USER 10001
 ENV HOME=/home/cm \
     CLAUDE_MEM_DATA_DIR=/data \
+    # Serve streamable-HTTP natively (the manifest re-states these; the native
+    # default port is 37790, so the override is what puts it on the Service port).
+    CLAUDE_MEM_MCP_HTTP=1 \
+    CLAUDE_MEM_MCP_HTTP_HOST=127.0.0.1 \
+    CLAUDE_MEM_MCP_HTTP_PORT=3123 \
     # No claude-mem cloud account / magic-link sign-in (the whole point of a
     # self-contained local service). README confirms this skips all account flow.
     CLAUDE_MEM_ONLINE_OPTIN=false \
@@ -85,11 +91,8 @@ ENV HOME=/home/cm \
     CLAUDE_MEM_CHROMA_ENABLED=false
 
 EXPOSE 3123
-# Front the pinned MCP server (stdio) as streamable-HTTP on :3123, path /mcp. Nothing
-# outside the pod dials it: the guard on :3124 is the Service port, and it is what the
-# RemoteMCPServer CR names. mcp-server.cjs is the committed built artifact upstream's own
-# image COPYs and runs via plugin/.mcp.json.
-ENTRYPOINT ["supergateway", \
-  "--stdio", "node /opt/claude-mem/plugin/scripts/mcp-server.cjs", \
-  "--outputTransport", "streamableHttp", \
-  "--port", "3123"]
+# Run the pinned MCP server (the committed built artifact upstream's own image COPYs and
+# runs via plugin/.mcp.json) in its own streamable-HTTP mode on :3123, path /mcp. The
+# binding is loopback-only by the server's own rule; nothing outside the pod dials it —
+# the guard on :3124 is the Service port, and it is what the RemoteMCPServer CR names.
+ENTRYPOINT ["node", "/opt/claude-mem/plugin/scripts/mcp-server.cjs"]

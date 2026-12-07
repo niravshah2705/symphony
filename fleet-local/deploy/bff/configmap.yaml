@@ -52,7 +52,7 @@ data:
   #     -p '{"data":{"CLAUDE_MEM_URL":"http://claude-mem.claude-mem.svc.cluster.local:3124/mcp"}}'
   # then bash scripts/fixes/t26-tenant-model-catalog.sh. Left commented so a fresh
   # stack stays memory-free until the operator opts in.
-  # The URL is the GUARD port (3124), never supergateway's 3123 or the worker's 3125: the
+  # The URL is the GUARD port (3124), never the recall server's 3123 or the worker's 3125: the
   # guard is what derives the memory project from the caller's token, pins it into a
   # session-init body, and refuses an ingest for a session the caller never opened — so a
   # harness cannot read or write another tenant's memory. Pair it with

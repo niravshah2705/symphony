@@ -12,10 +12,15 @@
 #               /api/settings, /api/backup/run) stay inside the pod. One worker is also
 #               how upstream runs: SQLite is single-writer, and the MCP server is an
 #               HTTP client of this process rather than a second DB writer.
-#   claude-mem  supergateway :3123 — the MCP recall server. Loopback only, and with
-#               WORKER_AUTOSTART=false it dials the container above instead of spawning
-#               its own. It trusts whatever project a request names, which is exactly
-#               why it is not exposed.
+#   claude-mem  node mcp-server.cjs :3123 — the MCP recall server in its own
+#               CLAUDE_MEM_MCP_HTTP mode (loopback bind, /mcp path). It was fronted by
+#               supergateway until 2026-12: supergateway spawns one child per HTTP
+#               session and never reaps it (5,112 zombies measured in this container;
+#               same defect as deploy/webfetch — see its Dockerfile). The native server
+#               is one long-lived process, so there is no child to leak. Loopback only,
+#               and with WORKER_AUTOSTART=false it dials the container above instead of
+#               spawning its own. It trusts whatever project a request names, which is
+#               exactly why it is not exposed.
 #   guard       node guard.mjs :3124 — the ONLY addressable port. It authenticates the
 #               caller with an HS256 token minted by the control plane and derives the
 #               project from that token, for reads (rewrites args.project on tools/call)
@@ -195,10 +200,20 @@ spec:
         - name: claude-mem
           image: fleet-claude-mem:0.1.0
           imagePullPolicy: Never
+          # The recall server's OWN streamable-HTTP mode, not supergateway: the shim
+          # leaked one unreaped child per session (5,112 zombies measured 2026-12-07).
+          # Host/port/path match what the guard dials: 127.0.0.1:3123/mcp.
+          command: ["node", "/opt/claude-mem/plugin/scripts/mcp-server.cjs"]
           ports:
             - name: mcp
               containerPort: 3123
           env:
+            - name: CLAUDE_MEM_MCP_HTTP
+              value: "1"
+            - name: CLAUDE_MEM_MCP_HTTP_HOST
+              value: "127.0.0.1"
+            - name: CLAUDE_MEM_MCP_HTTP_PORT
+              value: "3123"
             # Local-only: data lives on the PVC, no cloud account, SQLite runtime.
             # These are re-stated from the image ENV so an operator can see the
             # whole posture in the manifest; the Dockerfile remains the default.
@@ -211,8 +226,8 @@ spec:
             - name: CLAUDE_MEM_CHROMA_ENABLED
               value: "false"
             # The worker above is the DB owner; MCP is its HTTP client. Without
-            # AUTOSTART=false supergateway's child spawns a second worker over the same
-            # SQLite file (and leaves it as a zombie, since PID 1 here is node).
+            # AUTOSTART=false the MCP server spawns a second worker over the same
+            # SQLite file.
             - name: CLAUDE_MEM_WORKER_HOST
               value: "127.0.0.1"
             - name: CLAUDE_MEM_WORKER_PORT
@@ -229,15 +244,20 @@ spec:
             limits:
               cpu: "1"
               memory: 768Mi
-          # TCP on the MCP port is the honest readiness signal: it flips once
-          # supergateway is listening. The real functional gate (initialize ->
+          # The server binds 127.0.0.1 BY DESIGN (it trusts the request-named project,
+          # so only the in-pod guard may dial it) — a tcpSocket probe comes in over the
+          # pod IP and would never connect, crash-looping the container every 60s. An
+          # exec probe dials loopback from inside the netns; any HTTP answer counts, a
+          # refused connection is curl exit 7. The real functional gate (initialize ->
           # tools/list) runs in t33 from the BFF pod, which is where a broken or
           # renamed MCP tool actually has to be caught.
           readinessProbe:
-            tcpSocket: { port: mcp }
+            exec:
+              command: ["curl", "-s", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:3123/mcp"]
             periodSeconds: 5
           livenessProbe:
-            tcpSocket: { port: mcp }
+            exec:
+              command: ["curl", "-s", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:3123/mcp"]
             initialDelaySeconds: 15
             periodSeconds: 20
           securityContext:
@@ -385,7 +405,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # In-pod: guard -> supergateway, and guard + supergateway -> worker. Both are
+    # In-pod: guard -> recall server, and guard + recall server -> worker. Both are
     # loopback hops, spelled out so a CNI that filters pod-local traffic still
     # delivers them.
     - to:

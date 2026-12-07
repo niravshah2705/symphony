@@ -866,16 +866,24 @@ chart ships no websearch component and the kagent-tools MCP only has k8s/cluster
 tools. Fix = one shared fetch MCP the agents call as a tool. `scripts/fixes/t29-agent-web-access.sh`
 builds/deploys/binds/probes the whole chain; the notes below are why each piece is shaped like it is.
 
-1. **Transport: streamable-HTTP, not SSE.** The binding must work on ALL THREE
-   harnesses. kagent speaks both; the claude and codex adapters only mount MCP
-   servers over **streamable-HTTP** (SSE is rejected), so the server is
-   `mcp-server-fetch` (stdio, the reference Python fetch tool) fronted by
-   `supergateway --outputTransport streamableHttp --port 8087` — one process, no
-   custom tool code. **supergateway must be v4** — v2's CLI has no
-   streamable-HTTP output (`--outputTransport` choices are stdio|sse|ws; a bogus
-   `--outputChannel` flag is silently ignored) so the pod serves SSE and every
-   agent POST to `/mcp` gets Express `Cannot POST /mcp`. v4:
-   `--outputTransport streamableHttp` (path defaults to `/mcp`).
+1. **Transport: streamable-HTTP, not SSE — served by the tool itself.** The
+   binding must work on ALL THREE harnesses. kagent speaks both; the claude and
+   codex adapters only mount MCP servers over **streamable-HTTP** (SSE is
+   rejected). Until 2026-12 that meant `mcp-server-fetch` (stdio) fronted by
+   **supergateway** — which leaked a zombie child pair (`/bin/sh` + the server
+   it execs) per stateless streamableHttp POST: `transport.onclose` never fires
+   on that path (upstream issue #108; fix PRs #111/#124 closed unmerged; still
+   leaking in 4.4.0, measured). One shared pod reached 9,640 zombies in 15 days,
+   pinned the kind VM (load 110+), starved the BFF's `/healthz`, and produced
+   the stack-wide 502. The fix REMOVED the shim: `mcp-server-fetch` >= the
+   pinned tag serves `--transport streamable-http` itself (python MCP SDK 2.x,
+   HOST/PORT env, path `/mcp`), as a single in-process server with no children
+   to leak — 60 POSTs and 100 full session cycles later: 0 zombies, flat RSS.
+   `claude-mem`'s recall server got the same treatment (native
+   `CLAUDE_MEM_MCP_HTTP=1` on :3123 instead of supergateway; note that server
+   binds 127.0.0.1 by design, so its probes MUST be exec-loopback, not
+   `tcpSocket` — a pod-IP TCP probe can never connect and crash-loops the
+   container every liveness period).
 2. **One shared Deployment, one CR per tenant.** `deploy/webfetch/webfetch.yaml`
    runs `webfetch` in ns `kagent` (the fetch tool is stateless; per-org
    deployments would buy nothing). The tenant chart renders a
@@ -913,15 +921,17 @@ builds/deploys/binds/probes the whole chain; the notes below are why each piece 
    `kubectl -n kagent logs deploy/webfetch` — a fetch reached the server but the
    model ignored the tool means prompt/harness binding; no log line means the
    CR binding or egress (items 2/4). Two handshake details the direct probe must
-   tolerate: supergateway streamableHttp is **stateless by default** (a valid
-   `initialize` returns 200 with the result and **no** `mcp-session-id` header —
-   do not require it), and the fetch tool's `tools/list` name is
-   version-dependent (`fetch` vs `fetch_url`) — match it by regex.
-6. **Dockerfile base: `python:3.12-bookworm` + NodeSource, never the slim
-   default.** `python:*-slim` moved to trixie, whose apt `nodejs`/`npm` pull
-   ~300 node-* debs and npm's own installer rejects the jest-debundundle shim
-   ("This is not the npm installer"). NodeSource `setup_22.x` on bookworm is
-   the supported path. Also note `imagePullPolicy: Never` + a mutable local tag
+   tolerate: the fetch server's streamableHttp is **sessioned** (a bare
+   `tools/list` POST with no prior `initialize` answers 400 — run the full
+   handshake and pass `mcp-session-id`), and the fetch tool's `tools/list` name
+   is version-dependent (`fetch` vs `fetch_url`) — match it by regex.
+6. **Dockerfile base: plain `python:3.12-bookworm`, no Node.** Earlier the
+   image also carried NodeSource node + npm supergateway (and the slim base was
+   ruled out because trixie's apt `nodejs`/`npm` pull ~300 debs and npm rejects
+   the jest-debundundle shim); with supergateway gone there is no npm layer at
+   all, and Node stays OUT deliberately: with no node on PATH mcp-server-fetch
+   uses its pure-python extractor, so not even Readability runs a child process.
+   Also note `imagePullPolicy: Never` + a mutable local tag
    means `kubectl apply` alone will NOT pick up a rebuilt image — t29 does a
    `rollout restart` after apply. The same trap bit `50-bff-spa.sh`: an unchanged
    `deployment.yaml` means `apply` rolls nothing, so a rebuilt `fleet-bff:local`

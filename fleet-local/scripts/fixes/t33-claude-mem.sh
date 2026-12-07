@@ -6,8 +6,10 @@
 # verifies (onboarding bakes one into each tenant Secret).
 #
 # Steps (idempotent):
-#   1) build + kind-load the claude-mem image (bun worker on loopback :3125, supergateway
-#      fronting the stdio MCP on loopback :3123; the guard :3124 is the only exposed port)
+#   1) build + kind-load the claude-mem image (bun worker on loopback :3125, the recall
+#      server in its own CLAUDE_MEM_MCP_HTTP mode on loopback :3123 — no supergateway
+#      shim any more, it leaked a zombie child per session (docs T-16.1); the guard
+#      :3124 is the only exposed port)
 #   2) create the guard signing key (Secret) + the worker ingest token + the guard script
 #      (ConfigMap), then apply deploy/claude-mem/claude-mem.yaml (Namespace + PVC +
 #      Deployment + Service + ingress/egress NetworkPolicy) and wait for rollout
@@ -24,7 +26,7 @@
 #      project, ingest a spool entry for it, and read the rows back off the PVC — the
 #      session and its event must be attributed to A. A foreign session's ingest, an ingest
 #      for a session nobody opened, and every worker admin path must be refused.
-#   6) the unguarded ports must be unreachable from another pod — :3123 (supergateway) and
+#   6) the unguarded ports must be unreachable from another pod — :3123 (recall server) and
 #      :3125 (worker), both via the Service DNS AND the pod IP (the second is what the
 #      NetworkPolicy has to hold), so the guard is the only way in
 #   7) flip the single switch on: CLAUDE_MEM_GUARD_SECRET into fleet-bff-env +
@@ -47,7 +49,7 @@ PORT_MCP=3123
 PORT_WORKER=3125
 URL="http://claude-mem.${NS_SVC}.svc.cluster.local:${PORT_GUARD}/mcp"
 # The capture paths are siblings of /mcp on the SAME guard origin — the hooks build their
-# URL from CLAUDE_MEM_WORKER_HOST/PORT, which is this Service, not supergateway.
+# URL from CLAUDE_MEM_WORKER_HOST/PORT, which is this Service, not the loopback server.
 CAPTURE_BASE="http://claude-mem.${NS_SVC}.svc.cluster.local:${PORT_GUARD}"
 PLACEHOLDER=kagent-egress-placeholder
 ENABLE_TENANTS=${ENABLE_TENANTS:-1}
@@ -56,8 +58,16 @@ ORG_B_PROJECT="fleet:t33-orgB:projB"
 k() { kubectl --context "$CTX" "$@"; }
 
 echo "== 1) build + load $IMAGE =="
-docker build -t "$IMAGE" "$ROOT/deploy/claude-mem"
-kind load docker-image "$IMAGE" --name "$KIND_CLUSTER"
+# SKIP_BUILD=1 reuses the image already inside kind (imagePullPolicy: Never). Legit when
+# only the manifest changed — e.g. the command/env switch off supergateway to the recall
+# server's native CLAUDE_MEM_MCP_HTTP mode needs nothing the pinned tag's image lacks.
+# Rebuild whenever the Dockerfile or CLAUDE_MEM_VERSION moved.
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  docker build -t "$IMAGE" "$ROOT/deploy/claude-mem"
+  kind load docker-image "$IMAGE" --name "$KIND_CLUSTER"
+else
+  echo "SKIP_BUILD=1 — reusing the loaded image"
+fi
 
 echo "== 2) guard key + worker token + script, then deploy =="
 k create namespace "$NS_SVC" --dry-run=client -o yaml | k apply -f -
@@ -105,7 +115,7 @@ k -n "$NS_SVC" delete networkpolicy claude-mem-egress-dns-only --ignore-not-foun
 k -n "$NS_SVC" rollout restart deploy/claude-mem
 k -n "$NS_SVC" rollout status deploy/claude-mem --timeout=300s
 # rollout status is not enough: under strategy Recreate it can report success while the
-# replacement pod is still starting, and supergateway needs seconds to boot the MCP server.
+# replacement pod is still starting, and the MCP server needs seconds to boot.
 # Wait for both ports to actually answer, from the pod that will dial them (the BFF), so the
 # probe below fails on a guard bug rather than on a cold start.
 for i in $(seq 1 60); do
@@ -412,7 +422,7 @@ if [ -z "$BINDINGS" ]; then
 fi
 while read -r NS NAME SRCURL RTYPE RNAME RKEY; do
   echo "-- $NS/$NAME url=$SRCURL"
-  # The guard port only: a binding that dials supergateway directly has no enforcement.
+  # The guard port only: a binding that dials the recall server directly has no enforcement.
   [ "$SRCURL" = "$URL" ] || { echo "FAIL — $NS/$NAME dials $SRCURL, not the guard at $URL"; exit 1; }
   # A literal `value:` would put the tenant's credential into a release manifest, which
   # is the thing this whole design avoids; no header at all means the guard denies the

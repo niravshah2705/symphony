@@ -1,32 +1,30 @@
-# Fleet web-fetch MCP: mcp-server-fetch (stdio) fronted by supergateway as a
-# STREAMABLE_HTTP MCP server, so ALL THREE harnesses can bind it — the codex
-# and claude runtimes only speak streamable-HTTP MCP, not SSE.
+# Fleet web-fetch MCP: mcp-server-fetch serving streamable-HTTP directly.
 #
 # The Deployment/Service/NetworkPolicy live here (platform-shared, one instance
 # in ns kagent); the tenant chart renders one RemoteMCPServer CR per org
 # pointing at this Service.
 #
-# SSRF posture: the tool is model-driven — whatever URL the LLM asks for gets
-# fetched — so the pod may reach ONLY the public internet + DNS. The
-# NetworkPolicy below denies the private/link-local ranges, which keeps
-# fetch_url from reaching LiteLLM, Flexprice, substrate internals or the
-# Kubernetes API as a lateral hop.
-# Node comes from NodeSource, NOT Debian: the python:*-slim default moved to
-# trixie, whose apt `npm` is the jest-debundundle shim (npm's own installer
-# rejects it: "This is not the npm installer"). bookworm + nodesource is the
-# combo apt-based installs are supported on.
+# Why there is no supergateway in front of it any more: supergateway (<=4.4.0,
+# verified) spawns a /bin/sh + mcp-server-fetch child pair per stateless
+# streamable-HTTP POST and never reaps it (transport.onclose never fires on that
+# path; upstream issues #108/#111/#124 all closed unmerged). One shared pod
+# leaked 9,640 zombies in 15 days, pinned the kind VM, and took the stack to 502.
+# mcp-server-fetch gained its own `--transport streamable-http` (python MCP SDK
+# 2.x, which carries the FastMCP session-cleanup fix), so the shim is gone and
+# there is a single in-process server that spawns no children to leak. Node is
+# deliberately NOT installed: with no node on PATH the tool uses its pure-python
+# extractor (--no-readability-js behavior by default), so not even Readability
+# runs as a child process.
+#
+# SSRF posture: unchanged and now double-enforced — the NetworkPolicy next to
+# this file allows egress to public 80/443 + DNS only, AND the tool itself
+# refuses private/loopback/link-local hosts unless --allow-private-ips is passed.
 FROM python:3.12-bookworm
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates \
- && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
- && apt-get install -y --no-install-recommends nodejs \
- && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir mcp-server-fetch \
- && npm install -g --omit=dev supergateway@4
+RUN pip install --no-cache-dir mcp-server-fetch==2026.12.5
 
 EXPOSE 8087
-# supergateway must be v4: v2's CLI has no streamable-HTTP output at all
-# (--outputTransport choices are stdio|sse|ws) and silently serves SSE, so the
-# agent-side POST /mcp gets Express "Cannot POST /mcp".
-ENTRYPOINT ["supergateway", "--stdio", "mcp-server-fetch", "--outputTransport", "streamableHttp", "--port", "8087"]
+# The transport reads HOST/PORT (default 127.0.0.1:3001); the MCP endpoint is
+# /mcp, the same path the RemoteMCPServer CRs dial.
+ENV HOST=0.0.0.0 PORT=8087
+ENTRYPOINT ["mcp-server-fetch", "--transport", "streamable-http"]
