@@ -33,25 +33,31 @@ case "${1:-}" in
   *) printf 'usage: %s [--callbacks-only]\n' "$0" >&2; exit 2 ;;
 esac
 
-# Same file list as scripts/setup/s03-litellm.sh — one ConfigMap, two writers. If a file
-# is added there and not here, a run of this script takes the callback back to the older
-# set (and the proxy comes up pricing from nothing).
-kubectl -n "$NS" create configmap litellm-callback \
-  --from-file=flexprice_callback.py=deploy/litellm/flexprice_callback.py \
-  --from-file=fleet_metadata.py=deploy/litellm/fleet_metadata.py \
-  --from-file=fleet_identity.py=deploy/litellm/fleet_identity.py \
-  --from-file=credit_rates.py=deploy/litellm/credit_rates.py \
-  --from-file=credit-rates.yaml=../deploy/billing/credit-rates.yaml \
-  --dry-run=client -o yaml | kubectl apply -f -
+# The file list is shared with scripts/setup/s03-litellm.sh through
+# deploy/litellm/callback-files.sh: one ConfigMap, two writers, and a list that
+# drifts silently reverts whichever callback was added only in the other script.
+source deploy/litellm/callback-files.sh
+# Also provides litellm_proxy_pod: `kubectl -n litellm <verb> deploy/litellm` lands on the
+# migrations pod half the time, because the chart labels both the same way.
+source deploy/litellm/helm-guard.sh
+sync_litellm_callbacks kubectl "$NS"
 
 if [ "$CALLBACKS_ONLY" = 1 ]; then
   # An unconditional restart is the point: nothing else in this mode changes the pod
-  # template, so the alternative is the silent no-op described above.
+  # template, so the alternative is the silent no-op described above. Budget is the cold
+  # boot, not the reschedule: `import litellm` alone measures ~53s of page-cache I/O on
+  # this node and boot waits on the migrations job, so 180s reports a timeout on a pod
+  # that comes up fine minutes later (T-25).
   kubectl -n "$NS" rollout restart deploy/litellm >/dev/null
-  kubectl -n "$NS" rollout status deploy/litellm --timeout=180s
-  echo "=== /callbacks contents on the running pod (must match deploy/litellm/) ==="
-  kubectl -n "$NS" exec deploy/litellm -- sh -c 'ls -l /callbacks' 2>/dev/null \
-    || echo "could not exec into the pod — check 'kubectl -n $NS get pod -l app.kubernetes.io/name=litellm'"
+  kubectl -n "$NS" rollout status deploy/litellm --timeout=900s
+  # `kubectl exec deploy/litellm` resolves the litellm-migrations pod, not the proxy: the
+  # chart labels both with app.kubernetes.io/name=litellm, so the selector is not enough to
+  # disambiguate — and the migrations job mounts /callbacks too, so a wrong-pod exec still
+  # returns a plausible listing. Pick the running pod owned by a ReplicaSet, name the container.
+  POD=$(litellm_proxy_pod kubectl "$NS")
+  echo "=== /callbacks contents on the running proxy pod ($POD; must match deploy/litellm/) ==="
+  [ -n "$POD" ] && kubectl -n "$NS" exec "$POD" -c litellm -- sh -c 'ls -l /callbacks' \
+    || echo "could not find a running proxy pod — check 'kubectl -n $NS get pod -l app.kubernetes.io/name=litellm'"
   exit 0
 fi
 
@@ -62,11 +68,15 @@ kubectl -n "$NS" create secret generic litellm-langfuse-keys \
   --from-literal=LANGFUSE_HOST=http://langfuse-web.langfuse.svc.cluster.local:3000 \
   --dry-run=client -o yaml | kubectl apply -f -
 
+# envVars reaches the immutable litellm-migrations Job too, so an upgrade that changes a
+# flag cannot apply it in place — clear_stale_migration_job, sourced above (T-26).
+clear_stale_migration_job kubectl "$NS"
+
 helm upgrade litellm oci://ghcr.io/berriai/litellm-helm --version 1.109.1 -n "$NS" \
-  --reuse-values -f deploy/litellm/values-patch.yaml --timeout 5m --wait
+  --reuse-values -f deploy/litellm/values-patch.yaml --timeout 15m --wait
 
 echo "=== helm status (authoritative) ==="
 helm status litellm -n "$NS" | sed -n '1,5p'
-kubectl -n "$NS" rollout status deploy/litellm --timeout=180s
+kubectl -n "$NS" rollout status deploy/litellm --timeout=900s
 echo "=== langfuse env present on pod ==="
 kubectl -n "$NS" get deploy litellm -o jsonpath='{range .spec.template.spec.containers[0].envFrom[*]}{.secretRef.name}{"\n"}{end}'

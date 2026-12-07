@@ -65,6 +65,11 @@ masterkeySecretName: litellm-masterkey
 masterkeySecretKey: masterkey
 
 envVars:
+  # CAUTION for anyone editing this map: litellm-helm renders it into the proxy Deployment AND
+  # the litellm-migrations Job, and Job.spec.template is immutable — so a plain `helm upgrade`
+  # with a changed flag here fails on the Job after the Deployment already applied (release reads
+  # `failed`, pods carry the new values). scripts/30-litellm.sh clears the finished job first via
+  # deploy/litellm/helm-guard.sh; TROUBLESHOOTING.md T-26.
   PYTHONPATH: /callbacks
   REDIS_HOST: flexprice-redis-master.flexprice.svc.cluster.local
   REDIS_PORT: "6379"
@@ -73,6 +78,56 @@ envVars:
   # (AI Usage row amount 1, invariant 1 token credit = 1 credit = ₹1), so events
   # must carry whole credits — ceil'd, so a non-free run never bills 0.
   FLEXPRICE_CREDIT_SCALE: "1"
+  # --- topic governance (topic_guardrail.py) ---------------------------------
+  # Fleet chat is meant to be about building the application. These flags gate
+  # off-topic turns (news, weather, small talk) at the proxy instead of spending a
+  # provider call on them. All of them are plain config, never credentials, so they
+  # belong in envVars (a map — Helm MERGES maps, unlike the callbacks list below,
+  # which it REPLACES).
+  #
+  # OFF by default: with ENABLED unset the hook returns the request unchanged, so an
+  # unconfigured deployment behaves exactly as it did before this callback existed.
+  TOPIC_GUARDRAIL_ENABLED: "false"
+  # shadow = decide and log only (`would_block`), enforce = answer from the canned
+  # reply. Ship shadow, read the false-positive rate per harness and org, then enforce.
+  # That measurement only exists if the record reaches stdout: the proxy process keeps its
+  # root logger at WARNING with no handlers, so topic_guardrail owns an INFO sink instead of
+  # inheriting it (topic_guardrail.py, at its `logger =` line).
+  TOPIC_GUARDRAIL_MODE: "shadow"
+  # harness-list = police only the runtimes named below, so agent-side runs are never
+  # throttled by a chat policy. all = every caller, including agents.
+  TOPIC_GUARDRAIL_SCOPE: "harness-list"
+  # THESE VALUES ARE RUNTIME NAMES, NOT PRODUCT SURFACES. On the kagent -> LiteLLM leg the
+  # harness arrives as the virtual key's metadata.fleet_harness (steps/key.ts:64), which is
+  # the catalog entry's runtime (a2a/facade.ts:196-200, harnessFor()); x-fleet-harness-id
+  # rides only the control-plane -> kagent hop, never here (tenant-values.ts:197 sends
+  # org+project only, and the claude/codex ModelConfigs render no defaultHeaders at all).
+  # So a list of words like "chat" would match nothing and the gate would sit inert with
+  # ENABLED=true. `kagent` and `claude` are the two chat runtimes whose wire the gate can
+  # actually read (OpenAI chat-completions and Anthropic /v1/messages). `codex` is
+  # DELIBERATELY ABSENT: its ModelConfig runs apiFormat: responses
+  # (apps/control-plane/src/onboarding/tenant-values.ts:321), so it arrives as the
+  # `aresponses` call type, which _CHAT_CALL_TYPES excludes — listing it would advertise
+  # coverage the gate cannot have. Same for the BYO legs (deepagent, deepseek, opencode,
+  # gemini), which are agent work and should not be policed by a chat policy, and for
+  # qoder, which never dials this proxy (byoDialsTenantLitellm). Both chat runtimes SHIP in
+  # shadow. Measured through the live proxy in enforce (2026-12-07), `kagent` is safe to
+  # enforce: the mocked OpenAI leg streams the canned reply as real SSE chunks. `claude` is
+  # intercepted correctly too — the reply arrives, no provider connection opens — but the
+  # mocked /v1/messages leg answers `stream: true` with a single application/json document
+  # instead of an event stream, so enforce it only after confirming your anthropic client
+  # tolerates that. SETUP-ENVIRONMENT.md, "MEASURED — the streaming Anthropic wire".
+  TOPIC_GUARDRAIL_HARNESSES: "kagent,claude"
+  # allow = denylist semantics (only the block terms are restricted). block =
+  # allowlist semantics, i.e. application development is permitted and an unmatched
+  # prompt is steered too — the strict reading of "chat should focus on application
+  # development", but tune the allow rules first or it rejects real work.
+  TOPIC_GUARDRAIL_FALLBACK: "allow"
+  # Shipped in ConfigMap/litellm-callback (deploy/litellm/callback-files.sh).
+  TOPIC_GUARDRAIL_POLICY_FILE: "/callbacks/topic-policy.json"
+  # If `mock_response` ever stops short-circuiting, the rewritten model still must not
+  # be a paid one. mock-gpt is an explicit zero in deploy/billing/credit-rates.yaml.
+  TOPIC_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
 
 environmentSecrets:
   # litellm-fleet-admin is NOT listed here, and that omission is the security property: it
@@ -119,6 +174,12 @@ proxy_config:
       huggingface: 99.0
       openrouter: 104.5
     callbacks:
+      # First in the chain so its decision record is written even when a later
+      # callback raises. The topic gate short-circuits an off-topic call with
+      # `mock_response`, which means flexprice_logger below then sees a payload
+      # carrying synthetic tokens — the marker it stamps is what keeps that call
+      # unbilled (see topic_guardrail.py + flexprice_callback._to_event).
+      - topic_guardrail.topic_guard
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
   # One retry only. The router's default retries a failed upstream call several

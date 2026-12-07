@@ -78,7 +78,12 @@ standard route, byte-for-byte.
   closed at the proxy (502), never forwarding unauthenticated.
 - Model allowlisting stays in-house (settings-policy `models` cascade /
   `enforceLlmModel`) — the gateway adds spend/rate/audit control, not model
-  allowlists.
+  allowlists. The one exception is the local stack's **topic** gate
+  (`fleet-local/deploy/litellm/topic_guardrail.py`), which is a content policy, not a
+  model policy: it never chooses or permits a model, it answers an off-topic chat turn
+  from a canned reply via LiteLLM's `mock_response`. It is off by default
+  (`TOPIC_GUARDRAIL_ENABLED=false`) and it must not be extended into model selection —
+  that decision belongs to the settings cascade above, where it is auditable per org.
 - Tracing: the gateway auto-traces routed calls. A flagged run with agent-side
   LangSmith tracing pointed at the SAME workspace double-traces LLM spans
   (`configureTracing` logs a warning) — use separate projects/workspaces or

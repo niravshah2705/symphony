@@ -4,9 +4,39 @@
 proxy_config:
   litellm_settings:
     callbacks:
+      # Keep = values-base's list + langfuse. Helm replaces lists on merge, so any
+      # callback missing here disappears from a release patched through this file.
+      - topic_guardrail.topic_guard
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
       - langfuse
+# The chart's default startup budget is failureThreshold 30 x periodSeconds 10 = 300s, and
+# this kind node cannot cold-boot the proxy inside it: `import litellm` alone measured
+# 52.7s wall on 16s of user time (page-cache I/O wait, not CPU), and boot also waits on the
+# litellm-migrations Job. Kubelet therefore killed a container that was minutes from
+# serving, three times, and `kubectl logs` showed nothing because LiteLLM prints only once
+# uvicorn binds — which reads exactly like a crash from a bad callback. Helm deep-merges
+# maps, so this partial override keeps the chart's other probe keys.
+# fleet-local/docs/TROUBLESHOOTING.md T-25.
+startupProbe:
+  failureThreshold: 90
+envVars:
+  # A map, so Helm merges this over the release's existing envVars instead of
+  # replacing it — but the flags MUST be repeated here: step 3 runs
+  # `--reuse-values -f values-patch.yaml` and never re-reads values-base.yaml, so a
+  # flag declared only there never reaches a running release.
+  # And this map also lands in the litellm-migrations Job pod template, which Kubernetes
+  # will not patch: scripts/30-litellm.sh deletes the finished job before upgrading, or the
+  # release reports failure while the pods already carry these values (TROUBLESHOOTING T-26).
+  TOPIC_GUARDRAIL_ENABLED: "false"
+  TOPIC_GUARDRAIL_MODE: "shadow"
+  TOPIC_GUARDRAIL_SCOPE: "harness-list"
+  # Runtime names, not product surfaces — see values-base.yaml for why (the harness on
+  # this leg is the virtual key's metadata.fleet_harness, which is the catalog runtime).
+  TOPIC_GUARDRAIL_HARNESSES: "kagent,claude"
+  TOPIC_GUARDRAIL_FALLBACK: "allow"
+  TOPIC_GUARDRAIL_POLICY_FILE: "/callbacks/topic-policy.json"
+  TOPIC_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
 environmentSecrets:
   # Helm replaces LISTS on merge — reusing only [litellm-langfuse-keys] here
   # silently dropped values-base's litellm-fleet-secrets and the restarted

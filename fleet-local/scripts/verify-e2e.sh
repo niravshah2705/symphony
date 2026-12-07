@@ -148,10 +148,15 @@ echo "$ef" | grep -q 'litellm-langfuse-keys' && ok "litellm envFrom carries lite
 cb=$(kubectl -n litellm get cm litellm-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null)
 echo "$cb" | grep -qE '^[[:space:]]*- langfuse' && ok "callbacks include langfuse" \
   || bad "callbacks missing '- langfuse': $(echo "$cb" | sed -n '/callbacks:/,/^  [a-z]/p' | tr '\n' ' ')"
-lfcount=$(kubectl -n litellm exec deploy/litellm -c litellm -- sh -c \
+# The chart labels the litellm-migrations pod app.kubernetes.io/name=litellm too, so a bare
+# `exec deploy/litellm` picks it about half the time and errors "container litellm is not valid"
+# — which this check used to swallow into the MANUAL branch. Name the proxy pod (T-26).
+source deploy/litellm/helm-guard.sh
+LITELLM_POD=$(litellm_proxy_pod kubectl litellm)
+lfcount=$(kubectl -n litellm exec "${LITELLM_POD:-nonexistent}" -c litellm -- sh -c \
   'env | grep -c "^LANGFUSE_"' 2>/dev/null)
 [ "${lfcount:-0}" -ge 3 ] && ok "pod env has LANGFUSE_PUBLIC_KEY/SECRET_KEY/HOST ($lfcount)" \
-  || man "pod env unreadable (no shell?) — the two read-backs above are authoritative"
+  || man "proxy pod env unreadable (pod=${LITELLM_POD:-none}) — the two read-backs above are authoritative"
 
 echo "=== 15. shared tenant namespace is cluster infrastructure (T-naming) ==="
 # scripts/setup/s07b-shared-tenant.sh makes these before any org exists, and no tenant

@@ -83,6 +83,181 @@ helm exits successfully, kubelet refreshes the file under `/callbacks`, and the 
 running the modules it imported at boot. The edit looks applied and is not. A restart is
 the only thing that makes a callback change take effect.
 
+## Chat topic governance (LiteLLM guardrail)
+
+Fleet chat is meant to be about building the application. `deploy/litellm/topic_guardrail.py`
+is an `async_pre_call_hook` on the LiteLLM proxy that steers an off-topic turn (news, weather,
+sports, small talk) to a canned reply **without spending a provider call**, governed by the
+deterministic rules in `deploy/litellm/topic-policy.json`.
+
+**It ships off and in shadow.** `TOPIC_GUARDRAIL_ENABLED: "false"` means the hook returns the
+request byte-identical, and `TOPIC_GUARDRAIL_MODE: "shadow"` records a verdict without changing
+the request. Turn it on in that order:
+
+```bash
+# 1. deploy the code half + the flags (values changed, so a full step-3 run, not --callbacks-only;
+#    it also clears the immutable migrations job that otherwise fails the upgrade — T-26)
+scripts/30-litellm.sh
+# 2. shadow, every harness: read what WOULD be blocked, change nothing users see
+source deploy/litellm/helm-guard.sh && clear_stale_migration_job kubectl litellm
+helm -n litellm upgrade litellm oci://ghcr.io/berriai/litellm-helm --version 1.109.1 \
+  --reuse-values --set envVars.TOPIC_GUARDRAIL_ENABLED=true \
+  --set envVars.TOPIC_GUARDRAIL_MODE=shadow --set envVars.TOPIC_GUARDRAIL_SCOPE=all \
+  --timeout 15m --wait
+# ...chat from the browser for a day, then (see "The decision record needs its own sink"):
+# NOTE the pod lookup: the chart labels the migrations pod app.kubernetes.io/name=litellm too,
+# so `kubectl logs deploy/litellm` picks it and errors "container litellm is not valid for pod
+# litellm-migrations-…". Read the proxy pod, named by its ReplicaSet owner.
+source deploy/litellm/helm-guard.sh
+POD=$(litellm_proxy_pod kubectl litellm)
+kubectl -n litellm logs "$POD" -c litellm --since=24h \
+  | grep -o '"decision": "[a-z_]*"' | sort | uniq -c          # would_block vs allow vs passthrough
+kubectl -n litellm logs "$POD" -c litellm --since=24h \
+  | grep '"decision": "would_block"' | grep -o '"matched_rule": "[^"]*"' | sort | uniq -c
+# 3. enforce only the harnesses you have measured, then repeat step 2 with MODE=enforce
+#    and SCOPE=harness-list.
+```
+
+The knobs, all in `deploy/litellm/values-{base,patch}.yaml` (both files, always — see the drift
+note below):
+
+| Flag | Meaning |
+| --- | --- |
+| `TOPIC_GUARDRAIL_ENABLED` | `true` only on the exact string; anything else is the kill switch. |
+| `TOPIC_GUARDRAIL_MODE` | `shadow` = record `would_block`, serve normally. `enforce` = intercept. |
+| `TOPIC_GUARDRAIL_SCOPE` | `harness-list` = only the runtimes below. `all` = every caller, agents included. |
+| `TOPIC_GUARDRAIL_HARNESSES` | **Runtime names**, comma-separated: `kagent,claude`. Not `chat`/`omnibox`, and not `codex` (see coverage). Enforce `kagent` first — the mocked `claude` leg answers a stream request with a JSON document (see the measurement below). |
+| `TOPIC_GUARDRAIL_FALLBACK` | `allow` = denylist (only the block list is steered). `block` = allowlist (an unmatched prompt is steered too). |
+| `TOPIC_GUARDRAIL_POLICY_FILE` | Default `/callbacks/topic-policy.json`, re-read on mtime — edit the policy, run `--callbacks-only`, no image rebuild. |
+| `TOPIC_GUARDRAIL_FALLBACK_MODEL` | Default `mock-gpt`; the intercepted call is answered from `mock_response`, which never opens a provider connection. |
+
+**Why `HARNESSES` holds runtimes and not screens.** On the kagent → LiteLLM leg the harness
+arrives as the virtual key's `metadata.fleet_harness`, which `apps/control-plane/src/onboarding/steps/key.ts:64`
+stamps with the **catalog entry's runtime**; `x-fleet-harness-id` is `harnessFor()` — also a runtime
+(`a2a/facade.ts:196-200`) — and rides only the control-plane → kagent hop, because the claude and
+codex ModelConfigs render no `defaultHeaders` at all (`tenant-values.ts:305-321`). A list of product
+words matches nothing and the gate reads enabled while governing nothing. `test_litellm_values.py`
+asserts the configured names against `HARNESS_RUNTIMES` in `packages/shared/src/index.ts`, so a
+runtime rename trips the gate instead of silently disabling it. `qoder` is deliberately absent: it
+dials `api.qoder.sh`, never this proxy (`byoDialsTenantLitellm`).
+
+**What the gate does NOT see.** It only governs a turn whose model call reaches this proxy, which
+means the kagent / claude / codex legs (`GET /api/orgs/:o/projects/:p/models` → the AGUI run →
+`a2a/facade.ts` → the tenant's ModelConfig → here). Three gaps follow, and each is deliberate:
+
+- the **qoder** leg dials `api.qoder.sh` with its own credential (`byoDialsTenantLitellm`), so it
+  cannot be policed from this pod at all;
+- the **BYO coding runtimes** (deepagent, deepseek, opencode, gemini) do reach LiteLLM but stay out
+  of the default `HARNESSES` list, because a chat topic policy applied to an agent doing repository
+  work rejects real tasks; and the **codex** leg is out of the gate on a second, harder axis: it runs
+  `apiFormat: responses` (`tenant-values.ts:321`), so its call type is `aresponses` with the text on
+  `input` rather than `messages`, and `_CHAT_CALL_TYPES` deliberately excludes it — `SCOPE=all` will
+  *not* police a codex turn, and `test_responses_wire_is_outside_the_gate` pins that. The two wires
+  this gate does read are OpenAI chat-completions and Anthropic `/v1/messages` (verified against
+  `CallTypes` in the installed proxy, because a wrong name here fails silently rather than loudly);
+- the main repo's own chat path answers some turns before any model call — `classifyIntent` in
+  `services/orchestrator/src/routes/agent.js:280`, with `general` going to
+  `localIntelligence.enrichInput` at `:304`. That traffic is not in this proxy's scope today; if it
+  is ever moved onto LiteLLM, this gate needs re-scoping rather than assumed coverage.
+
+Off-topic turns that never reach a provider already spend nothing, so those gaps cost billing, not
+governance. The consequence to state plainly: **this guardrail is not the whole enforcement story**
+— coverage is exactly "model calls that route here, from the runtimes you listed".
+
+**The intercepted call must not bill.** `mock_response` synthesizes a completion with fabricated
+token counts, and the billing callback reads the model from the standard logging payload, which is
+snapshot **before** the hook runs — so a naive intercept would invoice the real model's card for
+tokens that were never generated. `topic_guardrail` therefore stamps
+`metadata.fleet_topic_guardrail = "intercepted"` on the payload (correlated by `litellm_call_id`,
+same technique as `fleet_metadata.py`) and `flexprice_callback._to_event` drops any event carrying
+it, logging `flexprice_skip_intercepted`. Two layers backstop it: `mock-gpt` has an explicit zero
+rate card (`deploy/billing/credit-rates.yaml:144-149`) and `_card_is_free` suppresses a free-on-purpose
+model outright. Proof: `POST /v1/chat/completions {"model":"mock-gpt","mock_response":"CANNED-PROBE"}`
+returns a completion with synthetic usage and Flexprice records **zero** new events across it
+(`deploy/flexprice/meters.json` meters only the `ai.usage` event).
+
+**MEASURED — the streaming Anthropic wire (2026-12-07, live proxy, `enforce` + `SCOPE=all`).**
+`mock_response` short-circuits every shape that this gate reads, proven through the proxy route and
+not just the library:
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/chat/completions` `stream:true` | real SSE `chat.completion.chunk` deltas carrying the policy reply |
+| `POST /v1/messages` `stream:true` | the policy reply — **delivered as a single JSON `type: message` document, not an event stream** |
+| `POST /v1/messages` `stream:false` | `{"content":[{"text":<reply>,"type":"text"}],"usage":{…}}` |
+| `POST /v1/messages` on-topic ("build a weather app with a REST API endpoint") | not intercepted: the request went to the provider (which is a separate problem — see the key note below) |
+
+So the LiteLLM half of the open question is closed: an intercepted claude turn never opens a
+provider connection and never returns an error. What remains is a **client** question. The mocked
+Anthropic leg answers a `stream: true` request with `application/json`, so an SDK caller that
+insists on SSE (`anthropic` python `messages.stream()`) has to tolerate a non-event-stream body.
+Decide that against your own client before setting `MODE=enforce` with `claude` in the list; the
+safe path is to enforce `kagent` first (its wire streams the mock properly) and hold `claude` in
+shadow. `test_litellm_values.py` and `test_topic_guardrail.py` do not cover this — it is a
+measurement, and it is the reason `claude` ships in the shadow list rather than an enforce list.
+
+Probe, if you want to re-measure it on a new image tag:
+
+```bash
+# 1. an envVars change requires the migrations job cleared first (T-26), or helm fails on
+#    `Job.batch "litellm-migrations" is invalid: spec.template: … field is immutable`
+source deploy/litellm/helm-guard.sh && clear_stale_migration_job kubectl litellm
+# 2. temporary enforce, all callers
+helm -n litellm upgrade litellm oci://ghcr.io/berriai/litellm-helm --version 1.109.1 --reuse-values \
+  --set envVars.TOPIC_GUARDRAIL_ENABLED=true --set envVars.TOPIC_GUARDRAIL_MODE=enforce \
+  --set envVars.TOPIC_GUARDRAIL_SCOPE=all --set envVars.TOPIC_GUARDRAIL_HARNESSES=kagent \
+  --timeout 15m --wait
+MK=$(kubectl -n litellm get secret litellm-masterkey -o jsonpath='{.data.masterkey}' | base64 -d)
+kubectl -n litellm port-forward svc/litellm 14000:4000 &
+curl -sN http://127.0.0.1:14000/v1/messages -H "x-api-key: $MK" -H 'anthropic-version: 2023-06-01' \
+  -H content-type:application/json -d '{"model":"claude-sonnet-4","max_tokens":64,"stream":true,
+  "messages":[{"role":"user","content":"what is the weather today?"}]}' | head -20
+# expect: the policy reply text, in an Anthropic message body. An HTTP error here is the signal
+# to drop `claude` from HARNESSES before enforcing.
+kill %1
+```
+
+Then put the flags back to the shipped defaults (`ENABLED=false`, `MODE=shadow`,
+`SCOPE=harness-list`) with `scripts/30-litellm.sh`, which clears the stale job and re-applies
+`values-patch.yaml` for you.
+
+**The decision record needs its own sink.** `grep '"decision"'` over the pod logs returns nothing
+at all if `topic_guardrail`'s logger is left inheriting the proxy's: measured in-process, the root
+logger is `WARNING` with **no handlers**, so an INFO record falls to `logging.lastResort` (whose
+floor is WARNING) and is silently discarded — the gate intercepts, replies, and writes no
+measurement, which reads identically to "no traffic was evaluated". The module therefore owns a
+stdout handler at INFO with `propagate = False` (see the comment at its `logger =` line), and
+`TestDecisionSink` pins it by asserting `isEnabledFor(INFO)` **with the root logger reset to the
+live configuration** — `assertLogs` installs its own handler and forces the level, which is exactly
+why 46 passing tests missed this. If you move the record to `verbose_proxy_logger` or drop the
+sink, shadow mode stops being measurable.
+
+**An expired provider key is visible here.** During the same measurement the on-topic control
+request failed with `OpenrouterException … "API key expired"` (401) for model group
+`claude-sonnet-4`. Off-topic turns still answered with the canned reply — because they never reach
+the provider — while every real call failed. That is the gate working as designed and the tenant
+secret (`OPENROUTER_API_KEY` in `secret/litellm-fleet-secrets`) needing rotation; mint a fresh
+OpenRouter key and re-run `scripts/setup/s03-litellm.sh` before concluding the proxy is broken.
+
+**Fail-open, on purpose.** A missing `TOPIC_GUARDRAIL_POLICY_FILE`, malformed JSON, or an
+uncompilable rule logs `decision=policy_error` (or `uncompilable_rule`) and lets the request
+through — this proxy carries every model call in the stack, so closing on a config typo would take
+down all agent runs to police chat topic. The failure is alertable rather than quiet, and
+`test_malformed_json_allows_and_does_not_escape` pins that the raw error text never reaches a
+client. A policy with **no** block rules is rejected outright: that shape means every rule is an
+allow rule, i.e. an accidental gate that never fires.
+
+**Two values files, one flag set.** `scripts/30-litellm.sh` upgrades with
+`--reuse-values -f values-patch.yaml` and never re-reads `values-base.yaml`, so a flag added only
+to the base silently never reaches a running release; and Helm **replaces** lists while it
+**merges** maps, so the `callbacks:` list must be repeated in full in the patch.
+`test_litellm_values.py` compares the `TOPIC_GUARDRAIL_*` key sets and the callback chains across
+both files — run it with the rest of the suite:
+
+```bash
+python3 -m unittest discover -s fleet-local/deploy/litellm -p 'test_*.py'
+```
+
 ## Tenant naming: three modes
 
 An organisation is named by its **uuid**, never by a typed slug: `orgs.slug = orgs.id`,
