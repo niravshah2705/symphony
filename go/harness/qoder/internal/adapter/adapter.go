@@ -29,6 +29,9 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cfg.ApplyEnvironment(input.Environment); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(input.Workspace) || !filepath.IsAbs(input.DurableDir) || !filepath.IsAbs(input.EphemeralDir) {
 		return nil, fmt.Errorf("workspace, durable, and ephemeral directories must be absolute paths")
 	}
@@ -40,8 +43,9 @@ func New(_ context.Context, input Input) (*driver.Driver, error) {
 			return nil, fmt.Errorf("prepare %s directory: %w", directory.name, err)
 		}
 	}
-	// qodercli reads no environment variable for update control, so the adapter adds
-	// nothing here: the image pins the version and Validate asserts it before a turn.
+	// qodercli reads no environment variable of its own: the image pins the version and Validate
+	// asserts it before a turn. QODER_ASK_TOOLS is the harness's, and ApplyEnvironment above turns
+	// it into configuration rather than a flag forwarded to the CLI.
 	return driver.New(driver.Config{
 		Runtime:     cfg,
 		Workspace:   input.Workspace,

@@ -21,14 +21,21 @@ const (
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
 	PinnedQoderVersion = "1.1.97"
+	// AskToolsEnvName is the deployment's override of the ask list. The ADK bundle a BYO
+	// Harness compiles has no field for it, so without this name the question tool would never
+	// park and the CLI would answer its own AskUserQuestion call with an error.
+	AskToolsEnvName = "QODER_ASK_TOOLS"
+	// AskUserToolRule is the CLI's own question tool, spelled as its permission rule.
+	AskUserToolRule = "AskUserQuestion"
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
 // Qoder runtime configuration. Harness authors cannot override these values.
-// qodercli reserves none: its update toggle is a config-file setting, not an
+// qodercli reserves none of its own: its update toggle is a config-file setting, not an
 // environment variable, so the pinned image plus Validate's version assertion is
-// what guarantees the CLI a turn runs against.
-func OwnsEnvironment(string) bool { return false }
+// what guarantees the CLI a turn runs against. QODER_ASK_TOOLS is the harness's own,
+// read by ApplyEnvironment rather than by the CLI.
+func OwnsEnvironment(name string) bool { return name == AskToolsEnvName }
 
 type Config struct {
 	MaxContentLength *int64   `json:"max_content_length,omitempty"`
@@ -43,8 +50,9 @@ type Config struct {
 	ExtraArgs        []string `json:"extra_args,omitempty"`
 	// AskTools switches the turn from unattended to attended, and names what a person is asked
 	// about: tool rules in the CLI's own permission-rule shape, such as "Bash", "Write" or
-	// "mcp__kagent__*". Empty — the default — keeps today's behaviour, where the CLI is started
-	// with every permission bypassed because a headless run has no one to answer.
+	// "mcp__kagent__*". The document leaving it unset is not a decision — ApplyEnvironment then
+	// gates the question tool, which is the product default. An empty list is the decision to run
+	// unattended, because a headless run has no one to answer.
 	//
 	// A non-empty list is an ask rule, not a mode: the qodercli gate was measured on the wire at
 	// 1.1.97, and --permission-mode default on its own asks for nothing (its own safety checks
@@ -172,6 +180,41 @@ func Load(b []byte) (Config, string, error) {
 		return Config{}, "", fmt.Errorf("%w (ADK fallback also failed: %v)", err, adkErr)
 	}
 	return adk, "adk", nil
+}
+
+// ApplyEnvironment compiles QODER_ASK_TOOLS into the ask list, after the configuration document
+// was read, so a deployment can gate a tool without a compiler that has a field for it.
+//
+// The three states are deliberate: a name that is absent leaves the question tool gated, which is
+// the product default and what a BYO bundle cannot express; a list of comma-separated rules gates
+// exactly those tools plus AskUserQuestion, which the driver adds to its rules anyway; and a name
+// set to empty value is the operator's escape hatch back to an unattended run, where nothing parks
+// and the CLI answers its own questions.
+//
+// A list the document itself wrote is kept when the environment says nothing: the compiler's
+// decision outranks a default, but an explicit environment value outranks the compiler.
+func (c *Config) ApplyEnvironment(environment []string) error {
+	value, named := "", false
+	for _, item := range environment {
+		if tool, ok := strings.CutPrefix(item, AskToolsEnvName+"="); ok {
+			value, named = tool, true
+		}
+	}
+	switch {
+	case named && strings.TrimSpace(value) == "":
+		c.AskTools = nil
+	case named:
+		tools := make([]string, 0, strings.Count(value, ",")+1)
+		for _, tool := range strings.Split(value, ",") {
+			if tool = strings.TrimSpace(tool); tool != "" {
+				tools = append(tools, tool)
+			}
+		}
+		c.AskTools = tools
+	case c.AskTools == nil:
+		c.AskTools = []string{AskUserToolRule}
+	}
+	return c.Validate()
 }
 
 func (c Config) Validate() error {

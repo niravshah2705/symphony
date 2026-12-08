@@ -76,6 +76,18 @@ test('the byo rows arrive with their harness, substitution and agent grant', () 
   );
   // The inert key is the whole point: a real credential never enters Harness env.
   assert.equal(byo.deepagent.env.find((e: { name: string }) => e.name === 'OPENAI_API_KEY').value, 'kagent-egress-placeholder');
+  // The default ask list reaches the render, not only the fixtures: unset in the environment,
+  // the qoder harness is still told to park AskUserQuestion for a person.
+  assert.deepEqual(byo.qoder.env.find((e: { name: string }) => e.name === 'QODER_ASK_TOOLS'), {
+    name: 'QODER_ASK_TOOLS',
+    value: 'AskUserQuestion',
+  });
+  // The other BYO harnesses compile an ask list from nowhere, so granting it would advertise a
+  // gate their picker row does not have.
+  assert.equal(
+    byo.deepagent.env.some((e: { name: string }) => e.name === 'QODER_ASK_TOOLS'),
+    false,
+  );
   // `otel` is the fourth name: the byo harnesses advertise the OTLP endpoint, so the
   // telemetry hop is granted beside the credential substitutions.
   assert.deepEqual(values.egress.map((e: { name: string }) => e.name), ['qoder', 'litellm-deepagent', 'litellm-deepseek', 'otel']);

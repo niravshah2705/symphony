@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -97,15 +98,61 @@ func TestAskToolsRejectsAFlagItAlsoSets(t *testing.T) {
 	}
 }
 
-func TestUnattendedByDefault(t *testing.T) {
-	// A BYO ADK bundle carries no ask list, so it runs the turn unattended exactly as before the
-	// attended path existed.
+func TestAskToolsFromEnvironment(t *testing.T) {
+	cases := []struct {
+		name        string
+		document    []string
+		environment []string
+		want        []string
+		wantErr     string
+	}{
+		// A BYO ADK bundle has no field for the ask list, so the default is what makes an
+		// AskUserQuestion call park instead of erroring.
+		{name: "unset", want: []string{AskUserToolRule}},
+		{name: "a named list gates those tools", environment: []string{AskToolsEnvName + "=Bash,Write"}, want: []string{"Bash", "Write"}},
+		{name: "spaces between rules are the operator's", environment: []string{AskToolsEnvName + "=Bash, Write"}, want: []string{"Bash", "Write"}},
+		{name: "an empty value is the unattended escape hatch", environment: []string{AskToolsEnvName + "="}, want: nil},
+		{name: "the environment outranks the document", document: []string{"Write"}, environment: []string{AskToolsEnvName + "=Bash"}, want: []string{"Bash"}},
+		{name: "a rule with a flag is not a rule", environment: []string{AskToolsEnvName + "=Bash -y"}, wantErr: "tool rules"},
+		{name: "the list cannot outgrow the flag", environment: []string{AskToolsEnvName + "=" + strings.Join(repeat("Tool", maxAskTools+1), ",")}, wantErr: "at most"},
+	}
+	for _, tc := range cases {
+		cfg := Production("mock-gpt", "instruction")
+		cfg.AskTools = tc.document
+		err := cfg.ApplyEnvironment(tc.environment)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: ApplyEnvironment = %v, want it to mention %q", tc.name, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: ApplyEnvironment: %v", tc.name, err)
+		}
+		if !slices.Equal(cfg.AskTools, tc.want) {
+			t.Fatalf("%s: ask_tools = %q, want %q", tc.name, cfg.AskTools, tc.want)
+		}
+		if cfg.Asking() != (len(tc.want) > 0) {
+			t.Fatalf("%s: Asking = %v for %q", tc.name, cfg.Asking(), cfg.AskTools)
+		}
+	}
+}
+
+func TestFromADKLeavesTheAskListToTheEnvironment(t *testing.T) {
+	// The bundle shape has no ask field: FromADK names nothing, and the attended default is
+	// ApplyEnvironment's, so one place decides it.
 	cfg, err := FromADK([]byte(adkDocument))
 	if err != nil {
 		t.Fatalf("FromADK: %v", err)
 	}
-	if cfg.Asking() {
-		t.Fatal("an ADK bundle asked for tools it never named")
+	if cfg.AskTools != nil {
+		t.Fatalf("ask_tools = %q, want the bundle to name none", cfg.AskTools)
+	}
+	if err := cfg.ApplyEnvironment(nil); err != nil {
+		t.Fatalf("ApplyEnvironment: %v", err)
+	}
+	if !slices.Equal(cfg.AskTools, []string{AskUserToolRule}) {
+		t.Fatalf("ask_tools = %q, want the question tool gated by default", cfg.AskTools)
 	}
 }
 

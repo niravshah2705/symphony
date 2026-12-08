@@ -55,6 +55,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
       litellmUrl: config.litellmUrl,
       openRouterByok,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
+      qoderAskTools: config.qoderAskTools,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,

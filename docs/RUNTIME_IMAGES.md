@@ -214,20 +214,30 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   because the two arrive on different sink methods.
 - **Unattended tool approval is deliberate and widened on purpose.** These runs are
   headless inside the gVisor sandbox, with no one to answer a tool prompt, so the
-  driver passes `--permission-mode bypass_permissions` (qoder),
+  driver passes `--permission-mode bypass_permissions` (qoder, when its ask list is
+  explicitly emptied — see the next bullet),
   `--approval-mode yolo` (gemini), `--auto` (opencode),
   and `--permission-mode danger-full-access` (dsh).
   Without one of these, every tool the agent reaches for is declined rather than
   executed. The claude harness makes the same choice with
   `--dangerously-skip-permissions`.
-- **`qoder` is the one runtime that can be attended, and none is.** `ask_tools` in its bootstrap document
-  switches the turn from bypass mode to `--permission-prompt-tool stdio`, and the driver answers the
-  CLI's `control_request` from the A2A client's approval or `AskUserQuestion` answer. The pause lives
-  in the CLI process, so it is not a `runtime.PendingTurn` park and a mid-ask Actor restart loses the
-  turn. No upstream compiler emits `ask_tools`, and `parseModelCatalog` refuses a `hitl` claim on any
-  `byo` row (`HITL_CAPABLE_RUNTIMES` is `claude` and `codex`), so every deployed `byo` run is
-  unattended **by design**: approvals ship on the two rows whose harness reads the protected-server
-  list out of its own binding.
+- **`qoder` is the one runtime that can be attended, and by default it is.** `QODER_ASK_TOOLS` — a
+  comma-separated list of qodercli permission rules, read by `qoder/config.ApplyEnvironment` and
+  rendered by the tenant values onto the qoder harness env as a plain `value` (the harness env
+  carries no credential and gets no `valueFrom`; the ask list is a policy knob) — switches the turn
+  from bypass mode to `--permission-mode default --permission-prompt-tool stdio`, and the driver
+  answers the CLI's `control_request` from the A2A client's approval or `AskUserQuestion` answer.
+  The default is `AskUserQuestion`: `config.ts` names it so a normal render carries that rule, a
+  harness that receives no such env applies the same built-in default, and an explicitly empty value
+  is the operator's unattended opt-out. The pause lives in the CLI process, so it is not a
+  `runtime.PendingTurn` park and a mid-ask Actor restart loses the turn: two measured facts say so.
+  `deferred_tool_use` appears in the CLI's own schema as one untyped optional field with nothing in
+  the bundle producing it, so there is no deferral record to replay, and the CLI rejects
+  `--permission-prompt-tool stdio` together with `--input-format stream-json`, so an attended
+  process cannot be resumed by feeding it a stored `tool_result`. What remains is `live` in the
+  catalog: `HITL_CAPABLE_RUNTIMES` lets a qoder row claim the live tier only, and a resume after the
+  process is reaped is refused (`runtime.ErrSessionAbandoned`) rather than paid for with a model turn
+  the human never saw.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`

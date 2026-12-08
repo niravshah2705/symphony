@@ -62,7 +62,7 @@ and the CLI's contract for it is unconfirmed.
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ |
-| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the process, so it is not a `PendingTurn` park; nothing compiles `ask_tools`, and no `byo` row may claim `hitl`, so deployed runs are unattended by design) |
+| HITL approval / subtask pause (`runtime.PendingTurn`) | ✅ | ✅ | ⛔ | ⛔ | ⛔ | ⛔ | ◑ (live-ask tier: the turn pauses inside the CLI process, so it is not a `PendingTurn` park and no restart survives it. The rules it pauses on are `QODER_ASK_TOOLS`, which the tenant renders with `AskUserQuestion` as its default, so a deployed qoder run does wait for a human) |
 | Session / continuation resume | ✅ | ✅ | ✅ (CLI thread) | ✅ (CLI session) | ⛔ | ⛔ | ⛔ |
 | Task cancellation | ✅ | ✅ | ◑ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) | ✅ (proc group) |
 | Subagents (child agents) | ◑ shared local only | ◑ shared-agents, no child-approval | ⛔ | ❓ | ❓ | ❓ | ❓ |
@@ -100,8 +100,9 @@ Notes:
   out of the stream today.
 - `⛔` on HITL is structural, and it is also the shipped decision: these drivers start a fresh
   process per turn and never hand a tool call back for approval — the CLI runs it unattended inside
-  the sandbox. A risk-only gate needs a list of tools to ask about, and the `byo` door has no source
-  for one, so an ask port there would be armed by nothing (see the two-shapes note below).
+  the sandbox. A risk-only gate needs a list of tools to ask about, and on the `byo` door only
+  `qoder` has one (`QODER_ASK_TOOLS`, see the two-shapes note below); the rest of the door has no
+  source for a list, so an ask port there would be armed by nothing.
 - `⛔` on resume means the same fresh process, and that alone does not decide the cell: what decides
   it is whether the CLI keeps its own session state on disk and will re-open it from an id. DeepAgent
   and DeepSeek are `✅` for exactly that reason — each binds the continuation **from the CLI's own id**
@@ -168,17 +169,35 @@ Notes:
   a restart and a resume continues it. `qoder` implements the live tier instead — qodercli's
   `--permission-prompt-tool stdio` writes a `control_request` on stdout and blocks until the driver
   answers on stdin, so the pause lives inside the CLI process. An Actor restart mid-ask therefore
-  loses the turn, and the executor refuses the resume ("runtime has no parked turn to continue")
-  rather than inventing a decision. Two invariants hold that up: `ask_tools` must name at least one
-  rule — projected into `--settings` as `{"permissions":{"ask":[…]}}` inline JSON, because
-  `--permission-mode default` on its own produces no asks at all — and in ask mode the prompt is
-  positional, since `--permission-prompt-tool stdio` conflicts with `--input-format stream-json`.
-  Nothing upstream compiles `ask_tools`, and no `byo` harness materializes `agent.http_tools` into
-  its CLI's MCP config, so the risk-only boundary `claude` draws at protected MCP servers has no
-  counterpart on the `byo` door yet: there is no server there for a gate to gate. That is the shipped
-  choice rather than a backlog item — the `byo` runtimes stay unattended, and a `hitl` claim on such
-  a row is refused by `parseModelCatalog` (`HITL_CAPABLE_RUNTIMES`) so the picker cannot promise a
-  pause the harness will never raise.
+  loses the turn, and `liveTurn.Resume` answers `runtime.ErrSessionAbandoned` once the process is
+  gone rather than re-running a model turn the human never saw. Two invariants hold that up: the
+  `ask` list must name at least one rule — projected into `--settings` as
+  `{"permissions":{"ask":[…]}}` inline JSON, because `--permission-mode default` on its own produces
+  no asks at all — and in ask mode the prompt is positional, since `--permission-prompt-tool stdio`
+  conflicts with `--input-format stream-json`.
+- **Which tools park is `QODER_ASK_TOOLS`.** A comma-separated list of qodercli permission rules,
+  read by `qoder/config.ApplyEnvironment` (which outranks the mounted document) and rendered by
+  `fleet-local/apps/control-plane/src/onboarding/tenant-values.ts` onto the qoder harness env only —
+  as a `value`, never a `valueFrom`: the harness env carries the inert PAT and the endpoint, and the
+  ask list is a policy knob, not a credential. `config.ts` defaults it to `AskUserQuestion` so a
+  normal render names that rule; naming nothing leaves the entry off the harness, which then applies
+  its own `AskUserQuestion` default; naming it empty is the unattended opt-out. The default is `AskUserQuestion` alone, and deliberately not the
+  model's whole tool set: that one already returns `isError` when nothing waits, so a run that never
+  reaches a human is no worse than today, while a `bash` rule with no one attached to the run
+  converts a fast wrong answer into an indefinite hang. Widening the list is an operator choice, to
+  be made knowing a run now blocks until someone answers it.
+- **`AskUserQuestion` is a model tool call, not a permission decision.** The `can_use_tool` frame
+  carries its questions in `input.questions`, so the park is keyed on the tool call id and the answer
+  must echo the parked request id with `{"answers":[{"answer":[…]}]}` in question order — which is
+  what `interrupt.metadata.hitl` carries to the browser and `structuredResume` turns back into the
+  `tool_result`. Free text stays the fallback for any pause whose payload will not parse.
+- Nothing on the `byo` door wires an MCP server into the CLI config, so `ask` rules of the form
+  `mcp__<server>__*` have nothing to gate there, and `templates[].mcp.requireApproval` is marked only
+  for a `durable` row: `requireApproval` is read by the `claude` harness alone
+  (`go/harness/claude/internal/adapter` `approvalServerNames`), so a `live` row that advertised it was
+  a flag no harness would honor. The catalog claim is per mode — `HITL_CAPABLE_RUNTIMES` in
+  `fleet-local/packages/shared`, with `parseModelCatalog` refusing a row whose claimed tier its
+  runtime cannot serve — so the picker can promise a live pause and nothing stronger.
 - The `Subagents` `◑` cells are load-bearing for the pack track, not cosmetic:
   [`egm`](../deploy/kagent/egm) is the first pack whose core workflow *is* a
   fresh-eyes child session (`agents/comprehension.md` etc. mounted at the plugin
@@ -250,7 +269,7 @@ verify against the pinned CLI before trusting; none are asserted at runtime yet)
 |---|---|---|---|
 | OpenCode | `opencode` | `OPENCODE_DISABLE_AUTOUPDATE` — set by the adapter | **no longer proposed — implemented:** the adapter writes `opencode.json` with provider `fleet` (`npm @ai-sdk/openai-compatible`, baseURL/API key as `{env:OPENAI_BASE_URL}` / `{env:OPENAI_API_KEY}` references), `models` keyed by the full `openrouter/…` alias, and agent `fleet` (`mode: primary`, the bundle instruction verbatim); `OPENCODE_CONFIG` points at it and `OPENCODE_DISABLE_PROJECT_CONFIG=1` keeps a repo `opencode.json` from overriding the tenant's model. Driver passes `--model fleet/<alias>` and `--agent fleet` |
 | Gemini CLI | `gemini` | no env: the adapter writes `{"general":{"enableAutoUpdate":false}}` to `$GEMINI_CLI_HOME/.gemini/settings.json` (the CLI treats `GEMINI_CLI_HOME` as the user's home, so a file beside that directory is never read) | `GEMINI_API_KEY`/`GOOGLE_API_KEY`; `GEMINI_SYSTEM_MD` (instruction file the adapter materializes); `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
-| Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy** |
+| Qoder | `qodercli` | none: `autoUpdate` is a config-file setting, and none of the 103 env names the bundle registers is update-related | `QODER_PERSONAL_ACCESS_TOKEN` (token), `QODERCLI_PATH` — **fail closed under proxy**. `QODER_ASK_TOOLS` is read by the harness (`qoder/config.ApplyEnvironment`), not by the CLI, and is a policy knob rather than a credential: see the HITL bullet above |
 
 The column above is *provider env the CLI reads*. What gates a `byo` mount is a different
 thing: whether that runtime's `config` package decodes the ADK bundle at all. All five remaining

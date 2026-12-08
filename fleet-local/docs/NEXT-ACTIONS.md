@@ -215,12 +215,23 @@ billing blind spot). Four PRs, one seam:
   **denial** — never an approval — so an unanswered request cannot park a task
   forever, and the wait is not billed. Thought-part emission, which used to head
   this list, landed with `runtime.EventSink.ReasoningDelta`: `opencode` and
-  `deepseek` mark their thinking blocks with `kagent.dev/a2a/thought`,
-  `claude`/`qoder`/`codex` still carry only the reasoning token count, and `gemini` reports neither.
-  What is still missing is a *source* for the ask list on the `byo` door: nothing
-  compiles `ask_tools` into a bundle, and no `byo` harness materializes
-  `agent.http_tools` into its CLI's MCP config, so there is no server for a
-  risk-only gate to gate (see `docs/HARNESS_CAPABILITY_MATRIX.md`).
+  `deepseek` mark their thinking blocks with `kagent.dev/a2a/thought`, and the claude
+  dialect now does the same for `claude`/`qoder` — the reader dropped the `thinking_delta`
+  and the `assistant` envelope's `thinking` block, so a run that thought all along showed
+  only a token count. `codex` still carries only the reasoning token count and `gemini`
+  reports neither.
+  The *source* for the ask list on the `byo` door is now `QODER_ASK_TOOLS` (`config.ts` defaults it
+  to `AskUserQuestion` → `tenant-values.ts` → the qoder harness env; an explicitly empty value opts
+  out and the run is unattended, and a harness that receives nothing applies the same built-in
+  default). Two halves of the original plan measured out:
+  durable parks for qoder are unreachable — the CLI schema carries `deferred_tool_use` as one
+  untyped optional field nothing in the bundle produces, and it refuses
+  `--permission-prompt-tool stdio` alongside `--input-format stream-json`, so the only way to
+  "resume" a lost ask would be to re-run a turn the human never saw — and no `byo` harness
+  materializes `agent.http_tools` into its CLI's MCP config, so there is still no server for a
+  risk-only gate to gate; `templates[].mcp.requireApproval` is therefore marked only on a
+  `durable` row, because `requireApproval` is read by the claude harness alone
+  (see `docs/HARNESS_CAPABILITY_MATRIX.md`).
 
 The OpenRouter key behind LiteLLM was dead and **was rotated 2026-11-23** into
 `litellm-fleet-secrets` `OPENROUTER_API_KEY` (+ `rollout restart deploy/litellm`);
