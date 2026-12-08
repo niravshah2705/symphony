@@ -58,7 +58,7 @@ publish RBAC (`kagent_rbac.tf`), and `../terraform/kagent.tf` declares no resour
 fronts a UI it does not own. A second `Ingress` for the same host on a different class is allowed by
 the GCE controller, which is why that is possible at all.
 
-## 2. Secrets, before the first apply
+## 2. Secrets: containers, values, mirrors
 
 Terraform creates the **containers**; you (or CI) put values in them, and then the plane's pods read
 them through Kubernetes Secrets that this root does *not* create — no manifest in this repository can
@@ -77,15 +77,19 @@ kube-prometheus-stack's grafana subchart reads both from `admin.existingSecret`
 (`templates/secret.yaml`, `_pod.tpl`). A Secret with only the password renders a pod that starts and
 then refuses every login, which looks like a wrong password rather than a missing key.
 
-Seed, from `deploy/gcp/` (both lists are added to the scripts by D7, so a fresh environment converges):
+Seeding happens **after** §4, not before it: this root declares the containers, so an
+out-of-band `gcloud secrets create` would leave one object in two states and the plane's first
+apply would fail with `ALREADY_EXISTS`. That is the same split the flexprice and litellm roots
+use, and it is why `deploy/gcp/bootstrap.sh` does *not* ensure these three ids. `deploy/gcp/deploy.sh`
+seeds the ones you supply (`GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`,
+`AGENTEVALS_JUDGE_API_KEY`) through its `seed_plane_secret` step, which refuses with this ordering
+hint when the container is missing:
 
 ```bash
-./deploy.sh      # its seed_secret list gains: grafana-admin-user grafana-admin-password agentevals-judge-openai-api-key
-./bootstrap.sh   # its ensure_secret list gains the same three ids
+./deploy.sh   # seeds grafana-admin-user grafana-admin-password agentevals-judge-openai-api-key, once §4 has created them
 ```
 
-Then, once `terraform apply` has created the containers (§4), fill them without the value touching a
-file or your shell history:
+Or by hand, so a value touches neither a file nor your shell history:
 
 ```bash
 printf '%s' "$GRAFANA_ADMIN_USER"     | gcloud secrets versions add grafana-admin-user     --data-file=/dev/stdin
@@ -306,3 +310,45 @@ Both are file edits plus one name:
    refused at plan by the precondition in the file that loads it, which is the point.
 4. Every metric name you reference must already be measured — the rule in `alerts/fleet-agentic.yaml`'s
    header, and the reason there is no `fleet_*` rule anywhere in this root.
+
+## 10. The CI path: `observability_reconcile` in `.github/workflows/deploy.yml`
+
+The same sequence, with the same two-phase shape, in one job that is cloned from
+`litellm_reconcile` and differs in three ways recorded in its own header (no image mirror, no chart
+staging, and the Secret mirror *before* the apply rather than after). It runs on a change under
+`deploy/gcp/terraform-observability/**`, or on a dispatch with `observability_reconcile` — and, unlike
+the other three stacks, **`deploy_all` does not imply it**: every flag in this root is false by
+default, so a forced run that did not name them would plan the plane's deletion rather than its
+update. The destroy-block step says so in its own message, because the plan looks like a teardown
+either way.
+
+Repository variables it reads, all optional — an unset one is not passed, so the module default stays
+authoritative:
+
+| Variable | Reaches | Notes |
+|---|---|---|
+| `OBSERVABILITY_STACK_ENABLED` | `var.stack_enabled` | the master gate; also which steps run at all |
+| `OBSERVABILITY_AGENTEVALS_ENABLED` | `var.agentevals_enabled` | |
+| `OBSERVABILITY_CLOUD_TRACE_ENABLED` | `var.cloud_trace_enabled` | module default is `true` |
+| `TELEMETRY_FRONT_ENABLED` | `var.telemetry_front_enabled` | §5's pairing, first half |
+| `TELEMETRY_VPC_EGRESS_ENABLED` | `var.telemetry_vpc_egress_enabled` | §5's pairing, and the same name in `../terraform` |
+| `OBSERVABILITY_VPC_NETWORK` / `OBSERVABILITY_VPC_SUBNET` | `var.vpc_network` / `var.vpc_subnet` | must equal `../terraform`'s pair |
+| `OBSERVABILITY_CLOUD_RUN_EGRESS_CIDR` | `var.cloud_run_egress_cidr` | the subnet's PRIMARY range, §5 |
+| `OBSERVABILITY_NAMESPACE` / `OBSERVABILITY_AGENTEVALS_NAMESPACE` | `var.namespace` / `var.agentevals_namespace` | defaults `telemetry` / `agentevals` |
+| `OBSERVABILITY_GRAFANA_SECRET_NAME` / `OBSERVABILITY_AGENTEVALS_SECRET_NAME` | the k8s Secret the mirror step writes | must equal `var.grafana_admin_secret_name` / `var.agentevals_judge_secret_name` |
+
+Chart and image pins are **not** variables here: they are the module defaults, and
+`deploy/gcp/observability-infra.test.js` asserts each pin against what fleet-local installs. A bump is
+a commit, reviewed with the parity test, not a repository variable that leaves cloud and kind running
+different charts.
+
+The job never mints a credential and never prints one. On a greenfield run the mirror step is the
+first thing to fail — this root creates the containers, so the values must be seeded after the
+targeted apply that creates them (§2) — and its message names the seeding path rather than
+generating a password the operator will never see.
+
+What the job deliberately does **not** do: set `../terraform`'s `telemetry_otlp_metrics_endpoint` for
+you. The two roots apply in parallel in this workflow, so the front address crosses between them as a
+repository variable that §5 tells you to read off `terraform output -raw otel_otlp_front_metrics_endpoint`
+— not as a job-to-job hand-off that would serialize the whole fleet deploy behind a Helm wait.
+

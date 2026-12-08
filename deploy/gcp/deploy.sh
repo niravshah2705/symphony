@@ -253,6 +253,29 @@ if [ -n "${LANGFUSE_SECRET_KEY:-}" ]; then seed_secret langfuse-secret-key "$LAN
 if [ -n "$EMAIL_SMTP_USER" ]; then seed_secret email-smtp-user "$EMAIL_SMTP_USER"; fi
 if [ -n "$EMAIL_SMTP_PASSWORD" ]; then seed_secret email-smtp-password "$EMAIL_SMTP_PASSWORD"; fi
 
+# The telemetry plane (deploy/gcp/terraform-observability) holds three values, and
+# deploy.sh seeds them only when the operator supplies one. Unlike the containers
+# above, their Secret Manager objects are created by THAT root's apply (secrets.tf) and
+# not by bootstrap.sh — the flexprice and litellm roots own theirs the same way, so
+# pre-creating them here would put one container in two states and make the plane's
+# first apply fail with ALREADY_EXISTS. Seeding therefore requires the apply to have
+# happened, and says so instead of letting a raw gcloud error stand in for the hint.
+# Nothing is generated here, unlike stream-token-secret: a Grafana admin password
+# created by a script and never printed is a lockout, and no workload in the plane needs
+# the container to be populated to boot (the pods that read it fail visibly, per APPLY.md §7).
+seed_plane_secret() { # id, value — refuse to seed a container the plane has not created
+  if ! gcloud secrets describe "$1" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    echo "ERROR: Secret Manager container '$1' does not exist. deploy/gcp/terraform-observability" >&2
+    echo "       creates it (secrets.tf), so apply that root first (APPLY.md §4) — or unset" >&2
+    echo "       the variable to deploy without the plane." >&2
+    exit 1
+  fi
+  seed_secret "$1" "$2"
+}
+if [ -n "${GRAFANA_ADMIN_USER:-}" ];      then seed_plane_secret grafana-admin-user     "$GRAFANA_ADMIN_USER"; fi
+if [ -n "${GRAFANA_ADMIN_PASSWORD:-}" ];  then seed_plane_secret grafana-admin-password "$GRAFANA_ADMIN_PASSWORD"; fi
+if [ -n "${AGENTEVALS_JUDGE_API_KEY:-}" ]; then seed_plane_secret agentevals-judge-openai-api-key "$AGENTEVALS_JUDGE_API_KEY"; fi
+
 enabled_version() {
   gcloud secrets versions list "$1" --project "$PROJECT_ID" \
     --filter='state=ENABLED' --limit=1 --format='value(name)'
@@ -278,6 +301,39 @@ if [ "$EMAIL_SMTP_USER_READY" != "$EMAIL_SMTP_PASSWORD_READY" ]; then
 fi
 [ "$EMAIL_SMTP_USER_READY" = true ] && EMAIL_SMTP_AUTH_ENABLED=true
 TFVARS+=( -var="email_smtp_auth_enabled=${EMAIL_SMTP_AUTH_ENABLED}" )
+
+# kube-prometheus-stack's grafana subchart reads admin-user AND admin-password from ONE
+# Secret (admin.existingSecret), so a half-populated pair is the worst state: the pod
+# becomes ready and then refuses every login, which reads as a wrong password rather than
+# a missing key. A plane that was never applied has NEITHER container, and that is not a
+# misconfiguration — so this gate is silent on a stack with no telemetry plane instead of
+# warning on every deploy.
+GRAFANA_CONTAINERS=0
+for id in grafana-admin-user grafana-admin-password; do
+  gcloud secrets describe "$id" --project "$PROJECT_ID" >/dev/null 2>&1 && GRAFANA_CONTAINERS=$((GRAFANA_CONTAINERS + 1))
+done
+if [ "$GRAFANA_CONTAINERS" = 1 ]; then
+  echo "ERROR: only one of grafana-admin-user / grafana-admin-password exists in Secret Manager." >&2
+  echo "       Both are created together by deploy/gcp/terraform-observability (secrets.tf, on" >&2
+  echo "       stack_enabled) and Grafana reads both keys from one Kubernetes Secret. Re-apply" >&2
+  echo "       that root, or remove the stray container (APPLY.md §2)." >&2
+  exit 1
+elif [ "$GRAFANA_CONTAINERS" = 2 ]; then
+  # Probed inside `if` conditions, not bare assignments: enabled_version has no redirect,
+  # so on an empty container gcloud's non-zero exit would abort the deploy at an assignment.
+  GRAFANA_USER_READY=false
+  if [ -n "$(enabled_version grafana-admin-user 2>/dev/null)" ]; then GRAFANA_USER_READY=true; fi
+  GRAFANA_PASSWORD_READY=false
+  if [ -n "$(enabled_version grafana-admin-password 2>/dev/null)" ]; then GRAFANA_PASSWORD_READY=true; fi
+  if [ "$GRAFANA_USER_READY" != "$GRAFANA_PASSWORD_READY" ]; then
+    echo "ERROR: grafana-admin-user and grafana-admin-password must both have an enabled version (or neither may)." >&2
+    exit 1
+  elif [ "$GRAFANA_PASSWORD_READY" = false ]; then
+    echo "  ! grafana-admin-* have no enabled version: the plane's Grafana will not be loggable" >&2
+    echo "    into. Set GRAFANA_ADMIN_USER + GRAFANA_ADMIN_PASSWORD here, or seed and mirror per" >&2
+    echo "    deploy/gcp/terraform-observability/APPLY.md §2." >&2
+  fi
+fi
 
 # --- 6. Build + push images -------------------------------------------------
 if [ "${SKIP_BUILD:-}" = "1" ]; then

@@ -116,8 +116,8 @@ by the suite:
   `default-model-config`'s `OPENAI_API_KEY` out of the kagent namespace with
   `kubectl` and pipes it into `kubectl create secret` — that path puts a provider
   key through a terminal and creates a second home for a credential this
-  repository already tracks. Seeding (`deploy/gcp/deploy.sh`,
-  `deploy/gcp/bootstrap.sh`) is the supported route.
+  repository already tracks. Seeding (`deploy/gcp/deploy.sh`, after this root's apply has
+  created the containers — see APPLY.md §2) is the supported route.
 
 ## Dashboards and alerts
 

@@ -97,6 +97,17 @@ resource "google_container_node_pool" "observability" {
       condition     = var.node_min_count >= 1
       error_message = "node_min_count must be at least 1: three stateful stores with zonal PVCs cannot be scheduled onto a node that the autoscaler has not created yet."
     }
+    precondition {
+      # var.region and var.zone BOTH default to us-central1 (this root's own defaults),
+      # while the fleet's cluster lives wherever SUBSTRATE_CLUSTER_ZONE says. A caller that
+      # passes only one of the two gets a pool in one region and
+      # google_compute_address.telemetry_ilb — plus the provider's default region — in
+      # another: the address allocates, the Service binds, the firewall opens, and nothing
+      # in-cluster can route to it. Deriving the region from the zone is what a caller that
+      # forgot the flag meant, so refuse the mismatch instead of provisioning it.
+      condition     = substr(var.zone, 0, length(var.region)) == var.region
+      error_message = "var.zone must lie inside var.region: the node pool is zonal (var.zone) and the front's ILB address is regional (var.region), so a mismatch provisions a plane whose producers cannot reach its collector."
+    }
   }
 
   # The cluster is read, so nothing here waits on cluster creation — but the pool

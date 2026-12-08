@@ -70,6 +70,18 @@ on:
         description: "LiteLLM only: permit a plan that deletes resources"
         type: boolean
         default: false
+      observability_reconcile:
+        description: "Reconcile the telemetry plane (otel collector, KPS, Tempo/Loki, judge)"
+        type: boolean
+        default: false
+      observability_plan_only:
+        description: "Observability only: plan without applying"
+        type: boolean
+        default: false
+      observability_allow_destroy:
+        description: "Observability only: permit a plan that deletes resources"
+        type: boolean
+        default: false
 
 # Never run two applies against the same Terraform state at once.
 concurrency:
@@ -100,6 +112,7 @@ jobs:
       run_gke: ${{ steps.plan.outputs.run_gke }}
       run_flexprice: ${{ steps.plan.outputs.run_flexprice }}
       run_litellm: ${{ steps.plan.outputs.run_litellm }}
+      run_observability: ${{ steps.plan.outputs.run_observability }}
     steps:
       - uses: actions/checkout@v6
 
@@ -141,6 +154,14 @@ jobs:
             # role=cluster as the in-cluster provisioner). Its Dockerfile builds from the
             # fleet-local workspace root, so its lockfile is part of the trigger.
             fleet_bff: ['fleet-local/apps/control-plane/**', 'fleet-local/packages/**', 'fleet-local/deploy/bff/Dockerfile', 'fleet-local/package-lock.json']
+            # The telemetry plane. Its values files, dashboards and alert rules are all
+            # under the root (collector.tf and kps.tf read them with file() + a replace()
+            # chain), so one glob covers every artifact a reconcile renders. The plane's
+            # LOCAL oracle — fleet-local/deploy/otel-system.json and the collector ConfigMaps
+            # under fleet-local/deploy/charts/ — is deliberately NOT here: parity is asserted
+            # by deploy/gcp/observability-infra.test.js on every commit, and a kind-side edit
+            # must not be able to roll four GKE Helm releases.
+            observability: ['deploy/gcp/terraform-observability/**']
             root:     ['package.json', 'package-lock.json']
             org:      ['services/org/**']
             settings: ['services/settings/**']
@@ -174,6 +195,9 @@ jobs:
           LITELLM: ${{ steps.filter.outputs.litellm }}
           LITELLM_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.litellm_reconcile }}
           FLEET_BFF: ${{ steps.filter.outputs.fleet_bff }}
+          OBSERVABILITY: ${{ steps.filter.outputs.observability }}
+          OBSERVABILITY_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.observability_reconcile }}
+
         run: |
           set -euo pipefail
           # A shared-code / root-deps change (or a forced run) rebuilds the Node
@@ -243,6 +267,15 @@ jobs:
           run_ll=false
           if [ "$FORCE_ALL" = "true" ] || [ "$LITELLM" = "true" ] || [ "$LITELLM_REQUESTED" = "true" ]; then run_ll=true; fi
 
+          # The telemetry plane is its own stack, and it is the one stack that FORCE_ALL
+          # deliberately does NOT imply. The other three converge on a forced run because their
+          # module defaults describe a stack the fleet always has; this root's flags are off by
+          # default (`stack_enabled = false`, APPLY.md §3), so a forced run whose repository
+          # variables do not name them would plan a reconcile that DELETES an installed plane.
+          # Reconcile it on its own paths, or by dispatch with observability_reconcile.
+          run_obs=false
+          if [ "$OBSERVABILITY" = "true" ] || [ "$OBSERVABILITY_REQUESTED" = "true" ]; then run_obs=true; fi
+
           {
             echo "services=$services"
             echo "spa=$spa"
@@ -250,9 +283,10 @@ jobs:
             echo "run_gke=$run_gke"
             echo "run_flexprice=$run_fp"
             echo "run_litellm=$run_ll"
+            echo "run_observability=$run_obs"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  run_litellm=$run_ll"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  run_litellm=$run_ll  run_observability=$run_obs"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -2264,3 +2298,425 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           terraform output -raw shared_postgres_host | sed 's/^/shared_postgres_host = /'
           terraform output -raw litellm_internal_url | sed 's/^/litellm_internal_url  = /'
+
+  # --------------------------------------------------------------------------
+  # 6. Reconcile the telemetry plane: the OTel collector, kube-prometheus-stack
+  #    (Prometheus + Alertmanager + Grafana), Tempo, Loki and the optional
+  #    agentevals judge. Cloned from litellm_reconcile — auth, cluster creds, the
+  #    same state-prefix shape, init → validate → converge-the-substrate → plan →
+  #    assess → block-destroy → apply → dump → verify — with the differences that
+  #    are real for THIS root:
+  #
+  #      * No image mirror and no chart staging. The collector is a public OCI
+  #        artifact pinned by var.collector_image_digest (collector.tf) and no chart
+  #        here is patched, so there is nothing to build, re-publish, or digest-pin:
+  #        the chart versions are module defaults, and
+  #        deploy/gcp/observability-infra.test.js asserts each pin equals what
+  #        fleet-local installs.
+  #
+  #      * The Secret mirror runs BEFORE the apply, for the same reason litellm's
+  #        does: every release here is atomic + cleanup_on_fail, and
+  #        kube-prometheus-stack's grafana block reads BOTH keys of
+  #        var.grafana_admin_secret_name at pod start. A missing Secret is a pod in
+  #        CreateContainerConfigError that Helm turns into a rolled-back release and
+  #        an empty `helm list` — the failure reads as "the install did nothing".
+  #
+  #      * deploy_all does NOT imply this job (see the changes job). The root's
+  #        flags default to false, so a forced run whose repository variables do not
+  #        name them would plan the deletion of an installed plane.
+  #
+  #    Ordering: terraform-litellm is a hard predecessor for exactly one reason — the
+  #    default var.storage_class, fleet-retained, is created there (APPLY.md §0.3), and
+  #    a binding PVC against a missing StorageClass is a pod stuck Pending that `atomic`
+  #    reports as a Helm timeout. Nothing in this root depends on terraform-flexprice.
+  #    This job does NOT feed ../terraform: the front address that root's telemetry
+  #    pairing consumes is read from `terraform output` and set as a repository variable
+  #    (APPLY.md §5), because the two roots apply in parallel here and a needs: edge would
+  #    serialize the whole fleet deploy behind a multi-minute Helm wait.
+  # --------------------------------------------------------------------------
+  observability_reconcile:
+    needs: [changes, litellm_reconcile]
+    if: |
+      always() &&
+      needs.changes.outputs.run_observability == 'true' &&
+      (needs.litellm_reconcile.result == 'success' || needs.litellm_reconcile.result == 'skipped')
+    runs-on: ubuntu-24.04
+    name: reconcile telemetry plane (gke)
+    concurrency:
+      group: observability-reconcile
+      cancel-in-progress: false
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      OBS_TF_DIR: deploy/gcp/terraform-observability
+      OBS_TF_STATE_PREFIX: substrate/observability
+      OBS_TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      OBS_NAMESPACE: ${{ vars.OBSERVABILITY_NAMESPACE || 'telemetry' }}
+      AGENTEVALS_NAMESPACE: ${{ vars.OBSERVABILITY_AGENTEVALS_NAMESPACE || 'agentevals' }}
+      # Flags, as repository variables rather than dispatch inputs: they describe
+      # per-environment state ("this fleet runs the plane"), not per-run intent. An
+      # UNSET one stays unset in the -var list below (${VAR:+…} skips it) so the module
+      # default remains authoritative instead of being shadowed by a workflow-side copy
+      # of the same decision — and an empty -var for a bool is not valid HCL anyway.
+      STACK_ENABLED: ${{ vars.OBSERVABILITY_STACK_ENABLED }}
+      AGENTEVALS_ENABLED: ${{ vars.OBSERVABILITY_AGENTEVALS_ENABLED }}
+      CLOUD_TRACE_ENABLED: ${{ vars.OBSERVABILITY_CLOUD_TRACE_ENABLED }}
+      FRONT_ENABLED: ${{ vars.TELEMETRY_FRONT_ENABLED }}
+      VPC_EGRESS_ENABLED: ${{ vars.TELEMETRY_VPC_EGRESS_ENABLED }}
+      VPC_NETWORK: ${{ vars.OBSERVABILITY_VPC_NETWORK }}
+      VPC_SUBNET: ${{ vars.OBSERVABILITY_VPC_SUBNET }}
+      CLOUD_RUN_EGRESS_CIDR: ${{ vars.OBSERVABILITY_CLOUD_RUN_EGRESS_CIDR }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cluster credentials
+        run: |
+          set -euo pipefail
+          # No registry login: unlike the litellm job this one pushes nothing. The charts
+          # come from public OCI repos (ghcr.io/prometheus-community, grafana, kagent) and
+          # the collector image is pulled anonymously by the kubelet.
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT_ID"
+
+      - name: Terraform init
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          BUCKET="${OBS_TF_STATE_BUCKET:-${PROJECT_ID}-tfstate}"
+          terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="prefix=$OBS_TF_STATE_PREFIX"
+          STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          if [ "$STATE_COUNT" -lt 1 ]; then
+            echo "::notice::Remote state at gs://$BUCKET/$OBS_TF_STATE_PREFIX is empty — greenfield first apply. Everything in the plan is a create, including the node pool the stores' zonal PVCs need."
+          else
+            echo "State already holds $STATE_COUNT resources"
+          fi
+
+      - name: Validate configuration
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # APPLY.md §3 states the three gates a plan cannot cover. The third —
+          # observability-infra.test.js, which inventories every @@TOKEN@@ against the
+          # replace() chains and the dashboards' UIDs — runs in the test workflow on
+          # every commit; these two are cheap enough to re-assert at deploy time.
+          terraform validate -no-color
+          if [ -n "$(terraform fmt -check -recursive -no-color)" ]; then
+            echo "::error::terraform fmt drifted; run 'terraform fmt -recursive' in $OBS_TF_DIR."
+            terraform fmt -check -recursive -no-color || true
+            exit 1
+          fi
+
+      - name: Build the -var list
+        id: vars
+        run: |
+          set -euo pipefail
+          # One place, so the substrate-targeting step and the plan step cannot drift into
+          # planning two different stacks. Values with a module default are only passed when
+          # an operator set the variable; the chart pins in particular stay module-owned.
+          ARGS="-var=project_id=$PROJECT_ID -var=region=$REGION -var=zone=$ZONE -var=cluster_name=$CLUSTER"
+          [ -n "${STACK_ENABLED:-}" ]        && ARGS="$ARGS -var=stack_enabled=$STACK_ENABLED"
+          [ -n "${AGENTEVALS_ENABLED:-}" ]   && ARGS="$ARGS -var=agentevals_enabled=$AGENTEVALS_ENABLED"
+          [ -n "${CLOUD_TRACE_ENABLED:-}" ]  && ARGS="$ARGS -var=cloud_trace_enabled=$CLOUD_TRACE_ENABLED"
+          [ -n "${FRONT_ENABLED:-}" ]        && ARGS="$ARGS -var=telemetry_front_enabled=$FRONT_ENABLED"
+          [ -n "${VPC_EGRESS_ENABLED:-}" ]   && ARGS="$ARGS -var=telemetry_vpc_egress_enabled=$VPC_EGRESS_ENABLED"
+          [ -n "${VPC_NETWORK:-}" ]          && ARGS="$ARGS -var=vpc_network=$VPC_NETWORK"
+          [ -n "${VPC_SUBNET:-}" ]           && ARGS="$ARGS -var=vpc_subnet=$VPC_SUBNET"
+          # The Direct-VPC source range: the SUBNET's primary CIDR, not a connector range and
+          # not the GKE pods/services secondaries (front.tf's firewall comment, APPLY.md §5).
+          [ -n "${CLOUD_RUN_EGRESS_CIDR:-}" ] && ARGS="$ARGS -var=cloud_run_egress_cidr=$CLOUD_RUN_EGRESS_CIDR"
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+          echo "terraform ${ARGS}"
+
+      - name: Create the pool, namespaces and Secret containers
+        if: env.STACK_ENABLED == 'true'
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # The several-minutes part, run first for the same reason the litellm job targets
+          # its namespaces: the mirror step below needs the namespace to exist, and the whole
+          # apply needs the pool to schedule onto. Nothing that installs a Helm release is
+          # targeted here, so a failure leaves the plane absent rather than half-released.
+          TARGETS=(-target=google_container_node_pool.observability -target=kubernetes_namespace_v1.telemetry -target=google_secret_manager_secret.observability)
+          [ "${AGENTEVALS_ENABLED:-}" = "true" ] && TARGETS+=(-target=kubernetes_namespace_v1.agentevals)
+          # shellcheck disable=SC2086 # the -var list is intentionally word-split
+          terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} "${TARGETS[@]}"
+
+      - name: Mirror the Secret Manager values into the cluster
+        env:
+          # Key -> container, exactly the pairing this root emits as
+          # observability_secret_ids (secrets.tf). Spelled here rather than read from an
+          # output because on a greenfield run the value is not in state when this step runs.
+          GRAFANA_KEYS: admin-user=grafana-admin-user admin-password=grafana-admin-password
+          GRAFANA_SECRET: ${{ vars.OBSERVABILITY_GRAFANA_SECRET_NAME }}
+          JUDGE_KEYS: OPENAI_API_KEY=agentevals-judge-openai-api-key
+          JUDGE_SECRET: ${{ vars.OBSERVABILITY_AGENTEVALS_SECRET_NAME }}
+        run: |
+          set -euo pipefail
+          # Terraform declares Secret NAMES and never a value (secrets.tf records why:
+          # anything with container.admin can read state). This step copies an enabled
+          # version into the Kubernetes Secret the pods reference. It never mints one, and
+          # it never prints a value — each read goes straight into a 0600 file.
+          [ "${STACK_ENABLED:-}" = "true" ] || { echo "plane dark (OBSERVABILITY_STACK_ENABLED unset): nothing to mirror"; exit 0; }
+          DIR="$(mktemp -d)"; chmod 700 "$DIR"; trap 'rm -rf "$DIR"' EXIT
+          G_SECRET="${GRAFANA_SECRET:-grafana-admin-password}"
+          FROM=()
+          for pair in $GRAFANA_KEYS; do
+            key="${pair%%=*}"; id="${pair#*=}"
+            if ! gcloud secrets versions access latest --secret="$id" --project "$PROJECT_ID" > "$DIR/$key" 2>/dev/null; then
+              echo "::error::Secret Manager has no enabled version for $id. Grafana reads both keys of $G_SECRET from one Secret, so a half-populated pair is a pod that starts and then refuses every login (APPLY.md §2, §7). Seed it, or run deploy/gcp/deploy.sh with GRAFANA_ADMIN_USER + GRAFANA_ADMIN_PASSWORD."
+              exit 1
+            fi
+            chmod 600 "$DIR/$key"
+            FROM+=(--from-file="$key=$DIR/$key")
+          done
+          kubectl -n "$OBS_NAMESPACE" create secret generic "$G_SECRET" "${FROM[@]}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          echo "$G_SECRET applied in $OBS_NAMESPACE ($(kubectl -n "$OBS_NAMESPACE" get secret "$G_SECRET" -o jsonpath='{.data}' | wc -c) byte of key names; values not printed)"
+          if [ "${AGENTEVALS_ENABLED:-}" = "true" ]; then
+            J_SECRET="${JUDGE_SECRET:-agentevals-judge}"
+            JFROM=()
+            for pair in $JUDGE_KEYS; do
+              key="${pair%%=*}"; id="${pair#*=}"
+              if ! gcloud secrets versions access latest --secret="$id" --project "$PROJECT_ID" > "$DIR/$key" 2>/dev/null; then
+                echo "::error::Secret Manager has no enabled version for $id; the judge would boot with an empty OPENAI_API_KEY and score nothing, silently (APPLY.md §7)."
+                exit 1
+              fi
+              chmod 600 "$DIR/$key"
+              JFROM+=(--from-file="$key=$DIR/$key")
+            done
+            kubectl -n "$AGENTEVALS_NAMESPACE" create secret generic "$J_SECRET" "${JFROM[@]}" \
+              --dry-run=client -o yaml | kubectl apply -f -
+            echo "$J_SECRET applied in $AGENTEVALS_NAMESPACE"
+          fi
+
+      - name: Install the operator and wait for its CRDs
+        if: env.STACK_ENABLED == 'true'
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # APPLY.md §4's second pass: alerts.tf is a kubectl_manifest of a custom type, and
+          # the CRDs that define that type arrive with helm_release.kps. Targeting the release
+          # first is what keeps the full plan below from failing on
+          # "failed to discover API for this object".
+          # shellcheck disable=SC2086
+          terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} -target=helm_release.kps
+          kubectl -n "$OBS_NAMESPACE" wait --for=condition=Established --timeout=300s \
+            crd/prometheusrules.monitoring.coreos.org \
+            crd/servicemonitors.monitoring.coreos.org \
+            crd/podmonitors.monitoring.coreos.org
+
+      - name: Plan
+        working-directory: ${{ env.OBS_TF_DIR }}
+        env:
+          PLAN_ONLY: ${{ inputs.observability_plan_only }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
+          else echo "apply=true" >> "$GITHUB_OUTPUT"; MODE="plan + apply"; fi
+          echo "$MODE" > /tmp/obs-mode
+          # shellcheck disable=SC2086
+          terraform plan -refresh=true -input=false ${{ steps.vars.outputs.args }} -out=obs.tfplan
+          terraform show -json obs.tfplan > obs.json
+          {
+            echo "## Terraform plan — telemetry plane (GKE)"
+            echo ""
+            echo "Mode: **$MODE** · stack \`${STACK_ENABLED:-module default (false)}\` · judge \`${AGENTEVALS_ENABLED:-module default (false)}\` · front \`${FRONT_ENABLED:-module default (false)}\`"
+            echo ""
+            echo '```'
+            terraform show -no-color obs.tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assess the plan
+        id: plan
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          ADD="$(jq '[.resource_changes[]? | select(.change.actions | index("create"))] | length' obs.json)"
+          CHANGE="$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' obs.json)"
+          DESTROY="$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' obs.json)"
+          {
+            echo "add=$ADD"
+            echo "change=$CHANGE"
+            echo "destroy=$DESTROY"
+            echo "changed=$(( ADD + CHANGE + DESTROY ))"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/obs-mode)" != "plan + apply" ]; then
+            echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the plane is NOT converged."
+          fi
+          if [ "$DESTROY" -gt 0 ] && [ "${STACK_ENABLED:-}" != "true" ]; then
+            echo "::warning::The plan deletes $DESTROY object(s) while OBSERVABILITY_STACK_ENABLED is unset. If this fleet HAS a plane, that is the cause: the flag defaults to false, so the plan is asking to take the plane down, not to update it. Set the variable, not the allow-destroy input."
+          fi
+
+      - name: Block a destroying apply
+        if: inputs.observability_plan_only != 'true'
+        env:
+          DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
+          ALLOW_DESTROY: ${{ inputs.observability_allow_destroy }}
+        run: |
+          set -euo pipefail
+          if [ "$DESTROY_COUNT" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::The plan destroys $DESTROY_COUNT resource(s). Most often this is an unset OBSERVABILITY_STACK_ENABLED (the flag defaults to false, so the plane is being asked to leave) rather than an intended teardown — check the variable first. Re-run with observability_reconcile + observability_allow_destroy only if it is intended, and read $OBS_TF_DIR/APPLY.md §8 for what a destroy keeps (the stores' PVCs survive on Retain; the node pool does not)."
+            exit 1
+          fi
+
+      - name: Apply
+        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: terraform apply -input=false -auto-approve obs.tfplan
+
+      - name: Dump why the cluster is unhappy
+        if: failure()
+        run: |
+          set +e
+          # atomic + cleanup_on_fail removes a failed release, so the evidence is in the pods
+          # and events, not in `helm list`. The judge lives in a second namespace and its
+          # Secret is mirrored there, so cover both.
+          for ns in "$OBS_NAMESPACE" "$AGENTEVALS_NAMESPACE"; do
+            echo "===== $ns ====="
+            kubectl -n "$ns" get pods -o wide
+            kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -60
+            kubectl -n "$ns" get pvc
+          done
+          for job in $(kubectl -n "$OBS_NAMESPACE" get job -o name 2>/dev/null); do
+            echo "--- $job ---"; kubectl -n "$OBS_NAMESPACE" logs "$job" --all-containers --tail=40
+          done
+          helm -n "$OBS_NAMESPACE" list
+          helm -n "$AGENTEVALS_NAMESPACE" list 2>/dev/null
+
+      - name: Verify the plane answers
+        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # Every check below is a claim that is otherwise only visible as a panel saying
+          # "no data" (APPLY.md §6). The plane failing loudly here is the difference between
+          # an install and an install that meters nothing.
+          helm -n "$OBS_NAMESPACE" list
+          # The operator Deployment is <fullnameOverride>-operator and the Prometheus
+          # StatefulSet is <fullnameOverride>-prometheus (values/kps/base.yaml's
+          # fullnameOverride = local.kps_release_name), which is why both names are read from
+          # that one local rather than spelled from the release name here.
+          kubectl -n "$OBS_NAMESPACE" rollout status deploy/fleet-kps-operator --timeout=300s
+          kubectl -n "$OBS_NAMESPACE" rollout status statefulset/fleet-kps-prometheus --timeout=600s
+          kubectl -n "$OBS_NAMESPACE" rollout status deploy/otel-collector --timeout=300s
+          # The monitors were READ, not merely created: this is the selector contract, and
+          # the object being compared is the running Prometheus spec, not the values file.
+          # Both sides go through the same jq normalisation, and sorted: a JSON object has no
+          # key order, so a positional comparison would fail on a two-label map that happened
+          # to serialise differently — a check that fails for the wrong reason is worse than
+          # no check, because it gets deleted.
+          kubectl -n "$OBS_NAMESPACE" get servicemonitors,podmonitors
+          SELECTOR="$(kubectl -n "$OBS_NAMESPACE" get prometheus -o json | jq -r \
+            '.items[0].spec.serviceMonitorSelector.matchLabels | to_entries | map("\(.key)=\(.value)") | sort | join(",")')"
+          EXPECTED="$(terraform output -json monitor_selector_labels | jq -r \
+            'to_entries | map("\(.key)=\(.value)") | sort | join(",")')"
+          if [ "$SELECTOR" != "$EXPECTED" ]; then
+            echo "::error::Prometheus's serviceMonitorSelector is '$SELECTOR', not the '$EXPECTED' this root publishes; every monitor it created is ignored."
+            exit 1
+          fi
+          echo "monitor selector matches: $SELECTOR"
+          # Grafana's sidecar must have found all four dashboards. An empty list with no
+          # error is the label mismatch (base.yaml sidecar.dashboards.label/labelValue vs the
+          # ConfigMap labels in dashboards.tf), which is otherwise a silent dark UI.
+          kubectl -n "$OBS_NAMESPACE" rollout status deploy/fleet-kps-grafana --timeout=300s
+          FOUND="$(kubectl -n "$OBS_NAMESPACE" logs deploy/fleet-kps-grafana -c grafana-sc-dashboard --tail=200 \
+            | grep -c 'Found dashboards' || true)"
+          DASH="$(kubectl -n "$OBS_NAMESPACE" get cm -l 'grafana_dashboard=1' -o name | wc -l | tr -d ' ')"
+          echo "grafana-sc-dashboard poll cycles: $FOUND · labelled dashboard ConfigMaps: $DASH"
+          [ "$DASH" -ge 4 ] || { echo "::error::Only $DASH dashboard ConfigMaps carry grafana_dashboard=1; the sidecar cannot import what it cannot select."; exit 1; }
+          # Targets and series, through the in-cluster Prometheus (no public front exists).
+          kubectl -n "$OBS_NAMESPACE" port-forward svc/fleet-kps-prometheus 19090:9090 >/tmp/obs-pf.log 2>&1 &
+          PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT
+          for i in $(seq 1 45); do curl -sf http://127.0.0.1:19090/-/ready >/dev/null 2>&1 && break; sleep 2; done
+          UP="$(curl -s http://127.0.0.1:19090/api/v1/targets | jq -r '[.data.activeTargets[] | select(.health=="up") | .labels.job] | length')"
+          TOTAL="$(curl -s http://127.0.0.1:19090/api/v1/targets | jq -r '.data.activeTargets | length')"
+          echo "targets: $UP/$TOTAL up"
+          [ "$TOTAL" -gt 0 ] || { echo "::error::Prometheus has no active targets: the monitors this root creates are not being read."; exit 1; }
+          # The Fleet rule group must be loaded, and the stores' own series must exist.
+          curl -s http://127.0.0.1:19090/api/v1/rules | jq -e '[.data.groups[].rules[].name] | map(startswith("Fleet")) | any' >/dev/null \
+            || { echo "::error::No Fleet-prefixed alert rules are loaded; alerts.tf's PrometheusRule did not reach the operator."; exit 1; }
+          curl -s 'http://127.0.0.1:19090/api/v1/query?query=count({__name__=~"otelcol_.*"})' | jq -e '.data.result | length > 0' >/dev/null \
+            || echo "::warning::No otelcol_* series yet. The collector's internal telemetry takes a scrape interval to appear; re-check after a minute if this is the first apply."
+          # Loki and Tempo, through the Service rather than a workload name: each chart
+          # derives its StatefulSet name from its own helpers, and it is the address the
+          # collector and Grafana dial (main.tf's tempo_service / loki_service) that has to be
+          # live. /ready is the ring-healthy probe both charts ship.
+          for target in "loki 3100" "tempo 3200"; do
+            set -- $target
+            SVC="$1"; PORT="$2"
+            kubectl -n "$OBS_NAMESPACE" get svc "$SVC" >/dev/null 2>&1 || continue
+            kubectl -n "$OBS_NAMESPACE" port-forward "svc/$SVC" "1$PORT:$PORT" >/tmp/obs-$SVC-pf.log 2>&1 &
+            SP=$!
+            READY=""
+            for i in $(seq 1 30); do curl -sf "http://127.0.0.1:1$PORT/ready" >/dev/null 2>&1 && { READY=yes; break; }; sleep 2; done
+            kill "$SP" 2>/dev/null || true
+            [ -n "$READY" ] || { echo "::error::$SVC never answered /ready on :$PORT — the collector writes to it and Grafana reads from it, so the store is the plane's silent half. APPLY.md §7."; exit 1; }
+            echo "$SVC /ready OK"
+          done
+          # The front, when it is on: the BOUND address, read back from the Service rather
+          # than from the input (APPLY.md §5 — the Service can hold an annotation naming an
+          # address the load balancer never claimed).
+          if [ "${FRONT_ENABLED:-}" = "true" ]; then
+            BOUND="$(kubectl -n "$OBS_NAMESPACE" get svc otel-collector-ilb -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+            PLANNED="$(terraform output -raw otel_otlp_front_ip)"
+            [ -n "$BOUND" ] || { echo "::error::svc/otel-collector-ilb has no bound address; a Cloud Run producer would push into nothing. Check the ILB annotation and the subnet (APPLY.md §5)."; exit 1; }
+            [ "$BOUND" = "$PLANNED" ] || { echo "::error::svc/otel-collector-ilb bound $BOUND but terraform publishes $PLANNED. ../terraform's telemetry_otlp_metrics_endpoint must be re-read from this output."; exit 1; }
+            echo "front bound at $BOUND; metrics endpoint: $(terraform output -raw otel_otlp_front_metrics_endpoint)"
+          fi
+
+      - name: What is still the operator's job
+        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
+        working-directory: ${{ env.OBS_TF_DIR }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Telemetry plane: not done by this job"
+            echo ""
+            echo "* **No producer points here yet by its own choice.** The Actors'"
+            echo "  \`OTEL_EXPORTER_OTLP_ENDPOINT\`, the \`egress\` grant naming the collector"
+            echo "  origin, and \`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT\` are"
+            echo "  installer-owned Helm values — no root in this repository declares an OTLP"
+            echo "  variable for them (APPLY.md §1). Feed them"
+            echo "  \`terraform output -raw otel_collector_otlp_http_base_url\`."
+            echo "* **Cloud Run needs the front address set by hand, in one pair.**"
+            echo "  \`gh variable set TELEMETRY_OTLP_METRICS_ENDPOINT --body \"\$(terraform output -raw otel_otlp_front_metrics_endpoint)\"\`"
+            echo "  and \`TELEMETRY_VPC_EGRESS_ENABLED=true\`, or neither: the endpoint without"
+            echo "  the \`vpc_access\` block is an unreachable dial and the block without the"
+            echo "  endpoint resolves to nothing (deploy/gcp/gateway-vpc-egress.test.js)."
+            echo "* **Nothing samples.** There is no probabilistic or tail-sampling processor"
+            echo "  in values/otel-collector/base.yaml and no knob in either root; volume is"
+            echo "  controlled at the producer (var.capture_content and the agent env), which"
+            echo "  is why a busy fleet's first dial is the collector's memory limit."
+            echo "* **The collector's NetworkPolicy is admitted, not enforced,** until"
+            echo "  ../terraform-substrate-gke stops shipping \`network_policy_config { disabled = true }\`"
+            echo "  (gke.tf:56). Until then the firewall in front.tf is the only real boundary."
+            echo "* **The judge is dark by default.** OBSERVABILITY_AGENTEVALS_ENABLED=true adds"
+            echo "  the namespace, the release, the dashboard row and the alert group; its key is"
+            echo "  the org's LiteLLM virtual key, never a copy of kagent's default-model-config."
+          } >> "$GITHUB_STEP_SUMMARY"
+          terraform output -raw otel_collector_otlp_http_base_url | sed 's/^/collector (in-cluster)  = /'
+          terraform output -raw otel_otlp_front_metrics_endpoint  | sed 's/^/front (metrics)       = /'
+          terraform output -raw observability_node_tag            | sed 's/^/pool network tag      = /'
+          terraform output -raw grafana_url                       | sed 's/^/grafana (port-forward) = /'
+

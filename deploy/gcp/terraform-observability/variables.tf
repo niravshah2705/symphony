@@ -296,7 +296,7 @@ variable "agentevals_otlp_port" {
 }
 
 variable "agentevals_judge_secret_name" {
-  description = "Kubernetes Secret the judge reads its model credential from (CI mirrors it; Terraform declares the NAME only). Not the blog's literal copy step: the blog pipes kagent's default-model-config OPENAI_API_KEY into the agentevals namespace, which puts a raw provider key in a second namespace with a second rotation path. Here the key is the org's LiteLLM virtual key from the vault, and the only in-cluster Secret is the single name the Deployment references. Needs seed_secret/ensure_secret in deploy/gcp/{deploy,bootstrap}.sh."
+  description = "Kubernetes Secret the judge reads its model credential from (CI mirrors it; Terraform declares the NAME only). Not the blog's literal copy step: the blog pipes kagent's default-model-config OPENAI_API_KEY into the agentevals namespace, which puts a raw provider key in a second namespace with a second rotation path. Here the key is the org's LiteLLM virtual key from the vault, and the only in-cluster Secret is the single name the Deployment references. This root creates the Secret Manager container; deploy/gcp/deploy.sh seeds its value (AGENTEVALS_JUDGE_API_KEY) once the apply has happened."
   type        = string
   default     = "agentevals-judge"
 }

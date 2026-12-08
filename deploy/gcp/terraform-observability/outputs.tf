@@ -107,11 +107,12 @@ output "monitor_selector_labels" {
   value       = local.monitor_selector
 }
 
-# The Secret containers CI mirrors values into. Emitted as a map rather than as names sprinkled
-# across outputs because deploy/gcp/deploy.sh's seed step and bootstrap.sh's ensure step both need
-# the k8s-Secret-key -> Secret-Manager-id pairing, and one printed map is the shape a script can
-# read without hard-coding ids. Terraform declares NAMES only; no value ever appears in state, an
-# output, or a plan (../terraform/versions.tf records why that is a rule and not a preference).
+# The Secret containers this root owns, and the k8s Secret/key each one fills. Emitted as a map
+# rather than as names sprinkled across outputs because deploy/gcp/deploy.sh's seed step and the CI
+# mirror step both need the k8s-Secret-key -> Secret-Manager-id pairing, and one printed map is the
+# shape a script can read without hard-coding ids. Terraform declares NAMES only; no value ever
+# appears in state, an output, or a plan (../terraform/versions.tf records why that is a rule and
+# not a preference).
 output "observability_secret_ids" {
   description = "Map of \"<kubernetes Secret name>.<key>\" to the Secret Manager id holding that key's value."
   value       = local.observability_secret_ids
