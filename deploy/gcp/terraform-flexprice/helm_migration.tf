@@ -18,11 +18,14 @@
 # so it is not in the release manifest and Terraform will never diff it: what
 # makes it converge is `wait_for_jobs` below.
 #
-# Which is the point. The migration Job's init containers wait on
-# `flexprice-postgres:5432` and friends, and those Services exist because release 1
-# created them — the dependency below is the reason this split exists at all, and
-# it is the cold-cluster deadlock that scripts/flexprice-helm.js breaks by
-# re-installing one release four times.
+# Which is the point. The migration Job's init containers wait on the ClickHouse,
+# Kafka and Redis Services that release 1 created — the dependency below is the reason
+# this split exists at all, and it is the cold-cluster deadlock that
+# scripts/flexprice-helm.js breaks by re-installing one release four times. Postgres is
+# the exception since the shared database: it is waited on too, but it comes from
+# ../terraform-litellm/stores.tf and must exist BEFORE this root is applied (APPLY.md
+# orders it). Waiting on a Service no release in this namespace creates is a Job that
+# polls to its deadline and fails.
 #
 # The Temporal namespace registration lives HERE rather than in the app release
 # for the same ordering reason: the worker's first act is
@@ -68,6 +71,12 @@ resource "helm_release" "flexprice_migration" {
       local.flexprice_stores_elsewhere,
       {
         image = local.flexprice_image_ref
+
+        # The shared fleet-postgres, same as the other two releases: this release
+        # renders the migration Job, whose wait-for-postgres init containers resolve
+        # `flexprice.postgresHost`. Omitting the pair here is a Job that polls a
+        # Service nobody created while the app boots against the right one.
+        env = local.flexprice_postgres_env
 
         migration = {
           enabled = true

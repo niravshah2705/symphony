@@ -1,8 +1,11 @@
 # Copy to terraform.tfvars and adjust.
 #
-# These are the module defaults, with the two values that have no sensible
-# default filled in. Nothing here is a transcription of a running cluster: the
-# module has never been applied, which is the honest state of this file.
+# These are the module defaults spelled out, plus the inputs whose default is empty
+# because only an operator can answer them (the image tag and digest, the ACME
+# contact). project_id is the only variable with no default at all. Nothing here is a
+# transcription of a running cluster: the module has never been applied, which is the
+# honest state of this file. deploy/gcp/litellm-infra.test.js keeps this list against
+# variables.tf.
 
 project_id   = "adlc-9e72f"
 region       = "asia-south1"
@@ -14,11 +17,14 @@ cluster_name = "substrate-multitenant"  # read, never created — owned by ../te
 # chart_version is OURS (a patched chart is not the upstream chart), and it must
 # equal the version CI packaged and pushed; the tag is what the migration Job's
 # name hash reads, so leave it empty and a schema bump can silently not run.
-chart_version = "1.10.0+fleet.1"
+chart_version = "1.12.1+fleet.1"
 image_tag     = "v2.1.48-fleet1"
 image_digest  = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
-# Empty keeps upstream docker.io references for the five infrastructure images.
+# Empty keeps upstream docker.io references for the images this root pulls:
+# clickhouse-server, cp-kafka and redis (the chart), plus the postgres:15.3 and
+# temporalio/auto-setup clients in the extras Jobs — the latter is a psql client
+# against the shared server, not a database this root runs.
 # Set it to an Artifact Registry mirror prefix when anonymous per-IP pull
 # throttling actually starts failing pods into ImagePullBackOff.
 image_registry_prefix = ""
@@ -37,10 +43,18 @@ node_max_count     = 3
 # `helm.sh/resource-policy: keep`. Renaming it after the first apply orphans the
 # PVCs that reference the old name, so it is effectively immutable.
 storage_class_name = "flexprice-retained"
-postgres_size      = "5Gi"
 clickhouse_size    = "5Gi"          # the one that grows: usage events land here
 kafka_size         = "5Gi"
 redis_size         = "1Gi"
+
+# --- Database -----------------------------------------------------------------
+# The metadata Postgres is NOT provisioned here: ../terraform-litellm owns the
+# StatefulSet, its 20Gi volume and its size variable (var.postgres_size over
+# there). This root only dials it, so a relocation is these two inputs plus
+# re-seeding the password container. Leave the host at the default unless the
+# sibling root is applied in another namespace.
+postgres_host = "fleet-postgres.shared-stores.svc.cluster.local"
+postgres_port = "5432"
 
 # --- Public front ---------------------------------------------------------------
 # Empty deploys the stack with no public listener, which is the correct first

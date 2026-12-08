@@ -4,8 +4,10 @@ This root installs and reconciles the same FlexPrice stack that
 `scripts/flexprice-helm.js` installs into a `kind` cluster on a workstation. It
 does not create the cluster: it reads the existing `substrate-multitenant`
 cluster (`../terraform-substrate-gke`) with a data source and installs into it,
-the way `../terraform-substrate-gke/agentgateway.tf` installs LiteLLM and that
-root's fronts build their Gateways. The side-by-side mapping of every local
+the same way `../terraform-litellm` installs the LiteLLM proxy into that cluster.
+That sibling root also owns the Postgres this stack boots against — see
+"The database is not here" below.
+The side-by-side mapping of every local
 script step to its GKE counterpart — and the deliberate deviations — is
 [`docs/FLEXPRICE_LOCAL_TO_GKE.md`](../../../docs/FLEXPRICE_LOCAL_TO_GKE.md);
 the local dev stack itself is unchanged and stays the measured shape
@@ -34,16 +36,23 @@ under AGPL" is a legal question, not an engineering one. It is recorded as quest
 
 Three `helm_release`s of one chart in one namespace, plus two `kubectl_manifest`
 Jobs, plus the front. They are three because a single install puts the migration
-Job's pre-install hook ahead of the Postgres Service it waits for and a cold
-cluster deadlocks — the header of `scripts/flexprice-helm.js` records exactly
+Job's pre-install hook ahead of the ClickHouse/Kafka Services its `wait-for-*`
+init containers probe, and a cold cluster deadlocks — the header of
+`scripts/flexprice-helm.js` records exactly
 that, and solves it by re-installing one release four times. Terraform solves it
 with `depends_on` instead, which lets each release's values stay stable:
 
 | Release | Enables | Renders |
 |---|---|---|
-| `flexprice-infra` | the four stores, `dataProtection.retainStorage`, the ServiceAccount | Postgres, ClickHouse, Kafka, Redis StatefulSets + Services, the `flexprice-retained` StorageClass, the SA |
+| `flexprice-infra` | the three stores (`clickhouse`/`kafka`/`redis`), `dataProtection.retainStorage`, the ServiceAccount | ClickHouse, Kafka, Redis StatefulSets + Services, the `flexprice-retained` StorageClass, the SA — **no Postgres** (`postgres.external.enabled: true`, see "The database is not here") |
 | `flexprice-migration` | `migration.enabled=true`, `asHook=false` | the `-migration` ServiceAccount + the one-shot migration Job, and Temporal's `default` namespace bootstrap Job |
 | `flexprice-app` | `api`/`consumer`/`worker` | the three app Deployments and `flexprice-api` |
+
+Three stores, not four: the metadata database is not this root's to render, and the
+migration Job's `wait-for-postgres` init container therefore dials a Service that
+another root creates. That is a cross-root ordering, not a chart one, and CI holds it:
+`flexprice_reconcile` declares `needs: [changes, litellm_reconcile]`
+(`APPLY.md` §3).
 
 Each release renders a name exactly once, so `helm.sh/resource-policy` cannot
 conflict across them, and `fullnameOverride: flexprice` keeps every object name
@@ -62,6 +71,35 @@ recreate dance; their cost is that a failed apply leaves nothing in-cluster to
 inspect, which is why `APPLY.md` tells you to have CI dump pod status and events.
 The migration release adds `wait_for_jobs`: `--wait` on its own does not treat a
 completed Job as ready, and that release is nothing but Jobs.
+
+## The database is not here
+
+FlexPrice's metadata Postgres and LiteLLM's spend log are **one** server, and it is
+owned by `../terraform-litellm`: a StatefulSet `fleet-postgres` in its own namespace
+`shared-stores`. This root therefore ships `postgres.external.enabled: true` in
+`values/base.yaml`, which is not a preference but the chart's off-switch —
+`templates/infra/postgres.yaml` renders its Service + StatefulSet only when BOTH
+`postgres.external.enabled` and `postgresql.enabled` are false. The reasons the split
+is worth the extra root are in that README; the ones that land here:
+
+* **One address, one source.** `flexprice.postgresHost` prefers
+  `.Values.env.FLEXPRICE_POSTGRES_HOST` over `postgres.host`, and that same helper is
+  what the migration Job's wait containers dial — so `var.postgres_host` is injected as
+  an env pair (`FLEXPRICE_POSTGRES_HOST` / `FLEXPRICE_POSTGRES_READER_HOST`) into
+  **all three** releases rather than written into the values file.
+* **One password.** The Secret Manager container here is retired: `flexprice-secrets`
+  keeps the key name `postgres-password`, because that is what the chart's templates
+  reference literally, but CI fills it from the sibling root's
+  `fleet-postgres-password`. Rotation is one edit.
+* **`terraform destroy` here cannot take the database down.** That is the point of
+  `shared-stores` as the ownership boundary: re-installing or destroying this root
+  must not be able to delete the tables an LLM gateway is still writing.
+
+`../terraform-litellm/APPLY.md` §1 covers the ordering and the one-time relocation of
+an existing `flexprice-postgres` install (`pg_dumpall` → shared → restore, which no
+plan should be able to trigger). The two roots' names are pinned against each other by
+`deploy/gcp/litellm-infra.test.js`; the flexprice-side half by
+`deploy/gcp/flexprice-infra.test.js`.
 
 ## What we stage, and why it is honest
 
@@ -137,7 +175,9 @@ entry and the `helm_release` all carry the same claim about what it is.
 
 `restricted` refuses the postgres, redis, kafka and temporal pods outright (they
 run as uid 0 or need `SETGID`/`CHOWN`). The namespace therefore enforces
-`baseline` and only `warn`/`audit` at `restricted`. This is a real reduction
+`baseline` and only `warn`/`audit` at `restricted` — and the same posture is set on
+`shared-stores` by the sibling root, so the database that is no longer rendered here
+is not silently less hardened either. This is a real reduction
 compared with the cluster default and it is documented rather than hidden: the
 alternative is a namespace where the databases cannot start.
 
@@ -152,7 +192,13 @@ with two owners is a conflicting field manager.
 
 The plan said "regional class"; on `asia-south1-a` a regional PD StorageClass is
 not available on a zonal cluster, so this is `pd-ssd` and that deviation is
-intentional. Sizes mirror the local shape (pg 5Gi, CH 5Gi, Kafka 5Gi, Redis 1Gi).
+intentional. Sizes mirror the local shape (CH 5Gi, Kafka 5Gi, Redis 1Gi). The
+Postgres claim is not in that list: the shared database's volume is
+`var.postgres_size` (20Gi, expand-only) on **that** root's own `fleet-retained`
+class, declared in `../terraform-litellm/stores.tf`. Two StorageClasses, because one
+class with two Terraform owners is a conflicting field manager — and
+`deploy/gcp/flexprice-infra.test.js` fails if this root ever declares one named the
+same.
 
 ## Node pool
 
@@ -164,12 +210,22 @@ never appear in `.github/workflows/substrate-cluster-power.yml`'s
 at 03:00, and a parked pool holding a quorum does not come back as a quorum.
 `deploy/gcp/flexprice-infra.test.js` pins that absence rather than trusting it.
 The cost of all this is a fourth always-on node on a cluster whose other pools
-sleep; review it against the cluster's power budget before leaving this running.
+sleep — and a fifth once `../terraform-litellm` is applied, since the gateway runs on
+its own pool for the same reason (that pool is where the shared Postgres schedules).
+Review both against the cluster's power budget before leaving this running.
 
 ## Secrets
 
-Five Secret Manager **containers** (`secrets.tf`) hold no versions in state, the
-same rule `../terraform-substrate-gke/agentgateway.tf` follows. CI reads the
+Four Secret Manager **containers** of this root's own, plus one it reads: the
+`postgres-password` key of `flexprice-secrets` is mirrored from the sibling root's
+`fleet-postgres-password`, so `local.flexprice_shared_secret_ids` is kept separate
+from `local.flexprice_secret_ids` and CI iterates the merge. The container
+`flexprice-postgres-password` is **retired** rather than kept as an alias: one
+credential in two containers is two rotation paths, and a version bump applied to
+only one of them is a half-applied rotation that surfaces as an auth failure on the
+side nobody restarted. None of them hold
+versions in state, the same rule `../terraform-substrate-gke/agentgateway.tf`
+follows. CI reads the
 enabled versions and applies the Kubernetes Secret `flexprice-secrets`
 out-of-band; `secrets.existingSecret` in `values/base.yaml` points the chart at
 it. The plane API keys are minted by `scripts/flexprice-provision.js`, never by
@@ -211,9 +267,9 @@ main.tf            data source for the existing cluster; endpoint/CA/token; 3 k8
 variables.tf       every input, with the rationale inline
 node_pool.tf       flexprice-pool (min 1)
 namespaces.tf      flexprice namespace + PodSecurity labels
-secrets.tf         five Secret Manager containers
+secrets.tf         four Secret Manager containers + the shared postgres-password read
 values/base.yaml   the cloud twin of deploy/flexprice/helm/values-kind.yaml
-helm_infra.tf      release 1: stores + StorageClass + SA
+helm_infra.tf      release 1: the three stores + StorageClass + SA (no Postgres)
 helm_migration.tf  release 2: migration Job + namespace bootstrap
 helm_app.tf        release 3: api / consumer / worker
 extras.tf          the temporal database + the Temporal Deployment/Service
@@ -221,5 +277,6 @@ registry.tf        the two Artifact Registry repos + the APIs this root needs
 iam.tf             node SA pull access
 front.tf           address / Issuer / Certificate / Gateway / HTTPRoute
 outputs.tf         ingress IP, base URL, dns hint, release + secret inventory
+terraform.tfvars.example  the defaults an operator copies, pinned against variables.tf
 APPLY.md           runbook: ordering, first apply, failure reading, destroy limits
 ```

@@ -1,0 +1,93 @@
+# Copy to terraform.tfvars and adjust.
+#
+# These are the module defaults spelled out, so the diff against a plan shows what
+# an operator actually changed. project_id is the only input with no default at all.
+# Nothing here is a transcription of a running cluster: the module has never been
+# applied, which is the honest state of this file. deploy/gcp/litellm-infra.test.js
+# keeps this list against variables.tf.
+#
+# Order matters across roots: apply ../terraform-litellm (this file) BEFORE
+# ../terraform-flexprice, because the Postgres below is the database that stack
+# boots against (APPLY.md §1).
+
+project_id   = "adlc-9e72f"
+region       = "asia-south1"
+zone         = "asia-south1-a"          # must equal the cluster's location: PD is zonal
+cluster_name = "substrate-multitenant"  # read, never created — owned by ../terraform-substrate-gke
+
+# --- Kill switch ---------------------------------------------------------------
+# False renders every resource in this root at count 0. It is not the billing
+# switch (that is `flexprice_billing_cutover_enabled` in ../terraform) and it is
+# not the agentgateway switch (`agentgateway_enabled` in ../terraform-substrate-gke).
+litellm_enabled = true
+
+# --- Supply chain --------------------------------------------------------------
+# The chart is installed upstream and unmodified, so chart_version is the literal
+# s03-litellm.sh installs: a different number here means local and cloud render
+# different templates, which voids docs/LITELLM_LOCAL_TO_GKE.md.
+chart_repository = "oci://ghcr.io/berriai"
+chart_name       = "litellm-helm"
+chart_version    = "1.109.1"
+
+# litellm-helm has no image.digest key, so the pin lives in the registry: CI
+# resolves `lts` to its digest, republishes those bytes into image_repo under a
+# content-derived tag, and plans with THAT tag. The default is the fleet-local
+# channel and is only acceptable for a hand-run plan (APPLY.md §3).
+image_repo = "litellm-app"
+image_tag  = "lts"
+# Set to the full mirrored repository to apply without CI's mirror step; empty
+# derives <region>-docker.pkg.dev/<project>/<image_repo>/litellm.
+image_repository = ""
+
+# Empty keeps upstream docker.io for the images this root pulls (the postgres
+# server, and the psql client in the database-init Job). Docker Hub throttles
+# anonymous pulls per source IP and GKE nodes share one, so a throttle fails a
+# rollout on the cluster's egress IP rather than on its configuration. Use the
+# same value as terraform-flexprice: fleet-postgres must not resolve to a
+# different image than the one that stack's db-init Job dials it with.
+image_registry_prefix = ""
+
+# --- The shared database -------------------------------------------------------
+# This root owns the StatefulSet; ../terraform-flexprice is a client of it. Renaming
+# postgres_name changes the FQDN that root's var.postgres_host must then carry, and
+# grow-only means var.postgres_size never shrinks a bound PVC (APPLY.md §4).
+shared_stores_namespace = "shared-stores"
+postgres_name           = "fleet-postgres"
+postgres_image          = "postgres:15.3"
+postgres_user           = "flexprice"
+postgres_size           = "20Gi"
+postgres_storage_class  = "fleet-retained"   # created here; flexprice's chart creates its own
+
+# The Kubernetes Secret CI mirrors the SM container fleet-postgres-password into.
+# That container's name is fixed by secrets.tf; this pair is the deployment-side half,
+# and ../terraform-flexprice reads the same container into flexprice-secrets.
+postgres_password_secret_name = "shared-postgres-credentials"
+postgres_password_secret_key  = "postgres-password"
+
+# --- LiteLLM Secrets -----------------------------------------------------------
+# Names only. Terraform never writes a version, and CI mirrors the four Secret
+# Manager containers into these Kubernetes Secrets (APPLY.md §2). Changing a name
+# here without re-running the mirror step leaves the pod in
+# CreateContainerConfigError rather than failing the plan.
+namespace                 = "litellm"
+masterkey_secret_name     = "litellm-masterkey"
+masterkey_secret_key      = "masterkey"
+fleet_secrets_secret_name = "litellm-fleet-secrets"   # OPENROUTER_API_KEY, FLEXPRICE_*, LITELLM_SALT_KEY
+langfuse_keys_secret_name = "litellm-langfuse-keys"
+
+# --- Langfuse ------------------------------------------------------------------
+# This root does not install Langfuse; it only mounts the pair when a host already
+# exists. Enabling it adds the langfuse callbacks to config and the Secret to
+# environmentSecrets, which changes the /callbacks directory — the pods roll.
+langfuse_enabled = false
+langfuse_host    = ""                    # e.g. "https://langfuse.example.com"
+
+# --- Placement -----------------------------------------------------------------
+# litellm-pool is deliberately NOT one of the names the substrate power workflow
+# parks at 03:00: a parked pool holding fleet-postgres stops billing and inference
+# together. min_count >= 1 is enforced for the same reason.
+node_pool_name    = "litellm-pool"
+node_machine_type = "e2-standard-4"
+node_min_count    = 1
+node_max_count    = 3
+node_disk_gb      = 100

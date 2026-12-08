@@ -601,10 +601,13 @@ problem to avoid**, and the compose file must run migration as a one-shot.
 
 The same stack, reconciled from state instead of from a workstation script:
 `deploy/gcp/terraform-flexprice/` installs the identical upstream chart (same
-pinned commit, same in-cluster Postgres/Kafka/ClickHouse/Redis/Temporal, same
+pinned commit, same in-cluster Kafka/ClickHouse/Redis/Temporal, same
 object names) into the existing `substrate-multitenant` cluster, and the
 `flexprice_reconcile` job in `.github/workflows/deploy.yml` builds the image and
-stages the chart from `deploy/flexprice/VERSION`.
+stages the chart from `deploy/flexprice/VERSION`. Postgres is the one store it does
+**not** render: it dials `shared-stores/fleet-postgres`, the single metadata database
+owned by `deploy/gcp/terraform-litellm` and shared with the LiteLLM proxy, which is
+why that root applies first (its APPLY.md §1).
 
 Two things about it are worth knowing before reading that module:
 

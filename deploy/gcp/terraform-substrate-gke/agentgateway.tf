@@ -12,6 +12,12 @@
 # through the sidecar's `/agentgw` route (currently dark until an authenticated
 # path exists). The target is decided by the operator, never by the client.
 #
+# The "in-cluster LiteLLM" is NOT created by this root and never was: until
+# ../terraform-litellm existed, `agentgateway_llm_upstream_host` named an address
+# nothing in the repo produced, so a plan here could be green with no LLM upstream
+# behind it. That root now renders the proxy, its database and the Service whose
+# FQDN is this variable's intended value (see its APPLY.md §7 for the handoff).
+#
 # Placement rules that are NOT negotiable:
 #   * The gateway is reached over the cluster network by default. A public front
 #     has to be asked for by name (`agentgateway_ingress_hostname`), because the

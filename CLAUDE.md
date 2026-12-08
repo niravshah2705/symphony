@@ -257,11 +257,22 @@ outbound call.
   file and `docs/DEAD_CODE_AUDIT.md`. The sidecar half is gone too — there is **no
   `/litellm` prefix on the proxy any more** and no `LITELLM_PROXY_UPSTREAM` env (removed
   2026-12, and `deploy/gcp/kagent-litellm-tenant.test.js:115-123` asserts a Cloud Run spec
-  must not name it). So the only thing that remains real about LiteLLM is the
-  **fleet-local** per-tenant stack, where `LITELLM_URL` is simply the model endpoint the
+  must not name it). So what remains real about LiteLLM is a **deployment**, not a
+  feature flag: the **fleet-local** per-tenant stack, where `LITELLM_URL` is simply the
+  model endpoint the
   kagent ModelConfigs dial (`fleet-local/deploy/charts/kagent-tenant/values.yaml:63-71`) and
-  `scripts/30-litellm.sh` governs it — that is not this feature flag, and it never reads
-  `X-AI-Fleet-Llm-Gateway`. It does now carry one in-proxy content control: the chat topic
+  `scripts/30-litellm.sh` governs it — and, since this change, the **same chart at the
+  same version on GKE** (`deploy/gcp/terraform-litellm`, installed by
+  `fleet-local`-parity values and reconciled by the `litellm_reconcile` CI job). That root
+  is the producer of `litellm.litellm.svc.cluster.local:4000`, the address
+  `agentgateway.tf`'s upstream and the kagent ModelConfigs had been assuming out of band;
+  it also owns `shared-stores/fleet-postgres`, the one Postgres both LiteLLM and FlexPrice
+  now boot against (`terraform-flexprice` runs `postgres.external.enabled: true` and reads
+  the shared `fleet-postgres-password` container). Neither is this feature flag, and neither
+  reads `X-AI-Fleet-Llm-Gateway`. The parity map and the recorded gaps (no `llm-mock` on
+  GKE, no OpenRouter management-key container on cloud, Langfuse not installed here) are in
+  `docs/LITELLM_LOCAL_TO_GKE.md`.
+  It does now carry one in-proxy content control: the chat topic
   guardrail callback (`fleet-local/deploy/litellm/topic_guardrail.py`, `TOPIC_GUARDRAIL_*`
   flags, ships disabled and in shadow; its `envVars` change needs the immutable
   `litellm-migrations` Job cleared — `fleet-local/docs/TROUBLESHOOTING.md` T-26).
