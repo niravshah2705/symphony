@@ -109,7 +109,7 @@ func TestArgsAttendedModeAsksByRule(t *testing.T) {
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"--print", "--output-format stream-json", "--include-partial-messages",
-		"--permission-mode default", "--permission-prompt-tool stdio",
+		"--permission-mode " + permissionMode, "--permission-prompt-tool stdio",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("attended args %q missing %q", joined, want)
@@ -132,6 +132,92 @@ func TestArgsAttendedModeAsksByRule(t *testing.T) {
 		if !slices.Contains(settings.Permissions.Ask, want) {
 			t.Fatalf("ask rules = %v, want %q", settings.Permissions.Ask, want)
 		}
+	}
+}
+
+// The attended turn differs from the unattended one by one flag. That is the whole design: the mode
+// is the CLI's most permissive one, so nothing pauses because a tool has an opinion about a command
+// line, and the prompt tool is what makes the calls the CLI itself will not decide on reach a
+// person. An operator who reads this as "attended means gated" would be wrong twice over.
+func TestAttendedAndUnattendedDifferOnlyByThePromptTool(t *testing.T) {
+	attended := attendedDriver("qodercli", "AskUserQuestion").Args()
+	unattended := attendedDriver("qodercli").Args()
+	if got := argAfter(t, attended, "--permission-mode"); got != permissionMode {
+		t.Fatalf("attended mode = %q, want the CLI's own interaction-only gate", got)
+	}
+	if got := argAfter(t, unattended, "--permission-mode"); got != permissionMode {
+		t.Fatalf("unattended mode = %q, want %q", got, permissionMode)
+	}
+	if !slices.Contains(attended, "--permission-prompt-tool") || slices.Contains(unattended, "--permission-prompt-tool") {
+		t.Fatalf("prompt tool = attended %v / unattended %v", attended, unattended)
+	}
+}
+
+// A parked process that is asked something the driver does not speak — a hook callback, an
+// elicitation — must still get an answer. Silence would hold the CLI until reap, and the turn would
+// end with no reason in the transcript for anyone reading it.
+func TestAttendedUnknownControlRequestIsAnswered(t *testing.T) {
+	dir := t.TempDir()
+	requestPath := filepath.Join(dir, "requests.txt")
+	frames := []string{
+		preAsk[0],
+		preAsk[1],
+		`{"type":"control_request","request_id":"req-hook","request":{"subtype":"hook_callback","callback_id":"hook_1","tool_name":"Bash","tool_input":{"command":"ls"}}}`,
+	}
+	executable := filepath.Join(dir, "cli.sh")
+	script := "#!/bin/sh\nprintf '%s\\n'" + printArgs(frames) +
+		"\nIFS= read -r line\nprintf '%s\\n' \"$line\" > " + shellQuote(requestPath) +
+		"\nprintf '%s\\n'" + printArgs(postAllow) + "\n"
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	outcome, err := attendedDriver(executable, "Bash").Run(context.Background(), runtime.Turn{Prompt: "go"}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Pending != nil {
+		t.Fatalf("outcome parked on %v, want the unknown request answered and the turn continued", outcome.Pending.Request())
+	}
+	if got := sink.text.String(); got != "listed" {
+		t.Fatalf("text = %q, want the stream to continue past the unknown request", got)
+	}
+	raw, err := os.ReadFile(requestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("decode reply %s: %v", raw, err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(top["response"], &body); err != nil {
+		t.Fatalf("decode envelope: %v", err)
+	}
+	if string(body["subtype"]) != `"error"` || string(body["request_id"]) != `"req-hook"` {
+		t.Fatalf("reply envelope = %s, want an error for the request that was answered", top["response"])
+	}
+}
+
+// The CLI asks its own questions through the classifier, which writes the block into the request's
+// details rather than into a tool input the model composed. Reading only the input would fail the
+// turn on a question the person never got to see.
+func TestAttendedQuestionReadsFromDetailsBlock(t *testing.T) {
+	cli, _ := attendedCLI(t, []string{
+		`{"type":"system","subtype":"init","session_id":"native-1","model":"qoder-large","tools":["ExitPlanMode"]}`,
+		`{"type":"control_request","request_id":"req-3","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"t-3","input":{},"details":{"type":"AskUserQuestion","questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}}}`,
+	}, postAnswer)
+	outcome, err := attendedDriver(cli, "AskUserQuestion").Run(context.Background(), runtime.Turn{Prompt: "plan"}, &recordingSink{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	request, ok := outcome.Pending.Request().(*runtime.AskUserRequest)
+	if !ok {
+		t.Fatalf("request type = %T, want an ask-user", outcome.Pending.Request())
+	}
+	if len(request.Questions) != 1 || request.Questions[0].Question != "Proceed?" ||
+		strings.Join(request.Questions[0].Choices, ",") != "Yes,No" {
+		t.Fatalf("questions = %+v, want the details block", request.Questions)
 	}
 }
 

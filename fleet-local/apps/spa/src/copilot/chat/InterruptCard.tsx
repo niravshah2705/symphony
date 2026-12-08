@@ -10,6 +10,10 @@ interface Props {
    *  Null for a pause with no question set attached — auth, or an older BFF — where free text
    *  is the whole of what can be sent. */
   ask: AskRequest | null;
+  /** The typed HITL payload of a paused approval (interrupt.metadata.hitl), read as tool calls.
+   *  A run that stopped because the harness will not make a call without a person must be answered
+   *  with a decision, not with text: a typed reply carries no tool id, and kagent refuses it. */
+  approval: ApprovalRequest | null;
   onAnswer: (answer: Answer) => void;
   onCancel: () => void;
 }
@@ -39,6 +43,21 @@ export interface Answer {
 }
 
 const HITL_TYPE_ASK_USER_REQUEST = 'ask_user_request';
+const HITL_TYPE_TOOL_APPROVAL_REQUEST = 'tool_approval_request';
+
+/** One tool call a paused run wants a person to decide on (go/api/a2a/hitl.go HITLTool). The
+ *  decision is keyed by `id`, not by the interrupt: kagent requires exactly one decision per
+ *  pending tool, so a card that lost an id could not resume the run at all. */
+export interface ApprovalTool {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ApprovalRequest {
+  hint?: string;
+  tools: ApprovalTool[];
+}
 
 /** Read `interrupt.metadata.hitl` as a question set. Every field on it arrived over the wire,
  *  so anything malformed makes the card fall back to free text rather than render a form whose
@@ -71,22 +90,68 @@ function answerFor(request: AskRequest, picked: string[][]): Answer {
   };
 }
 
+/** Read `interrupt.metadata.hitl` as a set of tool calls to decide on — the pause a run lands on
+ *  when the harness will not make this call without a person. A request with no readable tool id is
+ *  refused here rather than rendered, because a decision that cannot name its call is one kagent
+ *  answers with "exactly one decision per tool". */
+export function approvalRequest(hitl: Record<string, unknown> | undefined): ApprovalRequest | null {
+  if (hitl?.type !== HITL_TYPE_TOOL_APPROVAL_REQUEST) return null;
+  const tools: ApprovalTool[] = [];
+  for (const item of Array.isArray(hitl.tools) ? hitl.tools : []) {
+    if (typeof item !== 'object' || item === null) return null;
+    const { id, name, args } = item as Record<string, unknown>;
+    if (typeof id !== 'string' || id === '') return null;
+    tools.push({
+      id,
+      name: typeof name === 'string' && name !== '' ? name : 'a tool',
+      args: typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : {},
+    });
+  }
+  if (tools.length === 0) return null;
+  const hint = typeof hitl.hint === 'string' ? hitl.hint : undefined;
+  return { tools, ...(hint ? { hint } : {}) };
+}
+
+/** One decision per tool, in the order the agent reached for them — the payload kagent validates
+ *  against the pending set (go/api/a2a/hitl.go ValidateToolApprovalResponse). */
+function answerForApproval(request: ApprovalRequest, decisions: boolean[]): Answer {
+  const approved = decisions.filter(Boolean).length;
+  const rejected = decisions.length - approved;
+  return {
+    text: rejected === 0 ? `Approved ${request.tools.map((tool) => tool.name).join(', ')}` : `Approved ${approved}, declined ${rejected} tool call(s)`,
+    payload: {
+      type: 'tool_approval_response',
+      approvals: request.tools.map((tool, i) =>
+        decisions[i] ? { id: tool.id, approved: true } : { id: tool.id, approved: false, rejection_reason: 'Declined in the chat.' },
+      ),
+    },
+  };
+}
+
 /** The pause card: the agent stopped mid-run and needs this one answer to continue.
  *  Rendered for a live interrupt and for the one a reload restores. It is a ruled block in
  *  the transcript, not a box floating over it, because the question belongs to the record it
- *  interrupted. A question set renders as choices to click; anything else as one field. */
-export function InterruptCard({ auth, question, ask, onAnswer, onCancel }: Props) {
-  return <Card auth={auth} question={ask ? (ask.hint ?? question) : question}>
-    {ask ? <Choices ask={ask} onAnswer={onAnswer} onCancel={onCancel} /> : <FreeText auth={auth} onAnswer={onAnswer} onCancel={onCancel} />}
+ *  interrupted. A question set renders as choices to click, a tool call as approve/decline, and
+ *  anything else as one field. */
+export function InterruptCard({ auth, question, ask, approval, onAnswer, onCancel }: Props) {
+  const headline = ask ? (ask.hint ?? question) : approval ? (approval.hint ?? question) : question;
+  return <Card auth={auth} question={headline} icon={approval ? 'shield' : 'help'}>
+    {ask ? (
+      <Choices ask={ask} onAnswer={onAnswer} onCancel={onCancel} />
+    ) : approval ? (
+      <Approvals approval={approval} onAnswer={onAnswer} onCancel={onCancel} />
+    ) : (
+      <FreeText auth={auth} onAnswer={onAnswer} onCancel={onCancel} />
+    )}
   </Card>;
 }
 
-function Card({ auth, question, children }: { auth: boolean; question: string; children: ReactNode }) {
+function Card({ auth, question, icon, children }: { auth: boolean; question: string; icon: string; children: ReactNode }) {
   return (
     <div className="border-l-2 border-warning bg-warning-container/30 pl-gutter-md pr-gutter-md py-gutter-md flex flex-col gap-gutter-sm max-w-pane">
       <div className="flex items-center gap-gutter-sm font-title text-title-md text-on-surface">
         <span className={`material-symbols-outlined text-body-md ${auth ? 'text-on-surface-variant' : 'text-warning'}`} aria-hidden="true">
-          {auth ? 'lock' : 'help'}
+          {auth ? 'lock' : icon}
         </span>
         {auth ? 'Authentication required' : 'The agent is waiting for your answer'}
       </div>
@@ -118,6 +183,79 @@ function FreeText({ auth, onAnswer, onCancel }: Pick<Props, 'auth' | 'onAnswer' 
         Cancel run
       </button>
     </div>
+  );
+}
+
+function Args({ args }: { args: Record<string, unknown> }) {
+  const entries = Object.entries(args);
+  if (entries.length === 0) return null;
+  // Arguments are shown to identify the call, not to be read in full: a harness bounds what it
+  // publishes, and the person deciding needs to recognize the command, not review its output.
+  const line = entries.map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join('  ');
+  return (
+    <code className="font-mono text-label-sm text-on-surface-variant break-all line-clamp-2 max-w-reading">
+      {line.length > 240 ? `${line.slice(0, 240)}…` : line}
+    </code>
+  );
+}
+
+function Approvals({ approval, onAnswer, onCancel }: Pick<Props, 'approval' | 'onAnswer' | 'onCancel'> & { approval: ApprovalRequest }) {
+  // One decision per call, and no sending until every call has one: a partial list is refused by
+  // kagent, and a card that silently sent half a decision would look like a dead run.
+  const [decided, setDecided] = useState<(boolean | null)[]>(() => approval.tools.map(() => null));
+  const complete = decided.every((entry) => entry !== null);
+  const decide = (index: number, approved: boolean) =>
+    setDecided((prev) => prev.map((entry, i) => (i === index ? approved : entry)));
+  const send = () => complete && onAnswer(answerForApproval(approval, decided.map(Boolean)));
+  return (
+    <>
+      <ul className="flex flex-col gap-gutter-sm list-none m-0 p-0">
+        {approval.tools.map((tool, index) => (
+          <li key={tool.id} className="flex flex-col gap-gutter-xs">
+            <div className="flex items-baseline gap-gutter-xs">
+              <span className={`${num} text-on-surface-variant`}>{index + 1}</span>
+              <span className="font-body text-body-md text-on-surface">{tool.name}</span>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                {decided[index] === true ? 'will run' : decided[index] === false ? 'will be declined' : ''}
+              </span>
+            </div>
+            <Args args={tool.args} />
+            <div className="flex flex-wrap items-center gap-gutter-xs">
+              <button
+                type="button"
+                aria-pressed={decided[index] === true}
+                onClick={() => decide(index, true)}
+                className={decided[index] === true ? `${btnSecondary} ${btnPressed}` : btnSecondary}
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                aria-pressed={decided[index] === false}
+                onClick={() => decide(index, false)}
+                className={decided[index] === false ? `${btnSecondary} ${btnPressed}` : btnQuiet}
+              >
+                Decline
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap items-center gap-gutter-sm">
+        <button type="button" disabled={!complete} onClick={send} className={btnPrimary}>
+          Continue
+        </button>
+        {approval.tools.length > 1 ? (
+          <button type="button" onClick={() => setDecided(approval.tools.map(() => true))} className={btnSecondary}>
+            Approve all
+          </button>
+        ) : null}
+        <button type="button" onClick={onCancel} className={`${btnQuiet} py-gutter-xs active:bg-surface-container-high`}>
+          Cancel run
+        </button>
+        <span className={`${th} text-on-surface-variant`}>{complete ? '' : 'decide every call to continue'}</span>
+      </div>
+    </>
   );
 }
 

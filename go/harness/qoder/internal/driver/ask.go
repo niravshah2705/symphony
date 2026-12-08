@@ -1,15 +1,18 @@
 // The attended half of the qoder driver: a CLI process that stopped mid-turn to ask a person
 // something, and the answer that lets it continue.
 //
-// This seam was measured on the pinned qodercli 1.1.97 bundle rather than assumed, and three of
-// its properties shape the code below. The CLI asks by writing one "control_request" frame to
-// stdout and blocking until the caller answers on stdin, so the answerer must keep the process,
-// its pipes, and the transcript parser's state alive across a wait for a human. It has no way to
-// persist a parked turn — there is no deferral record, and no resume path that restores a pending
-// permission request — so this park is in-process only, and an actor that dies while a person is
-// deciding loses the turn. Faking durability would mean re-running a model turn whose arguments
-// the human never saw. And asking is a rule, not a mode: the CLI's default permission mode asks
-// for nothing on its own, so the harness names the tools a person decides on.
+// This seam was measured against the CLI rather than assumed, and three of its properties shape the
+// code below. The CLI asks by writing one "control_request" frame to stdout and blocking until the
+// caller answers on stdin, so the answerer must keep the process, its pipes, and the transcript
+// parser's state alive across a wait for a human. It has no way to persist a parked turn — there is
+// no deferral record, the resume flags replay a transcript rather than a pending permission, and the
+// hook-callback request that would let an outside process answer a hook is refused in print mode
+// ("Hook callbacks are not available in headless mode") — so this park is in-process only, and an
+// actor that dies while a person is deciding loses the turn. Faking durability would mean re-running
+// a model turn whose arguments the human never saw. And the park is the CLI's own, not one the
+// harness grants itself: in the attended mode's permission settings, only the interaction tools and
+// the vendor's safety checks stop, which is what keeps a question from being replaced by a
+// tool-noise prompt (see Driver.Args).
 package driver
 
 import (
@@ -59,10 +62,19 @@ type controlFrame struct {
 type controlRequest struct {
 	// requestID comes from the enclosing frame, because that is what the answer must echo.
 	requestID string
-	Subtype   string         `json:"subtype"`
-	ToolName  string         `json:"tool_name"`
-	ToolUseID string         `json:"tool_use_id"`
-	Input     map[string]any `json:"input"`
+	Subtype   string `json:"subtype"`
+	ToolName  string `json:"tool_name"`
+	// DisplayName and PermissionKind are the CLI's own words for the call and for the check that
+	// stopped it. They are what a person reads, so the harness reports them instead of naming the
+	// tool itself.
+	DisplayName string         `json:"display_name"`
+	ToolUseID   string         `json:"tool_use_id"`
+	Input       map[string]any `json:"input"`
+	// Details is the CLI's own rendering of the same request: for a question tool it repeats the
+	// question block and adds a title. The question is read from the tool input first and from here
+	// otherwise, so a request that puts a question to a person is recognized whichever half the CLI
+	// filled in.
+	Details map[string]any `json:"details"`
 }
 
 type allowDecision struct {
@@ -78,16 +90,27 @@ type denyDecision struct {
 // decodeControl reports whether a transcript line is a permission request rather than part of the
 // answer stream.
 func decodeControl(line []byte) (controlRequest, bool) {
-	var frame controlFrame
-	if err := json.Unmarshal(line, &frame); err != nil {
-		return controlRequest{}, false
-	}
-	if frame.Type != "control_request" || frame.RequestID == "" || frame.Request.Subtype != askSubtype {
+	frame, ok := decodeFrame(line)
+	if !ok || frame.Request.Subtype != askSubtype {
 		return controlRequest{}, false
 	}
 	request := frame.Request
 	request.requestID = frame.RequestID
 	return request, true
+}
+
+// decodeFrame reports whether a transcript line is a control request at all, whatever it asks for.
+// The caller has to distinguish: an unanswered request blocks the CLI, so a subtype the driver does
+// not know is an error to report rather than a line to hand to the transcript parser.
+func decodeFrame(line []byte) (controlFrame, bool) {
+	var frame controlFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
+		return controlFrame{}, false
+	}
+	if frame.Type != "control_request" || frame.RequestID == "" {
+		return controlFrame{}, false
+	}
+	return frame, true
 }
 
 // inputRequest is the runtime's view of one parked call. The approval carries the tool's raw
@@ -98,7 +121,8 @@ func (r controlRequest) inputRequest() (runtime.InputRequest, error) {
 	if r.ToolName != askUserTool {
 		return &runtime.ApprovalRequest{
 			ID: r.requestID, CallID: r.ToolUseID, Name: r.ToolName, Args: r.Input,
-			Hint: "Qoder requires approval before calling " + r.ToolName + ".",
+			Hint: "Qoder requires approval before calling " +
+				cmp.Or(strings.TrimSpace(r.DisplayName), r.ToolName) + ".",
 		}, nil
 	}
 	questions, err := r.askedQuestions()
@@ -123,9 +147,16 @@ type nativeQuestion struct {
 	Multiple bool `json:"multiSelect"`
 }
 
-// askedQuestions decodes the question block out of a tool input that arrived as generic JSON.
+// askedQuestions decodes the question block out of a request that arrived as generic JSON. The CLI
+// writes it into the tool input for a call the model made itself and into the request's "details"
+// block when its own classifier is the one asking, so both halves are read; a block in neither is
+// not a question and fails the turn rather than parking an unanswerable card.
 func (r controlRequest) askedQuestions() ([]runtime.AskUserQuestion, error) {
-	data, err := json.Marshal(r.Input)
+	block := r.Input
+	if _, ok := block["questions"].([]any); !ok {
+		block = r.Details
+	}
+	data, err := json.Marshal(block)
 	if err != nil {
 		return nil, fmt.Errorf("encode qoder questions: %w", err)
 	}
@@ -296,6 +327,16 @@ func (t *liveTurn) consume(ctx context.Context) (controlRequest, bool, error) {
 		if request, ok := decodeControl(line); ok {
 			return request, true, nil
 		}
+		if frame, ok := decodeFrame(line); ok {
+			// The CLI is waiting for an answer to something this driver has no handling for — a hook
+			// callback, an elicitation. Saying nothing would park the turn on a request no card can
+			// answer and no timeout explains, so it gets the failure half of the answer schema and
+			// the stream keeps going.
+			if err := t.answerTo(frame.RequestID, nil); err != nil {
+				return controlRequest{}, false, err
+			}
+			continue
+		}
 		if err := t.stream.ReadLine(ctx, line, time.Now()); err != nil {
 			return controlRequest{}, false, err
 		}
@@ -368,12 +409,21 @@ func (t *liveTurn) allow(extra map[string]any) (any, error) {
 	return allowDecision{Behavior: allowBehavior, UpdatedInput: updated}, nil
 }
 
-// answer writes one control response line. stdin stays open for the whole life of the process:
-// in ask mode it carries answers only, and closing it would end the turn.
-func (t *liveTurn) answer(payload any) error {
+// answer writes one control response line for the parked request. stdin stays open for the whole
+// life of the process: in ask mode it carries answers only, and closing it would end the turn.
+func (t *liveTurn) answer(payload any) error { return t.answerTo(t.pending.requestID, payload) }
+
+// answerTo writes one control response line for one request id. A nil payload is the failure half
+// of the answer schema: the request is closed without a decision, which is what lets the CLI settle
+// a call the harness cannot speak to rather than wait on it forever.
+func (t *liveTurn) answerTo(requestID string, payload any) error {
+	subtype := "success"
+	if payload == nil {
+		subtype = "error"
+	}
 	frame, err := json.Marshal(controlEnvelope{
 		Type:     "control_response",
-		Response: controlBody{Subtype: "success", RequestID: t.pending.requestID, Response: payload},
+		Response: controlBody{Subtype: subtype, RequestID: requestID, Response: payload},
 	})
 	if err != nil {
 		return fmt.Errorf("encode qoder permission answer: %w", err)
@@ -392,7 +442,7 @@ type controlEnvelope struct {
 type controlBody struct {
 	Subtype   string `json:"subtype"`
 	RequestID string `json:"request_id"`
-	Response  any    `json:"response"`
+	Response  any    `json:"response,omitempty"`
 }
 
 // reap ends the process: interrupt the group, give it the configured grace to write what it

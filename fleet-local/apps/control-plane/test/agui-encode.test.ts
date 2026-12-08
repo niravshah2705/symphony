@@ -536,6 +536,17 @@ test('a turn that failed for any other reason carries no credential advice', () 
   }
 });
 
+// kagent states the protocol rule, not what to do about it. A user who typed an answer into a
+// paused turn reads "tool approval response must declare …" as a crash.
+test('an undeclared HITL answer says to answer with the card', () => {
+  const reason = 'tool approval response must declare https://kagent.dev/extensions/hitl/v1';
+  const events = ended([status('failed', reason)], { settlement: settle('failed', reason), state: 'failed' });
+  const message = events.at(-1)?.message ?? '';
+  assert.ok(message.startsWith(reason), "the controller's words lead");
+  assert.ok(/approval or question card/.test(message), message);
+  assert.equal(message.includes('Credentials'), false, 'an undeclared decision is not a key problem');
+});
+
 test('a platform fault settles as upstream_error and still ends the run', () => {
   const events = ended([status('failed', 'rate limit exceeded')], {
     settlement: settle('upstream_error', 'rate limit exceeded'),

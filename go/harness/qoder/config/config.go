@@ -48,17 +48,16 @@ type Config struct {
 	Model            string   `json:"model,omitempty"`
 	SystemPrompt     string   `json:"system_prompt,omitempty"`
 	ExtraArgs        []string `json:"extra_args,omitempty"`
-	// AskTools switches the turn from unattended to attended, and names what a person is asked
-	// about: tool rules in the CLI's own permission-rule shape, such as "Bash", "Write" or
-	// "mcp__kagent__*". The document leaving it unset is not a decision — ApplyEnvironment then
-	// gates the question tool, which is the product default. An empty list is the decision to run
-	// unattended, because a headless run has no one to answer.
-	//
-	// A non-empty list is an ask rule, not a mode: the qodercli gate was measured on the wire at
-	// 1.1.97, and --permission-mode default on its own asks for nothing (its own safety checks
-	// decide), so the asking has to be a rule. Everything outside this list still runs
-	// unattended, which is the product decision: only the critical calls a model reaches for are
-	// put in front of a human.
+	// AskTools switches the turn from unattended to attended. A non-empty list runs the CLI with a
+	// stdio prompt tool; an explicitly empty list is the decision to run headless, since a turn with
+	// no one to answer has no reason to park. A document that never set the key is not a decision:
+	// ApplyEnvironment fills in the question tool, which is the product default. The names are sent
+	// as the CLI's ask rules, but under the bypass_permissions mode the attended turn runs in they do
+	// not bind — measured on the CLI, neither an ask rule nor a PreToolUse hook can make a tool pause
+	// there. What pauses is the CLI's own set: its interaction tools, of which AskUserQuestion is the
+	// one this product uses, plus the safety checks it refuses to auto-allow under any mode. So apart
+	// from the question tool the list states an intent a future CLI may honor; it is not a knob that
+	// adds a tool to the pause list today. See Driver.Args for the measurement.
 	AskTools []string `json:"ask_tools,omitempty"`
 	// RuntimeTelemetry carries the compiler-owned span identity and content
 	// capture policy. It is absent for standalone runs.

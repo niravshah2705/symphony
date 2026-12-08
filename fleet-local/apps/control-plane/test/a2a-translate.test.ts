@@ -232,6 +232,29 @@ test('turnFromRestBody accepts a resume and the snake_case ids', () => {
   assert.equal(turn.message.parts.length, 1);
 });
 
+// The HITL extension declaration is what makes a metadata payload a decision. Dropping it here was
+// silent on this leg and loud at kagent, which answered every card with "tool approval response must
+// declare https://kagent.dev/extensions/hitl/v1".
+test('turnFromRestBody carries the HITL extension declaration through', () => {
+  const uri = 'https://kagent.dev/extensions/hitl/v1';
+  const turn = turnFromRestBody({
+    message: {
+      role: 'user',
+      parts: [{ text: 'Approved 1 tool call(s)' }],
+      task_id: 't9',
+      extensions: [uri],
+      metadata: { [uri]: { type: 'tool_approval_response', approvals: [{ id: 'c1', approved: true }] } },
+    },
+  });
+  assert.deepEqual(turn.message.extensions, [uri]);
+  assert.deepEqual((turn.message.metadata as Record<string, unknown>)[uri], {
+    type: 'tool_approval_response',
+    approvals: [{ id: 'c1', approved: true }],
+  });
+  // A declaration that is not a list of strings is nothing to forward.
+  assert.equal(turnFromRestBody({ message: { parts: [{ text: 'x' }], extensions: 'nope' } }).message.extensions, undefined);
+});
+
 test('turnFromRestBody refuses what it cannot relay, loudly', () => {
   const cases: unknown[] = [
     undefined,

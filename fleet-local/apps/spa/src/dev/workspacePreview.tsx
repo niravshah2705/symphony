@@ -2,10 +2,11 @@
 // over fixture responses, so the CopilotKit screens can be opened, themed and
 // screenshotted without a BFF, a cluster, or a live run.
 //
-//   /dev/workspace-preview.html?state=full|running|empty|loading|error|interrupt|restored|blocked&theme=light|dark
+//   /dev/workspace-preview.html?state=full|running|empty|loading|error|interrupt|approval|restored|blocked&theme=light|dark
 //
 // `restored` is the reload of a conversation that ended paused on a question: the journal
-// replay plus the pending card, which is the state a blank transcript shows up in.
+// replay plus the pending card, which is the state a blank transcript shows up in. `approval` is
+// the same card for a call the harness will not make without a person: decide every call, continue.
 //
 // `fetch` is stubbed below the same /api paths src/api.ts calls, so useWorkspace
 // runs its real state machine; only the wire is fake. The chat body is the
@@ -18,7 +19,7 @@ import type { ModelOption, Org, Project, Session, ThreadMessage, WorkspaceCapabi
 import type { FleetEventStore } from '../copilot/chat/useCustomEvents';
 import { Workspace } from '../copilot/Workspace';
 import { MessageList } from '../copilot/chat/MessageList';
-import { InterruptCard, askRequest } from '../copilot/chat/InterruptCard';
+import { InterruptCard, approvalRequest, askRequest } from '../copilot/chat/InterruptCard';
 import { Composer } from '../copilot/composer/Composer';
 import { QueueStrip } from '../copilot/composer/QueueStrip';
 import '../theme/tokens.css';
@@ -183,6 +184,18 @@ const ASK_WIRE = {
 };
 const ASK = askRequest(ASK_WIRE);
 
+// A paused tool approval in the same wire shape (go/api/a2a/hitl.go HITLTool): the decision is keyed
+// by the tool call id, so a fixture that left it out would render a card the harness cannot answer.
+const APPROVAL_WIRE = {
+  type: 'tool_approval_request',
+  hint: 'This one writes outside the sandbox, so it stops until you say so.',
+  tools: [
+    { id: 'toolu_ap_1', call_id: 'call_ap_1', name: 'Bash', args: { command: 'git push origin feat/gripper-calibration' } },
+    { id: 'toolu_ap_2', call_id: 'call_ap_2', name: 'Bash', args: { command: 'gh pr create --base main --fill' } },
+  ],
+};
+const APPROVAL = approvalRequest(APPROVAL_WIRE);
+
 // The journal lines a reload replays (apps/control-plane/src/agui/history.ts): the same
 // conversation above, with the tool arguments dropped — which is what makes the restored
 // transcript a different render from the live one.
@@ -229,6 +242,7 @@ function PreviewChat() {
   const running = state === 'running';
   const seeding = state === 'loading';
   const paused = state === 'interrupt' || state === 'restored';
+  const approving = state === 'approval';
   const messages = running ? STREAMING_TRANSCRIPT : state === 'empty' || seeding ? [] : TRANSCRIPT;
   const errorText =
     state === 'error'
@@ -245,13 +259,14 @@ function PreviewChat() {
         seeding={seeding}
         errorText={errorText}
         agentLabel={CHOSEN.label}
-        queue={<QueueStrip running={running} startedAt={startedAt} queued={running ? [{ id: 'q1', text: '/review the diff for risks' }] : []} />}
+        queue={<QueueStrip running={running} startedAt={startedAt} queued={running ? [{ id: 'q1', text: '/review the diff for risks', attachments: [] }] : []} />}
         interrupts={
-          paused ? (
+          paused || approving ? (
             <InterruptCard
               auth={false}
-              question={state === 'restored' ? 'The agent is waiting for your answer to continue.' : ASK_WIRE.hint}
-              ask={ASK}
+              question={approving ? APPROVAL_WIRE.hint : state === 'restored' ? 'The agent is waiting for your answer to continue.' : ASK_WIRE.hint}
+              ask={approving ? null : ASK}
+              approval={approving ? APPROVAL : null}
               onAnswer={() => undefined}
               onCancel={() => undefined}
             />

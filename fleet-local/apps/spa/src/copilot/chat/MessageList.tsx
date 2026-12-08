@@ -63,6 +63,7 @@ export function MessageList({ messages, running, store, seeding, errorText, agen
               key={item.key}
               turn={item}
               live={running && item.key === lastTurnKey}
+              waiting={interrupts !== null && item.key === lastTurnKey}
               thinkingSeconds={store.thinkingSeconds}
               agentLabel={agentLabel}
             />

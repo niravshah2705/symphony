@@ -39,7 +39,7 @@ import {
   uiSpecFor,
   type UiSpec,
 } from '@fleet-local/shared';
-import { providerCredentialAdvice, truncate, type Settlement } from '../a2a/contract.ts';
+import { hitlDeclarationAdvice, providerCredentialAdvice, truncate, type Settlement } from '../a2a/contract.ts';
 import type { WireFile, WireFrame, WireTextGroup } from '../a2a/translate.ts';
 
 export interface RunIdentity {
@@ -418,11 +418,13 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
         return [...closing, ...sourcesEvent(), ...uiEvent(), ...usageEvent(), ...finishWith({ type: 'success' }, result)];
       }
 
-      // failed / rejected / upstream_error / no_events: the reason is the payload, and a
-      // credential refusal gets the one sentence that says whose key to go look at.
+      // failed / rejected / upstream_error / no_events: the reason is the payload, and two refusals
+      // get the one sentence that says what to do about them — whose credential key to look at, or
+      // that a paused turn is answered with its card rather than with a typed message.
       closed = true;
       const message = settlement.reason ?? `the turn ended as ${outcome}`;
-      return [...closing, { type: EventType.RUN_ERROR, message: `${truncate(message)}${providerCredentialAdvice(settlement.reason)}`, code: outcome }];
+      const advice = `${providerCredentialAdvice(settlement.reason)}${hitlDeclarationAdvice(settlement.reason)}`;
+      return [...closing, { type: EventType.RUN_ERROR, message: `${truncate(message)}${advice}`, code: outcome }];
     },
 
     fail(message: string, code = 'run_failed'): AgUiEvent[] {

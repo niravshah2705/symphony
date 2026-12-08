@@ -80,11 +80,14 @@ export function buildTurns(messages: readonly Message[]): (Turn | Extract<Messag
 export function TurnLedger({
   turn,
   live,
+  waiting = false,
   thinkingSeconds,
   agentLabel,
 }: {
   turn: Turn;
   live: boolean;
+  /** A card is open on this turn: the run is stopped on a person, not working. */
+  waiting?: boolean;
   thinkingSeconds: Record<string, number>;
   agentLabel: string;
 }) {
@@ -108,7 +111,7 @@ export function TurnLedger({
         />
       ))}
 
-      {turn.toolCalls.length > 0 ? <ToolLedger calls={turn.toolCalls} /> : null}
+      {turn.toolCalls.length > 0 ? <ToolLedger calls={turn.toolCalls} waiting={waiting} /> : null}
 
       {turn.texts.map((text, index) => (
         <p key={index} className="max-w-reading font-body text-body-md text-on-surface whitespace-pre-wrap [text-wrap:pretty]">
@@ -194,8 +197,18 @@ function Reasoning({ text, seconds, running }: { text: string; seconds?: number;
 
 // The signature: every call the turn made as a row of one table, rules only,
 // the machine values in mono with tabular figures, the status as a word.
-function ToolLedger({ calls }: { calls: Turn['toolCalls'] }) {
+function ToolLedger({ calls, waiting }: { calls: Turn['toolCalls']; waiting: boolean }) {
   const completed = calls.filter((call) => call.result !== undefined).length;
+  // A parked turn holds exactly one unanswered call: the CLI blocks on the person, so the last row
+  // without a result is the call the card above is about. Everything else in the row list already
+  // returned.
+  let parked = -1;
+  for (let i = calls.length - 1; i >= 0; i -= 1) {
+    if (calls[i]?.result === undefined) {
+      parked = i;
+      break;
+    }
+  }
   return (
     <details open className="group">
       <summary className="hit flex items-center gap-gutter-sm py-gutter-xs cursor-pointer list-none [&::-webkit-details-marker]:hidden">
@@ -223,14 +236,14 @@ function ToolLedger({ calls }: { calls: Turn['toolCalls'] }) {
           </tr>
         </thead>
         <tbody>
-          {calls.map((call) => (
+          {calls.map((call, index) => (
             <tr key={call.id} className="border-b border-outline-variant last:border-b-0 align-top">
               <th scope="row" className={`py-gutter-xs pr-gutter-sm font-normal ${num} text-on-surface whitespace-nowrap`}>
                 {call.name}
               </th>
               <td className={`py-gutter-xs pr-gutter-sm ${num} text-on-surface-variant`}>{argsSketch(call.argsText) || 'none'}</td>
               <td className={`py-gutter-xs pr-gutter-sm ${num} text-on-surface-variant`}>
-                {call.result === undefined ? 'not returned' : resultSketch(call.result)}
+                {call.result === undefined ? (waiting && index === parked ? 'awaiting you' : 'not returned') : resultSketch(call.result)}
               </td>
               <td
                 className={`py-gutter-xs text-right font-label text-label-sm ${
@@ -238,9 +251,11 @@ function ToolLedger({ calls }: { calls: Turn['toolCalls'] }) {
                 }`}
               >
                 {call.result === undefined
-                  ? call.elapsedS !== undefined
-                    ? `Running ${Math.round(call.elapsedS)}s`
-                    : 'Running'
+                  ? waiting && index === parked
+                    ? 'Waiting for you'
+                    : call.elapsedS !== undefined
+                      ? `Running ${Math.round(call.elapsedS)}s`
+                      : 'Running'
                   : 'Returned'}
               </td>
             </tr>
