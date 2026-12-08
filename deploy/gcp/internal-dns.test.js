@@ -74,7 +74,9 @@ test('the egress subnet is read from the API and validated, not trusted from a s
   // A wrong region is a not-found on this read; a wrong network is not, so it needs the
   // precondition below rather than the data source.
   const gateway = /resource "google_cloud_run_v2_service" "gateway" \{([\s\S]*?)\n\}\n/.exec(cloudRunTf)[1];
-  assert.match(gateway, /local\.vpc_egress_subnet == null \|\| endswith\(local\.vpc_egress_subnet\.network, "\/\$\{var\.vpc_network\}"\)/);
+  assert.match(gateway, /try\(endswith\(local\.vpc_egress_subnet\.network, "\/\$\{var\.vpc_network\}"\), true\)/);
+  // Eager `||` made the old `== null ||` guard an apply-time error with count=0; keep it pinned.
+  assert.doesNotMatch(cloudRunTf, /local\.vpc_egress_subnet == null \|\| endswith/, 'the null guard must live inside try()');
   // Cloud Run reserves /28 blocks and holds a released one for 20 minutes.
   assert.match(gateway, /tonumber\(split\("\/", local\.vpc_egress_subnet\.ip_cidr_range\)\[1\]\) <= 26/);
   // null while the switch is off, so neither precondition indexes an empty list.

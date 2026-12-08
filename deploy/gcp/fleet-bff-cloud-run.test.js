@@ -240,7 +240,10 @@ test('the edge reaches the cluster only through the VPC, and refuses to be enabl
   // Without the VPC the service renders, answers the org list, and then fails every onboarding
   // step with a connection error that never mentions the cause.
   assert.match(svc, /condition\s*=\s*var\.vpc_network != "" && var\.vpc_subnet != ""/);
-  assert.match(svc, /condition\s*=\s*local\.vpc_egress_subnet == null \|\| endswith\(local\.vpc_egress_subnet\.network, "\/\$\{var\.vpc_network}"\)/);
+  assert.match(svc, /condition\s*=\s*try\(endswith\(local\.vpc_egress_subnet\.network, "\/\$\{var\.vpc_network\}"\), true\)/);
+  // Terraform's `||` is eager: `x == null || x.attr` ERRORS when x is null instead of
+  // reading as satisfied, which refused the whole apply with both VPC flags off (2026-12-08).
+  assert.doesNotMatch(svc, /local\.vpc_egress_subnet == null \|\| endswith/, 'the null guard must live inside try()');
   // role=edge with no delegate is the same class of failure one step later. config.ts already
   // refuses it at boot; a plan-time refusal names the fronts instead of a 500 in a browser.
   assert.match(configTs, /role=edge needs FLEET_PROVISIONER_URL and FLEET_PROVISIONER_TOKEN/);
