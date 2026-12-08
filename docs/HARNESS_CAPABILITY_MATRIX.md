@@ -25,6 +25,7 @@ loop, and tool surface) — see [`../GLOSSARY.md`](../GLOSSARY.md): *"what runs 
 | Codex CLI | `codex` | `native-full` | `go/harness/codex` — **already present, no code change** |
 | DeepAgent | `deepagent` | `passthrough-bounded` + `scaffold-experimental` | `go/harness/deepagent` |
 | DeepSeek | `deepseek` | `stream-mapped` + `scaffold-experimental` | `go/harness/deepseek` |
+| DeepSeek Harness (BYO reference) | `deepseek-2` (CSV image key; no CRD runtime id) | `image-only` | `go/harness/deepseek-2` — vendored kagent-dev/byo-ext PR #2 adapter + bootstrap shim, ported to kagent v1.0.0; proven on substrate (golden snapshot + two-turn session), not yet in fleet-local `BYO_RUNTIMES` |
 | OpenCode | `opencode` | `stream-mapped` + `scaffold-experimental` | `go/harness/opencode` (new) |
 | Gemini CLI | `gemini` | `stream-mapped` + `scaffold-experimental` | `go/harness/gemini` (new) |
 | Qoder | `qoder` | `stream-mapped` + `scaffold-experimental` | `go/harness/qoder` (new) |
