@@ -18,6 +18,7 @@ import {
   EGRESS_KEY_PLACEHOLDER,
   harnessName,
   qoderJobTokenPlaceholder,
+  QODER_ASK_TOOLS_ENV,
   QODER_TOKEN_PLACEHOLDER,
   QODER_TOKEN_PLACEHOLDER_ENV,
   type ByoRuntimeSpec,
@@ -176,6 +177,22 @@ test('the qoder agent binds a byo harness carrying the pinned image and command'
   assert.deepEqual(harness.command, ['/usr/local/bin/qoder-runtime']);
   assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.harness, 'qoder');
   assert.equal(harnessName('qoder'), 'qoder');
+});
+
+// The ask list is the only knob that decides whether a qoder turn attends to a person, and
+// the harness reads it from the environment — the ADK bundle has no field for it. Absent
+// renders no entry, so the harness default stays in charge; an explicit empty list renders
+// an empty value, which the harness reads as "unattended" rather than as "unset".
+test('the qoder harness is told which tools park for a human', () => {
+  const askEnv = (over: Partial<TenantValuesConfig> = {}) =>
+    ((input({ cfg: cfg(over) }).harnesses.find((h) => h.name === 'qoder')?.env ?? []) as {
+      name: string;
+      value: string;
+    }[]).find((e) => e.name === QODER_ASK_TOOLS_ENV);
+  assert.equal(askEnv(), undefined, 'a deployment that names no list must not override the harness default');
+  assert.deepEqual(askEnv({ qoderAskTools: ['AskUserQuestion'] }), { name: QODER_ASK_TOOLS_ENV, value: 'AskUserQuestion' });
+  assert.deepEqual(askEnv({ qoderAskTools: ['Bash', 'AskUserQuestion'] }), { name: QODER_ASK_TOOLS_ENV, value: 'Bash,AskUserQuestion' });
+  assert.deepEqual(askEnv({ qoderAskTools: [] }), { name: QODER_ASK_TOOLS_ENV, value: '' });
 });
 
 // The Qoder agent dials Qoder itself. LiteLLM is out of the path, and the tenant's
@@ -460,6 +477,13 @@ test('the byo harness env carries the inert key and the LiteLLM base url', () =>
       { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },
       { name: 'OPENAI_BASE_URL', value: 'http://litellm.litellm.svc.cluster.local:4000/v1' },
     ],
+  );
+  // The ask list is a qodercli knob: the harnesses that never read it must not be told one,
+  // or the document would claim a gate behind a picker row that has none.
+  assert.equal(
+    env('deepagent').some((e) => e.name === QODER_ASK_TOOLS_ENV),
+    false,
+    'only the qoder harness is given an ask list',
   );
   assert.deepEqual(
     env('deepseek').filter((e) => e.name.startsWith('DEEPSEEK_')),

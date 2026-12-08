@@ -80,6 +80,7 @@ export function renderTenantValues(request: RenderRequest) {
       litellmUrl: config.litellmUrl,
       openRouterByok: request.openRouterByok === true,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
+      qoderAskTools: config.qoderAskTools,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,

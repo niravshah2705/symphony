@@ -101,20 +101,26 @@ export const HARNESS_RUNTIMES: readonly HarnessRuntime[] = [
 // 'durable' means the harness journals the pending request, so a resume after a reload —
 // or one landing on a replacement pod after an actor restart — answers the call that
 // is actually outstanding. 'live' means the question only exists inside the CLI
-// process that asked it: refresh or restart abandons the turn. Today the mode reaches
-// the model picker as "asks before acting"; a 'live' row must not be offered the same
-// promise until its card says so.
+// process that asked it: refresh or restart abandons the turn. The mode reaches the
+// model picker as a promise about the agent, so the two must not read the same — see
+// apps/spa/src/pauseNote.ts.
 export type HitlMode = 'durable' | 'live';
 
 export const HITL_MODES: readonly HitlMode[] = ['durable', 'live'];
 
-// Which harnesses can honor a pause. `claude` and `codex` read the protected-server list
-// out of their own MCP binding (adapter.approvalServerNames), so a marked row there is a
-// gate. On the `byo` door nothing compiles an ask list into the bundle — no `ask_tools`
-// producer, and no `http_tools` materialization into the CLI's MCP config — so a marked
-// row there runs `--auto`/`yolo` while the picker promises it asks. Shipping that promise
-// is a config error, not a degraded mode: reject it where the row is written.
-export const HITL_CAPABLE_RUNTIMES: readonly HarnessRuntime[] = ['claude', 'codex'];
+// Which harnesses can honor each kind of pause. `claude` and `codex` journal a parked turn, so a
+// resume answers the call that is outstanding: they read the protected-server list out of their
+// own MCP binding (adapter.approvalServerNames), which makes a marked row there a gate. `qoder`
+// parks inside the CLI process: the compiler renders QODER_ASK_TOOLS into its harness env
+// (apps/control-plane/src/onboarding/tenant-values.ts) and the driver answers over stdin, so the
+// row may promise a pause but not one that survives a reload. On every other `byo` door nothing
+// compiles an ask list into the bundle, so a marked row there runs `--auto`/`yolo` while the picker
+// promises it asks — a config error, not a degraded mode, and it is rejected where the row is
+// written.
+export const HITL_CAPABLE_RUNTIMES: Record<HitlMode, readonly HarnessRuntime[]> = {
+  durable: ['claude', 'codex'],
+  live: ['qoder'],
+};
 
 export interface ModelCatalogEntry {
   id: string;
@@ -142,7 +148,7 @@ export interface ModelCatalogEntry {
   harness?: string;
   // Present when the harness image behind this row can pause a turn on a human, and
   // which of the two kinds of pause it is. Absent means the run never asks: it
-  // auto-approves every tool call, which is what all but claude ships today.
+  // auto-approves every tool call, which is what every byo row but qoder ships today.
   hitl?: HitlMode;
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
@@ -196,10 +202,10 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     if (m.hitl !== undefined && !HITL_MODES.includes(m.hitl)) {
       throw new Error(`FLEET_MODELS entry hitl must be ${HITL_MODES.join('|')}: ${JSON.stringify(m)}`);
     }
-    if (m.hitl !== undefined && !HITL_CAPABLE_RUNTIMES.includes(m.runtime ?? 'kagent')) {
+    if (m.hitl !== undefined && !HITL_CAPABLE_RUNTIMES[m.hitl].includes(m.runtime ?? 'kagent')) {
       throw new Error(
-        `FLEET_MODELS entry declares hitl on runtime ${JSON.stringify(m.runtime ?? 'kagent')}, which cannot pause: ` +
-          `only ${HITL_CAPABLE_RUNTIMES.join(' and ')} read the approval list. Drop "hitl" or move the row. ${JSON.stringify(m)}`,
+        `FLEET_MODELS entry declares hitl: '${m.hitl}' on runtime ${JSON.stringify(m.runtime ?? 'kagent')}, which cannot pause that way: ` +
+          `only ${HITL_CAPABLE_RUNTIMES[m.hitl].join(' and ')} can. Drop "hitl" or move the row. ${JSON.stringify(m)}`,
       );
     }
     // A harness is a Kubernetes object name, and the chart's referential check is what
@@ -223,6 +229,9 @@ export const QODER_CATALOG_ENTRY: ModelCatalogEntry = {
   // endpoint, so nothing here is resolved against the LiteLLM model list.
   model: 'qwen3.8-flash',
   runtime: 'qoder',
+  // Live, not durable: the qoder park is the CLI process itself, so an AskUserQuestion
+  // waits while the actor holds it and is gone after a restart. See driver/ask.go.
+  hitl: 'live',
 };
 
 // `experimental` is what stops onboarding from waiting on an agent that may never

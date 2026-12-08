@@ -98,6 +98,24 @@ data:
   # tests until the in-cluster canary turn closes it.
   # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
   QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:8dbd52327b868dd90e114712f68c26bc91c05e1f0eba1dbc8b11409746538500"
+  # Which qoder tool calls wait for a human. A comma-separated list of qodercli permission rules,
+  # rendered onto the qoder harness env only (never a valueFrom: the harness env carries an inert
+  # PAT, and this is a policy knob, not a credential) and read by the harness itself
+  # (go/harness/qoder/config.ApplyEnvironment), which outranks the mounted document. The named list
+  # becomes `--permission-mode default --permission-prompt-tool stdio --settings
+  # {"permissions":{"ask":[…]}}`; anything else runs `--permission-mode bypass_permissions`.
+  #   set     -> exactly these rules (the value outranks the mounted document)
+  #   unset   -> the default below: `AskUserQuestion`, rendered explicitly
+  #   ""      -> attended mode off: every tool auto-allowed, the pre-existing unattended run
+  # A harness that receives no such env at all applies the same built-in default, so the three
+  # states differ in who declares it, not in what a qoder run does.
+  # The default is the ask-the-human tool and nothing else, because that call already returns
+  # isError when no one waits — a run that never reaches a human is no worse than before. Adding
+  # `Bash` or `Write` makes those calls block until someone answers, and the qoder pause is live
+  # only: it lives in the CLI process, so an Actor restart mid-ask loses the turn and the resume is
+  # refused, and FLEET_HITL_TIMEOUT_MIN above decides when an unanswered ask becomes a denial.
+  # Widening the list is an operator decision to make knowing both of those.
+  # QODER_ASK_TOOLS: "AskUserQuestion"
   # deepagent/deepseek are `byo` mounts on the same shape as qoder: image+command on a Harness
   # with no CRD key of its own. They are OpenAI-compatible CLIs, so they dial the tenant's
   # LiteLLM with an inert key and the `litellm` EgressPolicy substitutes the tenant's virtual

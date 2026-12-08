@@ -28,6 +28,7 @@ import (
 
 	"github.com/niravshah2705/symphony/go/harness/internal/agentstream"
 	"github.com/niravshah2705/symphony/go/harness/internal/utils"
+	"github.com/niravshah2705/symphony/go/harness/qoder/config"
 	"github.com/niravshah2705/symphony/go/harness/runtime"
 )
 
@@ -36,7 +37,7 @@ const (
 	askSubtype = "can_use_tool"
 	// askUserTool is the CLI's own question tool. It is added to the ask rules whenever the
 	// harness attends a turn: an auto-approved question would be answered by the model itself.
-	askUserTool = "AskUserQuestion"
+	askUserTool = config.AskUserToolRule
 	// maxAskPromptBytes bounds the positional prompt of an attended turn. Ask mode cannot read
 	// the prompt from stdin — the CLI rejects --input-format stream-json alongside
 	// --permission-prompt-tool stdio — so the prompt is one argv entry, and the kernel caps a

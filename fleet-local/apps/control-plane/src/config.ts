@@ -209,6 +209,12 @@ export const config = {
   // name we author, not a qodercli built-in; it is NOT the LiteLLM virtual key.
   // Under the job-token design below it holds the DERIVED `jt-...` token.
   qoderApiKeyEnv: opt('QODER_API_KEY_ENV', 'QODER_API_KEY'),
+  // The tools an attended qoder turn parks for a person, in the CLI's own permission-rule shape.
+  // This is QODER_ASK_TOOLS as the harness reads it (go/harness/qoder/config.ApplyEnvironment);
+  // the harness default is the question tool alone, and naming a list here is how an operator adds
+  // Bash or Write without rebuilding the image. An empty value is the escape hatch back to an
+  // unattended run, where AskUserQuestion errors instead of waiting.
+  qoderAskTools: splitList(opt('QODER_ASK_TOOLS', 'AskUserQuestion')),
   // Qoder authenticates a request two ways at once, and only one of them is a
   // header. The personal access token (`pt-...`) travels in the JSON *body* of
   // POST /api/v1/jobToken/exchange; the returned job token (`jt-...`, 24h) travels

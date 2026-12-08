@@ -80,35 +80,33 @@ test('parseModelCatalog rejects a hitl mode the client cannot render', () => {
   }
   for (const mode of HITL_MODES) {
     assert.equal(
-      parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: 'claude', hitl: mode }]))[0]?.hitl,
+      parseModelCatalog(
+        JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime: HITL_CAPABLE_RUNTIMES[mode][0], hitl: mode }]),
+      )[0]?.hitl,
       mode,
     );
   }
 });
 
-// The other half of "a pause nobody can honour": a row may only claim `hitl` on a runtime whose
-// harness reads the approval list. A `byo` row runs its CLI with --auto/yolo and nothing compiles
-// an ask list into its bundle, so the claim there is a picker label with no gate behind it.
-test('parseModelCatalog refuses hitl on a runtime that cannot pause', () => {
-  assert.deepEqual([...HITL_CAPABLE_RUNTIMES], ['claude', 'codex']);
-  for (const runtime of [...BYO_RUNTIMES, 'kagent']) {
+// The other half of "a pause nobody can honour": a row may only claim a mode its runtime's
+// harness can produce. claude/codex journal a park, qoder holds one in the CLI process, and every
+// other byo row runs --auto/yolo with nothing compiled into its bundle as an ask list — so a claim
+// there is a picker label with no gate behind it.
+test('parseModelCatalog holds hitl to the runtimes that pause that way', () => {
+  assert.deepEqual(HITL_CAPABLE_RUNTIMES.durable, ['claude', 'codex']);
+  assert.deepEqual(HITL_CAPABLE_RUNTIMES.live, ['qoder']);
+  for (const mode of HITL_MODES) {
+    const capable = HITL_CAPABLE_RUNTIMES[mode];
+    for (const runtime of HARNESS_RUNTIMES) {
+      const row = () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime, hitl: mode }]));
+      if (capable.includes(runtime)) assert.equal(row()[0]?.hitl, mode, `${runtime} can pause ${mode}, so its row keeps the claim`);
+      else assert.throws(row, /cannot pause that way/, `${runtime} must not advertise a ${mode} pause it never makes`);
+    }
+    // Absent `runtime` is the kagent default, so it is refused the same way.
     assert.throws(
-      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime, hitl: 'durable' }])),
-      /cannot pause/,
-      `${runtime} must not advertise an approval it never asks for`,
-    );
-  }
-  // Absent `runtime` is the kagent default, so it is refused the same way.
-  assert.throws(
-    () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: 'live' }])),
-    /cannot pause/,
-    'an unmarked row defaults to kagent',
-  );
-  for (const runtime of HITL_CAPABLE_RUNTIMES) {
-    assert.equal(
-      parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', runtime, hitl: 'live' }]))[0]?.hitl,
-      'live',
-      `${runtime} can pause, so its row keeps the claim`,
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', hitl: mode }])),
+      /cannot pause that way/,
+      `an unmarked row defaults to kagent and cannot pause ${mode}`,
     );
   }
 });
@@ -235,7 +233,16 @@ test('only qoder dials a vendor cloud instead of the tenant LiteLLM', () => {
   }
 });
 
-// The row is the only one that asks today. It needs no image gate: `runtime: 'claude'`
+// The claim the qoder row makes about itself: it parks a question for a person, and only for as
+// long as the actor holds the CLI process that asked. A durable claim here would promise a resume
+// the harness has no journal to answer.
+test('the qoder row promises a live pause', () => {
+  assert.equal(QODER_CATALOG_ENTRY.hitl, 'live');
+  assert.ok(HITL_CAPABLE_RUNTIMES.live.includes(QODER_CATALOG_ENTRY.runtime));
+  assert.ok(!HITL_CAPABLE_RUNTIMES.durable.includes('qoder'));
+});
+
+// The row that asks and remembers asking. It needs no image gate: `runtime: 'claude'`
 // binds the Harness the renderer emits for the row itself, and that harness is the one the
 // installed kagent runs — it carries the pending-turn journal, and its Claude CLI equals the
 // `expected_claude_version` the controller puts in the bootstrap.

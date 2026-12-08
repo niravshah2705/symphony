@@ -37,6 +37,12 @@ export const QODER_TOKEN_PLACEHOLDER = EGRESS_KEY_PLACEHOLDER;
 export const qoderJobTokenPlaceholder = (token = QODER_TOKEN_PLACEHOLDER) =>
   JSON.stringify({ token, expireTime: 4102444800 });
 
+// The ask list is the harness's own variable, not the CLI's: qodercli reads no environment
+// setting, so the driver compiles this into --permission-mode default plus an ask rule
+// (go/harness/qoder/config.ApplyEnvironment). An empty value is the operator's escape hatch to an
+// unattended run, where the CLI answers its own AskUserQuestion with an error.
+export const QODER_ASK_TOOLS_ENV = 'QODER_ASK_TOOLS';
+
 // P9: the shared web-fetch MCP server (deploy/webfetch) — streamable-HTTP is
 // the only MCP protocol all harnesses speak, and the tenant renders a
 // same-namespace RemoteMCPServer pointing at it, bound on every template.
@@ -126,6 +132,10 @@ export interface TenantValuesConfig {
   // credential fields below: the Secret key carrying the org's job token, the origins
   // that token is substituted onto, and the model origin the CLI elects itself.
   qoderApiKeyEnv: string;
+  // The ask list handed to the qoder harness. Absent renders no entry at all, which leaves the
+  // decision to the harness default (the question tool gated); an empty list renders an empty
+  // value, which is the operator's explicit unattended escape hatch.
+  qoderAskTools?: readonly string[];
   qoderBearerOrigins: readonly string[];
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
@@ -392,10 +402,16 @@ export function buildTenantValues(input: TenantValuesInput) {
           // key, so this value stays inert. Harness spec.env has no valueFrom, which is
           // exactly why no credential can live here. BYOK does not branch here either: the
           // org's routing rides on the model name, so the endpoint stays the tenant LiteLLM
-          // whether the run is metered on the platform key or on the org's own.
+          // whether the run is metered on the platform key or on the org's own. The ask list is
+          // not a credential: it is the one knob that decides whether this harness attends a turn.
           env: byoDialsTenantLitellm(runtime)
             ? byoModelEnv(spec, `${cfg.litellmUrl}/v1`)
-            : [...orgEnv, { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() }, ...memHookEnv],
+            : [
+                ...orgEnv,
+                { name: QODER_TOKEN_PLACEHOLDER_ENV, value: qoderJobTokenPlaceholder() },
+                ...(cfg.qoderAskTools ? [{ name: QODER_ASK_TOOLS_ENV, value: cfg.qoderAskTools.join(',') }] : []),
+                ...memHookEnv,
+              ],
         };
       }),
     ],
@@ -505,15 +521,18 @@ export function buildTenantValues(input: TenantValuesInput) {
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
       systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
-      // An approvals row marks the servers whose calls must pause for a human. Today the
-      // mechanism is this field alone: a harness reads it as the protected-server list
-      // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), so a row
-      // that asks but marks nothing would never ask. webfetch is the marked one because
-      // it is the only server whose call leaves the workspace; claude-mem is not, because
-      // recall runs on every turn and a prompt per read is how approvals get turned off.
-      // a2ui-tools is not either: it renders a surface and pauses by contract, it does not
-      // act. A row with no `hitl` sends bare names, so its render is unchanged.
-      mcp: m.hitl
+      // An approvals row marks the servers whose calls must pause for a human — but only for the
+      // mode that pauses that way. `requireApproval` is read by exactly one harness: the claude
+      // adapter compiles it into the protected-server list of its settings document
+      // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), which is the
+      // journaling, durable gate. A `live` row pauses inside its own CLI instead — qoder through
+      // the ask list this file renders as QODER_ASK_TOOLS — so marking a server there would be a
+      // gate nothing reads, and the row would look attended while its harness ignored the field.
+      // webfetch is the marked one because it is the only server whose call leaves the workspace;
+      // claude-mem is not, because recall runs on every turn and a prompt per read is how
+      // approvals get turned off. a2ui-tools is not either: it renders a surface and pauses by
+      // contract, it does not act. A row with no `hitl` sends bare names, so its render is unchanged.
+      mcp: m.hitl === 'durable'
         ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
         : [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
     })),

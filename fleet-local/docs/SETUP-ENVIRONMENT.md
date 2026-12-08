@@ -374,6 +374,15 @@ it and logs in without calling `/api/v1/jobToken/exchange` at all, which is the 
 gateway substitute the value. `src/config.ts` names the env; `_helpers.tpl` rejects a literal that
 carries a real `jt-`/`jrt-`/`pt-` token.
 
+The only other name `tenant-values.ts` puts on that harness is **`QODER_ASK_TOOLS`** — the qodercli
+rules whose tool calls park for a human answer instead of auto-allowing (default
+`AskUserQuestion`, rendered only when the operator names a list, and an explicit empty value
+restores the unattended run). It is a policy knob rather than a credential, so it follows the same
+`value:`-only rule above for a different reason: nothing secret is in it, and it must not look as
+though it were. The pause it produces is live-only (the CLI process holds it), which is why the
+catalog marks the qoder row `hitl: "live"` and `parseModelCatalog` refuses the `durable` claim for
+it; see `docs/HARNESS_CAPABILITY_MATRIX.md`.
+
 **Every other BYO runtime mounts on the same `byo` door and reaches LiteLLM instead of a vendor.**
 `BYO_RUNTIMES` in `packages/shared` is the list — `qoder, deepagent, deepseek, opencode, gemini` —
 and `byoDialsTenantLitellm(runtime)` is the one predicate saying which of them dial the

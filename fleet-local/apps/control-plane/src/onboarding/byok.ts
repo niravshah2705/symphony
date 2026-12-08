@@ -65,6 +65,7 @@ export function byokSettings(): ByokSettings {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,
       qoderApiKeyEnv: config.qoderApiKeyEnv,
+      qoderAskTools: config.qoderAskTools,
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,
