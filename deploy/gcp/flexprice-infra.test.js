@@ -463,9 +463,17 @@ test('clickhouse (standalone) and kafka declare a pod-level fsGroup matching the
     'kafka pod-spec anchor moved — flexprice-stage-chart.js finds the placement block by the component label being '
     + 'immediately followed by a 4-space spec:, so staging now throws');
   const containers = kf.findIndex((l, i) => i > anchor && /^ {6}containers:\s*$/.test(l));
-  const kafkaPod = podBlock(kf.slice(anchor + 2, containers).join('\n'));
-  // Literal indentation: 6 spaces is what makes this a CHILD OF THE POD SPEC rather
-  // than of a container, which is the whole point of the field.
+  // The securityContext BLOCK, not everything between `spec:` and `containers:`: #468
+  // added an initContainers section in that span (the lost+found clear), and a slice that
+  // runs to the container list compares the chart's startup wiring as if it were the pod
+  // securityContext — which fails the assertion while the field it guards is intact.
+  const podHead = kf.slice(anchor + 1, containers);
+  const scStart = podHead.findIndex((l) => /^ {6}securityContext:\s*$/.test(l));
+  assert.notEqual(scStart, -1,
+    'the kafka pod spec has no 6-space securityContext before its container list — 6 spaces is what makes fsGroup '
+    + 'a child of the pod spec rather than of a container, which is the whole point of the field');
+  const scEndRel = podHead.slice(scStart + 1).findIndex((l) => /^ {6}\S/.test(l));
+  const kafkaPod = podBlock(podHead.slice(scStart, scEndRel === -1 ? undefined : scStart + 1 + scEndRel).join('\n'));
   assert.equal(kafkaPod, '      securityContext:\n        fsGroup: 1000\n        fsGroupChangePolicy: OnRootMismatch',
     'kafka needs a pod-level securityContext with fsGroup 1000 (the appuser gid the cp-kafka image runs under) and '
     + 'OnRootMismatch — without it its `dub path /var/lib/kafka/data writable` preflight fails and the pod never starts');
