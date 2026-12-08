@@ -90,7 +90,7 @@ normal path is the `flexprice_reconcile` job in
 | Release shape | one release `flexprice`, toggled per phase | three releases, disjoint `enabled` overlays, same rendered names | equivalent end state |
 | Inspection UIs | `t30-selfhost-uis.sh`: `flexprice.local` + Temporal UI | chart `frontend: false`; the fleet SPA remains the operator UI; port-forward Temporal if ever needed | **not migrated, by design** |
 | `wallet_topup_config` INR min + `invoice_config.auto_complete_purchased_credit_transaction` | written by `seed-flexprice.sh` (the BFF recharges with `PURCHASED_CREDIT_INVOICED` top-ups) | not written | local-only: cloud recharge settles with `PURCHASED_CREDIT_DIRECT` (`services/billing/src/recharge-settle.js`), which finalizes without that flag |
-| Telemetry contract | `deploy/flexprice/kind/` configmap snapshots (otel-system) | GKE observability of the root stack (`deploy/gcp/terraform/observability.tf`) | separate conveyance, not this module |
+| Telemetry contract | `deploy/flexprice/kind/` configmap snapshots (otel-system) | the agentic telemetry plane (`deploy/gcp/terraform-observability`), which **reads these two snapshots' metric names** rather than restating them; the root stack's log-based metrics (`deploy/gcp/terraform/observability.tf`) stay the money path | separate conveyance, not this module — mapped in [`OBSERVABILITY_LOCAL_TO_GKE.md`](./OBSERVABILITY_LOCAL_TO_GKE.md) |
 
 ## 4. How the parity is kept (anti-drift)
 

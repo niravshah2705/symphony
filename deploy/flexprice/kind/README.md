@@ -121,3 +121,10 @@ from the cluster and all skipped on purpose, since the model bills session
 seconds × tier rather than measured cpu/mem-hours. `--report` prints the reasoning
 per component, and §6 of `docs/SUBSTRATE_METRICS.md` is the restart point if that
 requirement ever changes.
+
+The two snapshots in this directory are also the **contract** the GKE telemetry
+plane is measured against: `deploy/gcp/observability-infra.test.js` reads them (and
+never writes them) to check that the collector's `count` connector and the monitors'
+keep regexes still name the same series. Adding a metric name to a cloud panel
+without adding it here, or to `docs/SUBSTRATE_METRICS.md`, fails that test on
+purpose. See `docs/OBSERVABILITY_LOCAL_TO_GKE.md`.
