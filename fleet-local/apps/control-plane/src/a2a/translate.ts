@@ -492,6 +492,14 @@ export function turnFromRestBody(body: unknown): RestTurn {
   const taskId = str(raw.taskId) ?? str(raw.task_id);
   if (taskId) message.taskId = taskId;
   if (metadata) message.metadata = metadata;
+  // The HITL extension URIs are what makes a metadata payload a decision rather than a note:
+  // kagent refuses a tool approval or ask-user response whose message does not declare them, so a
+  // REST leg that copied the payload and dropped the declaration turned every card answer on this
+  // path into "must declare https://kagent.dev/extensions/hitl/v1".
+  if (Array.isArray(raw.extensions)) {
+    const extensions = raw.extensions.filter((entry): entry is string => typeof entry === 'string');
+    if (extensions.length) message.extensions = extensions;
+  }
 
   const configuration = body.configuration;
   const pushConfigRequested =

@@ -100,6 +100,18 @@ const RUNTIME_REJECTED =
 // provider text, because that is what the billing write-off above and the diagnostics read.
 const CREDENTIAL_REFUSED = /unauthorized|invalid api key|authentication|\b401\b|\b402\b|payment required|insufficient (quota|credit|balance)/i;
 
+// A paused turn is answered by a decision that names the call it decides on, and kagent says so in
+// protocol terms (go/api/a2a/hitl.go). Nobody reading "tool approval response must declare
+// https://kagent.dev/extensions/hitl/v1" learns that what they typed was taken as a chat message, so
+// the sentence here names the card. Appended like CREDENTIAL_REFUSED above: settlement.reason keeps
+// the raw controller text for the diagnostics that grep it.
+const HITL_UNDECLARED = /must declare https:\/\/kagent\.dev\/extensions\/hitl\/v1/i;
+
+export function hitlDeclarationAdvice(reason: string | null | undefined): string {
+  if (reason === undefined || reason === null || reason === '' || !HITL_UNDECLARED.test(reason)) return '';
+  return ' — answer the paused turn with its approval or question card, which carries the decision; a typed reply is read as a new message.';
+}
+
 // The reason is `string | null` on a Settlement, so null is a real input here, not an absent one.
 export function providerCredentialAdvice(reason: string | null | undefined): string {
   if (reason === undefined || reason === null || reason === '' || !CREDENTIAL_REFUSED.test(reason)) return '';
