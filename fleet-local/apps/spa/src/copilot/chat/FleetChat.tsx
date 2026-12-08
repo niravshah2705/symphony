@@ -14,7 +14,7 @@ import type { PendingInterrupt, ThreadMessage } from '../../types';
 import { newUuid } from '../../agui/uuid';
 import { useWorkspaceValue } from '../workspaceContext';
 import { MessageList } from './MessageList';
-import { InterruptCard, askRequest, type Answer } from './InterruptCard';
+import { InterruptCard, approvalRequest, askRequest, type Answer } from './InterruptCard';
 import { useCustomEvents } from './useCustomEvents';
 import { Composer } from '../composer/Composer';
 import { QueueStrip } from '../composer/QueueStrip';
@@ -94,7 +94,7 @@ function ChatSurface() {
   // page already has, and replaying it would delete the streaming answer it produced.
   const owned = useRef(false);
   const [busy, setBusy] = useState(false);
-  const { queue, enqueue, takeNext } = usePromptQueue();
+  const { queue, enqueue, takeNext, restore } = usePromptQueue();
   const { allowQueue, toggle: toggleAllowQueue } = useAllowQueue();
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
 
@@ -163,7 +163,10 @@ function ChatSurface() {
     return () => sub.unsubscribe();
   }, [agent, isReady, ws]);
 
-  async function send(text: string, attachments: Attachment[] = []) {
+  // Returns '' when the run reached its end, otherwise the line explaining why it did not. The
+  // queue tail needs that answer: a prompt that was taken out of the backlog to run and never
+  // started has to go back, or the queue has eaten a message.
+  async function send(text: string, attachments: Attachment[] = []): Promise<string> {
     setErrorText('');
     setRestored(null);
     owned.current = true;
@@ -171,14 +174,29 @@ function ChatSurface() {
     agent.addMessage({ id: newUuid(), role: 'user', content: userContent(text, attachments) });
     ws.noteRunStart();
     setBusy(true);
+    let failure = '';
     try {
       await copilotkit.runAgent({ agent });
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : String(err));
+      failure = err instanceof Error ? err.message : String(err);
+      setErrorText(failure);
     } finally {
       setBusy(false);
       ws.refreshSessions();
     }
+    return failure;
+  }
+
+  // A parked turn answers through its card, and the executor refuses a second turn while one is
+  // waiting (go/harness/qoder: a parked CLI holds the process). So text typed into the composer
+  // mid-park waits in the backlog and travels as the run after the answer, rather than being sent
+  // at a mount that cannot start it and losing the message.
+  function submit(text: string, attachments: Attachment[] = []) {
+    if (restored || liveInterrupt) {
+      enqueue(text, attachments);
+      return;
+    }
+    void send(text, attachments);
   }
 
   // The answer to a question restored after a reload: the same resume contract
@@ -223,6 +241,7 @@ function ChatSurface() {
           auth={target?.reason === AUTH_REQUIRED}
           question={target?.message ?? 'The agent is waiting for your answer to continue.'}
           ask={askRequest(hitlOf(target?.metadata))}
+          approval={approvalRequest(hitlOf(target?.metadata))}
           onAnswer={(answer) => {
             // The resume payload is what the BFF reads; the local bubble only
             // keeps the answer visible in the transcript.
@@ -251,7 +270,12 @@ function ChatSurface() {
     wasRunning.current = running;
     if (!finished || liveInterrupt || restored) return;
     const next = takeNext();
-    if (next) void send(next.text);
+    if (!next) return;
+    void send(next.text, next.attachments).then((failure) => {
+      // The prompt leaves the backlog to run, so a run that never started has to put it back —
+      // otherwise the queue silently deletes the message it failed to send.
+      if (failure !== '') restore(next);
+    });
   });
 
   const modelOption = ws.models.find((m) => m.id === ws.model);
@@ -264,6 +288,7 @@ function ChatSurface() {
         auth={restored.reason === AUTH_REQUIRED}
         question={restored.message ?? 'The agent is waiting for your answer to continue.'}
         ask={askRequest(restored.metadata?.hitl)}
+        approval={approvalRequest(restored.metadata?.hitl)}
         onAnswer={(answer) => {
           void answerRestored(answer);
         }}
@@ -299,9 +324,7 @@ function ChatSurface() {
         forkSeed={ws.forkSeed}
         runtimeUrl={copilotRuntimeUrl(ws.org.id, ws.projectId)}
         transcriptionEnabled={copilotkit.audioFileTranscriptionEnabled}
-        onSend={(text, attachments) => {
-          void send(text, attachments);
-        }}
+        onSend={submit}
         onQueue={enqueue}
         onStop={() => copilotkit.stopAgent({ agent })}
       />

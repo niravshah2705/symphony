@@ -27,7 +27,7 @@ interface Props {
   runtimeUrl: string;
   transcriptionEnabled: boolean;
   onSend: (text: string, attachments: Attachment[]) => void;
-  onQueue: (text: string) => void;
+  onQueue: (text: string, attachments: Attachment[]) => void;
   onStop: () => void;
 }
 
@@ -107,10 +107,12 @@ export function Composer({
 
   function enqueue() {
     const trimmed = text.trim();
-    if (trimmed === '' || disabled || blocked) return;
+    if (disabled || blocked || uploading) return;
+    const readyCount = attachments.filter((att) => att.status === 'ready').length;
+    if (trimmed === '' && readyCount === 0) return;
     setNotice('');
     setPopover(null);
-    onQueue(trimmed);
+    onQueue(trimmed, consumeAttachments());
     setText('');
   }
 
