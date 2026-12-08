@@ -126,8 +126,10 @@ variable "internal_fronts" {
     # Admin API: per-tenant virtual keys, teams, budgets. Not covered by the agentgateway
     # front, which sits in front of the LLM data path only.
     litellm = { namespace = "litellm", service = "litellm", host = 17 }
-    # Trace reads for Analytics (Langfuse is unexposed by design).
-    langfuse = { namespace = "langfuse", service = "langfuse-web", host = 18 }
+    # Langfuse is deliberately absent. GKE installs no Langfuse — it is a client of the
+    # hosted service (docs/LANGFUSE_LOCAL_TO_GKE.md), so Analytics dials its public HTTPS
+    # URL and there is no in-cluster Service to front. A front here would point at the
+    # fleet-local kind cluster's `langfuse-web` Service, which does not exist on GKE.
     # OTLP metrics push, and the PromQL the cost reconciler runs.
     otel-collector = { namespace = "otel-system", service = "opentelemetry-collector", host = 19 }
     prometheus     = { namespace = "otel-system", service = "prometheus", host = 20 }

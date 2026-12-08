@@ -317,10 +317,13 @@ test('every fronted target is a Service the control plane really dials', () => {
     ...Object.values({ ...frontDefaults(gkeVarsTf), ...frontDefaults(fpVarsTf) }).map((f) => `${f.namespace}/${f.service}`),
   ]);
   for (const dial of clusterDials) {
-    // The two deliberate non-fronts, each for a reason written in the file it protects:
+    // The three deliberate non-fronts, each for a reason written in the file it protects:
     // flexprice-postgresql is a kind-only alias whose front is flexprice-postgres by design,
-    // and kagent-controller:8083 must not be fronted at all.
-    const exempt = ['flexprice/flexprice-postgresql', 'kagent/kagent-controller'];
+    // kagent-controller:8083 must not be fronted at all, and langfuse-web resolves only
+    // inside the kind cluster — GKE installs no Langfuse, so the edge dials the hosted
+    // LANGFUSE_HOST it gets from deploy (fleet_bff_service.tf) and a front would name a
+    // Service that does not exist on the cluster.
+    const exempt = ['flexprice/flexprice-postgresql', 'kagent/kagent-controller', 'langfuse/langfuse-web'];
     if (exempt.includes(dial)) continue;
     assert.ok(fronted.has(dial), `${dial} is dialed by config.ts but has no internal front`);
   }

@@ -24,7 +24,7 @@
 #
 # THE SELECTOR IS READ, NOT WRITTEN. Every fronted target here is a Helm-released Service
 # whose labels come from a chart this repo vendors but does not template (`litellm`,
-# `langfuse-web`, `flexprice-api`). Hand-copying a selector is how a front ends up with
+# `flexprice-api`). Hand-copying a selector is how a front ends up with
 # zero endpoints while reading `Programmed=True`: the LB provisions, the backend service
 # exists, and nothing answers. So the data source below is the source of truth for the
 # selector and the port list, and the clone is `for_each` over what it returns.
