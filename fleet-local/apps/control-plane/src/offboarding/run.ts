@@ -4,9 +4,11 @@ import type { OffboardingStepId } from '@fleet-local/shared';
 import { loadOffboardStates, resetStaleOffboardStates, saveOffboardState } from '../db/onboarding.ts';
 import { offboardExecutors } from './steps.ts';
 
-// One teardown per organisation per process. The BFF runs as a single replica, so a
-// Set is the whole mutex — and it is also what tells a stale 'running' row (the
-// process died inside a step) from one this process is actively writing.
+// One teardown per organisation per process. A Set is the whole mutex only while the control
+// plane is one replica; the hosted edge scales past that, which is why onboarding moved its
+// guard into the database (queue/onboard-lease.ts) and a teardown lease is still owed here.
+// What the Set still answers is which 'running' row is stale (the process died inside a step)
+// and which one this process is actively writing.
 const activeOffboards = new Set<string>();
 
 export function isOffboarding(orgId: string): boolean {

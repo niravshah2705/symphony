@@ -7,6 +7,7 @@ import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { isOnboardBusy } from '../queue/onboard-lease.ts';
 import { byokStatus, hasManagementKey, isOpenRouterWired, wireOpenRouter } from '../onboarding/byok.ts';
 import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
 import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
@@ -222,7 +223,13 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       );
       send('done', { complete, states });
     } catch (err) {
-      send('error', { message: err instanceof Error ? err.message : String(err) });
+      // `busy` is the case the wizard can act on: another edge instance holds this org's lease,
+      // so the run is happening and the right move is to watch it, not to retry it. Without the
+      // flag a second browser tab shows a red error for work being done correctly next door.
+      send('error', {
+        busy: isOnboardBusy(err),
+        message: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       reply.raw.end();
     }

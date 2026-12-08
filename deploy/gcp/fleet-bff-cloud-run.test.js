@@ -28,6 +28,9 @@ const advisoryTs = read('fleet-local', 'apps', 'control-plane', 'src', 'db', 'ad
 const relayTs = read('fleet-local', 'apps', 'control-plane', 'src', 'kagent', 'relay.ts');
 const a2aTs = read('fleet-local', 'apps', 'control-plane', 'src', 'kagent', 'a2a.ts');
 const internalTs = read('fleet-local', 'apps', 'control-plane', 'src', 'routes', 'internal.ts');
+const leaseTs = read('fleet-local', 'apps', 'control-plane', 'src', 'queue', 'onboard-lease.ts');
+const onboardingRunTs = read('fleet-local', 'apps', 'control-plane', 'src', 'onboarding', 'run.ts');
+const orgsTs = read('fleet-local', 'apps', 'control-plane', 'src', 'routes', 'orgs.ts');
 const deployYml = read('.github', 'workflows', 'deploy.yml');
 
 // Terraform comments start with `#`, TypeScript with `//`. A negative assertion must not be
@@ -443,4 +446,37 @@ test('the relay the edge points at is a real route, and the edge dials nothing e
   assert.match(kagentPolicy, /name: fleet-system/);
   assert.match(kagentPolicy, /port: 8083/);
   assert.doesNotMatch(kagentPolicy, /ipBlock/, 'an ipBlock here would make the relay unnecessary, and would have to be said so');
+});
+
+// A Set is a per-process mutex, and `min_instance_count = 3` means three processes. Two edge
+// instances that both believe they own an org's onboarding run the same DAG twice: two LiteLLM
+// virtual keys, two entitlements, two helm releases — and the loser's stale-row reset flips the
+// winner's in-flight 'running' rows back to pending, which is the state the machine reads as
+// "nobody is here, I may start". Nothing errors; the tenant is simply wrong. So the guard has to
+// live in the database, and the fail-silent halves are: the lock being process-scoped instead of
+// session-scoped (a crash would then wedge the org forever), and the reset happening outside the
+// lease (which would make the guard cosmetic).
+test('an onboarding run is fenced by a session-held database lease, not by a process', () => {
+  assert.match(leaseTs, /import \{ withAdvisoryLock[^}]*\} from '\.\.\/db\/advisory\.ts'/,
+    'the onboarding guard must be the same lock the sweep Jobs use, not a second mechanism');
+  const leaseName = /export const ONBOARD_LEASE_NAME = '([^']+)'/.exec(leaseTs);
+  assert.ok(leaseName, 'the lease name is spelled once');
+  assert.ok(leaseName[1].startsWith('fleet:'), 'fleet_control is shared with the flexprice schema');
+  assert.match(leaseTs, /`\$\{ONBOARD_LEASE_NAME\}\$\{orgId\}`/, 'one lease per org, so tenants onboard in parallel');
+
+  // The default is the real lock: an injected fake that became the production value would make
+  // every test below pass while the deployed edge still raced itself.
+  assert.match(onboardingRunTs, /import \{[^}]*withOnboardLease[^}]*\} from '\.\.\/queue\/onboard-lease\.ts'/);
+  assert.match(onboardingRunTs, /const lease = deps\.lease \?\? withOnboardLease;/);
+  // The whole body — including the stale reset — is inside the callback, so a refused claim
+  // cannot read or write a row.
+  const guarded = block(onboardingRunTs, 'await lease(ctx.orgId, async () => {');
+  assert.match(guarded, /resetStaleOnboardStates|deps\.resetStale \?\? resetStaleOnboardStates/,
+    'resetting another instance\'s running rows is the damage the lease exists to prevent');
+  const beforeClaim = tsOnly(onboardingRunTs.split('await lease(ctx.orgId')[0]);
+  assert.doesNotMatch(beforeClaim, /resetStaleOnboardStates\(/, 'no reset before the claim');
+
+  // A refused claim is a distinct answer from a failed step: the wizard must watch, not retry.
+  assert.match(onboardingRunTs, /if \(!outcome\.acquired\) throw new OnboardBusyError/);
+  assert.match(orgsTs, /busy: isOnboardBusy\(err\)/);
 });
