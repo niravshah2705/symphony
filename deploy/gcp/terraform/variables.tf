@@ -1483,7 +1483,7 @@ variable "fleet_bff_google_client_id" {
 }
 
 variable "fleet_bff_auth_project_id" {
-  type        = string
+  type = string
   # The name is FLEET_AUTH_PROJECT_ID in the container, never FIREBASE_*: see the guard in
   # fleet_bff_service.tf. config.ts reads it into authProjectId (auth/firebase.ts issuer/audience).
   description = "Firebase project id whose ID tokens the edge ALSO accepts (config.authProjectId, emitted as the FLEET_AUTH_PROJECT_ID env), so the platform workspace page can call the edge with its Firebase Bearer. Empty leaves the edge Google-only — byte-identical to before this feature; required when fleet_bff_enabled, because the hosted edge exists to serve that page. Must be DNS-safe to match config.ts's boot-time regex."
