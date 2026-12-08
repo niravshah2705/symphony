@@ -129,6 +129,19 @@ export const config = {
   // Google ID-token verification (the Web client reused from the frontend).
   googleClientId: req('GOOGLE_CLIENT_ID'),
   googleIssuer: 'https://accounts.google.com',
+  // The GCP/Firebase project whose ID tokens the edge ALSO accepts. The platform
+  // workspace (platform.archagentix.com) authenticates via Firebase and sends
+  // `Authorization: Bearer <firebase id token>`; a hosted edge surfaced as a platform
+  // page must accept it, not only a raw Google ID token. Empty keeps the whole Firebase
+  // verification path dead code, so role=all / kind is byte-identical to before.
+  // It is an STS project id (issuer https://securetoken.google.com/<id>, audience <id>),
+  // never the Firebase web config — hence FLEET_AUTH_PROJECT_ID, not a FIREBASE_* name.
+  authProjectId: opt('FLEET_AUTH_PROJECT_ID', ''),
+  // Browser origins allowed to call this API cross-origin (the platform page dialing the
+  // edge on *.run.app). Empty ⇒ strictly same-origin, exactly as before: no CORS layer.
+  // This is a PUBLIC audience list, not a credential, so it is a plain env like
+  // googleClientId rather than a mounted Secret.
+  allowedOrigins: splitList(opt('FLEET_ALLOWED_ORIGINS', '')),
   sessionSecret: req('FLEET_SESSION_SECRET'),
   sessionCookie: '_fleet_sess',
   sessionTtlSeconds: 60 * 60 * 12,
@@ -344,6 +357,11 @@ if (config.role === 'edge' && (!config.provisionerUrl || config.provisionerToken
 // failure on work that then succeeds, so the floor is checked rather than assumed.
 if (config.role === 'edge' && config.provisionerTimeoutMs <= 150_000) {
   throw new Error(`FLEET_PROVISIONER_TIMEOUT_MS must exceed 150000 — waitForGone waits up to ${120_000}s by default`);
+}
+// The Firebase project id is interpolated into the jwtVerify issuer and audience, so it must be
+// a DNS-safe project id — an attacker-influenced value would otherwise forge the issuer string.
+if (config.authProjectId && !/^[a-z0-9-]{6,30}$/.test(config.authProjectId)) {
+  throw new Error('FLEET_AUTH_PROJECT_ID must match ^[a-z0-9-]{6,30}$ — it is interpolated into the Firebase token issuer and audience');
 }
 
 export type Config = typeof config;

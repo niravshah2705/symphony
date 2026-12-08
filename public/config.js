@@ -10,3 +10,12 @@
 // is derived per session, so this file stays the shared bootstrap value.
 window.__API_BASE__ = '';
 window.__GA_MEASUREMENT_ID__ = '';
+// Absolute base URL of the hosted fleet control-plane edge (the fleet-bff Cloud Run
+// service, role=edge). The Fleet view on this workspace page calls it CROSS-ORIGIN with
+// the signed-in user's Firebase ID token as `Authorization: Bearer`, so the edge's
+// FLEET_ALLOWED_ORIGINS must list this site's origin. Empty (the default) disables the
+// view: it renders "not configured" and issues no request, keeping local/dev and every
+// deployment that has no hosted edge byte-identical to before this feature. Pipelines
+// OVERWRITE this file with the edge URL, e.g.:
+//   window.__FLEET_BFF__ = 'https://fleet-bff-xxxx-uc.a.run.app';
+window.__FLEET_BFF__ = '';

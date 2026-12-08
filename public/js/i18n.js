@@ -177,6 +177,8 @@ const MESSAGES = Object.freeze({
     sessionExpired: 'Your session expired. Sign in again to continue.',
     details: 'Details',
     retry: 'Retry',
+    fleet: 'Fleet',
+    fleetSub: 'Manage org infrastructure',
   },
   gu: {
     language: 'ભાષા',

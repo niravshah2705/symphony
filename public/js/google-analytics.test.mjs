@@ -377,7 +377,7 @@ test('normalizes only the top-level hash route', () => {
 test('the analytics allowlist covers every application route and nothing else', () => {
   const routes = [
     'agent', 'workflows', 'agent-jobs', 'calls', 'business', 'projects', 'board',
-    'analytics', 'cost', 'troubleshooting', 'settings', 'organization', 'invite',
+    'analytics', 'cost', 'troubleshooting', 'settings', 'fleet', 'organization', 'invite',
     'privacy', 'terms', 'refund', 'shipping',
   ];
   for (const route of routes) assert.equal(normalizeTopLevelRoute(route), route);

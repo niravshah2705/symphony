@@ -372,10 +372,22 @@ jobs:
           GOOGLE_ANALYTICS_MEASUREMENT_ID: ${{ vars.GOOGLE_ANALYTICS_MEASUREMENT_ID }}
           ADLC_TRY_NOW_URL: ${{ vars.ADLC_TRY_NOW_URL || 'https://platform.archagentix.com/' }}
           ADLC_CANONICAL_ORIGIN: ${{ vars.ADLC_CANONICAL_ORIGIN || 'https://www.archagentix.com' }}
+          # The hosted fleet edge the platform's Fleet page calls cross-origin. Dark with the
+          # Terraform opt-in: an empty __FLEET_BFF__ (the default here AND in git) renders the
+          # view as "not configured" and issues no request.
+          FLEET_BFF_ENABLED: ${{ vars.FLEET_BFF_ENABLED || 'false' }}
+          FLEET_BFF_SERVICE_NAME: ${{ vars.FLEET_BFF_SERVICE_NAME || 'fleet-bff' }}
         run: |
           set -euo pipefail
           PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
           GATEWAY_URL="https://${{ vars.GATEWAY_SERVICE_NAME || 'gateway' }}-${PROJECT_NUMBER}.${REGION}.run.app"
+          # Same derivation as the gateway URL, only when the edge is deployed; otherwise the
+          # Fleet view stays inert. The edge's Cloud Run name is fleet_bff_service_name in
+          # Terraform, so this and the applied service cannot drift to different hosts.
+          FLEET_BFF_URL=""
+          if [ "$FLEET_BFF_ENABLED" = "true" ]; then
+            FLEET_BFF_URL="https://${FLEET_BFF_SERVICE_NAME}-${PROJECT_NUMBER}.${REGION}.run.app"
+          fi
           if [[ -n "$GOOGLE_ANALYTICS_MEASUREMENT_ID" && ! "$GOOGLE_ANALYTICS_MEASUREMENT_ID" =~ ^G-[A-Z0-9]+$ ]]; then
             echo "GOOGLE_ANALYTICS_MEASUREMENT_ID must be empty or a GA4 id such as G-XXXXXXXXXX." >&2
             exit 1
@@ -386,6 +398,7 @@ jobs:
           printf '%s\n' \
             "window.__API_BASE__='$GATEWAY_URL';" \
             "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \
+            "window.__FLEET_BFF__='$FLEET_BFF_URL';" \
             "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();" \
             > public/config.js
           node -e "const fs=require('fs'); const cfg={tryNowUrl:process.env.ADLC_TRY_NOW_URL || 'https://platform.archagentix.com/', canonicalOrigin:process.env.ADLC_CANONICAL_ORIGIN || 'https://www.archagentix.com'}; fs.writeFileSync('public/adlc/config.js', 'window.__ADLC_CONFIG__ = ' + JSON.stringify(cfg, null, 2) + ';\\n');"
@@ -784,6 +797,7 @@ jobs:
           FLEET_BFF_CONFIG: ${{ vars.FLEET_BFF_CONFIG }}
           FLEET_BFF_SECRET_IDS: ${{ vars.FLEET_BFF_SECRET_IDS }}
           FLEET_BFF_SWEEP_SCHEDULES: ${{ vars.FLEET_BFF_SWEEP_SCHEDULES }}
+          FLEET_BFF_ALLOWED_ORIGINS: ${{ vars.FLEET_BFF_ALLOWED_ORIGINS }}
         run: |
           set -euo pipefail
           PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
@@ -923,6 +937,11 @@ jobs:
             -var="fleet_bff_public_origin=${{ vars.FLEET_BFF_PUBLIC_ORIGIN }}"
             -var="fleet_bff_google_client_id=${{ vars.FLEET_BFF_GOOGLE_CLIENT_ID }}"
             -var="fleet_bff_secrets_firestore_project=${{ vars.FLEET_BFF_SECRETS_FIRESTORE_PROJECT }}"
+            # The Firebase bridge project id (FLEET_AUTH_PROJECT_ID). Passed unconditionally
+            # like the origin/client id: its Terraform default is the empty string, so an unset
+            # repo variable is inert, and fleet_bff_enabled=true with it unset is refused by the
+            # service precondition rather than shipping a Google-only edge that 401s the page.
+            -var="fleet_bff_auth_project_id=${{ vars.FLEET_BFF_AUTH_PROJECT_ID }}"
           )
           # The five names whose Terraform default is a real value are appended only
           # when the repo variable is set: substrate.tf's own rule is that a key is
@@ -961,6 +980,16 @@ jobs:
               apply_args+=(-var="${name}=${value}")
             fi
           done
+
+          # The CORS allowlist is a list, not a map: append only when the repo variable is set
+          # (an empty `-var="fleet_bff_allowed_origins="` is not valid HCL), and require a JSON
+          # array so `["https://platform.archagentix.com"]` passes as HCL and a bare string fails
+          # here rather than becoming an empty allowlist that silently refuses the platform page.
+          if [ -n "${FLEET_BFF_ALLOWED_ORIGINS//[[:space:]]/}" ]; then
+            printf '%s' "$FLEET_BFF_ALLOWED_ORIGINS" | jq -e 'type == "array"' >/dev/null \
+              || { echo "::error::FLEET_BFF_ALLOWED_ORIGINS must be a JSON array of HTTPS origins: $FLEET_BFF_ALLOWED_ORIGINS" >&2; exit 1; }
+            apply_args+=(-var="fleet_bff_allowed_origins=${FLEET_BFF_ALLOWED_ORIGINS}")
+          fi
 
           # Idempotently import pre-existing Firestore composite indexes if missing from state.
           #
