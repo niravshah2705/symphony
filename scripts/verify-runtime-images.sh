@@ -42,7 +42,7 @@ resolve_url() {
     claude)    printf 'https://downloads.claude.ai/claude-code-releases/%s/linux-x64-musl/claude' "$2" ;;
     codex)     printf 'https://github.com/openai/codex/releases/download/rust-v%s/codex-package-x86_64-unknown-linux-musl.tar.gz' "$2" ;;
     deepagent) printf 'https://pypi.org/pypi/deepagents-code/%s/json' "$2" ;;
-    deepseek)  printf 'https://registry.npmjs.org/@deepseek-ai/dsh/%s' "$2" ;;
+    deepseek|deepseek-2) printf 'https://registry.npmjs.org/@deepseek-ai/dsh/%s' "$2" ;;
     opencode)  printf 'https://registry.npmjs.org/opencode-ai/%s' "$2" ;;
     gemini)    printf 'https://registry.npmjs.org/@google%%2Fgemini-cli/%s' "$2" ;;
     qoder)     printf 'https://registry.npmjs.org/@qoder-ai%%2Fqodercli/%s' "$2" ;;

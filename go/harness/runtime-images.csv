@@ -3,6 +3,7 @@ claude,go/harness/claude/Dockerfile,ghcr.io/niravshah2705/symphony/claude-runtim
 codex,go/harness/codex/Dockerfile,ghcr.io/niravshah2705/symphony/codex-runtime,0.173.0,9ea3669c8878de6578d8ad86653362d9f06b2bc285247a15857a7f845ce13dec,607daed39194a57a0ce487e8dd201004c7648e2a07e7bda7d03a275f03e1a24c,true
 deepagent,go/harness/deepagent/Dockerfile,ghcr.io/niravshah2705/symphony/deepagent-runtime,0.2.9,,,true
 deepseek,go/harness/deepseek/Dockerfile,ghcr.io/niravshah2705/symphony/deepseek-runtime,0.2.3-alpha.3,,,true
+deepseek-2,go/harness/deepseek-2/Dockerfile,ghcr.io/niravshah2705/symphony/deepseek-2-runtime,0.2.0-rc.2,,,true
 opencode,go/harness/opencode/Dockerfile,ghcr.io/niravshah2705/symphony/opencode-runtime,1.19.6,,,true
 gemini,go/harness/gemini/Dockerfile,ghcr.io/niravshah2705/symphony/gemini-runtime,0.71.1,,,true
 qoder,go/harness/qoder/Dockerfile,ghcr.io/niravshah2705/symphony/qoder-runtime,1.1.97,,,true

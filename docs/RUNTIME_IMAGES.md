@@ -68,6 +68,7 @@ intentional. Integrating them behind `substratePlannerImage` /
 | `go/` | Vendored kagent Go module (shared `harness/runtime`, `claude`, `codex`, plus internal deps under `adk/`, `core/`, `pkg/`, `api/`) |
 | `go/harness/deepagent/` | New port — runs the `deepagents-code` CLI (installed via `uv`) |
 | `go/harness/deepseek/` | New port — runs the `dsh` CLI (installed via `npm -g`) |
+| `go/harness/deepseek-2/` | Vendored kagent-dev/byo-ext DSH reference harness (PR #2 @ `19771c8`, kagent-1.0.0 port) + bootstrap shim — see its `README.md` |
 | `go/harness/runtime-images.csv` | **Version manifest** — the source of truth for what gets built |
 | `go/harness/<runtime>/Dockerfile` | Per-runtime multi-stage image build |
 | `scripts/verify-runtime-images.sh` | CSV preflight (resolvability + checksum report) |
@@ -84,6 +85,7 @@ intentional. Integrating them behind `substratePlannerImage` /
 | codex | `ghcr.io/niravshah2705/symphony/codex-runtime` | `openai/codex` `rust-v*` release (musl tarball, sha256-pinned) |
 | deepagent | `ghcr.io/niravshah2705/symphony/deepagent-runtime` | PyPI `deepagents-code` (uv tool install; glibc base — see below) |
 | deepseek | `ghcr.io/niravshah2705/symphony/deepseek-runtime` | npm `@deepseek-ai/dsh` (global install; glibc base for native deps) |
+| deepseek-2 | `ghcr.io/niravshah2705/symphony/deepseek-2-runtime` | byo-ext PR #2 reference harness + shim (vendored under `go/harness/deepseek-2/`), `@deepseek-ai/dsh` pinned via the lockfile (`npm ci --ignore-scripts`); image-only — not yet a fleet-local BYO runtime |
 | opencode | `ghcr.io/niravshah2705/symphony/opencode-runtime` | npm `opencode-ai` (global install; node:22-slim base) |
 | gemini | `ghcr.io/niravshah2705/symphony/gemini-runtime` | npm `@google/gemini-cli` (global install; node:22-slim base) |
 | qoder | `ghcr.io/niravshah2705/symphony/qoder-runtime` | npm `@qoder-ai/qodercli` (global install; provides the `qodercli` bin) + the claude-mem hook client (`/opt/claude-mem/scripts`, bun, `/data/.qoder/hooks/hooks.json`) — see [HARNESS_CAPABILITY_MATRIX.md §6](./HARNESS_CAPABILITY_MATRIX.md#6-cross-session-memory-claude-mem-per-harness) |
