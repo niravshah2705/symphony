@@ -139,6 +139,21 @@ variable "node_max_count" {
   default     = 3
 }
 
+variable "node_autoscaling_enabled" {
+  description = <<-EOT
+    Size the pool through GKE's autoscaler instead of reserving nodes. Set it to true ONLY on a
+    cluster whose autoscaler actually runs: check with
+    `gcloud container clusters describe <cluster> --location <zone> --format='value(autoscaling.enabled)'`,
+    which prints `True` or nothing. An `autoscaling` block on a cluster that prints nothing is
+    accepted, reported back as configured, and inert — the instance group sits at zero, every pod in
+    the plane goes Pending, and the only symptom is three rollout timeouts several minutes later. So
+    the default is false: the pool reserves `node_min_count` nodes whether or not anything is
+    watching. `node_max_count` is read only when this is true.
+  EOT
+  type        = bool
+  default     = false
+}
+
 # --- retention and storage --------------------------------------------------
 
 variable "storage_class" {

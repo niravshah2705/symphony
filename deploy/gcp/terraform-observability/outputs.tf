@@ -102,6 +102,11 @@ output "observability_node_tag" {
   value       = local.observability_node_tag
 }
 
+output "node_pool_name" {
+  description = "The pool this root creates and every release's nodeSelector selects on (`cloud.google.com/gke-nodepool=<this>`, main.tf's observability_placement). Printed so a verify step can ask GKE for the pool's nodes instead of re-spelling the module default."
+  value       = var.node_pool_name
+}
+
 output "monitor_selector_labels" {
   description = "The labels an operator's OWN ServiceMonitor/PodMonitor/PrometheusRule must carry to be read by this plane's Prometheus. kps.tf writes this same map into all three selectors, so a monitor without them is created, valid, and ignored."
   value       = local.monitor_selector

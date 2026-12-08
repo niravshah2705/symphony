@@ -96,7 +96,12 @@ The four decisions that are *this* root's, not a translation of a local file:
   pools it knows by name at 03:00, and a stopped pool under a zonal PersistentDisk is
   a TSDB, a block store and a chunk store whose data directory outlived its node. The
   taint `fleet.dev/dedicated=observability:NoSchedule` is the ownership boundary: a
-  telemetry apply can never evict the node a database is on.
+  telemetry apply can never evict the node a database is on. The pool reserves
+  `node_min_count` nodes through `node_count`, not through GKE's per-pool `autoscaling`:
+  on a cluster whose autoscaler is off — which is what this fleet's substrate cluster
+  is — an `autoscaling` block is accepted, reads back as configured, and leaves the
+  instance group at zero, so the plane would install into a pool with no node. Opting a
+  cluster in is `var.node_autoscaling_enabled = true`, and `APPLY.md` §4 is the check.
 - **Grafana, Prometheus and Alertmanager arrive as one release.** The plan's original
   shape was four separate installs; the blog's kube-prometheus-stack shape collapsed
   them, and it is also where the scrape objects already live — the monitors ship

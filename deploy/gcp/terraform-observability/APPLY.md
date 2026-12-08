@@ -162,6 +162,25 @@ failure here is usually *quiet*: a pod that never becomes ready is rolled back t
 (the first revision being nothing at all), so the symptom is an absent release rather than an error
 message. §7 is how to read it.
 
+One silent failure sits *under* all five releases, and no plan sees it: a node pool that is `RUNNING`
+and holds zero nodes. Sized through `autoscaling` on a cluster whose autoscaler is off, GKE accepts the
+block, reads it back as configured, and never raises the instance group — so every pod is Pending on a
+taint that matches perfectly, and `atomic` spends 900s per release reaching the conclusion. Check the
+pair before an install, and the CI job's pool step waits for a Ready node rather than assuming one:
+
+```bash
+gcloud container clusters describe "$CLUSTER" --location "$ZONE" --format='value(autoscaling.enabled)'
+gcloud container node-pools list --cluster "$CLUSTER" --location "$ZONE" \
+  --format='table(name,autoscaling.minNodeCount,autoscaling.maxNodeCount,state)'
+kubectl get nodes -L cloud.google.com/gke-nodepool
+```
+
+An empty first line means the autoscaler is off: set `var.node_autoscaling_enabled = false` (the
+default, which sizes the pool with `node_count = var.node_min_count`), or enable the cluster
+autoscaler. Both halves update in place, so changing the flag resizes the pool rather than replacing
+it. The pool in the middle of a fleet that has been scaled to zero by hand needs the same decision —
+`min_node_count` does not raise it back.
+
 ## 5. Turning on the Cloud Run front — the pairing
 
 The front exists because billing's actor-session sweeper
@@ -274,6 +293,7 @@ Fleet / Actor sessions panel 4 shows the same age in the UI, with the thresholds
 | Symptom | Usual cause here | Where it is written down |
 |---|---|---|
 | `helm list` shows no release, apply said `timed out waiting for the condition` | a pod is Pending: the pool's taint and the release's toleration disagree, or the PVC cannot bind on a zonal PD from another zone | `node_pool.tf`, `local.observability_placement` |
+| Every pod Pending **and** the toleration matches | the pool has no node: `kubectl get nodes -L cloud.google.com/gke-nodepool` lists nothing for it, because an `autoscaling` block on a cluster whose autoscaler is off reserves nothing | §4's pool check, `var.node_autoscaling_enabled` |
 | Release rolled back to revision 1 with no pods | `atomic` + `cleanup_on_fail`: read the pod that never became ready, not the Helm message | `kps.tf`, `collector.tf` |
 | Prometheus pod in `CreateContainerConfigError` / CrashLoop at start | a mirrored Secret has no key (Grafana needs both keys; the judge needs `OPENAI_API_KEY`) or a retention string arrived unsubstituted | §2, and `observability-infra.test.js`'s token inventory |
 | `up` has no series for a job you created a monitor for | the monitor's labels do not equal `var.monitor_selector_labels` | `values/kps/base.yaml`'s selector block |
@@ -355,6 +375,13 @@ defaults and §5's pairing is still ahead of this fleet. Two consequences of ope
   above — the job never forwards it — so the routes terminate in the named `blackhole` receiver until
   an operator applies this root with that `-var` (or adds the forwarding, which is a change to the job
   and to the table above, not a value to paste once).
+- What the first enabled runs actually showed (2026-12-08/09): the gate opened, the pool, the two
+  namespaces and the six Secret containers came up, and the run then stopped exactly where the bullet
+  above predicted — the Grafana mirror, fixed by §2's seeding. The next blocker was the pool: it came
+  up `RUNNING` with **zero** nodes while `substrate-cluster-power.yml` never named it and quota was
+  free, because this cluster runs with the autoscaler off and the pool had been sized through
+  `autoscaling`. §4's check is now the job's pool step, and `node_pool.tf` sizes the pool statically
+  unless `var.node_autoscaling_enabled` says otherwise.
 
 Chart and image pins are **not** variables here: they are the module defaults, and
 `deploy/gcp/observability-infra.test.js` asserts each pin against what fleet-local installs. A bump is

@@ -2530,6 +2530,24 @@ jobs:
           [ "${AGENTEVALS_ENABLED:-}" = "true" ] && TARGETS+=(-target=kubernetes_namespace_v1.agentevals)
           # shellcheck disable=SC2086 # the -var list is intentionally word-split
           terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} "${TARGETS[@]}"
+          # A pool can be RUNNING and hold nothing. Sized through an autoscaler the cluster
+          # does not run, it reserves no node: GKE accepts the block, reads it back as
+          # configured, and leaves the instance group at zero. No plan sees this, and each of
+          # the five releases would spend a 15-minute atomic rollback discovering it, so the
+          # wait belongs here — before anything is installed.
+          POOL="$(terraform output -raw node_pool_name)"
+          READY=0
+          for _ in $(seq 1 60); do
+            READY="$(kubectl get nodes -l "cloud.google.com/gke-nodepool=$POOL" -o json | jq \
+              '[.items[] | select(.status.conditions[]? | .type == "Ready" and .status == "True")] | length')"
+            [ "$READY" -ge 1 ] && break
+            sleep 10
+          done
+          if [ "$READY" -lt 1 ]; then
+            echo "::error::Node pool $POOL has no Ready node after 10 minutes, so every release in this plane would sit Pending on a taint that matches perfectly. If the cluster autoscaler is off — gcloud container clusters describe $CLUSTER --location $ZONE --format='value(autoscaling.enabled)' prints nothing — an autoscaling block reserves nothing: size the pool statically, which is var.node_autoscaling_enabled = false (APPLY.md §7)."
+            exit 1
+          fi
+          echo "node pool $POOL has $READY Ready node(s)"
 
       - name: Mirror the Secret Manager values into the cluster
         env:
