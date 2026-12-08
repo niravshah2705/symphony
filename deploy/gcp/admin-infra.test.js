@@ -125,6 +125,8 @@ test('the console shell is gated on authorization, not on sign-in', () => {
   // The origin message must not swallow it: only a network TypeError is a
   // cross-origin refusal.
   assert.match(page, /if \(!\(err instanceof TypeError\)\) throw err;/);
+  // 401 and 403 stay separate answers: one is a re-sign-in, the other a refusal.
+  assert.match(page, /if \(res\.status === 401\) \{[\s\S]*?if \(res\.status === 403\) \{/);
 });
 
 test('UI deploy pins the config global the page actually reads', () => {

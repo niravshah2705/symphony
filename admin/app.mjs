@@ -120,8 +120,15 @@ async function api(path, opts) {
   }
   var data = null;
   try { data = await res.json(); } catch (_) { data = null; }
-  if (res.status === 401 || res.status === 403) {
-    fail((data && data.error) || 'This account is not on the admin allowlist (or the session expired). Sign out and in again.');
+  // 401 and 403 are different operator actions — one is "sign in again", the
+  // other is "this account is not an administrator" — and conflating them sent
+  // allowlisted users chasing a session that was never the problem.
+  if (res.status === 401) {
+    fail((data && data.error) || 'Your session expired. Sign out and in again.');
+    throw new Error('unauthorized');
+  }
+  if (res.status === 403) {
+    fail((data && data.error) || 'This account is not on the admin allowlist.');
     throw new Error('unauthorized');
   }
   if (!res.ok) {
