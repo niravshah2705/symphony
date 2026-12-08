@@ -23,8 +23,18 @@ export interface ThreadMessage {
   content: string;
   /** Files the user attached to this turn — name and type only, never bytes. */
   attachments?: { name?: string; mimeType?: string }[];
-  /** The tool calls the agent ran during this turn, for the replayed accordion. */
-  toolCalls?: { id: string; name: string; done: boolean }[];
+  /** The tool calls the agent ran during this turn, with the journal's own
+   *  arguments and result (truncated), for a replay that reads like the live turn. */
+  toolCalls?: { id: string; name: string; done: boolean; args?: string; result?: string }[];
+}
+
+const TOOL_PAYLOAD_MAX = 4000;
+
+function encodeToolPayload(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!text) return undefined;
+  return text.length > TOOL_PAYLOAD_MAX ? `${text.slice(0, TOOL_PAYLOAD_MAX)}…` : text;
 }
 
 export interface ThreadTranscript {
@@ -55,6 +65,7 @@ function messageLine(msg: A2AReadMessage): Omit<ThreadMessage, 'id'> | undefined
   const attachments: ThreadMessage['attachments'] = [];
   const tools: ThreadMessage['toolCalls'] = [];
   const toolIndex = new Map<string, number>();
+  let sawUnreadable = false;
   for (const part of parts) {
     if (typeof part.text === 'string' && part.text !== '' && !isThoughtPart(part)) texts.push(part.text);
     if (part.url !== undefined || part.raw !== undefined) {
@@ -65,21 +76,35 @@ function messageLine(msg: A2AReadMessage): Omit<ThreadMessage, 'id'> | undefined
       continue;
     }
     const activity = parseToolActivityPart(part);
-    if (!activity) continue;
+    if (!activity) {
+      // A part that is neither text, file, nor a known tool shape: an assistant
+      // turn made only of these must still surface, or the replay loses the whole
+      // agent side and the reader sees only their own questions.
+      const hasContent = typeof part.text === 'string' && part.text !== '';
+      if (!hasContent && !isThoughtPart(part)) sawUnreadable = true;
+      continue;
+    }
     const key = activity.id || activity.name;
     if (activity.kind === 'function_call') {
       toolIndex.set(key, tools.length);
-      tools.push({ id: key, name: activity.name, done: false });
+      tools.push({ id: key, name: activity.name, done: false, args: encodeToolPayload(activity.args) });
     } else if (toolIndex.has(key)) {
       const at = toolIndex.get(key)!;
-      tools[at] = { ...(tools[at] ?? { id: key, name: activity.name }), done: true };
+      tools[at] = {
+        ...(tools[at] ?? { id: key, name: activity.name }),
+        done: true,
+        result: encodeToolPayload(activity.response) ?? tools[at]?.result,
+      };
     } else {
       toolIndex.set(key, tools.length);
-      tools.push({ id: key, name: activity.name, done: true });
+      tools.push({ id: key, name: activity.name, done: true, result: encodeToolPayload(activity.response) });
     }
   }
   const content = texts.join('\n');
-  if (!content && attachments.length === 0 && tools.length === 0) return undefined;
+  if (!content && attachments.length === 0 && tools.length === 0) {
+    if (role !== 'assistant' || parts.length === 0 || !sawUnreadable) return undefined;
+    return { role, content: '', toolCalls: [{ id: msg.messageId ?? 'activity', name: 'activity', done: true }] };
+  }
   return {
     role,
     content,
@@ -117,15 +142,20 @@ export function transcriptFromTasks(tasks: A2ATask[]): { messages: ThreadMessage
   const messages: ThreadMessage[] = [];
   const seenIds = new Set<string>();
   let journalAvailable = false;
+  // The last pushed line, to catch the journal restating a turn. Only an
+  // identical message id justifies dropping a repeated assistant answer — the
+  // same text from two ids is two turns that said the same thing, and deleting
+  // one loses a real reply.
+  let previous: { role: string; content: string; messageId?: string } | undefined;
   for (const task of tasks) {
-    const lines: { key: string; line: Omit<ThreadMessage, 'id'> }[] = [];
+    const lines: { key: string; messageId?: string; line: Omit<ThreadMessage, 'id'> }[] = [];
     const history = Array.isArray(task.history) ? task.history : [];
     if (history.length > 0) {
       journalAvailable = true;
       history.forEach((msg, index) => {
         const line = messageLine(msg);
         if (!line) return;
-        lines.push({ key: `${task.id}-${msg.messageId ?? index}`, line });
+        lines.push({ key: `${task.id}-${msg.messageId ?? index}`, messageId: msg.messageId, line });
       });
     }
     if (lines.length === 0) {
@@ -136,11 +166,12 @@ export function transcriptFromTasks(tasks: A2ATask[]): { messages: ThreadMessage
     // not be in history but only in status.message; the interrupt endpoint owns
     // that card, so a task contributing nothing here adds nothing — and a
     // settled task's status text that IS an answer already arrived as a line.
-    for (const { key, line } of lines) {
-      // Same message text twice back-to-back is a journal that restates the
-      // turn (a resume re-appends the answered question); keep one copy.
-      const previous = messages[messages.length - 1];
-      if (previous && previous.role === line.role && previous.content === line.content) continue;
+    for (const { key, messageId, line } of lines) {
+      const isRestatement =
+        previous !== undefined && previous.role === line.role && previous.content === line.content
+        && (line.role === 'user' || previous.messageId === messageId);
+      previous = { role: line.role, content: line.content, messageId };
+      if (isRestatement) continue;
       let id = key;
       let n = 1;
       while (seenIds.has(id)) id = `${key}-${(n += 1)}`;
@@ -159,7 +190,10 @@ export function transcriptFromTasks(tasks: A2ATask[]): { messages: ThreadMessage
  */
 export async function threadTranscript(ctx: FacadeContext, threadId: string): Promise<ThreadTranscript> {
   const session = await findSessionByThread(ctx.orgId, ctx.projectId, threadId);
-  if (!session || !session.kagent_session_id) return { messages: [], journalAvailable: Boolean(session) };
+  // A row without a context id has nothing to read — say so, rather than
+  // answering "empty transcript, journal fine", which renders as a conversation
+  // that never had a turn.
+  if (!session || !session.kagent_session_id) return { messages: [], journalAvailable: false };
   const contextId = session.kagent_session_id;
   const headers = identityHeaders(ctx, contextId);
   const tasks = await listTasks(session.agent_namespace, session.agent_name, headers, contextId).catch((err) => {

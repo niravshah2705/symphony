@@ -287,6 +287,7 @@ function Preview() {
       orgs={[ORG, { ...ORG, id: 'northstar', slug: 'b7d1', name: 'Northstar Labs' }]}
       onSelectOrg={() => undefined}
       user="nirav@archagentix.com"
+      userId="preview-user"
       onSignIn={() => undefined}
       onSignOut={() => undefined}
       destinations={[

@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
+import { newUuid } from '../../agui/uuid';
 
 export interface QueuedPrompt {
   id: string;
@@ -17,7 +18,7 @@ export function usePromptQueue() {
   const enqueue = useCallback((text: string) => {
     const trimmed = text.trim();
     if (trimmed === '') return;
-    setQueue((q) => [...q, { id: crypto.randomUUID(), text: trimmed }]);
+    setQueue((q) => [...q, { id: newUuid(), text: trimmed }]);
   }, []);
 
   /** Pop the oldest prompt, or null when the backlog is empty. */

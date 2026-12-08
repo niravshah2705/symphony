@@ -53,7 +53,9 @@ test('a journalled turn replays user and agent lines in order', () => {
     ],
   );
   assert.deepEqual(messages[0]?.attachments, [{ name: 'mock.png', mimeType: 'image/png' }]);
-  assert.deepEqual(messages[1]?.toolCalls, [{ id: 'call-1', name: 'Edit', done: true }]);
+  assert.deepEqual(messages[1]?.toolCalls, [
+    { id: 'call-1', name: 'Edit', done: true, args: '{"path":"footer.tsx"}', result: '{"exit":0}' },
+  ]);
 });
 
 test('thought text never lands in the replayed content', () => {
@@ -79,7 +81,7 @@ test('a pruned journal falls back to the artifacts', () => {
   );
 });
 
-test('the same line stated twice back-to-back keeps one copy', () => {
+test('a restated user question keeps one copy; two distinct assistant answers survive', () => {
   const restated: A2ATask = {
     id: 'task-3',
     contextId: 'ctx-1',
@@ -93,7 +95,46 @@ test('the same line stated twice back-to-back keeps one copy', () => {
   const { messages } = transcriptFromTasks([restated]);
   assert.deepEqual(
     messages.map((m) => m.content),
-    ['hi', 'hello'],
+    ['hi', 'hello', 'hello'],
+  );
+});
+
+test('the same assistant message id stated twice keeps one copy', () => {
+  const doubled: A2ATask = {
+    id: 'task-3b',
+    contextId: 'ctx-1',
+    history: [
+      { messageId: 'a1', role: 'ROLE_AGENT', parts: [{ text: 'hello' }] },
+      { messageId: 'a1', role: 'ROLE_AGENT', parts: [{ text: 'hello' }] },
+    ],
+  };
+  const { messages } = transcriptFromTasks([doubled]);
+  assert.deepEqual(
+    messages.map((m) => m.content),
+    ['hello'],
+  );
+});
+
+test('an assistant turn of unrecognised parts still surfaces', () => {
+  const drifted: A2ATask = {
+    id: 'task-4',
+    contextId: 'ctx-1',
+    history: [
+      { messageId: 'u', role: 'ROLE_USER', parts: [{ text: 'do the thing' }] },
+      {
+        messageId: 'a',
+        role: 'ROLE_AGENT',
+        parts: [
+          { text: 'thinking', metadata: { 'kagent.dev/a2a/thought': true } },
+          { data: { callId: 'x', tool: 'Bash' }, metadata: { 'other/part-type': 'function_call' } },
+        ],
+      },
+    ],
+  };
+  const { messages } = transcriptFromTasks([drifted]);
+  assert.deepEqual(
+    messages.map((m) => m.role),
+    ['user', 'assistant'],
   );
 });
 

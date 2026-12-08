@@ -9,24 +9,44 @@ export type WorkspaceReady =
   | { state: 'pending'; detail: string }
   | { state: 'blocked'; detail: string };
 
-// The thread this browser last showed for one project. On this wire the browser names the
-// conversation, so a page load that remembers nothing mints a fresh handle and opens a new chat:
-// the conversation being read is left behind, its transcript never asked for — which is what a
-// reload of a live run looks like to the person at the keyboard. Keyed per org and project because
-// a thread belongs to one project's agent.
+// What this browser last showed for one user's project: the thread handle to reopen on the
+// initial load, plus a small description (the first prompt) so a restored page names its
+// conversation. On this wire the browser names the conversation, so a page load that
+// remembers nothing mints a fresh handle and opens a new chat: the conversation being read is
+// left behind, its transcript never asked for — which is what a reload of a live run looks
+// like to the person at the keyboard. Keyed per user, org and project because a thread
+// belongs to one person's project agent — two people sharing a browser must not restore
+// each other's conversation.
 const THREAD_KEY_PREFIX = 'fleet.thread.';
 
-function readThread(orgId: string, projectId: string): string | null {
+interface StoredThread {
+  threadId: string;
+  description?: string;
+}
+
+function threadKey(userId: string | null, orgId: string, projectId: string): string {
+  return `${THREAD_KEY_PREFIX}${userId ?? 'anon'}.${orgId}:${projectId}`;
+}
+
+function readThread(userId: string | null, orgId: string, projectId: string): StoredThread | null {
   try {
-    return globalThis.localStorage?.getItem(`${THREAD_KEY_PREFIX}${orgId}:${projectId}`) ?? null;
+    const raw = globalThis.localStorage?.getItem(threadKey(userId, orgId, projectId))
+      ?? globalThis.localStorage?.getItem(`${THREAD_KEY_PREFIX}${orgId}:${projectId}`); // pre-user scoping, one-time lift
+    if (!raw) return null;
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as Partial<StoredThread>;
+      return typeof parsed.threadId === 'string' && parsed.threadId ? { threadId: parsed.threadId, description: parsed.description } : null;
+    }
+    return { threadId: raw };
   } catch {
     return null;
   }
 }
 
-function writeThread(orgId: string, projectId: string, threadId: string): void {
+function writeThread(userId: string | null, orgId: string, projectId: string, thread: StoredThread): void {
   try {
-    globalThis.localStorage?.setItem(`${THREAD_KEY_PREFIX}${orgId}:${projectId}`, threadId);
+    globalThis.localStorage?.setItem(threadKey(userId, orgId, projectId), JSON.stringify(thread));
+    globalThis.localStorage?.removeItem(`${THREAD_KEY_PREFIX}${orgId}:${projectId}`);
   } catch {
     // Private mode or a full disk costs reopen-on-reload only; the Sessions panel still
     // reaches every conversation, so nothing here is a place a conversation can be lost.
@@ -37,15 +57,16 @@ function writeThread(orgId: string, projectId: string, threadId: string): void {
 // (header, rail, sub-header, and later the CopilotKit chat surface) reads the same
 // facts instead of re-deriving them. The thread handle stays client-minted: on this
 // wire the browser names the conversation and the BFF keys its session row on it.
-export function useWorkspace(org: Org) {
+export function useWorkspace(org: Org, userId: string | null) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [model, setModel] = useState('');
   const [sessions, setSessions] = useState<Session[]>([]);
   const [threadId, setThreadId] = useState(newThreadId);
+  const [threadDescription, setThreadDescription] = useState('');
   const [runBegun, setRunBegun] = useState(false);
-  const remembered = useRef('');
+  const adopted = useRef(new Set<string>());
   const [branches, setBranches] = useState<Branch[]>([]);
   const [forkSeed, setForkSeed] = useState<string | undefined>();
   const [capabilities, setCapabilities] = useState<WorkspaceCapabilities | null>(null);
@@ -87,40 +108,54 @@ export function useWorkspace(org: Org) {
     if (projectId) setBranches(loadBranches(org.id, projectId));
   }, [org.id, projectId]);
 
-  // The thread handle outlives the page: adopt the stored one the first time a project is in view,
+  // The thread handle outlives the page: adopt the stored one once per user+project,
   // then keep it current. Both halves live in one effect because the write would otherwise land
-  // with the fresh handle of this render, overwriting the value the read is about to restore.
+  // with the fresh handle of this render, overwriting the value the read is about to restore —
+  // hence a per-key adopted set rather than one remembered key, so a project that arrives after
+  // the first effect run (or an org whose fetch order shifts) still adopts before it ever writes.
   useEffect(() => {
     if (!projectId) return;
-    const key = `${org.id}:${projectId}`;
-    if (remembered.current !== key) {
-      remembered.current = key;
-      const stored = readThread(org.id, projectId);
-      if (stored && stored !== threadId) {
-        setThreadId(stored);
+    const key = `${userId ?? 'anon'}:${org.id}:${projectId}`;
+    if (!adopted.current.has(key)) {
+      adopted.current.add(key);
+      const stored = readThread(userId, org.id, projectId);
+      if (stored && stored.threadId !== threadId) {
+        setThreadId(stored.threadId);
+        setThreadDescription(stored.description ?? '');
         return;
       }
     }
-    writeThread(org.id, projectId, threadId);
-  }, [org.id, projectId, threadId]);
+    writeThread(userId, org.id, projectId, { threadId, description: threadDescription });
+  }, [userId, org.id, projectId, threadId, threadDescription]);
 
   function newChat() {
     setForkSeed(undefined);
     setThreadId(newThreadId());
+    setThreadDescription('');
     setRunBegun(false);
   }
+
+  // The one-line name for the stored thread, set when the conversation gets its first
+  // prompt (or its first journalled user turn on a resume). First word wins: a reload
+  // of a mid-conversation thread must not relabel it with a follow-up.
+  const noteThreadDescription = useCallback((text: string) => {
+    const label = labelFromMessage(text);
+    if (label) setThreadDescription((d) => d || label);
+  }, []);
 
   function fork(fromText: string) {
     const branch: Branch = { threadId: newThreadId(), parentThreadId: threadId, label: labelFromMessage(fromText), createdAt: Date.now() };
     setBranches(addBranch(org.id, projectId, branch));
     setForkSeed(fromText);
     setThreadId(branch.threadId);
+    setThreadDescription(branch.label);
     setRunBegun(false);
   }
 
   function switchBranch(nextThreadId: string) {
     setForkSeed(undefined);
     setThreadId(nextThreadId);
+    setThreadDescription('');
     const session = sessions.find((s) => s.thread_id === nextThreadId);
     if (session) {
       setRunBegun(true);
@@ -137,6 +172,7 @@ export function useWorkspace(org: Org) {
     if (!session.thread_id) return;
     setForkSeed(undefined);
     setThreadId(session.thread_id);
+    setThreadDescription('');
     setRunBegun(true);
     setModel(session.model ?? model);
   }
@@ -170,6 +206,8 @@ export function useWorkspace(org: Org) {
     active,
     refreshSessions,
     threadId,
+    threadDescription,
+    noteThreadDescription,
     started,
     branchesTree: buildTree(branches) as BranchNode[],
     forkSeed,

@@ -12,6 +12,9 @@ interface Props {
   orgs: { id: string; name: string }[];
   onSelectOrg: (id: string) => void;
   user: string | null;
+  /** The signed-in user's id: the thread memory is keyed per user, so two people
+   *  sharing a browser each reopen their own last conversation. */
+  userId: string | null;
   onSignIn: () => void;
   onSignOut: () => void;
   /** The app's other surfaces, reachable from the rail: this shell is the whole
@@ -29,6 +32,7 @@ export function Workspace({
   orgs,
   onSelectOrg,
   user,
+  userId,
   onSignIn,
   onSignOut,
   destinations,
@@ -36,7 +40,7 @@ export function Workspace({
   onSelectDestination,
   children,
 }: Props) {
-  const ws = useWorkspace(org);
+  const ws = useWorkspace(org, userId);
   const [navOpen, setNavOpen] = useState(false);
 
   return (
