@@ -270,15 +270,17 @@ resource "kubectl_manifest" "postgres_statefulset" {
               limits   = { cpu = "2", memory = "4Gi" }
             }
             readinessProbe = {
-              # -i localhost: pg_isready against the unix socket reports "accepting
-              # connections" only after the recovery run finishes, which is exactly
-              # the property the two consumers need before they connect.
+              # -h localhost (NOT -i): pg_isready has no -i option — with it the probe
+              # binary exits on "invalid option" every time, so liveness would kill a
+              # healthy server. -h localhost keeps the probe on the TCP path the two
+              # consumers need: it reports "accepting connections" only after the
+              # recovery run finishes.
               exec = {
                 command = [
                   "pg_isready",
                   "-U", var.postgres_user,
                   "-d", "flexprice",
-                  "-i", "localhost",
+                  "-h", "localhost",
                 ]
               }
               initialDelaySeconds = 5
@@ -292,7 +294,7 @@ resource "kubectl_manifest" "postgres_statefulset" {
                   "pg_isready",
                   "-U", var.postgres_user,
                   "-d", "flexprice",
-                  "-i", "localhost",
+                  "-h", "localhost",
                 ]
               }
               initialDelaySeconds = 30
