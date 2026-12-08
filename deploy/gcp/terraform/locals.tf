@@ -114,16 +114,22 @@ locals {
     AUTH_MODE           = "firebase"
     FIREBASE_PROJECT_ID = var.project_id
     FIREBASE_API_KEY    = data.google_firebase_web_app_config.default.api_key
-    # Langfuse Cloud tracing (packages/shared/src/agent/langfuse.js). Both values
+    # Langfuse Cloud tracing (packages/shared/src/agent/langfuse.js). All three values
     # are PUBLIC config — the ingest key pair is resolved by the egress sidecar, so
     # no agent container receives it. `environment` partitions dev/staging/prod
-    # traffic inside the one managed project; the base URL only changes data region
-    # (or a self-hosted instance) and stays at the code default when unset.
-    LANGFUSE_ENVIRONMENT = var.langfuse_environment
+    # traffic inside the one managed project; `service_name` is the OTel resource
+    # attribute that groups traces (one value, so planner/coder/worker share a
+    # directory); the base URL only changes data region (or a self-hosted instance)
+    # and stays at the code default when unset.
+    LANGFUSE_ENVIRONMENT  = var.langfuse_environment
+    LANGFUSE_SERVICE_NAME = var.langfuse_service_name
     },
     # Optional data-region / self-hosted override, set only when configured so the
     # code default (https://cloud.langfuse.com) applies otherwise.
     trimspace(var.langfuse_base_url) != "" ? { LANGFUSE_BASE_URL = trimspace(var.langfuse_base_url) } : {},
+    # Same rule: unset means Analytics resolves the project through
+    # GET /api/public/projects, which is right for a single-project key pair.
+    trimspace(var.langfuse_project_id) != "" ? { LANGFUSE_PROJECT_ID = trimspace(var.langfuse_project_id) } : {},
   )
 
   # Normalized custom domains: bare hostnames (e.g. "platform.archagentix.com") without scheme or trailing slash.

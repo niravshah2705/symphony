@@ -68,7 +68,7 @@ touch the Retain PVCs unless told twice (`--destroy-pvc --yes`).
 
 ## 2. Secrets, before the first apply
 
-Terraform creates the containers, never the values. Seed four:
+Terraform creates the containers, never the values. Seed three:
 
 ```bash
 # 1. the shared database password — ONE container for both stacks
@@ -85,9 +85,14 @@ cat <<'JSON' | gcloud secrets versions add litellm-fleet-secrets --data-file=/de
   "LITELLM_SALT_KEY": "..."
 }
 JSON
-# 4. only if langfuse_enabled = true
-gcloud secrets versions add litellm-langfuse-keys --data-file=/dev/stdin < langfuse.json
 ```
+
+**The Langfuse pair is not seeded here.** `langfuse-public-key` and
+`langfuse-secret-key` are created and seeded by `../terraform` (its
+`extra_secret_ids` default) because the egress sidecar resolves the same two values for
+the `/langfuse` route; this root's CI mirror step only **reads** them when
+`langfuse_enabled` is on. Seeding a fourth, per-root container for the same pair is what
+§8 retires, and doing it again buys two rotation paths for one credential.
 
 Rules that are not style preferences:
 
@@ -106,11 +111,12 @@ Rules that are not style preferences:
 * Do **not** create a cloud container for the OpenRouter management key
   (`litellm-fleet-admin` locally). See `README.md`.
 
-Then mirror them into the cluster. CI does this as one step; by hand, the four
-Kubernetes Secrets are `shared-postgres-credentials` (`shared-stores`,
-key `postgres-password`), and in `litellm`: `litellm-postgres`
-(`username` + `password`), `litellm-masterkey` (`masterkey`),
-`litellm-fleet-secrets` (one key per JSON entry). They must exist **before** the
+Then mirror them into the cluster. CI does this as one step; by hand, the Kubernetes
+Secrets are `shared-postgres-credentials` (`shared-stores`, key `postgres-password`),
+and in `litellm`: `litellm-postgres` (`username` + `password`), `litellm-masterkey`
+(`masterkey`), `litellm-fleet-secrets` (one key per JSON entry), plus
+`litellm-langfuse-keys` (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) only when
+`langfuse_enabled`. They must exist **before** the
 apply: the StatefulSet reads its password through `secretKeyRef`, and a missing
 Secret is a pod in `CreateContainerConfigError` that `atomic` turns into a
 rolled-back release.
@@ -184,7 +190,8 @@ data — and it means three operations are manual:
   `ttlSecondsAfterFinished = 3600`. The StatefulSet cannot use that trick, so a
   template change is a delete-and-recreate.
 * **Re-creating the StatefulSet against retained data.** If a plan deletes it (or
-  you `terraform destroy` with `litellm_allow_destroy`), the PV survives and the new
+  you `terraform destroy`, which CI refuses without the `litellm_allow_destroy`
+  dispatch input), the PV survives and the new
   pod must find it. Order matters:
   1. `terraform destroy -target=kubectl_manifest.postgres_statefulset -target=kubectl_manifest.litellm_db_init`
      — the consumers first, so nothing is dialing during the swap.
@@ -210,27 +217,52 @@ with it.
 
 `var.langfuse_enabled` defaults to `false`, and this root **does not install
 Langfuse**. Setting it true adds the `langfuse` callback to the chain and mounts
-`litellm-langfuse-keys`; it does not make a Langfuse server exist. Before flipping
-it, check all four:
+`litellm-langfuse-keys`; it does not make a Langfuse server exist.
 
-```bash
-kubectl -n langfuse get svc langfuse-web                    # or set var.langfuse_host
-kubectl -n litellm get secret litellm-langfuse-keys         # §2's fourth container
-terraform plan -var="langfuse_enabled=true" | grep -A2 callbacks
+There is therefore **no default for `var.langfuse_host`**, and turning the flag on
+without it fails the plan:
+
+```
+langfuse_host must be set when langfuse_enabled is true: this root installs no
+Langfuse, so there is no in-cluster address to fall back to.
 ```
 
-`var.langfuse_host` defaults to
-`http://langfuse-web.langfuse.svc.cluster.local:3000`, which is the fleet-local
-shape. If your Langfuse runs elsewhere (Cloud Run, another namespace), set the
-variable — the callback resolves the host at request time and a missing service
-shows up as dropped traces, not a failed rollout. The OTLP sink and its key pair
-stay governed by `CLAUDE.md`'s Langfuse rules: never put the pair in
-`OTEL_EXPORTER_OTLP_HEADERS`, and nothing writes LangSmith traces any more.
+That is a `lifecycle precondition` on the release (`helm.tf`), added because the
+previous behaviour was a guess: `langfuse_host` fell back to
+`http://langfuse-web.langfuse.svc.cluster.local:3000`, the **fleet-local** Service
+created by `fleet-local/deploy/langfuse/` and by nothing in `deploy/gcp`. Setting the
+flag on a cloud stack produced a proxy with healthy probes and zero traces, because
+`langfuse_logger` swallows a failed export rather than raising. An address that is
+wrong is now a plan error, not a silent data loss.
+
+Set it to whatever the pod must reach — the hosted deployment the fleet already
+traces to (`https://cloud.langfuse.com`, or your data-residency host), or a Langfuse
+you installed out-of-band:
+
+```bash
+terraform plan -var="langfuse_enabled=true" -var="langfuse_host=https://cloud.langfuse.com" \
+  | grep -A2 -E 'callbacks|LANGFUSE_HOST'
+```
+
+Two things this root does **not** do with Langfuse:
+
+* **It does not own the key pair.** `litellm-langfuse-keys` is a Kubernetes Secret
+  only. Its two keys come from `langfuse-public-key` / `langfuse-secret-key` in
+  `../terraform`'s `extra_secret_ids` — the containers the egress sidecar already
+  resolves for the `/langfuse` route — and CI mirrors them here. One credential, one
+  home (the same rule §2 records for `fleet-postgres-password`). §8 is the runbook for
+  retiring the container this root used to create.
+* **It does not expose one.** No Ingress, no Gateway, no Certificate: the UI (if you
+  self-host one) is port-forward territory, exactly as the proxy itself is.
 
 Both callback lists in `helm.tf` are complete on purpose. Helm **replaces** lists,
 so a partial overlay that adds `langfuse` would silently drop
 `flexprice_callback.flexprice_logger` — the proxy would then meter nothing while
 every probe stayed green. The test pins both branches.
+
+The OTLP sink and its key pair stay governed by `CLAUDE.md`'s Langfuse rules: never
+put the pair in `OTEL_EXPORTER_OTLP_HEADERS`, and nothing writes LangSmith traces any
+more. `docs/LANGFUSE_LOCAL_TO_GKE.md` is the parity record for the whole trace path.
 
 ## 6. Reading a failed apply
 
@@ -284,3 +316,50 @@ terraform output -raw litellm_internal_url   # the kagent ModelConfig api_base s
 `terraform output -raw litellm_callbacks_sha256` is the digest CI compares against
 the live ConfigMap annotation — if they differ, the cluster is running a callback
 nobody sourced.
+
+With `langfuse_enabled`, add the one probe that the liveness checks cannot stand in
+for. Run it **from the pod**, because `LANGFUSE_HOST` is an address the pod must reach
+and not necessarily one a laptop resolves:
+
+```bash
+kubectl -n litellm exec deploy/litellm -- python -c \
+  'import os,urllib.request as u; print(u.urlopen(os.environ["LANGFUSE_HOST"].rstrip("/")+"/api/public/health",timeout=15).status)'
+kubectl -n litellm exec deploy/litellm -- printenv LANGFUSE_HOST
+```
+
+A `200` here plus no traces five minutes later means the pair is wrong, not the host:
+`langfuse_logger` exports asynchronously and a `401` from Langfuse is a dropped batch,
+not a failed request. Check `litellm-langfuse-keys` against
+`../terraform`'s containers before touching the callback.
+
+## 8. Retiring the `litellm-langfuse-keys` container
+
+`secrets.tf` no longer creates a Secret Manager container of that name; the pair has one
+home (`langfuse-public-key` / `langfuse-secret-key`, owned by `../terraform`). On a stack
+where the old container was already seeded, removing it from the source plans a
+**destroy**, and the `litellm_reconcile` job refuses a destroying apply on purpose — so the
+sequence matters:
+
+1. Seed the two root-stack containers (they are created empty by `../terraform`'s
+   `extra_secret_ids`, so `versions add` is the whole step):
+   ```bash
+   gcloud secrets versions add langfuse-public-key --data-file=/dev/stdin <<<"$LF_PUBLIC_KEY"
+   gcloud secrets versions add langfuse-secret-key --data-file=/dev/stdin <<<"$LF_SECRET_KEY"
+   ```
+2. Land the CI change (the mirror step reads the two containers) and let one reconcile
+   fill `litellm-langfuse-keys` from them. Confirm before deleting anything:
+   ```bash
+   kubectl -n litellm get secret litellm-langfuse-keys \
+     -o jsonpath='{.data.LANGFUSE_PUBLIC_KEY}' | base64 -d | head -c 8; echo
+   ```
+3. Drop the retired container from state, which is the only step that touches it:
+   `terraform state rm 'google_secret_manager_secret.litellm["litellm-langfuse-keys"]'`
+   — or, if you prefer the plan to show it, re-dispatch `litellm_reconcile` with the
+   `litellm_allow_destroy` input (§4 describes the gate; one object, not the store).
+4. Delete the container itself, out of band, once nothing reads it:
+   `gcloud secrets delete litellm-langfuse-keys --project "$PROJECT_ID"`.
+
+Step 4 is irreversible in the ordinary sense: the versions go with it. If traces matter on
+that stack, export the pair before deleting. The Kubernetes Secret of the same name stays —
+`fleet-local/scripts/verify-e2e.sh` reads that literal, and §5 explains why only its
+*source* moved.

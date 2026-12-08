@@ -312,9 +312,29 @@ variable "fleet_secrets_secret_name" {
 }
 
 variable "langfuse_keys_secret_name" {
-  type        = string
+  type = string
+  # The Kubernetes Secret the chart mounts (values/litellm/base.yaml's
+  # environmentSecrets, and helm.tf's enabled branch). Its NAME is a contract with
+  # fleet-local/scripts/verify-e2e.sh, which reads that literal; its SOURCE is not —
+  # CI fills it from the root stack's `langfuse_secret_ids` containers rather than a
+  # `litellm-langfuse-keys` Secret Manager container, so one pair has one home.
   description = "Pre-created Secret with the Langfuse public/secret pair that the callbacks read."
   default     = "litellm-langfuse-keys"
+}
+
+variable "langfuse_secret_ids" {
+  type = map(string)
+  # `<key> = <secret id>`: the Secret Manager containers CI reads to fill
+  # var.langfuse_keys_secret_name. These belong to ../terraform (its
+  # `extra_secret_ids` default creates them empty); this root only reads them, which
+  # is why there is no matching google_secret_manager_secret resource and no extra
+  # IAM below. Re-pointing a stack at dedicated containers is a values change here,
+  # not an edit to secrets.tf.
+  description = "Secret Manager containers holding the Langfuse pair, owned by the root stack."
+  default = {
+    LANGFUSE_PUBLIC_KEY = "langfuse-public-key"
+    LANGFUSE_SECRET_KEY = "langfuse-secret-key"
+  }
 }
 
 variable "langfuse_enabled" {
@@ -330,11 +350,14 @@ variable "langfuse_enabled" {
 
 variable "langfuse_host" {
   type = string
-  # Empty means "use the in-cluster Service FQDN", which is what the local
-  # profile runs (LANGFUSE_HOST=http://langfuse-web.langfuse.svc.cluster.local:3000).
-  # The cloud root does not install Langfuse itself, so an operator with a hosted
-  # Langfuse sets this; with it empty AND langfuse_enabled on, the callback
-  # resolves to a Service that does not exist — the README states that plainly.
-  description = "Langfuse base URL for the callback. Empty uses the in-cluster langfuse-web service."
+  # No in-cluster default exists on GKE. This root does not install Langfuse, and
+  # nothing in deploy/gcp creates `langfuse-web.langfuse.svc.cluster.local` — that
+  # FQDN is the kind cluster's Service (fleet-local/deploy/langfuse/). Guessing it
+  # was worse than refusing: the callback swallows the connect failure, so the proxy
+  # reported healthy and every trace was dropped in silence. So an operator turning
+  # langfuse_enabled on MUST set this to a URL that resolves from the pod (a hosted
+  # Langfuse, or a Langfuse installed by some root outside this repo), and
+  # helm.tf's precondition fails the plan when it is empty.
+  description = "Langfuse base URL for the callback. Required, with no default, when langfuse_enabled is true."
   default     = ""
 }

@@ -54,11 +54,28 @@ output "litellm_secret_names" {
   } : {}
 }
 
+# Owned vs read-only, because CI mirrors the two differently: `litellm_secret_ids`
+# containers are created and IAM-granted here, while the langfuse pair is filled from
+# containers ../terraform owns. Printing them merged would let a reader conclude this
+# root can rotate the Langfuse keys — it cannot, and it is not supposed to.
+output "litellm_secret_ids" {
+  description = "Secret Manager containers this root owns (creates, and grants CI write on)."
+  value       = var.litellm_enabled ? local.litellm_secret_ids : {}
+}
+
+output "litellm_shared_secret_ids" {
+  description = "Secret Manager containers this root only READS, as Kubernetes Secret key -> container id. They are owned by ../terraform; do not mint a second container for the same pair."
+  value       = var.litellm_enabled ? local.litellm_shared_secret_ids : {}
+}
+
 output "litellm_required_secret_keys" {
   description = "Key inventory CI must satisfy, so a missing OPENROUTER_API_KEY fails the mirror step with a name rather than the proxy with a stack trace."
   value = var.litellm_enabled ? {
-    "${var.fleet_secrets_secret_name}"     = local.litellm_fleet_secret_keys
-    "${var.langfuse_keys_secret_name}"     = var.langfuse_enabled ? local.litellm_langfuse_secret_keys : []
+    "${var.fleet_secrets_secret_name}" = local.litellm_fleet_secret_keys
+    # Keys with their source container, so the langfuse row states where CI reads
+    # them from: LANGFUSE_HOST is absent because it is a plain envVars value (helm.tf),
+    # not a credential.
+    "${var.langfuse_keys_secret_name}"     = var.langfuse_enabled ? keys(local.litellm_shared_secret_ids) : []
     "${var.postgres_password_secret_name}" = [var.postgres_password_secret_key]
   } : {}
 }

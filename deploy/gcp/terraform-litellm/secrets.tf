@@ -1,5 +1,5 @@
 # -----------------------------------------------------------------------------
-# Secret Manager — four containers, zero values, zero versions.
+# Secret Manager — three containers of its own, zero values, zero versions.
 #
 # Same rule as ../terraform-flexprice/secrets.tf and
 # ../terraform-substrate-gke/agentgateway.tf: Terraform renders Secret *names*
@@ -19,6 +19,17 @@
 #     `postgres-password` key of the `flexprice-secrets` Kubernetes Secret, which
 #     is the name the chart's templates reference. So the container is shared, the
 #     Kubernetes Secret names stay per-root, and rotation is one edit.
+#   * The Langfuse pair is shared the other way: this root is the READER.
+#     `langfuse-public-key` / `langfuse-secret-key` are created and seeded by
+#     ../terraform (`var.extra_secret_ids`), because the proxy sidecar and the
+#     settings service resolve that pair for the whole stack — a second container
+#     holding the same two values would be the same credential on two rotation
+#     paths, exactly what the bullet above exists to prevent. So there is no
+#     `litellm-langfuse-keys` *container* here; the Kubernetes Secret of that name
+#     still exists, and CI fills it from the root stack's containers (the flexprice
+#     root's `flexprice_shared_secret_ids` is the identical shape). No new IAM is
+#     needed for the read: gh-deployer holds project-level
+#     `roles/secretmanager.admin` (deploy/gcp/bootstrap.sh:104-110).
 #   * LITELLM_SALT_KEY lives in litellm-fleet-secrets and nowhere else. It is the
 #     key LiteLLM encrypts per-tenant BYOK credentials with; without it they seal
 #     under PROXY_MASTER_KEY, which makes a master-key rotation silently orphan
@@ -44,8 +55,16 @@ locals {
     fleet-postgres-password = "fleet-postgres-password"
     litellm-masterkey       = "litellm-masterkey"
     litellm-fleet-secrets   = "litellm-fleet-secrets"
-    litellm-langfuse-keys   = "litellm-langfuse-keys"
   }
+
+  # Kubernetes Secret keys this root needs from a container another root owns and
+  # seeds, as `<key> = <secret id>`. Same shape as
+  # ../terraform-flexprice/secrets.tf's `flexprice_shared_secret_ids`; the ids are
+  # variables rather than literals so a stack that insists on a dedicated container
+  # can point `var.langfuse_secret_ids` at it without editing this file. LANGFUSE_HOST
+  # is deliberately absent: it is not a credential, and helm.tf passes it as a plain
+  # `envVars` value — a Secret key for it would be two sources for one URL.
+  litellm_shared_secret_ids = var.langfuse_enabled ? var.langfuse_secret_ids : {}
 
   # What the deployment actually reads out of each blob, as the CI job's mirror
   # step and a rotation both need it spelled the same way.
@@ -55,12 +74,6 @@ locals {
     "FLEXPRICE_API_URL",
     "FLEXPRICE_ENVIRONMENT_ID",
     "LITELLM_SALT_KEY",
-  ]
-
-  litellm_langfuse_secret_keys = [
-    "LANGFUSE_PUBLIC_KEY",
-    "LANGFUSE_SECRET_KEY",
-    "LANGFUSE_HOST",
   ]
 }
 

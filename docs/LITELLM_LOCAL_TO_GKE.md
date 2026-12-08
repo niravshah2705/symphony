@@ -94,11 +94,11 @@ normal path is the `litellm_reconcile` job in
 | Callback chain | base: guardrail → flexprice_logger → fleet_metadata; patch appends `langfuse` (lists are **replaced** on merge) | `local.litellm_callback_chain` — two complete lists chosen by `var.langfuse_enabled`; never an overlay of a partial list | equivalent, and the local footgun is structurally impossible |
 | Callback code | `sync_litellm_callbacks` from `callback-files.sh`, written by two scripts | `callbacks.tf` `localMap` over the same paths, digest in `podAnnotations` | **equivalent, pinned by test** (cloud list == `callback_file_specs()`) |
 | Restart-on-callback-edit | `30-litellm.sh --callbacks-only` restarts by hand, because `checksum/config` covers only `configmap-litellm.yaml` | the annotation digest changes → rollout, automatically | equivalent, different trigger |
-| Secrets material | `kubectl create secret` inline from `deploy/flexprice/.env` + `openssl rand`, "create once, never overwrite a rotation" | four SM containers (operator material) → CI mirror step; Terraform never holds a value | equivalent shape, different custody |
+| Secrets material | `kubectl create secret` inline from `deploy/flexprice/.env` + `openssl rand`, "create once, never overwrite a rotation" | three SM containers this root owns, plus two it only reads (the Langfuse pair, owned by `../terraform`) → CI mirror step; Terraform never holds a value | equivalent shape, different custody |
 | `LITELLM_SALT_KEY` | generated in s03, kept on re-runs; without it BYOK rows seal under `PROXY_MASTER_KEY` | one of the five `litellm-fleet-secrets` keys, in that Secret **and nowhere else** | equivalent, pinned by the key-list test |
 | `litellm-fleet-admin` (OpenRouter management key) | exists, created empty, deliberately **not** in `environmentSecrets` | **not created at all** on cloud | safe deviation: the runtime provisioner clones every SM container, so an inference-key-minting credential must not land next to model-generated code. Per-org workspace minting is therefore a local/operator path until the settings vault carries it |
 | `llm-mock` (mock-gpt upstream) | Deployment + Service + ConfigMap from `llm-mock.yaml` | not installed; the `mock-gpt` model entry survives (the guardrail answers with `mock_response` and never dials it) | **gap, recorded** (§6) |
-| Langfuse | step 5 after substrate/RustFS exists | `var.langfuse_enabled` adds callback + `environmentSecrets` + `litellm-langfuse-keys`; this root **does not install Langfuse** | opt-in; a cloud Langfuse is a separate install (APPLY.md §5) |
+| Langfuse | step 5 after substrate/RustFS exists | `var.langfuse_enabled` adds the callback + mounts `litellm-langfuse-keys` **from the root stack's two containers**, and `var.langfuse_host` is required with no default; this root **does not install Langfuse** | opt-in, and deliberately a client of the hosted service — see [`LANGFUSE_LOCAL_TO_GKE.md`](LANGFUSE_LOCAL_TO_GKE.md) and APPLY.md §5 |
 | Guardrail flags | 7 `TOPIC_GUARDRAIL_*` in base **and repeated** in patch (else `--reuse-values` drops them) | same 7, once, in `values/litellm/base.yaml`; ships `ENABLED: "false"` / `MODE: shadow` | **equivalent, pinned by test** — and the duplication requirement disappears with the two-step upgrade |
 | Cost margins | `cost_margin_config` (global 99.0, openrouter 104.5) + `credit_rates.py` reading `deploy/billing/credit-rates.yaml` | byte-identical block; `callbacks.tf` renders **the same file** into the ConfigMap | equivalent: one rate card, not a fourth copy |
 | `store_model_in_db` / `drop_params` / `router_settings.num_retries: 1` / `model_list` | values-base | same, including `claude-sonnet-4` → `openrouter/anthropic/claude-sonnet-4.6` and `openrouter/*` | **equivalent, pinned by test** (identical leaves outside the allowlist) |
@@ -171,8 +171,10 @@ GKE, first time (details in `deploy/gcp/terraform-litellm/APPLY.md`):
 
 1. `terraform-substrate-gke` applied (the cluster must exist; this root only reads it).
 2. `litellm_plan_only` dispatch → greenfield plan is creates-only.
-3. Seed the four Secret Manager containers (APPLY.md §2; CI refuses to mint values,
-   and fails on an empty key **by name**).
+3. Seed the three Secret Manager containers this root owns (APPLY.md §2; CI refuses to
+   mint values, and fails on an empty key **by name**). The Langfuse pair is seeded by
+   `../terraform`, not here — APPLY.md §2 records why, and §8 is the runbook for the
+   container this root used to create.
 4. Apply — CI mirrors the image (§3), seeds the namespaces, mirrors the Secrets, then
    applies. **Then** run `terraform-flexprice`; its migration Job now waits on
    `shared-stores/fleet-postgres`.
@@ -206,7 +208,10 @@ design, which is the same failure mode FlexPrice's bulk-metering zero had.
   from GKE; BYOK (a key the owner pasted, sealed into LiteLLM's credential store)
   works and needs nothing here.
 * **This root does not install Langfuse** — `langfuse_enabled` wires a callback and
-  a Secret, not a server. Traces are dropped, not failed, if the host is missing.
+  a Secret, not a server. `var.langfuse_host` therefore has no default: enabled with no
+  host fails the plan (APPLY.md §5), because once it fell back to the fleet-local
+  in-cluster Service and the result was healthy probes with zero traces — `langfuse_logger`
+  drops a failed export rather than raising.
 * **No data path local→cloud.** A fresh `litellm` database is minted per
   environment, and for an *existing* FlexPrice install the shared-database move is
   `pg_dumpall` → `shared-stores` → restore (APPLY.md §1); this root never restores.

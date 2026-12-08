@@ -41,11 +41,15 @@ locals {
   ]
 
   litellm_langfuse_env = var.langfuse_enabled ? {
-    # The local profile reads the pair from a `langfuse-stores` Secret and dials
-    # the in-cluster langfuse-web Service. This root does not install Langfuse, so
-    # with langfuse_enabled=true and langfuse_host empty the callback resolves a
-    # Service that may not exist — APPLY.md §5 says to check before turning this on.
-    LANGFUSE_HOST = var.langfuse_host != "" ? var.langfuse_host : "http://langfuse-web.langfuse.svc.cluster.local:3000"
+    # One value, one source: var.langfuse_host, verbatim except for the two shapes an
+    # operator pastes (surrounding whitespace, a trailing slash that turns
+    # `/api/public/ingestion` into `//api/...`). Nothing is guessed. A previous
+    # revision fell back to `langfuse-web.langfuse.svc.cluster.local:3000` — the kind
+    # cluster's Service, created by no root in deploy/gcp — and the failure mode was
+    # invisible: langfuse_logger swallows a failed export, so the proxy passed every
+    # probe while dropping every trace. The lifecycle precondition below is what turns
+    # that silence back into a plan error.
+    LANGFUSE_HOST = strtrim(trimspace(var.langfuse_host), "/")
   } : {}
 }
 
@@ -141,4 +145,14 @@ resource "helm_release" "litellm" {
     kubectl_manifest.postgres_statefulset,
     kubectl_manifest.litellm_db_init,
   ]
+
+  # A lifecycle precondition rather than a `validation` block on langfuse_host:
+  # cross-variable validation needs Terraform >= 1.9 and versions.tf declares
+  # >= 1.5.0 (same choice as ../terraform-flexprice/front.tf's cert_email guard).
+  lifecycle {
+    precondition {
+      condition     = !var.langfuse_enabled || trimspace(var.langfuse_host) != ""
+      error_message = "langfuse_host must be set when langfuse_enabled is true: this root installs no Langfuse, so there is no in-cluster address to fall back to. Point it at a Langfuse that resolves from the pod (a hosted deployment, or a self-installed one outside this repo). Leaving it off is also valid — the proxy then bills and proxies without traces."
+    }
+  }
 }
