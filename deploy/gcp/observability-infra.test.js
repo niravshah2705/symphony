@@ -499,7 +499,11 @@ test('the pool reserves a node whether or not the cluster runs an autoscaler', (
   assert.ok(variablesTf.includes("value(autoscaling.enabled)"), 'the variable description must carry the gcloud check that decides the flag');
   const poolStep = obsJob.slice(obsJob.indexOf('- name: Create the pool, namespaces and Secret containers'),
     obsJob.indexOf('- name: Mirror the Secret Manager values'));
-  assert.ok(poolStep.includes('terraform output -raw node_pool_name'), 'the pool step reads the name from this root rather than re-spelling the default');
+  assert.ok(/terraform state show 'google_container_node_pool\.observability\[0\]'/.test(poolStep),
+    "the pool step reads the name out of the state: a -targeted apply may leave outputs unrefreshed, and `terraform output` then prints its warning on stdout with exit 0");
+  assert.ok(!/terraform output -(raw|json) node_pool_name/.test(obsJob),
+    'no step may read an output after the targeted apply — the state is the only reliable source there');
+  assert.ok(!outputsTf.includes('output "node_pool_name"'), 'an output nothing reads is a second spelling of var.node_pool_name');
   assert.ok(/gke-nodepool=\$POOL/.test(poolStep) && /"Ready" and \.status == "True"/.test(poolStep),
     'the job must wait for a Ready node in the pool, not for the pool to report RUNNING');
   assert.ok(/node_autoscaling_enabled = false/.test(poolStep) && /autoscaling\.enabled/.test(poolStep),
