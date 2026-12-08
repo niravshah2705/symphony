@@ -90,6 +90,59 @@ func TestPumpReportsToolCallsAndModelCalls(t *testing.T) {
 	}
 }
 
+// TestPumpStreamsThinkingApartFromTheAnswer covers the --include-partial-messages shape: the
+// thinking block streams as deltas, then the assistant envelope restates it whole. The thought
+// must reach the ledger exactly once, and never as answer text.
+func TestPumpStreamsThinkingApartFromTheAnswer(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"s-1","model":"qoder-large","tools":["Bash"]}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1","model":"qoder-large","usage":{"input_tokens":7}}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"re-read the limit on every attempt, "}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"then patch retry.rs."}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_stop","index":0}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"patched"}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_stop","index":1}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}}`,
+		`{"type":"stream_event","event":{"type":"message_stop"}}`,
+		`{"type":"assistant","timestamp":"2026-11-30T10:00:01Z","message":{"id":"m-1","model":"qoder-large","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"re-read the limit on every attempt, then patch retry.rs."},{"type":"text","text":"patched"}],"usage":{"input_tokens":7,"output_tokens":12}},"session_id":"s-1"}`,
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"patched","session_id":"s-1","modelUsage":{"qoder-large":{"inputTokens":7,"outputTokens":12}}}`,
+	}, "\n") + "\n"
+
+	outcome, got, err := pump(t, stream)
+	if err != nil || outcome.Failure != nil {
+		t.Fatalf("Pump = %+v, %v", outcome, err)
+	}
+	if want := "re-read the limit on every attempt, then patch retry.rs."; got.thought.String() != want {
+		t.Fatalf("thought = %q, want %q once", got.thought.String(), want)
+	}
+	if got.text.String() != "patched" {
+		t.Fatalf("text = %q, want the thinking kept out of the answer", got.text.String())
+	}
+}
+
+// TestPumpReportsThinkingFromASnapshot covers a run whose stream carried no partial messages:
+// the thinking block is known only from the assistant envelope.
+func TestPumpReportsThinkingFromASnapshot(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"s-1"}`,
+		`{"type":"assistant","timestamp":"2026-11-30T10:00:01Z","message":{"id":"m-1","model":"qoder-large","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"check the retry wrapper first"},{"type":"redacted_thinking","data":"Opau"},{"type":"text","text":"done"}],"usage":{"input_tokens":4,"output_tokens":6}},"session_id":"s-1"}`,
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"s-1","modelUsage":{"qoder-large":{"inputTokens":4,"outputTokens":6}}}`,
+	}, "\n") + "\n"
+
+	outcome, got, err := pump(t, stream)
+	if err != nil || outcome.Failure != nil {
+		t.Fatalf("Pump = %+v, %v", outcome, err)
+	}
+	if got.thought.String() != "check the retry wrapper first" {
+		t.Fatalf("thought = %q, want the visible thinking only", got.thought.String())
+	}
+	if got.text.String() != "done" {
+		t.Fatalf("text = %q", got.text.String())
+	}
+}
+
 func TestPumpReportsAFailedResultMessage(t *testing.T) {
 	// A derived CLI's error result carries no result text, only errors and error_message.
 	stream := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"errors":["Not logged in"],"error_message":"job token rejected","session_id":"s-1"}` + "\n"

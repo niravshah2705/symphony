@@ -58,7 +58,7 @@ and the CLI's contract for it is unconfirmed.
 | Capability | Claude Code | Codex | DeepAgent | DeepSeek | OpenCode | Gemini CLI | Qoder |
 |---|---|---|---|---|---|---|---|
 | Streaming text (deltas) | ✅ | ✅ | ◑ (stdout lines) | ◑ (per message) | ◑ (per part) | ◑ (per message) | ✅ |
-| Thinking blocks reach the reader (`Thought` part) | ⛔ (token count only) | ⛔ (token count only) | ⛔ | ✅ | ✅ | ⛔ (no usage field mapped) | ⛔ (token count only) |
+| Thinking blocks reach the reader (`Thought` part) | ◑ (a `thinking_delta`, or a `thinking` block in the assistant envelope, becomes a `Thought`; the CLI writes them only when the model thinks) | ⛔ (token count only) | ⛔ | ✅ | ✅ | ⛔ (no usage field mapped) | ◑ (same shared Claude-dialect reader as column one; `sink.go:26` already turned the event into a `ReasoningDelta`, so the parse was the only missing half) |
 | Tool-call events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ |
 | Tool-result events | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ |
 | Per-call token usage | ✅ | ✅ | ⛔ | ✅ (no model name) | ✅ (no model name) | ◑ (once per run) | ✅ |
