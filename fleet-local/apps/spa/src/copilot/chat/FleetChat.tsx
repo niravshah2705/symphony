@@ -11,6 +11,7 @@ import {
 import type { Message, UserMessage } from '@ag-ui/client';
 import { api } from '../../api';
 import type { PendingInterrupt, ThreadMessage } from '../../types';
+import { newUuid } from '../../agui/uuid';
 import { useWorkspaceValue } from '../workspaceContext';
 import { MessageList } from './MessageList';
 import { InterruptCard, askRequest, type Answer } from './InterruptCard';
@@ -74,6 +75,17 @@ function ChatSurface() {
   });
   const store = useCustomEvents(agent, isReady);
   const [seeding, setSeeding] = useState(ws.started);
+  // A mount that never readies (an unreachable runtime, the /info hang) used to leave the
+  // transcript in its skeleton forever — blank with no explanation. Name it instead.
+  const [runtimeDown, setRuntimeDown] = useState(false);
+  useEffect(() => {
+    if (isReady) {
+      setRuntimeDown(false);
+      return;
+    }
+    const timer = setTimeout(() => setRuntimeDown(true), 10_000);
+    return () => clearTimeout(timer);
+  }, [isReady]);
   const [errorText, setErrorText] = useState('');
   const [restored, setRestored] = useState<PendingInterrupt | null>(null);
   // The journal lines for this thread, held until a run begins: see the seed effect.
@@ -99,13 +111,18 @@ function ChatSurface() {
       try {
         const transcript = await api.threadMessages(ws.org.id, ws.projectId, ws.threadId);
         if (cancelled || owned.current) return;
-        if (transcript.messages.length > 0) {
-          const lines = toTranscriptMessages(transcript.messages);
-          seed.current = lines;
+        const lines = toTranscriptMessages(transcript.messages);
+        // Arm the erase-guard even when the journal came back empty: connectAgent's
+        // setMessages([]) lands whenever it likes, and an unarmed guard is how a
+        // resumed conversation renders blank after its transcript was applied.
+        seed.current = lines;
+        if (lines.length > 0) {
+          const firstPrompt = transcript.messages.find((m) => m.role === 'user')?.content;
+          if (firstPrompt) ws.noteThreadDescription(firstPrompt);
           agent.setMessages(lines);
         }
         if (!transcript.journalAvailable) {
-          setErrorText('Older turns of this conversation are no longer in the task journal.');
+          setErrorText('This conversation has no journalled turns on the server — it cannot be replayed here.');
         }
         const pending = await api.pendingInterrupt(ws.org.id, ws.projectId, ws.threadId);
         if (!cancelled) setRestored(pending.interrupt);
@@ -133,7 +150,9 @@ function ChatSurface() {
     if (!isReady) return;
     const sub = agent.subscribe({
       onRunInitialized: () => {
-        seed.current = null;
+        // Only a run this page started retires the journal. connectAgent's fresh-restore
+        // branch also initializes a run, and disarming on that unguards the erase below.
+        if (owned.current) seed.current = null;
       },
       onMessagesChanged: ({ messages }) => {
         if (messages.length === 0 && seed.current) agent.setMessages(seed.current);
@@ -148,7 +167,8 @@ function ChatSurface() {
     setErrorText('');
     setRestored(null);
     owned.current = true;
-    agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: userContent(text, attachments) });
+    ws.noteThreadDescription(text);
+    agent.addMessage({ id: newUuid(), role: 'user', content: userContent(text, attachments) });
     ws.noteRunStart();
     setBusy(true);
     try {
@@ -166,7 +186,7 @@ function ChatSurface() {
   async function answerRestored(answer: Answer) {
     if (!restored) return;
     setErrorText('');
-    agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: answer.text });
+    agent.addMessage({ id: newUuid(), role: 'user', content: answer.text });
     setBusy(true);
     try {
       await copilotkit.runAgent({ agent, resume: [{ interruptId: restored.id, status: 'resolved', payload: answer.payload }] });
@@ -206,7 +226,7 @@ function ChatSurface() {
           onAnswer={(answer) => {
             // The resume payload is what the BFF reads; the local bubble only
             // keeps the answer visible in the transcript.
-            agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: answer.text });
+            agent.addMessage({ id: newUuid(), role: 'user', content: answer.text });
             setRestored(null);
             void resolve(answer.payload);
           }}
@@ -259,8 +279,8 @@ function ChatSurface() {
         messages={agent.messages}
         running={running}
         store={store}
-        seeding={seeding || !isReady}
-        errorText={errorText}
+        seeding={(seeding || !isReady) && !runtimeDown}
+        errorText={errorText || (runtimeDown ? 'The agent runtime is not responding. Check the control plane, then reload this page.' : '')}
         agentLabel={modelOption?.label ?? ws.model}
         queue={<QueueStrip running={running} startedAt={runStartedAt} queued={queue} />}
         interrupts={interruptSlot}
@@ -315,9 +335,9 @@ function userContent(text: string, attachments: readonly Attachment[]): UserCont
   return parts;
 }
 
-// Journal lines → AG-UI messages. A done tool call gets a synthetic empty tool
-// message so the accordion reads "Returned" instead of "Running"; the journal
-// kept no argument text, so the sketch stays empty.
+// Journal lines → AG-UI messages. The server's replay carries each tool call's
+// arguments and result, so the accordion reads the same turn it streamed; a done
+// call gets a synthetic tool message so it settles on "Returned", not "Running".
 function toTranscriptMessages(history: ThreadMessage[]): Message[] {
   const out: Message[] = [];
   for (const line of history) {
@@ -358,13 +378,13 @@ function toTranscriptMessages(history: ThreadMessage[]): Message[] {
             toolCalls: calls.map((call) => ({
               id: call.id,
               type: 'function' as const,
-              function: { name: call.name, arguments: '' },
+              function: { name: call.name, arguments: call.args ?? '' },
             })),
           }
         : {}),
     });
     for (const call of calls) {
-      if (call.done) out.push({ id: `${line.id}-tool-${call.id}`, role: 'tool', toolCallId: call.id, content: '' });
+      if (call.done) out.push({ id: `${line.id}-tool-${call.id}`, role: 'tool', toolCallId: call.id, content: call.result ?? '' });
     }
   }
   return out;

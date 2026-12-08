@@ -5,6 +5,7 @@
 // only, the same as the prompt text.
 
 import type { AttachmentAdapter } from '@assistant-ui/react';
+import { newUuid } from './uuid';
 
 const MAX_INLINE_BYTES = 5 * 1024 * 1024;
 
@@ -31,7 +32,7 @@ export const fleetAttachments: AttachmentAdapter = {
     if (!ALLOWED_TYPES.has(file.type)) throw new Error(`unsupported attachment type "${file.type || file.name}"`);
     if (file.size > MAX_INLINE_BYTES) throw new Error('attachment is larger than 5 MB');
     return {
-      id: globalThis.crypto.randomUUID(),
+      id: newUuid(),
       type: file.type.startsWith('image/') ? 'image' : 'document',
       name: file.name,
       contentType: file.type,

@@ -5,6 +5,7 @@ import type { Org, OrgStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Workspace } from '../copilot/Workspace';
+import { ChatErrorBoundary } from '../copilot/ChatErrorBoundary';
 import { FleetChat } from '../copilot/chat/FleetChat';
 import { Costs } from './Costs';
 import { Credentials } from './Credentials';
@@ -145,12 +146,14 @@ export function Shell({
   // would be a second of each. Its rail links back to the tabs below.
   if (activeOrg && tab === 'chat') {
     return (
+      <ChatErrorBoundary>
       <Workspace
         key={activeOrg.id}
         org={activeOrg}
         orgs={orgs}
         onSelectOrg={selectOrg}
         user={user.email}
+        userId={user.id}
         onSignIn={() => undefined}
         onSignOut={() => void onLogout()}
         destinations={tabs.filter((t) => t !== 'chat').map((t) => ({ id: t, label: TAB_LABEL[t] }))}
@@ -162,6 +165,7 @@ export function Shell({
       >
         <FleetChat />
       </Workspace>
+      </ChatErrorBoundary>
     );
   }
 

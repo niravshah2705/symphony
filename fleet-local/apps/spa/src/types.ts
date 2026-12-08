@@ -61,7 +61,7 @@ export interface ThreadMessage {
   role: 'user' | 'assistant';
   content: string;
   attachments?: { name?: string; mimeType?: string }[];
-  toolCalls?: { id: string; name: string; done: boolean }[];
+  toolCalls?: { id: string; name: string; done: boolean; args?: string; result?: string }[];
 }
 
 /** Mirrors ThreadTranscript: the replay plus whether the journal could answer at

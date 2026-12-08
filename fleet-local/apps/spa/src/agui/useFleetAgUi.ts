@@ -4,6 +4,7 @@ import { fleetAttachments } from './attachments';
 import { FleetAgUiAgent } from './FleetAgUiAgent';
 import { fleetPendingHistory } from './pendingHistory';
 import { fleetDictation, fleetSpeech } from './useVoice';
+import { newUuid } from './uuid';
 
 export interface FleetAgUiOptions {
   orgId: string;
@@ -20,7 +21,7 @@ export interface FleetAgUiOptions {
 }
 
 export function newThreadId(): string {
-  return globalThis.crypto.randomUUID();
+  return newUuid();
 }
 
 // A run refused before it began arrives as the endpoint's JSON body, which
