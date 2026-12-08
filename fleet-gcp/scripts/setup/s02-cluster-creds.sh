@@ -41,7 +41,7 @@ for pair in \
   "KAGENT_ENABLED:kagent RBAC + publisher grants" \
   "SUBSTRATE_ATESPACE_BY_ORG:org->atespace map the gateway resolves" \
   "LITELLM_LANGFUSE_ENABLED:litellm langfuse callback (needs LITELLM_LANGFUSE_HOST too)" \
-  "FLEXPRICE_CHART_VERSION:staged chart version, default 1.12.1+fleet.1"; do
+  "FLEXPRICE_CHART_VERSION:staged chart version, default 1.12.1+fleet.2"; do
   name="${pair%%:*}"; why="${pair#*:}"
   if [ -n "$(gh_var "$name")" ]; then printf '  %-32s set\n' "$name"
   else printf '  %-32s UNSET  %s\n' "$name" "$why"; missing=1; fi

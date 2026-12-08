@@ -49,7 +49,7 @@ done
 say "convergence recheck (run after the applies; each must say 'No changes')"
 plan "cd deploy/gcp/terraform-substrate-gke && terraform plan -refresh=true -var=project_id=$PROJECT -var=zone=$ZONE -var=cluster_name=$CLUSTER -var=node_pool_name=substrate-node-pool -var=cert_email=<email> | tail -1"
 plan "cd deploy/gcp/terraform-litellm    && terraform plan -refresh=true -var=project_id=$PROJECT -var=zone=$ZONE -var=cluster_name=$CLUSTER -var=postgres_user=flexprice -var=image_tag=ci-<digest12> | tail -1"
-plan "cd deploy/gcp/terraform-flexprice  && terraform plan -refresh=true -var=project_id=$PROJECT -var=zone=$ZONE -var=cluster_name=$CLUSTER -var=chart_version=${FLEXPRICE_CHART_VERSION:-1.12.1+fleet.1} -var=image_digest=<digest> -var=image_tag=<ref>-ci<digest12> | tail -1"
+plan "cd deploy/gcp/terraform-flexprice  && terraform plan -refresh=true -var=project_id=$PROJECT -var=zone=$ZONE -var=cluster_name=$CLUSTER -var=chart_version=${FLEXPRICE_CHART_VERSION:-1.12.1+fleet.2} -var=image_digest=<digest> -var=image_tag=<ref>-ci<digest12> | tail -1"
 
 say "operator's-job trio (from the CI summaries — nothing in-repo does these)"
 cat <<'EOF'

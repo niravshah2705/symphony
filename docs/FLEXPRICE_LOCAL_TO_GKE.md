@@ -71,7 +71,7 @@ normal path is the `flexprice_reconcile` job in
 
 | Area | Local (kind, scripts) | GKE (terraform + CI) | Status |
 |---|---|---|---|
-| Chart | tracked `flexprice/infrastructure/helm/flexprice` **1.12.1**, staged (deps stripped) by `flexprice-helm.js` | **same tree**, staged by `scripts/flexprice-stage-chart.js` as `1.12.1+fleet.1`, pushed to Artifact Registry OCI, pinned via `var.chart_version` | equivalent |
+| Chart | tracked `flexprice/infrastructure/helm/flexprice` **1.12.1**, staged (deps stripped) by `flexprice-helm.js` | **same tree**, staged by `scripts/flexprice-stage-chart.js` as `1.12.1+fleet.2`, pushed to Artifact Registry OCI, pinned via `var.chart_version` | equivalent |
 | App image | built from pinned v2.1.48 commit, `flexprice-app:phase0`, `pullPolicy: Never`, `kind load` | same commit built by CI into Artifact Registry, content-derived tag + digest pinned (`var.image_tag`/`var.image_digest`), `IfNotPresent` | equivalent (same bytes, registry conveyance) |
 | App config | `values-kind.yaml` `env` + `secretEnv` | `values/base.yaml` `env` + `secretEnv` — identical maps | **equivalent, pinned by test** (was: missing `FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED`, the silent-zero-metering switch) |
 | Infra probes | `infra.probes` values (20/6), chart 1.12.1 seam | same `infra.probes` block in `base.yaml`; staging verifies the seam rather than patching templates | equivalent |

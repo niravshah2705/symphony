@@ -73,7 +73,7 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 #   in its job summary after `helm package`; if a rebuild does not reproduce it,
 #   either the chart or the patch changed and the diff must be re-read, not
 #   re-pushed.
-# * `chart_version` carries a `+fleet.1` build metadata suffix so the staged
+# * `chart_version` carries a `+fleet.N` build metadata suffix so the staged
 #   chart can never be confused with an upstream chart pulled from elsewhere.
 #   `helm_release.version` pins it exactly.
 # * The image is built into Artifact Registry from the commit above. Its digest
@@ -82,5 +82,12 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 #   registry string, not a source pin, and the `image=` line above stays the
 #   record of what the local stack ran.
 patched_chart_source=flexprice/infrastructure/helm/flexprice
-patched_chart_version=1.12.1+fleet.1
-patched_chart_sha256=3e6ca1c34951e64d38456744e91cd21c808b1c94edb3632ee99abb52df056fd2
+patched_chart_version=1.12.1+fleet.2
+patched_chart_sha256=a9777e9b599c78cb3f7535183f684f776323def2201ddfeeb6f3a6826dff10f0
+# fleet.1 -> fleet.2: the tracked chart gained pod-level fsGroup on the two
+# infra StatefulSets that had none (clickhouse standalone branch:101, kafka:1000).
+# A freshly provisioned PVC mounts root-owned, so both containers crash-looped at
+# startup (clickhouse `mkdir /var/lib/clickhouse/tmp: Permission denied`, kafka
+# dub-writable preflight) and the helm_release timed out under `atomic`. postgres
+# and redis already hardcoded theirs; re-versioned rather than re-pushed because
+# Artifact Registry refuses a different chart under a taken version.

@@ -81,7 +81,7 @@ variable "chart_version" {
   # install runs — 1.12.1 is the version whose infra.probes values seam makes
   # the probe widening values-driven (see values/base.yaml).
   description = "Exact version of the staged chart in var.chart_repo. Must match the version CI pushed from the tracked chart."
-  default     = "1.12.1+fleet.1"
+  default     = "1.12.1+fleet.2"
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z+.\\-]*$", var.chart_version))
     error_message = "chart_version must be an exact SemVer (optionally with a build suffix), not a range."
