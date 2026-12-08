@@ -409,6 +409,78 @@ test('the recorded patched-chart digest reproduces from the tracked chart', () =
       `VERSION records ${recorded} but the tracked chart stages to ${derived[1]}`);
 });
 
+// --- Volume ownership ---------------------------------------------------------
+
+// ClickHouse and Kafka run as non-root against PVCs that survive with `Retain`, and
+// a retained volume comes back attached root-owned. The only thing that makes such a
+// volume writable is a POD-level fsGroup — `fsGroup` is a PodSecurityContext field,
+// so the container securityContext that both of these already had cannot carry it.
+// That gap cost a 15-minute `helm --atomic` timeout: the pods crashlooped, the infra
+// release never converged, and `cleanup_on_fail` uninstalled it, leaving orphaned
+// StatefulSets behind. redis and postgres hardcoded theirs from the start, which is
+// why exactly those two pods stayed healthy while these two looped — the useful
+// control in a future diagnosis, and the reason this pins all four.
+test('clickhouse (standalone) and kafka declare a pod-level fsGroup matching their container uid', () => {
+  const infra = (f) => fs.readFileSync(path.join(CHART_SRC, 'templates', 'infra', f), 'utf8');
+  const chartValues = YAML.parse(fs.readFileSync(path.join(CHART_SRC, 'values.yaml'), 'utf8'));
+  const podBlock = (yaml) => yaml.split('\n')
+    .filter((l) => !/^\s*#/.test(l) && l.trim() !== '')
+    .join('\n');
+
+  // Pin the branch that is installed, not the file: clickhouse has an altinity mode
+  // whose podTemplate carried an fsGroup long before standalone did, so a whole-file
+  // match would pass with the branch we deploy still empty.
+  assert.match(read('deploy', 'gcp', 'terraform-flexprice', 'values', 'base.yaml'),
+    /^\s+mode: standalone$/m,
+    'this stack installs the standalone clickhouse branch — if that changed, re-read which pod spec needs the fsGroup');
+
+  const ch = infra('clickhouse.yaml');
+  const altinity = ch.indexOf('{{- else if eq .Values.clickhouse.mode "altinity" }}');
+  assert.notEqual(altinity, -1, 'clickhouse.yaml lost its mode branches — re-derive this slice');
+  const standalone = ch.slice(0, altinity);
+  const chGroup = [...standalone.matchAll(/^ +fsGroup: (\d+)$/gm)];
+  assert.equal(chGroup.length, 1,
+    `the standalone branch must render exactly one pod-level fsGroup, found ${chGroup.length}`);
+  const chUser = chartValues.clickhouse.standalone.securityContext.runAsUser;
+  assert.equal(Number(chGroup[0][1]), chUser,
+    `fsGroup ${chGroup[0][1]} does not match the container runAsUser ${chUser}: the group kubelet grants is `
+    + 'not the group the server runs under, so the retained mount stays unwritable');
+  assert.match(standalone, /^ +fsGroupChangePolicy: OnRootMismatch$/m,
+    'without OnRootMismatch every upgrade re-chowns the whole data volume before ClickHouse is allowed to start');
+  // A fsGroup in the CONTAINER block is invalid input that Helm renders without complaint.
+  assert.ok(!('fsGroup' in chartValues.clickhouse.standalone.securityContext),
+    'clickhouse.standalone.securityContext renders at container level, where fsGroup does nothing — it belongs on the pod');
+
+  // kafka has no pod-securityContext values hook at all, so this block is literal and
+  // its POSITION is load-bearing twice over: fsGroup must sit under the pod `spec:`
+  // (not `containers:`), and scripts/flexprice-stage-chart.js splices nodeSelector and
+  // tolerations at that same spot by finding the component label immediately followed
+  // by a 4-space `spec:` — anything inserted between them breaks staging outright.
+  const kf = infra('kafka.yaml').split('\n');
+  const anchor = kf.findIndex((l, i) => l.trim() === 'app.kubernetes.io/component: kafka'
+    && /^ {4}spec:\s*$/.test(kf[i + 1] || ''));
+  assert.notEqual(anchor, -1,
+    'kafka pod-spec anchor moved — flexprice-stage-chart.js finds the placement block by the component label being '
+    + 'immediately followed by a 4-space spec:, so staging now throws');
+  const containers = kf.findIndex((l, i) => i > anchor && /^ {6}containers:\s*$/.test(l));
+  const kafkaPod = podBlock(kf.slice(anchor + 2, containers).join('\n'));
+  // Prefix, not equality: the pod spec legitimately carries more now (the
+  // clear-lost-found initContainer, #468), and this guard is about the FIRST field
+  // under `spec:` — 6 spaces is what makes it a child of the pod rather than of a
+  // container, which is the whole point of the field.
+  assert.ok(kafkaPod.startsWith('      securityContext:\n        fsGroup: 1000\n        fsGroupChangePolicy: OnRootMismatch'),
+    'kafka needs a pod-level securityContext with fsGroup 1000 (the appuser gid the cp-kafka image runs under) and '
+    + 'OnRootMismatch, as the first block under the pod spec — without it its `dub path /var/lib/kafka/data writable` '
+    + 'preflight fails and the pod never starts');
+  assert.ok(!/^ {10,}fsGroup:/m.test(kf.join('\n')),
+    'fsGroup below container indent is not a valid field and will not fix the mount');
+
+  // The two stores that were never broken, pinned so a chart bump that quietly drops
+  // one of them is caught here rather than by a third crashlooping StatefulSet.
+  assert.match(infra('redis.yaml'), /^ +fsGroup: 1000$/m, 'redis lost its pod-level fsGroup');
+  assert.match(infra('postgres.yaml'), /^ +fsGroup: 999$/m, 'postgres lost its pod-level fsGroup');
+});
+
 // --- Secrets ------------------------------------------------------------------
 
 test('four owned secret containers plus one shared, no versions, no material in state', () => {

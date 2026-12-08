@@ -197,6 +197,7 @@ The four failure modes worth recognising by symptom:
 | Postgres/ClickHouse pod restarts forever, `connection reset by peer` in the migration Job | probes not widened (an unpatched chart was pushed) | rebuild from the pinned commit, compare the sha256 |
 | Worker crash-loops: `ensure temporal server schedules: describe temporal schedule "credit-grants-processing": Namespace default is not found.` | Temporal's `default` namespace was never registered | check the `flexprice-temporal-bootstrap` Job ran and that `temporalConfig.address` is `flexprice-temporal-frontend:7233` |
 | `ErrImagePull` on a node | the node SA lacks `roles/artifactregistry.reader`, or the pull is anonymous Docker Hub | `iam.tf` binding; or set `image_registry_prefix` |
+| The template fix is applied and the pod crashloops *unchanged*: `observedGeneration == generation`, `currentRevision != updateRevision`, and the pod still carries the old `controller-revision-hash` | a rolling update defers a pod that is not `Available`, so the corrected template never reaches it — `deploy/flexprice/VERSION` records this trap and the ConfigMap the rollback takes with it | `kubectl -n flexprice delete pod flexprice-clickhouse-0` (and `-kafka-0`), then reconcile again |
 
 `pending-install`/`pending-upgrade` left in `helm list` means the process was
 killed mid-apply rather than the release failing; the next `terraform apply`
