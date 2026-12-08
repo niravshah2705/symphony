@@ -261,9 +261,10 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       if (isOnboardBusy(err)) {
         // The run is happening on another instance, so this connection becomes a reader of the
-        // durable rows rather than an error the user retries into a third run.
+        // durable rows rather than an error the user retries into a third run. `ownerHeld` because the
+        // refusal itself proves the run exists: its first row may still be a few milliseconds away.
         send('watching', { message: 'another onboarding run holds this organisation — following it' });
-        await tailOnboarding({ orgId, onEvent: forward(send), clientGone });
+        await tailOnboarding({ orgId, onEvent: forward(send), clientGone, ownerHeld: true });
       } else {
         send('error', { message: err instanceof Error ? err.message : String(err) });
       }

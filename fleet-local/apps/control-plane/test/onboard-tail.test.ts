@@ -37,7 +37,7 @@ function harness(snapshots: StoredOnboardStates[], opts: { now?: number } = {}) 
   return {
     events,
     loads: () => loads,
-    run: (extra: { cursorMs?: number; clientGone?: () => boolean; graceMs?: number; limitMs?: number } = {}) =>
+    run: (extra: { cursorMs?: number; clientGone?: () => boolean; graceMs?: number; limitMs?: number; ownerHeld?: boolean } = {}) =>
       tailOnboarding({
         orgId: ORG,
         onEvent: (e) => events.push(e),
@@ -83,7 +83,7 @@ test('an all-done record settles complete on the first read', async () => {
   const last = h.events.at(-1) as TailEvent;
   assert.equal(last.event, 'done');
   assert.equal((last.data as { complete: boolean }).complete, true);
-  assert.equal(h.loads(), 1, 'nothing in flight means one read, no polling');
+  assert.equal(h.loads(), 1, 'a run whose last write is older than the grace window needs one read');
 });
 
 // The settle rule has to survive the gap between two steps of one wave, where nothing is running
@@ -158,11 +158,38 @@ test('a closed browser stops the watcher without a terminal event', async () => 
   assert.deepEqual(h.events.map((e) => e.event), ['step'], 'no done, no stalled: nobody is listening');
 });
 
-test('an org that was never onboarded answers immediately', async () => {
+test('an org that was never onboarded settles on the grace window, not on sight', async () => {
   const h = harness([{}], { now: T0 });
-  assert.equal(await h.run(), 'settled');
+  assert.equal(await h.run({ graceMs: 300 }), 'settled');
   assert.deepEqual(h.events.map((e) => e.event), ['done']);
   assert.equal((h.events[0].data as { complete: boolean }).complete, false);
+});
+
+// The case a browser caught: a POST refused by the lease has no rows to show on its first read,
+// because the winner is milliseconds from writing its first `running` row. Settling on an empty
+// table made the refusal stream `watching` and then `done` in the same tick — the operator saw the
+// watch flash past and the button offer itself again, which is the retry the lease forbids.
+test('a refusal with no rows yet stays attached and catches the winner', async () => {
+  const h = harness([
+    {},
+    rows({ org: { status: 'running', at: T0 + 200 } }),
+    rows({ org: { status: 'done', at: T0 + 400 } }),
+  ], { now: T0 });
+  assert.equal(await h.run({ graceMs: 300, ownerHeld: true }), 'settled');
+  assert.deepEqual(
+    h.events.map((e) => [e.event, (e.data as Row & { step: string }).step ?? '', (e.data as Row).status ?? '']),
+    [['step', 'org', 'running'], ['step', 'org', 'done'], ['done', '', '']],
+    'the first read must not be the last one',
+  );
+  assert.equal((h.events.at(-1)!.data as { complete: boolean }).complete, false);
+});
+
+// …and a holder that never writes is a stall, not a completion: the watcher says so instead of
+// reporting an org that was never provisioned.
+test('a refusal whose holder never writes ends in stalled, not done', async () => {
+  const h = harness([{}], { now: T0 });
+  assert.equal(await h.run({ graceMs: 300, limitMs: 1_000, ownerHeld: true }), 'stalled');
+  assert.deepEqual(h.events.map((e) => e.event), ['stalled']);
 });
 
 // The tail is a reader only: it must not be able to start, reset or advance anything.

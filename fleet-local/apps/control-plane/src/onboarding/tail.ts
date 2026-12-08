@@ -22,6 +22,11 @@ import { loadStates, type StoredStepState } from '../db/onboarding.ts';
 // 2. Trusting a cursor it was handed. `Last-Event-ID` comes from the client, so it is parsed to a
 //    number or discarded; a discarded cursor means "send the whole current state", which is always
 //    safe because the state is a map, not a log.
+// 3. Reading an empty table as a finished run. A `POST …/onboard` that the lease refused has no rows
+//    to show on its first read — the winner is milliseconds from writing its first `running` row — so
+//    the route says the run has an owner (`ownerHeld`) and the tail keeps following it. Without that
+//    signal the refusal streamed `watching` and then `done` in the same tick, which is what a browser
+//    showed: a watch that instantly gave up.
 
 export type StoredOnboardStates = Partial<Record<OnboardingStepId, StoredStepState<OnboardingStepId>>>;
 
@@ -48,6 +53,12 @@ export interface OnboardTailDeps {
   sleep?: (ms: number) => Promise<void>;
   /** The browser went away. Stop without a terminal event: the run is unaffected either way. */
   clientGone?: () => boolean;
+  /**
+   * The caller knows a lease holder exists — a `POST …/onboard` that the lease refused. An empty
+   * table then means the run has not written its first row yet, not that there is nothing to follow,
+   * so the tail keeps watching until `limitMs` says the holder is wedged.
+   */
+  ownerHeld?: boolean;
 }
 
 export type TailOutcome = 'settled' | 'stalled' | 'client-gone';
@@ -98,7 +109,14 @@ export async function tailOnboarding(deps: OnboardTailDeps): Promise<TailOutcome
       deps.onEvent({ event: 'step', data: state, id: String(state.updatedAtMs) });
     }
 
-    if (running === 0 && (rows === 0 || now() - newest >= graceMs)) {
+    // Two shapes of "nothing is running", and the caller's `ownerHeld` tells them apart. Rows: quiet
+    // for `graceMs` since the newest write means the run stopped. No rows: an org nobody is
+    // onboarding settles after the same window measured from the watch's start, but a POST refused by
+    // a holder is a run about to write its first row — settling there streamed `watching` and `done`
+    // in the same tick, which the wizard faithfully rendered as a watch that instantly gave up.
+    const settled = running === 0
+      && (rows === 0 ? !deps.ownerHeld && now() - startedAt >= graceMs : now() - newest >= graceMs);
+    if (settled) {
       const complete = steps.every((def) => states[def.id]?.status === 'done');
       deps.onEvent({ event: 'done', data: { complete, states } });
       return 'settled';

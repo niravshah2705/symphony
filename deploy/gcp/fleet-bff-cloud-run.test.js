@@ -498,8 +498,14 @@ test('a browser that did not start the run can follow it', () => {
   assert.match(tailTs, /import \{ loadStates[^}]*\} from '\.\.\/db\/onboarding\.ts'/);
   assert.doesNotMatch(tsOnly(tailTs), /saveState|resetStale|runMachine/, 'a watcher that writes is a second driver');
   // Settle on "nothing running AND nothing has moved for a grace window", never on the first alone.
-  assert.match(tailTs, /if \(running === 0 && \(rows === 0 \|\| now\(\) - newest >= graceMs\)\)/,
-    'the gap between two steps of a wave looks like a finished run unless the grace window is applied');
+  assert.match(tailTs, /running === 0/, 'a run between two steps of one wave is not a finished run');
+  assert.match(tailTs, /now\(\) - newest >= graceMs/, 'the grace window is what separates the two');
+  // ...and an empty table is not "finished" when the caller says a holder owns the run: a POST
+  // refused by a holder that has not written its first row yet is precisely the run worth following.
+  assert.match(tailTs, /rows === 0 \? !deps\.ownerHeld && now\(\) - startedAt >= graceMs/,
+    'a refusal with no rows must keep watching, not settle in the same tick');
+  assert.match(block(orgsTs, 'if (isOnboardBusy(err)) {'), /ownerHeld: true/,
+    'the route is the one that knows a holder exists — the tail only believes it');
   assert.match(tailTs, /deps\.onEvent\(\{ event: 'step', data: state, id: String\(state\.updatedAtMs\) \}\)/,
     'the event id is the write instant, so any instance can resume a reconnect');
 
