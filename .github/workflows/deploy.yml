@@ -1174,11 +1174,18 @@ jobs:
           # were deleted out from under it) is still caught: the delete count below
           # fails the run rather than applying it.
           STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=false
           if [ "$STATE_COUNT" -lt 1 ]; then
-            echo "::notice::Remote state at gs://$BUCKET/$GKE_TF_STATE_PREFIX is empty — greenfield first apply, everything in plan is a create."
+            GREENFIELD=true
+            echo "Remote state at gs://$BUCKET/$GKE_TF_STATE_PREFIX is empty — first apply for this prefix."
           else
             echo "State already holds $STATE_COUNT resources"
           fi
+          # Only the FACT is printed here. "Everything in plan is a create" is a claim
+          # about the plan, not about the state, and an empty prefix whose flags are
+          # off plans zero creates — the Assess step below has the count, so the
+          # sentence lives there and this marker is how it learns the state half.
+          echo "$GREENFIELD" > /tmp/gke-greenfield
 
       - name: Validate configuration
         working-directory: ${{ env.GKE_TF_DIR }}
@@ -1299,6 +1306,9 @@ jobs:
             echo "changed=$(( ADD + CHANGE + DESTROY ))"
           } >> "$GITHUB_OUTPUT"
           echo "Plan: $ADD create, $CHANGE update, $DESTROY delete (diff in the job summary)"
+          if [ "$(cat /tmp/gke-greenfield)" = "true" ] && [ "$ADD" -gt 0 ]; then
+            echo "::notice::Empty state, greenfield first apply: the plan creates $ADD resource(s)."
+          fi
           # A plan-only run leaves the module and the cluster apart, so say so
           # loudly — otherwise a merged .tf edit looks shipped when it is only
           # staged in this summary.
@@ -1473,11 +1483,16 @@ jobs:
             -backend-config="bucket=$BUCKET" \
             -backend-config="prefix=$FP_TF_STATE_PREFIX"
           STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=false
           if [ "$STATE_COUNT" -lt 1 ]; then
-            echo "::notice::Remote state at gs://$BUCKET/$FP_TF_STATE_PREFIX is empty — greenfield first apply; everything in plan is a create."
+            GREENFIELD=true
+            echo "Remote state at gs://$BUCKET/$FP_TF_STATE_PREFIX is empty — first apply for this prefix."
           else
             echo "State already holds $STATE_COUNT resources"
           fi
+          # The create claim moves to the Assess step with the plan's own count: an
+          # empty prefix is not evidence that anything will be created.
+          echo "$GREENFIELD" > /tmp/fp-greenfield
 
       - name: Ensure the artifacts have somewhere to land
         working-directory: ${{ env.FP_TF_DIR }}
@@ -1674,6 +1689,9 @@ jobs:
             echo "changed=$(( ADD + CHANGE + DESTROY ))"
           } >> "$GITHUB_OUTPUT"
           echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(cat /tmp/fp-greenfield)" = "true" ] && [ "$ADD" -gt 0 ]; then
+            echo "::notice::Empty state, greenfield first apply: the plan creates $ADD resource(s)."
+          fi
           if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/fp-mode)" != "plan + apply" ]; then
             echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the FlexPrice stack is NOT converged."
           fi
@@ -1885,11 +1903,17 @@ jobs:
             -backend-config="bucket=$BUCKET" \
             -backend-config="prefix=$LL_TF_STATE_PREFIX"
           STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=false
           if [ "$STATE_COUNT" -lt 1 ]; then
-            echo "::notice::Remote state at gs://$BUCKET/$LL_TF_STATE_PREFIX is empty — greenfield first apply. Everything in the plan is a create, including the shared Postgres that terraform-flexprice expects to find."
+            GREENFIELD=true
+            echo "Remote state at gs://$BUCKET/$LL_TF_STATE_PREFIX is empty — first apply for this prefix."
           else
             echo "State already holds $STATE_COUNT resources"
           fi
+          # The create claim moves to the Assess step with the plan's own count, and
+          # the shared-Postgres warning with it: an empty prefix says nothing about
+          # whether the plan would make one.
+          echo "$GREENFIELD" > /tmp/ll-greenfield
 
       - name: Ensure the artifacts have somewhere to land
         working-directory: ${{ env.LL_TF_DIR }}
@@ -2148,6 +2172,9 @@ jobs:
             echo "changed=$(( ADD + CHANGE + DESTROY ))"
           } >> "$GITHUB_OUTPUT"
           echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(cat /tmp/ll-greenfield)" = "true" ] && [ "$ADD" -gt 0 ]; then
+            echo "::notice::Empty state, greenfield first apply: the plan creates $ADD resource(s), including the shared Postgres that terraform-flexprice expects to find."
+          fi
           if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/ll-mode)" != "plan + apply" ]; then
             echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the gateway is NOT converged."
           fi
@@ -2404,11 +2431,19 @@ jobs:
             -backend-config="bucket=$BUCKET" \
             -backend-config="prefix=$OBS_TF_STATE_PREFIX"
           STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=false
           if [ "$STATE_COUNT" -lt 1 ]; then
-            echo "::notice::Remote state at gs://$BUCKET/$OBS_TF_STATE_PREFIX is empty — greenfield first apply. Everything in the plan is a create, including the node pool the stores' zonal PVCs need."
+            GREENFIELD=true
+            echo "Remote state at gs://$BUCKET/$OBS_TF_STATE_PREFIX is empty — first apply for this prefix."
           else
             echo "State already holds $STATE_COUNT resources"
           fi
+          # The create claim moves to the Assess step with the plan's own count. Here
+          # the distinction matters: every flag in this root defaults to false, so an
+          # empty prefix with the plane dark plans NOTHING — and "everything in the
+          # plan is a create, including the node pool" was exactly the claim that read
+          # as a healthy install on the first dark run.
+          echo "$GREENFIELD" > /tmp/obs-greenfield
 
       - name: Validate configuration
         working-directory: ${{ env.OBS_TF_DIR }}
@@ -2561,6 +2596,17 @@ jobs:
             echo "changed=$(( ADD + CHANGE + DESTROY ))"
           } >> "$GITHUB_OUTPUT"
           echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          # The greenfield claim, gated on the plan: this root declares nothing when
+          # OBSERVABILITY_STACK_ENABLED is off, so an empty prefix and an empty plan
+          # arrive together. Saying "everything is a create" in that case reads as a
+          # healthy install when the run installs nothing.
+          if [ "$(cat /tmp/obs-greenfield)" = "true" ]; then
+            if [ "$ADD" -gt 0 ]; then
+              echo "::notice::Empty state, greenfield first apply: the plan creates $ADD resource(s), including the node pool the stores' zonal PVCs need."
+            else
+              echo "::warning::Remote state is empty and the plan creates nothing: stack \`${STACK_ENABLED:-module default (false)}\`. This run installs no telemetry plane; the flags in $OBS_TF_DIR/terraform.tfvars.example are what change that."
+            fi
+          fi
           if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/obs-mode)" != "plan + apply" ]; then
             echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the plane is NOT converged."
           fi

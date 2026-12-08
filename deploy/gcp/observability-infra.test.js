@@ -1175,6 +1175,28 @@ test('deploy.sh seeds the plane\'s containers and refuses to mint them; bootstra
   assert.ok(!/ensure_secret (grafana-admin|agentevals-judge)/.test(deploySh) && !/ensure_secret (grafana-admin|agentevals-judge)/.test(bootstrapSh), 'nothing in the deploy path may create these containers: Terraform owns them');
 });
 
+// A notice is a claim about the plan, and an empty state is a claim about the state;
+// only the two together say what a run will do. The first dark apply of this root plans
+// 0 create / 0 update / 0 delete, so a message that derived "everything is a create"
+// from the empty prefix described an install that was never going to happen.
+test('the greenfield claim is gated on the plan, not on an empty state', () => {
+  assert.ok(!/::(notice|warning)::[^\n]*everything in (the )?plan is a create/i.test(workflow),
+    'a workflow message still concludes that everything is a create from the empty state alone');
+  for (const marker of ['gke', 'fp', 'll', 'obs']) {
+    assert.ok(workflow.includes(`echo "$GREENFIELD" > /tmp/${marker}-greenfield`),
+      `the init step no longer records the empty-state fact for ${marker}`);
+    const gated = workflow.includes(`[ "$(cat /tmp/${marker}-greenfield)" = "true" ]`);
+    assert.ok(gated, `the ${marker} job no longer reads its greenfield marker before claiming a first apply`);
+    assert.ok(/\[ "\$ADD" -gt 0 \]/.test(workflow.slice(workflow.indexOf(`cat /tmp/${marker}-greenfield`), workflow.indexOf(`cat /tmp/${marker}-greenfield`) + 900)),
+      `the ${marker} greenfield notice is not gated on the plan's create count`);
+  }
+  // The substring an operator greps the annotations for, kept honest by the count in it.
+  assert.match(workflow, /::notice::[^\n]*greenfield first apply[^\n]*\$ADD/);
+  // This root is the one whose default shape is an empty plan, so it says so.
+  assert.ok(/Remote state is empty and the plan creates nothing/.test(obsJob),
+    'a dark first run must name the flag that leaves the plane uninstalled instead of announcing a greenfield install');
+});
+
 // --- 10. the pool-power workflow ---------------------------------------------
 
 test('the night scale-down cannot park this pool or its namespaces', () => {
