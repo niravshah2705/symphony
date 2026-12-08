@@ -1,0 +1,105 @@
+# The two scrape objects of this plane, declared inside the kube-prometheus-stack
+# release rather than as separate manifests of their own.
+#
+# That placement is the point. prometheusSpec selects monitors by label, and the chart
+# adds commonLabels (base.yaml) to everything IT creates. A ServiceMonitor installed by
+# a different release carries a different instance label, so a label-scoped selector
+# reads the built-in monitors and silently ignores this one — a panel with no series and
+# an error in neither release. `additionalServiceMonitors` / `additionalPodMonitors` are
+# created by this release, so they match its own selector by construction.
+#
+# The blog reaches the same two objects by setting *SelectorNilUsesHelmValues: false,
+# which selects everything in every namespace; base.yaml records why this root bounds
+# that instead.
+prometheus:
+  additionalServiceMonitors:
+    - name: otel-collector
+      # The collector Service's own selector labels: the collector chart's helper builds
+      # them from fullnameOverride (instance) and the chart name.
+      selector:
+        matchLabels:
+          app.kubernetes.io/instance: otel-collector
+          app.kubernetes.io/name: opentelemetry-collector
+      namespaceSelector:
+        matchNames:
+          - @@NAMESPACE@@
+      endpoints:
+        # 8889: the collector's prometheus exporter listener. What reaches a panel from
+        # this plane arrives through here: the connector's substrate_spans_total /
+        # substrate_datapoints_total / substrate_actor_state_changes_total, billing's
+        # substrate_actor_* push (packages/shared-core/src/otel/actor-metrics.js), and the
+        # gen_ai_* client metrics that actors and kagent only emit over OTLP.
+        - port: metrics-export
+          path: /metrics
+          interval: @@SCRAPE_INTERVAL@@
+          metricRelabelings:
+            # Local's keep list (deploy/flexprice/kind/prometheus-configmap.yaml:94) with
+            # gen_ai_ added. The two changes this root makes to that filter, and why:
+            #
+            #   - gen_ai_ is added because actors and kagent expose no metrics port, so on
+            #     cloud their token and operation series exist ONLY on this listener.
+            #   - the filter itself stays, because the exporter also serves every
+            #     go_*/process_*/http_* runtime series a producer pushes, and on a shared
+            #     cluster that is the cardinality this root declines to buy. The same filter
+            #     in kind exists to avoid double-counting the pods it also scrapes on 9090;
+            #     here it additionally bounds what a tenant's own OTLP can inject.
+            - sourceLabels: [__name__]
+              action: keep
+              regex: (substrate|otelcol|gen_ai)_.*
+        # 8888: the collector's own telemetry (otelcol_exporter_send_failed_metric_points
+        # and otelcol_processor_*). This is the only signal that distinguishes "no turns
+        # ran" from "the exporter dropped them", which is why local's list retains
+        # otelcol_* verbatim here.
+        - port: metrics
+          path: /metrics
+          interval: @@SCRAPE_INTERVAL@@
+          metricRelabelings:
+            - sourceLabels: [__name__]
+              action: keep
+              regex: (substrate|otelcol)_.*
+
+  additionalPodMonitors:
+    # The substrate control plane and router on their own metrics port. These are the
+    # series the cost model reconciles against — ate_actor_stats_cpu_time_seconds_total,
+    # ate_actor_stats_memory_working_set_bytes, ate_workerpool_workers — and fleet-local
+    # reaches them only through the prometheus.io/scrape annotation, which a monitor-based
+    # Prometheus does not read at all. Without this object the reconciliation panels have
+    # no data on cloud, so this is a port of an existing contract rather than a new
+    # scrape surface.
+    - name: substrate-control-plane
+      selector:
+        matchExpressions:
+          - key: app
+            operator: In
+            values: @@SUBSTRATE_APPS@@
+      namespaceSelector:
+        matchNames:
+          - @@SUBSTRATE_NAMESPACE@@
+      podMetricsEndpoints:
+        - targetPort: @@SUBSTRATE_METRICS_PORT@@
+          path: @@GATEWAY_PATH@@
+          interval: @@SCRAPE_INTERVAL@@
+
+    # The gateway data plane's two envoy listeners (the blog's agentgateway monitor):
+    # 15020 for the router's gateway metrics, 9191 for the stats sidecar.
+    - name: agentgateway
+      selector:
+        matchExpressions:
+          - key: app
+            operator: In
+            values: @@GATEWAY_APPS@@
+      namespaceSelector:
+        matchNames:
+          - @@SUBSTRATE_NAMESPACE@@
+      podMetricsEndpoints:
+        # targetPort is numeric rather than the blog's port names: a PodMonitor names a
+        # container port of a pod it does not own, and if that spec uses another name the
+        # target simply never appears. 15020 and 9191 are the ports documented in
+        # docs/SUBSTRATE_METRICS.md, and the pod's `app` label arrives from pod labels the
+        # same way the local annotation job delivers it, so panel queries keep working.
+        - targetPort: @@GATEWAY_PORT_ROUTER@@
+          path: @@GATEWAY_PATH@@
+          interval: @@SCRAPE_INTERVAL@@
+        - targetPort: @@GATEWAY_PORT_STATS@@
+          path: @@GATEWAY_PATH@@
+          interval: @@SCRAPE_INTERVAL@@

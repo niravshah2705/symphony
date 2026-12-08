@@ -1,0 +1,296 @@
+# The collector: fleet-local's measured otel-system/opentelemetry-collector-config
+# (deploy/flexprice/kind/otel-collector-configmap.yaml, read by s05-observability.sh and
+# never edited), installed here through the same chart and pinned to the same image
+# digest rather than copied as a manifest.
+#
+# The component NAMES below are local's, not the blog's, and that is a version fact
+# rather than a taste: this release runs otel/opentelemetry-collector-contrib:0.163.2 at
+# fleet-local's digest, on which the blog's `delta_to_cumulative` and
+# `signal_to_metrics` keys are not valid component types — an unknown component is a
+# collector that refuses to start, and with `wait` + `atomic` that is a failed release
+# rather than a warning. The connector-derived duration histogram the blog gets from
+# signal_to_metrics is therefore a recorded gap (docs/OBSERVABILITY_LOCAL_TO_GKE.md §6),
+# and invocation duration comes from substrate_actor_run_seconds_bucket, which both
+# stacks already have.
+#
+# Deltas from the local ConfigMap, each one a cloud fact:
+#
+#   1. `otlphttp/langfuse` is absent. It cannot appear: deploy/gcp/langfuse-cloud.test.js
+#      forbids a langfuse OTLP route outside the egress-proxy seam, Langfuse already
+#      receives every trace through the sidecar's /langfuse route, and a second writer
+#      would be a second copy of the credential outside the vault.
+#   2. `otlp/jaeger` becomes `otlp_grpc/tempo`, and the logs pipeline's `debug` becomes
+#      `otlp_http/loki`: kind has no durable trace or log store, which is the half of the
+#      parity this root completes.
+#   3. `debug` appears nowhere, and it has to be REMOVED rather than just not referenced:
+#      the chart's own default `config.exporters` ships `debug: {}` (values.yaml:258). In
+#      kind, stdout is how the e2e reads telemetry back; on a shared plane an exporter that
+#      writes every span would be unbounded stdout that reads as a crash-loop. Same for the
+#      chart's default jaeger/zipkin/prometheus receivers — see the `null` entries below.
+#   4. `extensions.health_check` is not optional here: templates/_pod.tpl renders
+#      liveness and readiness httpGet probes on :13133 unconditionally (verified in the
+#      rendered Deployment), and the local ConfigMap has no extensions block at all.
+#   5. Cloud Trace lives in cloud-trace.yaml (merged only when var.cloud_trace_enabled),
+#      the agentevals pipelines in agentevals.yaml, and the prompt-content redaction in
+#      strip-content.yaml — each a self-contained block, merged by helm's deep merge, so a
+#      disabled feature ships no config for it rather than a config that retries forever.
+#      Lists REPLACE rather than append under that merge, which is why every file that
+#      changes a pipeline restates the whole list.
+#   6. `memory_limiter` is in the logs/metrics/traces pipelines, where local has no such
+#      processor — see the comment on `service.pipelines` for why the shared pool needs it
+#      and why metrics/count-out deliberately does not get it.
+fullnameOverride: otel-collector
+image:
+  # repository / tag / digest are injected by collector.tf from
+  # fleet-local/deploy/observability/otel-system.json, so cloud and kind run the same
+  # binary; this chart's appVersion (0.166.0) is NOT used. `image.digest` wins over the tag
+  # (_pod.tpl:53-57), which is why collector.tf passes both.
+  #
+  # There is deliberately no `registry:` key here. The schema accepts it (the chart's
+  # values.schema.json allows image.registry) but no template reads it: the only registry
+  # prefix _pod.tpl applies comes from `global.imageRegistry`. A `registry: docker.io` line
+  # would therefore be a no-op that reads like a mirror configuration — and an operator who
+  # later mirrors contrib into Artifact Registry has to set global.imageRegistry, not this.
+  #
+  # `command.name` stays unset on purpose: _pod.tpl emits a `command:` only when it is
+  # non-empty, so the container runs the contrib image's own entrypoint (otelcol-contrib)
+  # exactly as fleet-local's manifest does.
+  pullPolicy: IfNotPresent
+mode: deployment
+# One replica on purpose: each replica holds its own deltatocumulative stream state, so
+# two replicas split a cumulative series and make it non-monotonic across scrapes.
+replicaCount: 1
+
+# Ports: the OTLP pair plus the two read ports of the local contract (8889 exporter,
+# 8888 self telemetry). The chart's own defaults carry a `hostPort` on every listener, and
+# templates/_config.tpl:571 emits it only under `and $.isAgent $port.hostPort` — a
+# deployment (mode: deployment above) never renders one, so there is nothing here to remove:
+# the scheduling constraint a hostPort is (a second replica, or any other pod wanting 4317
+# cannot land on that node) only arrives in daemonset mode. `null` is not an accepted way to
+# say "no hostPort" either: values.schema.json types hostPort as an integer, so the render
+# fails on the key rather than ignoring it.
+#
+# `appProtocol` is the key the service block reads (_config.tpl:553) and it is emitted only
+# when set. It matters on the two metrics ports because a Service port without it is matched
+# by name conventions only, and the scrape contract here is the port name.
+ports:
+  jaeger-compact: {enabled: false}
+  jaeger-grpc: {enabled: false}
+  jaeger-thrift: {enabled: false}
+  zipkin: {enabled: false}
+  # The chart also binds a pprof listener by default; a profiler endpoint on a
+  # multi-tenant plane is a debug surface with no consumer.
+  pprof: {enabled: false}
+  otlp:
+    enabled: true
+  otlp-http:
+    enabled: true
+  # Local's `prom` port: what the prometheus exporter below serves.
+  metrics-export:
+    containerPort: 8889
+    enabled: true
+    protocol: TCP
+    servicePort: 8889
+    appProtocol: prometheus
+  # Local's `self` port: the collector's own otelcol_* counters. Disabled by the chart,
+  # and the scrape contract keeps otelcol_* on purpose, so it has to exist.
+  metrics:
+    containerPort: 8888
+    enabled: true
+    protocol: TCP
+    servicePort: 8888
+    appProtocol: prometheus
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  # limits injected by collector.tf from var.collector_{cpu,memory}_limit: fleet-local's
+  # T-12 records an unbounded collector OOMKilling the kind node, and the chart derives
+  # GOMEMLIMIT from the memory limit (useGOMEMLIMIT is on by default).
+
+config:
+  receivers:
+    # The chart's default `config:` block ships three receivers and one exporter that this
+    # plane never puts in a pipeline: jaeger (three protocols), zipkin, a `prometheus`
+    # self-scrape job on 8888, and `debug`. Helm deletes a key whose override value is
+    # `null`, so they are deleted rather than left declared-but-unreferenced. Two reasons,
+    # not one: an unreferenced component still has to survive the collector's own config
+    # validation, and the `debug` exporter is the exact thing delta #3 below removes from
+    # local's contract — leaving it declared while nothing uses it is how a later reader
+    # concludes the plane can log spans. The self-scrape job is deleted because it is a
+    # second path to the same otelcol_* series the ServiceMonitor on 8888 already reads.
+    jaeger: null
+    zipkin: null
+    prometheus: null
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+  processors:
+    batch: {}
+    # The count connector below emits deltas, and the prometheus exporter reads each
+    # batch's new start timestamp as a counter reset. Without this the counts never
+    # accumulate and every scrape shows only the last batch.
+    #
+    # max_streams bounds memory: a stream is per process and per count (serverboot gives
+    # each process its own service.instance.id), and above the limit new streams drop with
+    # no log line and the totals read low. 10000 is local's measured value.
+    deltatocumulative:
+      max_streams: 10000
+
+  # The volume of telemetry per service — the same two counts that
+  # benchmarking/telemetry/meter.yaml gives on GKE, from local's connector.
+  connectors:
+    count:
+      spans:
+        substrate_spans:
+          description: Spans received, by emitting service.
+          attributes:
+            # default_value matters: without it the connector drops every item with no
+            # service.name, and the total is quietly too low rather than unknown.
+            - key: service.name
+              default_value: unknown
+      datapoints:
+        substrate_datapoints:
+          description: Metric datapoints received, by emitting service.
+          attributes:
+            - key: service.name
+              default_value: unknown
+      logs:
+        substrate_actor_state_changes:
+          description: Actor state change events received, by state.
+          attributes:
+            - key: service.name
+              default_value: unknown
+            # No default: drops workload logs, which have no such key. The key is
+            # ate.actor.state rather than the event name because the connector reads
+            # attributes, and an event name is a top-level field.
+            - key: ate.actor.state
+
+  exporters:
+    debug: null
+    otlp_grpc/tempo:
+      endpoint: @@TEMPO_ENDPOINT@@
+      tls:
+        insecure: true
+    otlp_http/loki:
+      endpoint: @@LOKI_OTLP_URL@@
+    prometheus:
+      endpoint: 0.0.0.0:8889
+      # The chart default (5m) expires a series five minutes after its last update, so
+      # each burst of agent turns starts a new series and rate()/increase() miss the
+      # turns between them. Local has no equivalent setting because kind's Prometheus
+      # scrapes an always-on collector; a tenant's actor traffic is bursty.
+      metric_expiration: 60m
+      resource_to_telemetry_conversion:
+        enabled: true
+
+  extensions:
+    health_check:
+      endpoint: 0.0.0.0:13133
+
+  service:
+    extensions: [health_check]
+    # Local's block, verbatim in intent: the collector's own metrics reader binds to
+    # localhost by default, so without this the 8888 listener answers nothing and
+    # otelcol_receiver_accepted_* — the series that separates "sent nothing" from
+    # "never arrived" — is missing.
+    telemetry:
+      metrics:
+        readers:
+          - pull:
+              exporter:
+                prometheus:
+                  host: 0.0.0.0
+                  port: 8888
+    pipelines:
+      # `memory_limiter` is the one deliberate addition to local's pipeline shape, and it
+      # is here rather than left as the chart's unused declaration because of the thing
+      # this file already refuses to lose: a restart wipes deltatocumulative's stream state
+      # and every cumulative counter in the window begins again. Local has no equivalent
+      # processor because it sets no container memory limit at all; on a shared pool this
+      # release does (var.collector_memory_limit, injected by collector.tf), and the chart
+      # pairs that with GOMEMLIMIT=80% of it. Without the processor in the pipeline the
+      # cgroup kills a loaded collector; with it, the collector sheds the batch and keeps
+      # its counters monotonic. The documented order is limiter first.
+      #
+      # It is NOT added to metrics/count-out for the same reason it is added elsewhere:
+      # shedding there drops the cumulative series themselves, so a dropped point reads as
+      # a counter reset — which is precisely the failure it prevents on the other paths.
+      #
+      # The cloud cost is honest and recorded in docs/OBSERVABILITY_LOCAL_TO_GKE.md §6:
+      # under memory pressure cloud reports fewer spans than kind would have (it reports a
+      # dropped-batch signal via otelcol_processor_refused_* instead of restarting).
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp_grpc/tempo]
+      metrics:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [prometheus]
+      # Every actor event, plus any workload that sends OTLP logs. Local's note that no
+      # sampler or filter belongs here carries over: a consumer takes the LAST event for
+      # an actor, so a dropped record reports a stale state with no sign anything is
+      # missing.
+      logs:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp_http/loki]
+      # The count pipelines read the same receiver and only count; the connector declares
+      # MutatesData false, so nothing that reaches Tempo, Prometheus or Loki changes.
+      traces/count:
+        receivers: [otlp]
+        exporters: [count]
+      metrics/count:
+        receivers: [otlp]
+        exporters: [count]
+      logs/count:
+        receivers: [otlp]
+        exporters: [count]
+      # The counts the connector makes, out to the Prometheus exporter.
+      metrics/count-out:
+        receivers: [count]
+        processors: [deltatocumulative]
+        exporters: [prometheus]
+
+# The scrape contract lives with the Prometheus release (values/kps/monitors.yaml): the
+# collector's own monitor is a ServiceMonitor the operator reads, and this chart's
+# built-in one is disabled so exactly one place decides which series survive.
+serviceMonitor:
+  enabled: false
+podMonitor:
+  enabled: false
+ingress:
+  enabled: false
+httproute:
+  enabled: false
+service:
+  type: ClusterIP
+
+# A ConfigMap change must not restart a Deployment holding deltatocumulative stream
+# state: the new pod starts empty and every cumulative counter in the window restarts,
+# which reads as a counter reset in every panel. The chart enables this annotation by
+# default, and the local manifest (a hand-applied ConfigMap plus a scripted rollout) has
+# the same property by accident; here it is a choice. Fleet-local's
+# `--apply` restarts the collector deliberately when the config changes
+# (deploy/flexprice/kind/README.md:113-117), which is the honest way to take effect.
+enableConfigChecksumAnnotation: false
+
+configMap:
+  create: true
+serviceAccount:
+  create: true
+  # The chart's default is true, and this pod has no RBAC at all (clusterRole.create is
+  # false and nothing in the config is a k8s_* component). A mounted token that can call
+  # nothing is still a bearer credential inside a pod that holds the Cloud Trace identity,
+  # and it is the thing a compromised collector would use to enumerate the cluster.
+  automountServiceAccountToken: false
+clusterRole:
+  # No Kubernetes API access: nothing in this config is a k8s_* component, so the plane
+  # needs no cluster-scoped read from the workload that holds the Cloud Trace identity.
+  create: false
+nodeSelector: {}
+tolerations: []

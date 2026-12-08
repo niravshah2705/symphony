@@ -1,0 +1,71 @@
+# ---------------------------------------------------------------------------
+# Agent-evaluation alert rules — the group this root adds ONLY when
+# var.agentevals_enabled (alerts.tf concatenates it into the same PrometheusRule as
+# fleet-agentic.yaml, so one object carries the plane's rules and the judge's).
+#
+# Why these two and no "the judge stopped scoring" rule: a PrometheusRule is PromQL
+# only, and an evaluation event lives in Loki (the judge's gen_ai.evaluation.result
+# log records, which the collector's logs pipeline exports). Loki's own ruler is not
+# enabled in values/loki/base.yaml, so a log-based alert has nowhere to evaluate. That
+# is a recorded gap (docs/OBSERVABILITY_LOCAL_TO_GKE.md §6), not an oversight to paper
+# over with a PromQL expression that cannot match — a rule against an absent series is a
+# pager that never goes off, which is the failure mode named in fleet-agentic.yaml's header.
+#
+# What IS PromQL-visible about the judge is its pod, via kube-state-metrics — series
+# the operator's Prometheus already has for every namespace, including this one,
+# independent of var.monitor_selector_labels (that selector gates monitors, not
+# kube-state-metrics targets). So these rules answer "is the judge up" and "is it
+# crash-looping", and the score-arriving question stays with the dashboard.
+#
+# @@NAMESPACE@@ and @@AGENTEVALS_NAMESPACE@@ are substituted by alerts.tf from
+# var.namespace and var.agentevals_namespace.
+# ---------------------------------------------------------------------------
+spec:
+  groups:
+    - name: fleet-agentevals
+      rules:
+        - alert: FleetJudgeNotReady
+          # The same two halves as FleetTelemetryCollectorDown, for the same reason: a
+          # pod that was deleted leaves no series, so `== 0` alone never fires on the
+          # case where the Deployment's replica count was set to zero.
+          expr: |
+            absent(kube_pod_status_ready{namespace="@@AGENTEVALS_NAMESPACE@@", condition="true"})
+            or
+            (max_over_time(kube_pod_status_ready{namespace="@@AGENTEVALS_NAMESPACE@@", condition="true"}[5m]) == 0)
+          for: 15m
+          labels:
+            severity: warning
+            fleet_component: agentevals
+          annotations:
+            summary: "The evaluation judge is not running, so nothing is being scored."
+            description: >-
+              No ready agentevals pod in @@AGENTEVALS_NAMESPACE@@ for 15m. This is a
+              degradation, not an outage: traces and metrics keep flowing because the
+              collector's agentevals pipelines fail OPEN (a refused export is counted,
+              never back-pressured into the otlp receiver), and the score stream in Fleet
+              / Agent evaluations simply goes quiet. Check the pod's events first — the
+              usual cause is the mirrored Secret
+              (var.agentevals_judge_secret_name) having no secret version yet, which
+              CrashLoopBacks the container at start rather than refusing the schedule.
+
+        - alert: FleetJudgeCrashLooping
+          # More than three restarts in an hour. The threshold is deliberately looser
+          # than a bare `> 0` because the judge is a python service whose restart on a
+          # config change is normal; what matters is the repeated kind.
+          expr: |
+            max(increase(kube_pod_container_status_restarts_total{namespace="@@AGENTEVALS_NAMESPACE@@"}[1h])) > 3
+          for: 10m
+          labels:
+            severity: warning
+            fleet_component: agentevals
+          annotations:
+            summary: "The judge is restart-looping, and every restart discards its score board."
+            description: >-
+              agentevals.tf keeps the chart's storage.backend = memory, so a restart loses
+              the in-memory evaluation state: what survives is only the
+              gen_ai.evaluation.result events the collector already exported to Loki. That
+              is why restarts on this pod cost more than a blip — the panels read the
+              exported stream, and a crash between two exports is an evaluation gap with no
+              error anywhere. Read the pod's last log lines for the judge's own model
+              errors; the base URL is var.agentevals_model_base_url and the key is the
+              mirrored Secret, so a rotation that did not re-seed is the common cause.

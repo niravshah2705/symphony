@@ -1,0 +1,97 @@
+{
+  "uid": "fleet-agent-traces",
+  "title": "Fleet / Agent traces",
+  "tags": ["fleet", "traces", "tempo"],
+  "timezone": "utc",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "",
+  "time": { "from": "now-1h", "to": "now" },
+  "description": "Trace volume from the collector's count connector, and a place to land a trace ID. Tempo holds the spans (values/otel-collector/base.yaml exporters.otlp_grpc/tempo); this panel set deliberately does not embed a TraceQL search, because a span-query that matches nothing is indistinguishable from a plane with no traffic — the volume series above is what answers 'did anything run'.",
+  "links": [
+    {
+      "type": "datasource",
+      "title": "Explore traces in Tempo",
+      "url": "",
+      "targetBlank": true,
+      "includeVars": false,
+      "keepTime": false,
+      "asDropdown": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "traceId",
+        "label": "Trace ID",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Spans received, by emitting service",
+      "description": "substrate_spans_total is the collector's own count of spans it accepted, cumulative since its start; a drop to a flat line at a collector restart is expected and is why the deltas matter more than the absolute. Grouped by service_name: docs/SUBSTRATE_METRICS.md §4 records that the count connector sets service.name as a datapoint ATTRIBUTE (so it is service_name here), while a pushed resource service.name arrives as exported_job — {service_name=} against a pushed series and {exported_job=} against a connector series both return zero rows.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 15, "showPoints": "never", "stacking": { "mode": "normal" } } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{service_name}}", "expr": "sum by (service_name) (substrate_spans_total)" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Traces reaching Tempo",
+      "description": "The exporter's own counters. accepted rising while sent_failed rises too is a Tempo write problem (disk, or the gRPC listener); accepted flat is a producer problem. gen_ai span attributes are only as complete as var.capture_content allows — with the default false, strip-content.yaml removes prompt and completion before this export.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 0, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "spans sent", "expr": "sum(increase(otelcol_exporter_sent_spans_total{namespace=\"@@NAMESPACE@@\"}[30m]))" },
+        { "refId": "B", "legendFormat": "spans send failed", "expr": "sum(increase(otelcol_exporter_send_failed_spans_total{namespace=\"@@NAMESPACE@@\"}[30m]))" },
+        { "refId": "C", "legendFormat": "queue size", "expr": "max(otelcol_exporter_queue_size{namespace=\"@@NAMESPACE@@\"})" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "traces",
+      "title": "Trace by ID",
+      "description": "Paste a trace ID from a run (the actor callback, a log line's trace_id, or the evaluation event's span context) and this panel renders the waterfall from Tempo. Empty by design: no query is guessed.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 14, "w": 24, "x": 0, "y": 9 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceid",
+          "scope": "traces",
+          "filters": [],
+          "services": [],
+          "operations": [],
+          "tags": [],
+          "traceId": "${traceId}"
+        }
+      ]
+    }
+  ]
+}

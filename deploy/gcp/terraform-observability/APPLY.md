@@ -1,0 +1,308 @@
+# APPLY — `terraform-observability`
+
+The order, the seeding, the pairing with the other roots, and what "it worked" looks like.
+Every command below is run from this directory unless it says otherwise, with
+`PROJECT=<project_id>` and `NAMESPACE=telemetry`.
+
+## 0. Prerequisites, in the order they can actually be satisfied
+
+1. **The cluster exists.** `var.cluster_name` (default `substrate-multitenant`) is read through a
+   data source, never created. If `terraform plan` fails on
+   `google_container_cluster.substrate: doesn't exist`, `../terraform-substrate-gke` has not been
+   applied and there is nothing here to install into.
+2. **`kubectl` points at it**, in the same project and region you are about to plan with:
+   `gcloud container clusters get-credentials "$CLUSTER" --region <region> --project "$PROJECT"`.
+   The zone input matters even for a zonal-cluster read: the stores' PersistentVolumes are zonal,
+   so `var.zone` must equal the cluster's location or the PVCs bind on a node that cannot reach them.
+3. **The StorageClass exists.** The default `var.storage_class = "fleet-retained"` is created by
+   `../terraform-litellm` (its own `kubernetes_storage_class_v1`), not here. That is the first hard
+   dependency between the two roots and the reason §1 puts litellm first.
+4. **Your identity can do the work**: `roles/container.admin` (or the equivalent) on the cluster for
+   the Helm releases, `roles/secretmanager.admin` for the containers in §2, and Compute
+   network/administrator rights for the firewall rule if you turn the front on. The CI deployer SA is
+   granted only `roles/secretmanager.secretVersionManager` on the two containers this root creates.
+5. **A state bucket.** This root does not run with local state (same rule as
+   `../terraform/versions.tf`): `prefix=substrate/observability`.
+
+## 1. Ordering — what must be applied before and after this root
+
+```
+../terraform-litellm  ──►  THIS ROOT  ──►  the substrate/kagent install  ──►  ../terraform
+   (fleet-retained          (the plane       (helm values pointed at          (billing + orchestrator
+    StorageClass,             exists)         the collector address)          vpc_access, if the
+    LiteLLM for the                                                          front is on)
+    judge's model)
+```
+
+| Direction | What moves | Where it is read |
+|---|---|---|
+| litellm → here | `fleet-retained` StorageClass; LiteLLM's in-cluster URL as `var.agentevals_model_base_url` | `variables.tf`, `agentevals.tf` |
+| here → substrate/kagent | `otel_collector_otlp_http_base_url` (in-cluster producers) | **not a Terraform input**: no root in this repository declares an OTLP variable for the actors — `../terraform-substrate-gke` installs neither the substrate nor the kagent release. The agent's `OTEL_EXPORTER_OTLP_ENDPOINT`, its `egress` grant naming the collector origin, and the content-capture toggle are applied by whoever runs that install, exactly as `fleet-local/deploy/charts/kagent-tenant/ci/values-fleet.yaml:91-96,190-224,281-283` spells them locally. `../terraform-substrate-gke/README.md` holds the mapping and the sampling-ratio absence. |
+| here → `../terraform` | `otel_otlp_front_metrics_endpoint` / `…_traces_endpoint` and the `vpc_access` pairing | §5 |
+| substrate → here | `var.substrate_namespace` (default `ate-system`) and the substrate app list, so the PodMonitors name real deployments | `values/kps/monitors.yaml` |
+
+That asymmetry is deliberate rather than unfinished. `../terraform-substrate-gke`'s APPLY.md
+records that the installer owns `ate-system`'s contents and the root only claims the namespace, so a
+`helm_release` for the collector's consumers would be a second owner of objects Terraform has been
+told not to touch. This root therefore publishes the address and stops there; §5 is the one hop CI
+can and does carry, because `../terraform` owns both ends of it.
+
+Nothing in this root writes to an object another root manages. The one object it creates outside its
+own namespace is the kagent UI `Ingress`, which has to sit in `var.kagent_namespace`: an Ingress cannot
+reference a Service across namespaces, and with a cross-namespace backend the GCE controller leaves the
+URL map pointing at nothing while reporting the ingress healthy. It creates no Service, no Deployment
+and no RBAC there, and it points at
+`kagent-ui.kagent.svc.cluster.local:<var.kagent_ui_port>`. No root in this repository installs the
+kagent release — the operator arrives with the installer, `../terraform-substrate-gke` grants only the
+publish RBAC (`kagent_rbac.tf`), and `../terraform/kagent.tf` declares no resources — so this root
+fronts a UI it does not own. A second `Ingress` for the same host on a different class is allowed by
+the GCE controller, which is why that is possible at all.
+
+## 2. Secrets, before the first apply
+
+Terraform creates the **containers**; you (or CI) put values in them, and then the plane's pods read
+them through Kubernetes Secrets that this root does *not* create — no manifest in this repository can
+carry a value, and `terraform apply` should not be the step that pastes one.
+
+Three Secret Manager ids, and the k8s Secret + key each one fills:
+
+| Secret Manager id | k8s Secret (name from a var) | key | Needed when |
+|---|---|---|---|
+| `grafana-admin-user` | `grafana-admin-password` | `admin-user` | `stack_enabled` |
+| `grafana-admin-password` | `grafana-admin-password` | `admin-password` | `stack_enabled` |
+| `agentevals-judge-openai-api-key` | `agentevals-judge` | `OPENAI_API_KEY` | `agentevals_enabled` |
+
+The k8s Secret name is `var.grafana_admin_secret_name` and it holds **two** keys, because
+kube-prometheus-stack's grafana subchart reads both from `admin.existingSecret`
+(`templates/secret.yaml`, `_pod.tpl`). A Secret with only the password renders a pod that starts and
+then refuses every login, which looks like a wrong password rather than a missing key.
+
+Seed, from `deploy/gcp/` (both lists are added to the scripts by D7, so a fresh environment converges):
+
+```bash
+./deploy.sh      # its seed_secret list gains: grafana-admin-user grafana-admin-password agentevals-judge-openai-api-key
+./bootstrap.sh   # its ensure_secret list gains the same three ids
+```
+
+Then, once `terraform apply` has created the containers (§4), fill them without the value touching a
+file or your shell history:
+
+```bash
+printf '%s' "$GRAFANA_ADMIN_USER"     | gcloud secrets versions add grafana-admin-user     --data-file=/dev/stdin
+printf '%s' "$GRAFANA_ADMIN_PASSWORD" | gcloud secrets versions add grafana-admin-password --data-file=/dev/stdin
+printf '%s' "$JUDGE_KEY"              | gcloud secrets versions add agentevals-judge-openai-api-key --data-file=/dev/stdin
+```
+
+And mirror each into the k8s Secret its consumer reads, so the value keeps ONE home in Secret Manager
+and one projected copy in the cluster:
+
+```bash
+kubectl -n "$NAMESPACE" get secret grafana-admin-password >/dev/null 2>&1 ||
+  gcloud secrets versions access latest --secret=grafana-admin-user --project "$PROJECT" |
+    { read -r U; gcloud secrets versions access latest --secret=grafana-admin-password --project "$PROJECT" |
+        { read -r P; kubectl -n "$NAMESPACE" create secret generic grafana-admin-password \
+            --from-literal=admin-user="$U" --from-literal=admin-password="$P"; }; }
+
+kubectl -n agentevals get secret agentevals-judge >/dev/null 2>&1 ||
+  gcloud secrets versions access latest --secret=agentevals-judge-openai-api-key --project "$PROJECT" |
+    kubectl -n agentevals create secret generic agentevals-judge --from-file=OPENAI_API_KEY=/dev/stdin
+```
+
+Two absences are deliberate. There is **no** provider key for the collector or the stores: they export
+in-cluster, and Cloud Trace authorises through Workload Identity (`iam.tf`). And the judge's key is
+**not** copied out of kagent's `default-model-config` the way the blog does it — that path puts a
+credential through a terminal and gives it a second home. Point the judge at LiteLLM
+(`var.agentevals_model_base_url`) and its spend is metered like every other model call.
+
+## 3. Plan first, with the flags you actually intend
+
+```bash
+terraform init -backend-config="bucket=<state-bucket>" -backend-config="prefix=substrate/observability"
+terraform plan -var="project_id=$PROJECT" -var="stack_enabled=true" -out=obs.tfplan
+```
+
+Expect the plan to contain, in order: the node pool, the two namespaces, four Helm releases (+1 for
+the judge), the collector GSA + its two grants, three Secret containers + grants, four ConfigMaps, one
+PrometheusRule, and (dark by default) no firewall, no address, no front Service, no NetworkPolicy.
+
+`terraform validate` and `terraform fmt -check -recursive` must be clean before you apply, and
+`node --test ../../observability-infra.test.js` from `deploy/gcp/` holds the values files, the dashboards
+and the CI job against the source — including every `@@TOKEN@@` in every values file, which is the
+class of bug a plan cannot catch (an unsubstituted `@@PROMETHEUS_RETENTION@@` is a valid-looking string
+that the operator refuses at pod start).
+
+## 4. Apply, in two phases
+
+```bash
+terraform apply obs.tfplan
+```
+
+If this is the **first** install into an empty namespace and the apply refuses a `PrometheusRule`
+because the CRD is unknown, that is the known shape of the problem rather than a bug here: the CRDs are
+installed by `helm_release.kps`, and a manifest of a custom type cannot be validated before the object
+that defines its type exists. `alerts.tf` uses the `kubectl` provider for exactly this reason (its
+header states the difference from `kubernetes_manifest`, which front.tf needs not to care about because
+NetworkPolicy is a built-in type). If your provider version still blocks it, apply in two passes:
+
+```bash
+terraform apply -var="project_id=$PROJECT" -var="stack_enabled=true" \
+  -target=google_container_node_pool.observability \
+  -target=kubernetes_namespace_v1.telemetry \
+  -target=helm_release.kps
+# wait for the operator's CRDs, then the whole root:
+terraform apply -var="project_id=$PROJECT" -var="stack_enabled=true"
+```
+
+Every release runs with `atomic = true, cleanup_on_fail = true, timeout = 900`. That is the reason a
+failure here is usually *quiet*: a pod that never becomes ready is rolled back to the previous revision
+(the first revision being nothing at all), so the symptom is an absent release rather than an error
+message. §7 is how to read it.
+
+## 5. Turning on the Cloud Run front — the pairing
+
+The front exists because billing's actor-session sweeper
+(`packages/shared-core/src/otel/actor-metrics.js`) runs on Cloud Run and cannot dial
+`otel-collector.telemetry.svc.cluster.local:4318`. Two flags in **two roots** must be set together:
+
+```
+THIS ROOT:            telemetry_front_enabled      = true
+                      telemetry_vpc_egress_enabled = true
+                      vpc_network / vpc_subnet / cloud_run_egress_cidr set.
+                      cloud_run_egress_cidr is the SUBNET's PRIMARY range as a CIDR
+                      (substrate-subnet, 10.10.0.0/20) — Direct VPC egress takes its source
+                      IPs from there, not from a `serverless` connector range and not from
+                      the GKE `pods`/`services` secondary ranges.
+../terraform:         telemetry_vpc_egress_enabled = true AND
+                      telemetry_otlp_metrics_endpoint = <otel_otlp_front_metrics_endpoint>
+                      which adds the gated `vpc_access` block on billing + orchestrator on the
+                      SAME var.vpc_network/var.vpc_subnet (deploy/gcp/gateway-vpc-egress.test.js
+                      gates which services carry one).
+```
+
+Half of it is not an error. With the front and no `vpc_access`, the push leaves Cloud Run over the
+public path and the ILB refuses it; with `vpc_access` and no front, the endpoint resolves and nothing
+listens. Either way `emit()` returns false, the session is re-queued, and what you see is a missing
+series — which is why the alert for this state (`FleetActorSessionPushGap`) is an
+`absent_over_time` rather than an error rate.
+
+Then verify the front by reading the **bound** address back rather than the input, because the Service
+can hold an annotation naming an address the load balancer never claimed:
+
+```bash
+kubectl -n "$NAMESPACE" get svc otel-collector-ilb \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}{"\n"}'
+# must equal `terraform output otel_otlp_front_ip`, and must equal var.telemetry_ilb_ip if you pinned one
+```
+
+From inside the VPC (not from your laptop — the address is RFC1918). A throwaway pod is enough, and
+needs no image of the fleet's own:
+
+```bash
+FRONT_IP="$(terraform output -raw otel_otlp_front_ip)"
+kubectl -n "$NAMESPACE" run otlp-probe --rm -i --restart=Never --image=busybox:1.36 -- \
+  sh -c "nc -vz $FRONT_IP 4318; \
+         wget -qO- --header='Content-Type: application/x-protobuf' --post-data='' \
+              http://$FRONT_IP:4318/v1/metrics"
+# Run it IN the plane's namespace: the collector's NetworkPolicy admits `telemetry`, `ate-system` and
+# `kagent` (front.tf), so a probe from some other namespace would fail for the POLICY rather than for
+# the front the day ../terraform-substrate-gke flips network_policy_config on. The pod carries no
+# nodeSelector, so the pool's taint does not strand it. `succeeded` on nc plus an OTLP HTTP reply (a
+# 400/415 on an empty body is a LISTENING collector, not a broken one) is the pass condition. A
+# refused connection with the Service bound is the firewall: check the node's tag
+# (`gcloud compute instances list --filter=tags.items=<terraform output -raw observability_node_tag>`)
+# and the source range against the subnet's serverless secondary range.
+```
+
+## 6. Verify after a successful apply
+
+```bash
+# releases
+helm -n "$NAMESPACE" list
+
+# the monitors were READ, not just created: this is the check the selector contract needs
+kubectl -n "$NAMESPACE" get servicemonitors,podmonitors
+kubectl -n "$NAMESPACE" get prometheus -o jsonpath='{.items[0].spec.serviceMonitorSelector}{"\n"}'
+# must print the same labels as `terraform output monitor_selector_labels`
+
+# targets actually up (port-forward the KPS prometheus, service name from outputs)
+kubectl -n "$NAMESPACE" port-forward svc/fleet-kps-prometheus 9090:9090 &
+curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | [.health, .labels.job] | @tsv' | sort | uniq -c
+
+# the plane's own series exist
+curl -s 'localhost:9090/api/v1/query?query=count({__name__=~"otelcol_.*"})' | jq .data.result
+curl -s 'localhost:9090/api/v1/query?query=substrate_spans_total' | jq '.data.result | length'
+curl -s 'localhost:9090/api/v1/query?query=up{namespace="'"$NAMESPACE"'",service="otel-collector"}' | jq .data.result
+
+# rules loaded
+curl -s localhost:9090/api/v1/rules | jq '[.data.groups[].rules[].name] | map(startswith("Fleet")) | any'
+curl -s 'localhost:9090/api/v1/query?query=prometheus_config_last_reload_successful' | jq .data.result
+
+# stores healthy, and their volumes mounted
+kubectl -n "$NAMESPACE" get pvc
+curl -s -o /dev/null -w '%{http_code}\n' localhost:3100/ready   # after a loki port-forward
+curl -s -o /dev/null -w '%{http_code}\n' localhost:3200/ready    # after a tempo port-forward
+```
+
+Grafana, with the four dashboards imported by the sidecar:
+
+```bash
+kubectl -n "$NAMESPACE" port-forward svc/fleet-kps-grafana 3000:80 &
+kubectl -n "$NAMESPACE" logs deploy/fleet-kps-grafana -c grafana-sc-dashboard | tail -20
+# "Found dashboards" must list four files; an empty list with no error is the label mismatch
+# (base.yaml sidecar.dashboards.label/labelValue vs the ConfigMap labels in dashboards.tf)
+```
+
+A producer end-to-end, which is the only check that exercises the whole contract: run one actor
+session (or wait for billing's sweeper tick) and read the gauge back.
+
+```bash
+curl -s 'localhost:9090/api/v1/query?query=substrate_actor_running_seconds_total' | jq '.data.result | length'
+curl -s 'localhost:9090/api/v1/query?query=time()-max(timestamp(substrate_actor_running_seconds_total))' | jq -r '.data.result[0].value[1]'
+```
+
+A non-zero count with a fresh timestamp is the pass: it means the push left the producer, the front
+delivered it (when the front is on), the collector's exporter served it, and Prometheus scraped it.
+`docs/SUBSTRATE_METRICS.md` §5 explains the gauge's shape and why `last_over_time` is the correct read;
+Fleet / Actor sessions panel 4 shows the same age in the UI, with the thresholds that page.
+
+## 7. Reading a failed apply
+
+| Symptom | Usual cause here | Where it is written down |
+|---|---|---|
+| `helm list` shows no release, apply said `timed out waiting for the condition` | a pod is Pending: the pool's taint and the release's toleration disagree, or the PVC cannot bind on a zonal PD from another zone | `node_pool.tf`, `local.observability_placement` |
+| Release rolled back to revision 1 with no pods | `atomic` + `cleanup_on_fail`: read the pod that never became ready, not the Helm message | `kps.tf`, `collector.tf` |
+| Prometheus pod in `CreateContainerConfigError` / CrashLoop at start | a mirrored Secret has no key (Grafana needs both keys; the judge needs `OPENAI_API_KEY`) or a retention string arrived unsubstituted | §2, and `observability-infra.test.js`'s token inventory |
+| `up` has no series for a job you created a monitor for | the monitor's labels do not equal `var.monitor_selector_labels` | `values/kps/base.yaml`'s selector block |
+| Grafana panels say "no data" while the store is healthy | the datasource URL was built from a release name that is not `fullnameOverride`, or a token survived substitution | `main.tf`'s `kps_release_name` comment, `dashboards.tf` |
+| `Error: failed to discover API for this object` on the PrometheusRule | the operator's CRDs are not registered yet — §4's two-phase apply | `alerts.tf` |
+| The judge is scored nothing and logs nothing | `grpcApi` is disabled on purpose and `OPENAI_BASE_URL` is empty (the image's default is api.openai.com, which the plane's egress does not allow) | `agentevals.tf`, `var.agentevals_model_base_url` |
+| Ingress has no address | the L7 addon: `gke.tf`'s `addons_config` does not disable it, so `gce-internal` should exist — `kubectl get ingressclass` decides, and its absence means the object syncs nothing | `agentevals.tf` |
+
+## 8. What a destroy keeps, and how to finish the job
+
+`terraform destroy` in this root removes the releases, the namespaces' contents it created, the
+monitors/rules/dashboards, the GSA and its grants, the pool, and (if created) the front's address,
+firewall and policy. It does **not** remove:
+
+- the cluster, or anything in another namespace (this root owns none of it);
+- the Secret **containers** and their values — deleting a container orphans every value that was
+  seeded into it, so this root never destroys one implicitly. Remove them by hand once you are sure
+  nothing reads them: `gcloud secrets delete <id> --project "$PROJECT"`;
+- the PersistentVolumes behind the stores. `fleet-retained` has `reclaimPolicy: Retain`, so a destroy
+  leaves the PVs and their GCE PDs: `kubectl get pv` shows them as Released, and the disk is deleted
+  in Compute, not through Kubernetes. That is intentional — traces and metering history are the reason
+  the plane exists — and it is also the reason §1 puts this root's destroy *before* the litellm root's
+  (the StorageClass is its dependency).
+
+## 9. Adding a dashboard or a rule
+
+Both are file edits plus one name:
+
+1. Add `dashboards/<uid>.json` (or a group in `alerts/*.yaml`), keeping the `uid` equal to the file's
+   base name — `dashboards.tf` refuses a mismatch.
+2. Add the map entry in `local.dashboard_specs` (with its `enabled` gate) or the file to
+   `local.alert_rule_files`.
+3. Use `@@NAMESPACE@@` for anything namespace-scoped, and nothing else: an unsubstituted token is
+   refused at plan by the precondition in the file that loads it, which is the point.
+4. Every metric name you reference must already be measured — the rule in `alerts/fleet-agentic.yaml`'s
+   header, and the reason there is no `fleet_*` rule anywhere in this root.

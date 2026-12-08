@@ -1,0 +1,149 @@
+{
+  "uid": "fleet-telemetry-plane",
+  "title": "Fleet / Telemetry plane",
+  "tags": ["fleet", "observability", "collector"],
+  "timezone": "utc",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-6h", "to": "now" },
+  "description": "The plane's own health: what the collector received, what it refused, what failed to leave, and whether the three stores are still taking writes. Read this before concluding a producer is silent — otelcol_receiver_accepted_* separates 'sent nothing' from 'never arrived', which is why the 8888 listener is scraped at all.",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Signal volume through the collector",
+      "description": "The three count-connector series (values/otel-collector/base.yaml connectors.count), cumulative since the collector's last start. Grouped by service_name, NOT exported_job: docs/SUBSTRATE_METRICS.md §4 records that only the connector's series carry service_name, because the connector sets it as a datapoint ATTRIBUTE, while a pushed resource service.name arrives as exported_job and the scrape's own job label wins.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 15, "showPoints": "never", "stacking": { "mode": "normal" } } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "spans {{service_name}}", "expr": "sum by (service_name) (substrate_spans_total)" },
+        { "refId": "B", "legendFormat": "datapoints {{service_name}}", "expr": "sum by (service_name) (substrate_datapoints_total)" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Accepted vs refused vs failed-to-send",
+      "description": "The three ways telemetry disappears. accepted is what arrived; refused is the memory limiter shedding a batch instead of the cgroup killing the pod (the deliberate cloud-only addition, base.yaml service.pipelines); send_failed is an export that the store rejected. A flat accepted with a rising send_failed is a store problem; a falling accepted with nothing rising is a producer problem.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 0, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "spans accepted", "expr": "sum(increase(otelcol_receiver_accepted_spans_total{namespace=\"@@NAMESPACE@@\"}[15m]))" },
+        { "refId": "B", "legendFormat": "spans refused", "expr": "sum(increase(otelcol_processor_refused_spans_total{namespace=\"@@NAMESPACE@@\"}[15m]))" },
+        { "refId": "C", "legendFormat": "spans send failed", "expr": "sum(increase(otelcol_exporter_send_failed_spans_total{namespace=\"@@NAMESPACE@@\"}[15m]))" },
+        { "refId": "D", "legendFormat": "logs dropped", "expr": "sum(increase(otelcol_exporter_send_failed_log_records_total{namespace=\"@@NAMESPACE@@\"}[15m]))" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Actor state transitions",
+      "description": "substrate_actor_state_changes_total, keyed on the ate.actor.state datapoint attribute (dots become underscores in the Prometheus name space). Fleet-local measures ZERO series for this one (docs/SUBSTRATE_METRICS.md:244): the connector exists, the producers do not yet emit the event. An empty panel here is the recorded gap, not a broken query.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 9 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 15, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{ate_actor_state}}", "expr": "sum by (ate_actor_state) (increase(substrate_actor_state_changes_total[15m]))" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Scrape coverage",
+      "description": "How many of this plane's own targets are up. A monitor whose selector matches nothing produces no target at all, so the number falling is the earliest visible sign of a selector/label drift — the failure mode values/kps/base.yaml is written against.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 9 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 0, "showPoints": "never", "spanNulls": true } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "up", "expr": "sum(up{namespace=\"@@NAMESPACE@@\"})" },
+        { "refId": "B", "legendFormat": "down", "expr": "sum(up{namespace=\"@@NAMESPACE@@\"} == 0)" },
+        { "refId": "C", "legendFormat": "collector pod restarts", "expr": "increase(kube_pod_container_status_restarts_total{namespace=\"@@NAMESPACE@@\", pod=~\"otel-collector.*\"}[1h])" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Store headroom",
+      "description": "Used fraction of each durable PVC. The stores are the only components here whose failure mode is a full disk rather than a dropped batch: Prometheus keeps its TSDB, Loki its chunks, Tempo its blocks on this one pool, and a store that fills does not degrade — it stops accepting and then loses recent data.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 9 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "max": 1,
+          "min": 0,
+          "custom": { "lineWidth": 1, "fillOpacity": 20, "showPoints": "never" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{persistentvolumeclaim}}",
+          "expr": "max by (persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace=\"@@NAMESPACE@@\"} / kubelet_volume_stats_capacity_bytes{namespace=\"@@NAMESPACE@@\"})"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Collector memory against its limit",
+      "description": "The reason memory_limiter is in the pipelines: the limit is var.collector_memory_limit, GOMEMLIMIT is 80% of it, and the shed path (panel 2's refused series) is what keeps deltatocumulative's stream state — and therefore every cumulative counter — monotonic across a spike.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 17 },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes", "custom": { "lineWidth": 1, "fillOpacity": 10, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "process rss", "expr": "max(otelcol_process_memory_rss_bytes{namespace=\"@@NAMESPACE@@\"})" },
+        {
+          "refId": "B",
+          "legendFormat": "container limit",
+          "expr": "max(kube_pod_container_resource_limits{namespace=\"@@NAMESPACE@@\", resource=\"memory\", pod=~\"otel-collector.*\"})"
+        }
+      ]
+    }
+  ]
+}

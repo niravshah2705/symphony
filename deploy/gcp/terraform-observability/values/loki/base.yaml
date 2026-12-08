@@ -1,0 +1,155 @@
+# fleet-local's Loki role is the sidecar's JSON request-log stream, which kind greps out
+# of stdout (there is no log store at all; fleet-local/docs/TROUBLESHOOTING.md T-12).
+# Loki is therefore NEW on cloud rather than a port, and it is the store the blog uses
+# for agent runtime logs. Every key below is a real path in the grafana/loki chart
+# (values.yaml line references in the comments), not a generic Loki config: the blog's
+# file carries `limits_config:` at chart-values TOP level, where this chart has no such
+# key (its path is `loki.limits_config`, values.yaml:401). A top-level block there is
+# silently ignored — which means the blog's own trace-correlation step is running
+# without `allow_structured_metadata`.
+#
+# Retention deliberately does NOT use `tableManager.retention_deletes_enabled`: that path
+# deletes the legacy per-period index tables, and this schema is `store: tsdb`, where it
+# deletes nothing while still starting the delete-request machinery. The TSDB/filesystem
+# retention path is the compactor with a per-tenant look-back.
+fullnameOverride: loki
+deploymentMode: SingleBinary
+
+# Every distributed component off: the single binary runs ingester, querier,
+# query-frontend and compactor in one process, which is the shape a one-node telemetry
+# pool can actually schedule. These are the names AND the key this chart uses —
+# `replicas`, not the `replicaCount` of the older loki-distributed chart, and its
+# `analyzer:` / `metrics:` blocks do not exist here. The three defaults are 3 each
+# (values.yaml:1584, 1726, 1863), so a misspelled zero here does not fail quietly:
+# templates/validate.yaml:31 refuses to render with "more than zero replicas configured
+# for both the single binary and simple scalable targets". The `distributed` targets
+# (ingester, querier, queryFrontend, …) already default to 0, so they need no entry.
+backend: { replicas: 0 }
+gateway: { enabled: false }
+lokiCanary: { enabled: false }
+monitoring:
+  # The plane scrapes Loki with the chart's own ServiceMonitor off: enabling it would
+  # mean a second scrape contract (this chart's labels versus commonLabels in the
+  # Prometheus release), and `up{job=~".*loki.*"}` is not what any panel here reads.
+  selfMonitoring:
+    enabled: false
+    grafanaAgent: { installOperator: false }
+  serviceMonitor: { enabled: false }
+minio: { enabled: false }
+read: { replicas: 0 }
+test: { enabled: false }
+write: { replicas: 0 }
+
+rbac:
+  # The chart default (namespaced: false) installs `loki-clusterrole` bound to its own
+  # ServiceAccount with get/watch/list on configmaps and secrets in EVERY namespace
+  # (templates/backend/clusterrole.yaml, and the rule list is that literal pair) — a
+  # cluster-wide credential read by a pod that only needs it for the rules sidecar in one
+  # namespace. role.yaml renders the same rule namespaced when this is true.
+  namespaced: true
+
+chunksCache:
+  # Both memcached tiers default to enabled: true, which puts two more StatefulSets (plus
+  # a prom/memcached-exporter sidecar each) on a one-node pool to cache reads from a
+  # filesystem PVC that is itself the cache miss. The chart's own
+  # single-binary-values.yaml ships them for the same SingleBinary shape and leaves them
+  # on because that example assumes object storage behind it.
+  enabled: false
+resultsCache:
+  enabled: false
+
+loki:
+  # The collector is the only writer, in-cluster, and this plane has no tenant model;
+  # auth is off rather than faked with one hardcoded X-Scope-OrgID.
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  limits_config:
+    # OTLP log records carry gen_ai.* / conversation attributes that the Agent
+    # Evaluations panel filters on. Without this the logs land and the correlation does
+    # not.
+    allow_structured_metadata: true
+    # One number in one place (var.loki_retention) rather than a per-tenant window and a
+    # compactor window that can disagree and leave a store indexing logs it can no
+    # longer read.
+    max_look_back_period: @@LOKI_RETENTION@@
+  # schemaConfig is a chart-supported block (the config string in values.yaml emits it
+  # verbatim), so it stays here rather than folding into loki.structuredConfig, which
+  # deep-merges over the generated config and makes the result depend on every default the
+  # chart puts around it.
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        index: { period: 24h, prefix: loki_index_ }
+        object_store: filesystem
+        schema: v13
+        store: tsdb
+  storage:
+    # Filesystem on the PVC below, not the chart's default MinIO: object storage for one
+    # in-cluster log store is a second stateful service with its own credentials and its
+    # own backup question, and its data does not outlive the namespace any better.
+    #
+    # The key is `loki.storage.type`, and the near-miss is worth recording: this chart's
+    # values.yaml:557 documents `structuredConfig` as taking precedence over
+    # `loki.schemaConfig` and `loki.storageConfig`, which reads as if `storageConfig` were
+    # a live path. It is not — the string appears in no template (grep the chart), and the
+    # helper that emits the storage block, `loki.commonStorageConfig` (_helpers.tpl:215),
+    # branches on `loki.storage.type` via `loki.isUsingObjectStorage`. Setting only
+    # `storageConfig.type: filesystem` therefore fails the render with
+    # "Please define loki.storage.bucketNames.chunks" — at
+    # templates/single-binary/statefulset.yaml:44, i.e. in the middle of the StatefulSet,
+    # not where the mistake is.
+    #
+    # `filesystem` is also what makes `isUsingObjectStorage` false, which is the condition
+    # templates/validate.yaml uses to refuse more than one singleBinary replica (and the
+    # scalable modes entirely): singleBinary.replicas: 1 below is that limit, not a
+    # preference.
+    type: filesystem
+  structuredConfig:
+    compactor:
+      delete_request_store: filesystem
+      retention_enabled: true
+
+memberlist:
+  # The single binary gossips with itself; publishing not-ready addresses keeps a rollout
+  # from taking query routing down with it.
+  service:
+    publishNotReadyAddresses: true
+
+sidecar:
+  rules:
+    # Enabled by default, which adds a kiwigrid/k8s-sidecar container to the loki pod
+    # watching for ConfigMaps labelled `loki_rule` and writing them into /rules. This root
+    # ships no alerting rules (the page-worthy conditions are PrometheusRules, read by the
+    # Prometheus operator), so the container is a second image and a second watch on
+    # configmaps+secrets for a directory nothing reads. Turning it off is also what removes
+    # the RBAC need: role.yaml's configmaps/secrets rule is gated on sidecar.rules.enabled.
+    enabled: false
+
+# A PVC rather than an emptyDir, and replicas 1. Persistence lives under singleBinary
+# (values.yaml:1543) because that is the component this deployment mode deploys; a
+# top-level `persistence:` key is not one this chart reads.
+singleBinary:
+  replicas: 1
+  # The chart default is `{}`, which on a shared node pool means an unbounded log store:
+  # fleet-local's T-12 records an unbounded collector OOMKilling the kind node, and a Loki
+  # that grows into its neighbor's memory is the same failure with a different name. The
+  # request is sized to the retained volume's steady state (a 72h trace plane feeding a
+  # 15d log plane at fleet's measured OTLP volume), and the limit is where a query that
+  # fans out over the whole look-back is killed instead of the node.
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+  persistence:
+    enabled: true
+    size: @@PVC_SIZE@@
+    # `storageClass`, where the tempo chart spells the same field `storageClassName`: the
+    # two charts differ, and a misspelled key here is a volume on the cluster default
+    # (pd-balanced) that does not survive a pool deletion.
+    storageClass: @@STORAGE_CLASS@@
+    # Retain, unlike the chart's default (whenDeleted/whenScaled: Delete with
+    # StatefulSetAutoDeletePVC available): `terraform destroy` of this root is a
+    # plausible way for an operator to "temporarily remove the plane", and that should
+    # not be a data-deleting action.
+    whenDeleted: Retain
+    whenScaled: Retain
