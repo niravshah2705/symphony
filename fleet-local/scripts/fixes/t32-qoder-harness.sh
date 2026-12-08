@@ -82,9 +82,14 @@ BEARERS=${QODER_BEARER_ORIGINS:-$(cm QODER_BEARER_ORIGINS)}
 BEARERS=${BEARERS:-https://openapi.qoder.sh,https://center.qoder.sh}
 GRANTS=${QODER_GRANT_ORIGINS:-$(cm QODER_GRANT_ORIGINS)}
 GRANTS=${GRANTS:-https://*.qoder.sh,https://*.qoder.com}
+# The npm sandbox allowlist, mirroring cfg.npmGrantOrigins in tenant-values.ts: a plain
+# grant list with no credential, referenced by every byo agent beside `otel`.
+NPMGRANTS=${NPM_GRANT_ORIGINS:-$(cm NPM_GRANT_ORIGINS)}
+NPMGRANTS=${NPMGRANTS:-https://registry.npmjs.org,https://cdn.npmjs.org,https://nodejs.org}
 split() { jq -cn --arg s "$1" '$s | split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(. != ""))'; }
 BEARER_JSON=$(split "$BEARERS")
 GRANT_JSON=$(split "$GRANTS")
+NPM_JSON=$(split "$NPMGRANTS")
 # Must equal ACTOR_OTLP in apps/control-plane/src/onboarding/tenant-values.ts: the FQDN
 # because an Actor's resolver appends no search domain, and 4318 because the exporter
 # speaks OTLP/HTTP while 4317 is the collector's gRPC leg.
@@ -92,6 +97,7 @@ ACTOR_OTLP=${ACTOR_OTLP:-http://opentelemetry-collector.otel-system.svc.cluster.
 [ -n "$CATALOG" ] || { echo "FLEET_MODELS missing from fleet-bff-config — apply deploy/bff/configmap.yaml first" >&2; exit 1; }
 [ "$(jq -r 'length' <<<"$BEARER_JSON")" -gt 0 ] || { echo "QODER_BEARER_ORIGINS parsed to nothing" >&2; exit 1; }
 [ "$(jq -r 'length' <<<"$GRANT_JSON")" -gt 0 ] || { echo "QODER_GRANT_ORIGINS parsed to nothing" >&2; exit 1; }
+[ "$(jq -r 'length' <<<"$NPM_JSON")" -gt 0 ] || { echo "NPM_GRANT_ORIGINS parsed to nothing" >&2; exit 1; }
 # The CRD pattern is ^[^[:space:]@]+@sha256:[a-f0-9]{64}$; :latest is not a value
 # that can ever be applied, so refuse here instead of at helm apply time.
 case "$IMG" in
@@ -183,6 +189,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
 
   # 2) the five objects tenant-values.ts renders for a runtime:"qoder" entry.
   patch=$(jq -n --argjson entry "$ENTRY" --argjson bearers "$BEARER_JSON" --argjson grants "$GRANT_JSON" \
+    --argjson npmgrants "$NPM_JSON" \
     --arg orgId "$orgId" --arg projId "$projId" \
     --arg secret "$secret" --arg keyenv "$TOKENKEY" --arg image "$IMG" --arg cmd "$CMD" \
     --arg base "$MODELBASE" --arg otlp "$ACTOR_OTLP" '{
@@ -195,7 +202,7 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
                 description: ("Fleet coding workflow (" + $entry.label + ")"),
                 systemPrompt: "You are a concise coding agent. Plan, then act.\n", mcp: ["webfetch"] },
     agent: { name: ($entry.id + "-worker"), template: ($entry.id + "-coding"), harness: $entry.id,
-             egress: [$entry.id, "otel"] },
+             egress: [$entry.id, "otel", "npm"] },
     harness: { name: $entry.id, type: "byo", image: $image, command: [$cmd], env: [
       { name: "OTEL_PROPAGATORS", value: "tracecontext,baggage" },
       { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: $otlp },
@@ -216,17 +223,32 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
     # The telemetry hop, named rather than left to the pod-network allowance of the
     # substrate route: the harness env above advertises the endpoint, so the grant travels
     # with it. No authentication — the collector takes no credential.
-    otel: { name: "otel", destinations: [ { origin: $otlp } ] }
+    otel: { name: "otel", destinations: [ { origin: $otlp } ] },
+    # The npm sandbox allowlist: plain grants only (public registry, no credential — a
+    # header rewrite on a request that sends none is a 400), mirroring the hasByo-gated
+    # `npm` policy in tenant-values.ts so a t32-installed tenant and an onboarded one
+    # render the same document.
+    npm: { name: "npm", destinations: (
+      $npmgrants | unique | map({ origin: . }) ) }
   }')
   cur=$(k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm get values "$TENANT_RELEASE" -n "$ns" -o json </dev/null)
   merged=$(jq -c --argjson p "$patch" '
     def put($kind; $want): ((.[$kind] // []) | map(select(.name != $want.name))) + [$want];
-    .models    = put("models";    $p.model)
+    # The agent may already reference policies this script knows nothing about (claude-mem
+    # on a memory-hooks tenant). Replacing the whole egress list would orphan those policies,
+    # and the chart refuses an egress entry no agent references — so keep the prior refs and
+    # add ours.
+    ((.agents // []) | map(select(.name == $p.agent.name) | .egress // []) | .[0] // []) as $prior
+    | .models    = put("models";    $p.model)
     | .templates = put("templates"; $p.template)
     | .agents    = put("agents";    $p.agent)
     | .harnesses = put("harnesses"; $p.harness)
     | .egress    = put("egress";    $p.egress)
-    | .egress    = put("egress";    $p.otel)' <<<"$cur")
+    | .egress    = put("egress";    $p.otel)
+    | .egress    = put("egress";    $p.npm)
+    | .agents = (.agents | map(if .name == $p.agent.name then
+        .egress = ($p.agent.egress + ($prior | map(select(. as $o | ($p.agent.egress | index($o)) == null))))
+      else . end))' <<<"$cur")
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- sh -c "cat > /tmp/t32-values.json" <<<"$merged"
   k "${BFF[@]}" exec -i "$BFF_TARGET" -- helm template "$TENANT_RELEASE" "$CHART" -n "$ns" \
     -f /tmp/t32-values.json >/dev/null </dev/null

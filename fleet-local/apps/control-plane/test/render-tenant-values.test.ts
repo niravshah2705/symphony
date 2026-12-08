@@ -78,8 +78,8 @@ test('the byo rows arrive with their harness, substitution and agent grant', () 
   assert.equal(byo.deepagent.env.find((e: { name: string }) => e.name === 'OPENAI_API_KEY').value, 'kagent-egress-placeholder');
   // `otel` is the fourth name: the byo harnesses advertise the OTLP endpoint, so the
   // telemetry hop is granted beside the credential substitutions.
-  assert.deepEqual(values.egress.map((e: { name: string }) => e.name), ['qoder', 'litellm-deepagent', 'litellm-deepseek', 'otel']);
-  assert.equal(values.agents.find((a: { name: string }) => a.name === 'deepagent-worker').egress.join(), 'litellm-deepagent,otel');
+  assert.deepEqual(values.egress.map((e: { name: string }) => e.name), ['qoder', 'litellm-deepagent', 'litellm-deepseek', 'otel', 'npm']);
+  assert.equal(values.agents.find((a: { name: string }) => a.name === 'deepagent-worker').egress.join(), 'litellm-deepagent,otel,npm');
 });
 
 test('agentIds restricts the document the way onboarding does', () => {

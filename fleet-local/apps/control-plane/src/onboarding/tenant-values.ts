@@ -129,6 +129,8 @@ export interface TenantValuesConfig {
   qoderBearerOrigins: readonly string[];
   qoderGrantOrigins: readonly string[];
   qoderModelBaseUrl: string;
+  // Plain (unauthenticated) network grants that let a BYO sandbox run `npm install`.
+  npmGrantOrigins: readonly string[];
   // Per-tenant OpenRouter BYOK is ON for this tenant: its own key sits in LiteLLM's
   // credential store behind <orgToken>/openrouter/*. It changes ONE thing here — an
   // `openrouter/*` row asks LiteLLM under that prefix instead of the bare alias. The
@@ -291,6 +293,7 @@ export function buildTenantValues(input: TenantValuesInput) {
     return [
       ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? [`litellm-${runtime}`] : []),
       'otel',
+      ...(hasByo ? ['npm'] : []),
       ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
     ];
   };
@@ -498,6 +501,15 @@ export function buildTenantValues(input: TenantValuesInput) {
       // `authentication`: the collector takes no credential, and a header rewrite on a
       // path that sends none is a 400.
       ...(hasByo ? [{ name: 'otel', destinations: [{ origin: ACTOR_OTLP }] }] : []),
+      // The npm allowlist: a BYO sandbox that runs `npm install` dials the registry and its
+      // content CDN, and without a grant here the atenet gateway has no route and the install
+      // times out (the "no network in this sandbox" failure). No `authentication`: the npm
+      // registry is public and the CLI sends no credential on the plain fetch path, so a
+      // header rewrite on these origins would be a 400. One policy shared by every BYO agent,
+      // gated exactly like `otel` so the chart never sees a grant no agent references.
+      ...(hasByo
+        ? [{ name: 'npm', destinations: [...new Set(cfg.npmGrantOrigins)].map((origin) => ({ origin })) }]
+        : []),
     ],
     mcp: [WEBFETCH_MCP, A2UI_TOOLS_MCP, ...(memoryMcp ? [memoryMcp] : [])],
     templates: catalog.map((m) => ({

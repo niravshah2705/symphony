@@ -64,6 +64,7 @@ const cfg: TenantValuesConfig = {
   qoderBearerOrigins: ['https://openapi.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
+  npmGrantOrigins: ['https://registry.npmjs.org'],
   customClaudeImage: '',
 };
 
@@ -92,8 +93,8 @@ test('a declined row loses its model, template, agent and egress grant together'
   assert.deepEqual(v.harnesses.map((h) => h.name), ['app', 'qoder']);
   // `otel` accompanies every byo row: the harness advertises OTEL_EXPORTER_OTLP_ENDPOINT
   // unconditionally, so the telemetry hop is granted where the dependency is created.
-  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'otel']);
-  assert.equal(v.agents[0]?.egress?.join(','), 'qoder,otel');
+  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'otel', 'npm']);
+  assert.equal(v.agents[0]?.egress?.join(','), 'qoder,otel,npm');
 });
 
 test('a byo row that is declined grants no litellm substitution', () => {
@@ -105,7 +106,7 @@ test('a byo row that is declined grants no litellm substitution', () => {
     cfg,
   });
   assert.deepEqual(v.agents.map((a) => a.name), ['qoder-worker', 'deepagent-worker']);
-  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'litellm-deepagent', 'otel']);
+  assert.deepEqual(v.egress.map((e) => e.name), ['qoder', 'litellm-deepagent', 'otel', 'npm']);
   assert.equal(v.harnesses.some((h) => h.name === 'deepseek'), false);
 });
 

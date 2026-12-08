@@ -58,6 +58,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,
+      npmGrantOrigins: config.npmGrantOrigins,
       customClaudeImage: config.customClaudeImage,
       byo: config.byo,
       claudeMemUrl: config.claudeMemUrl,
