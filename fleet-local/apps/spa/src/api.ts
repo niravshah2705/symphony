@@ -53,7 +53,30 @@ export async function postSSE(
     const text = await res.text().catch(() => '');
     throw new ApiError(res.status, text || res.statusText);
   }
-  const reader = res.body.getReader();
+  await readSSE(res.body, onEvent);
+}
+
+// The GET endpoints that stream SSE: watching an onboarding the browser did not start.
+export async function getSSE(
+  url: string,
+  onEvent: (event: string, data: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(url, {
+    method: 'GET',
+    credentials: 'include',
+    headers: { Accept: 'text/event-stream' },
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => '');
+    throw new ApiError(res.status, text || res.statusText);
+  }
+  await readSSE(res.body, onEvent);
+}
+
+async function readSSE(body: ReadableStream<Uint8Array>, onEvent: (event: string, data: string) => void): Promise<void> {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   for (;;) {
@@ -102,6 +125,8 @@ export const api = {
   getOnboard: (orgId: string) => json<{ states: States }>(`/api/orgs/${orgId}/onboard`),
   runOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
     postSSE(`/api/orgs/${orgId}/onboard`, {}, onEvent, signal),
+  watchOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
+    getSSE(`/api/orgs/${orgId}/onboard/events`, onEvent, signal),
   getOffboard: (orgId: string) =>
     json<{ status: OrgStatus; states: OffboardStates }>(`/api/orgs/${orgId}/offboard`),
   runOffboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
