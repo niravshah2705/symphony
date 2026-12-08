@@ -276,7 +276,7 @@ resource "google_cloud_run_v2_service" "fleet_bff" {
       error_message = "fleet_bff_enabled requires vpc_network and vpc_subnet: without a vpc_access block the edge cannot reach any internal front, and every onboarding step fails with a connection error that does not mention the VPC."
     }
     precondition {
-      condition     = local.vpc_egress_subnet == null || endswith(local.vpc_egress_subnet.network, "/${var.vpc_network}")
+      condition     = try(endswith(local.vpc_egress_subnet.network, "/${var.vpc_network}"), true)
       error_message = "vpc_subnet is not on vpc_network: the fleet BFF would attach to the subnet's own network while the config claims the other one."
     }
     precondition {

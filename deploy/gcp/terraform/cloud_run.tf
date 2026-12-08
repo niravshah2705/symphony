@@ -243,7 +243,10 @@ resource "google_cloud_run_v2_service" "gateway" {
       error_message = "gateway_vpc_egress_enabled needs both vpc_network and vpc_subnet; with either empty the service would keep its current (no-VPC) configuration while reading as switched on."
     }
     precondition {
-      condition     = local.vpc_egress_subnet == null || endswith(local.vpc_egress_subnet.network, "/${var.vpc_network}")
+      # try(), not `local == null ||`: Terraform's logical operators are eager, so with the
+      # data source at count=0 (both VPC flags off) the right-hand attribute access on the
+      # null object errored the apply instead of reading as satisfied.
+      condition     = try(endswith(local.vpc_egress_subnet.network, "/${var.vpc_network}"), true)
       error_message = "vpc_subnet is not on vpc_network: the two names describe different resources, so Cloud Run would attach an interface to the subnet's own network while the config claims the other one."
     }
     precondition {
