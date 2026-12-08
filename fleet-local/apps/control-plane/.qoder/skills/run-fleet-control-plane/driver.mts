@@ -271,6 +271,23 @@ await new Promise((r) => holder.once('exit', () => r(undefined)));
 const free = await query('SELECT count(*)::int AS n FROM pg_locks WHERE locktype=$1', ['advisory']);
 ok(free.rows[0].n === 0, `the lock is gone with the process that held it (${free.rows[0].n} advisory locks)`);
 
+// The shape the browser caught: a refusal for an org whose winner has not written its first row yet.
+// Nothing to read must not mean "finished" — the run is milliseconds from its first `running` row.
+const bare = await api('/api/orgs', { method: 'POST', body: JSON.stringify({ name: `Bare Smoke ${Date.now()}`, dedicatedPool: true }) });
+const bareId = ((JSON.parse(bare.body) as { org?: { id?: string } }).org ?? {}).id ?? '';
+const bareHolder = spawn(process.execPath, [`${here}lease-holder.mts`, bareId, '12'], { cwd: here, env: process.env });
+let bareHeld = '';
+bareHolder.stdout.on('data', (b) => { bareHeld += b.toString(); });
+await new Promise<void>((resolve) => {
+  const t = setInterval(() => { if (bareHeld.includes('ACQUIRED') || bareHolder.exitCode !== null) { clearInterval(t); resolve(); } }, 100);
+});
+const bareWatch = await postSse(bareId, 3_000);
+ok(bareWatch.frames.some((f) => f.event === 'watching'), 'an org with no rows still gets the watch, not an error');
+ok(!bareWatch.frames.some((f) => f.event === 'done' || f.event === 'stalled'),
+  'and the watch does not settle on an empty table — the winner had not written yet');
+bareHolder.kill();
+await new Promise((r) => bareHolder.once('exit', () => r(undefined)));
+
 // The browser half: the SPA's own `api.watchOnboard` → `readSSE`, against the frames this server
 // actually produced. Node has neither cookies nor a base URL, so both are injected here — in a
 // browser the cookie is automatic and the origin comes from the page (see apiBase in plan P4).

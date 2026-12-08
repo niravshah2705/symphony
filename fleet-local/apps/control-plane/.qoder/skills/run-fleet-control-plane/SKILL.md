@@ -12,7 +12,7 @@ It is a server, so it is driven over HTTP. Two committed harnesses live in this 
   drive it with `curl`. **`session.mts`** prints a valid session cookie for it, and
   **`lease-holder.mts`** holds one org's onboarding lease from a second process.
 - **`driver.mts`** boots the same `authPlugin` + `orgRoutes` scopes in-process and asserts the
-  watch/lease behavior frame by frame — 21 checks, ~25 s, exit code 0 on pass. Use it when you need
+  watch/lease behavior frame by frame — 23 checks, ~30 s, exit code 0 on pass. Use it when you need
   assertions, not a socket.
 
 ## Prerequisites
@@ -149,6 +149,27 @@ count is 0 once the holder exits: the lease is a session lock, so a dead process
 Stop it with `kill -INT $(pgrep -f 'node.*serve.mts')` (the app's own handler closes the pool and
 timers), then `docker rm -f fleet-run-smoke`.
 
+### Serve the SPA from it too (so the wizard renders)
+
+```bash
+cd fleet-local/apps/spa && npx vite build          # ~65 s, exit 0; output in apps/spa/dist
+cd ../control-plane/.qoder/skills/run-fleet-control-plane
+env SPA_ROOT=/absolute/path/to/fleet-local/apps/spa/dist \
+  node --disable-warning=ExperimentalWarning serve.mts
+```
+
+Then `http://127.0.0.1:8099/` is the whole app: the BFF serves the static bundle and the API on one
+origin, so the SPA's relative `/api/...` fetches need no proxy. In a browser the cookie is the
+session `mintSession()` issues, so a headless check is `addCookies([...])` then `selectOption` the
+org — the org `<select>` decides which org the wizard acts on, and clicking the wrong one silently
+drives the wrong lease.
+
+**Do not click `Run onboarding` unless you mean it.** With the lease free, that POST runs the real
+machine inside the request: it executed `org` → `namespace` here and only stopped failing on
+`project`/`flexprice` because there is no cluster or LiteLLM to reach. Hold the lease first
+(`lease-holder.mts <orgId> 60`, verify `ACQUIRED` in its log) and the same click becomes a watch:
+the button reads `Watching…`, and rows written by another process appear in the step list live.
+
 ## Run the assertions instead
 
 ```bash
@@ -157,9 +178,10 @@ node --disable-warning=ExperimentalWarning driver.mts --docker --down
 ```
 
 `--docker` starts (or reuses) `fleet-run-smoke` on `127.0.0.1:55432`; `--down` removes it at the end.
-Drop `--down` to keep the database for follow-up pokes. Point it elsewhere with `SMOKE_PG_PORT` /
-`SMOKE_PORT` / `FLEET_DATABASE_URL`. It also imports `apps/spa/src/api.ts` and drives its
-`watchOnboard` → `readSSE` against the frames this server produced.
+Its output is one `PASS`/`FAIL` line per check plus `23/23 checks passed`, and it exits non-zero if
+any check fails. Drop `--down` to keep the database for follow-up pokes. Point it elsewhere with
+`SMOKE_PG_PORT` / `SMOKE_PORT` / `FLEET_DATABASE_URL`. It also imports `apps/spa/src/api.ts` and
+drives its `watchOnboard` → `readSSE` against the frames this server produced.
 
 ## Gotchas
 
@@ -177,14 +199,27 @@ Drop `--down` to keep the database for follow-up pokes. Point it elsewhere with 
   fix (it lost on a cold pull here); both harnesses poll `SELECT 1` instead.
 - **Relative URLs are a browser feature.** `apps/spa/src/api.ts` fetches `/api/...`; in Node you must
   wrap `fetch` with a base origin and a `Cookie` header. `driver.mts` does both around the SPA import.
-- **`apps/spa` cannot be built here** — `vite build` dies on `@tailwindcss/vite`,
-  `@copilotkit/react-core`, `@a2ui/*`. The driver checks the SPA's *stream reader*, not its render.
+- **`apps/spa` builds only after the full install.** From a partial one, `npx vite build` dies on
+  `@tailwindcss/vite` (imported by `vite.config.ts`), then on `@copilotkit/react-core` and `@a2ui/*`.
+  After `npm install` in `fleet-local/` it takes ~65 s and exits 0. Neither harness renders it: the
+  driver imports `apps/spa/src/api.ts` and drives its `readSSE`, so it checks the *stream reader*.
 - **`pg` type parsing:** `timestamptz` arrives as a `Date` and `int8` as a `string`. Anything used as
   an SSE cursor must be cast in SQL (see `updatedAtMs` in `src/db/onboarding.ts`) or the comparison
   becomes `NaN` and a finished run never settles. Note the ids on the wire are fractional
   (`1796703917167.276`) — `extract(epoch …) * 1000` is float8, and that is what makes them comparable.
-- **The executors never run.** No `kubectl`, `helm`, LiteLLM, or Flexprice call happens, so no tenant
-  side effects occur; the rows you see are the ones you wrote.
+- **`pg_locks` counts every advisory lock, not yours.** `SELECT count(*) FROM pg_locks WHERE
+  locktype='advisory'` stays at 1 when a *different* org's holder is alive, so it proves nothing about
+  the org you are testing. Trust `lease-holder.mts`'s own `ACQUIRED` / `{"acquired":false}` line, and
+  `pkill -f lease-holder.mts` between runs — a wedged holder also keeps the machine's rows moving for
+  the wrong org.
+- **A refused POST with no rows must not settle on the first read.** The winner is milliseconds from
+  writing its first `running` row, so the tail follows it (`ownerHeld` in `src/onboarding/tail.ts`).
+  Without that, the refusal streamed `watching` and `done` in the same tick and the wizard offered
+  `Run onboarding` again — the retry the lease exists to forbid, rendered as a no-op.
+- **`driver.mts` never runs an executor.** Its rows are written through the app's own pool and the
+  lease is always held when it POSTs, so no `kubectl`, `helm`, LiteLLM or Flexprice call happens and no
+  tenant side effects occur. `serve.mts` is the opposite: it is the real app, and a POST it accepts
+  runs the real machine — see the section above.
 
 ## Test
 
@@ -193,7 +228,7 @@ cd fleet-local/apps/control-plane
 node --test --import ./test/setup.ts test/onboard-tail.test.ts test/onboard-lease.test.ts test/onboarding.test.ts
 ```
 
-35/35. `test/setup.ts` defaults the same env to dummies. Suites that reach `src/db/client.ts` need a
+37/37. `test/setup.ts` defaults the same env to dummies. Suites that reach `src/db/client.ts` need a
 database at `FLEET_DATABASE_URL` (default `127.0.0.1:5432`, not the harness's `55432`). The full
 `node --test test/` run exceeds a 10-minute shell budget here; name the suites you changed.
 
