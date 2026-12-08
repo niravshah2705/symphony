@@ -3,6 +3,7 @@ import { AssistantRuntimeProvider, useAuiState } from '@assistant-ui/react';
 import { api } from '../api';
 import type { ModelOption, Org, OrgStatus, Project, Session, SessionOutcome } from '../types';
 import { newThreadId, useFleetAgUi } from '../agui/useFleetAgUi';
+import { pauseHint } from '../pauseHint';
 import { addBranch, buildTree, labelFromMessage, loadBranches, type Branch, type BranchNode } from './branches';
 import { TaskStatusBar } from './TaskStatusBar';
 import { ThreadView } from './ui/ThreadView';
@@ -102,12 +103,15 @@ function ChatSurface(props: ChatSurfaceProps) {
               title={locked ? 'Locked: this conversation runs on one model' : 'Model for the next new conversation'}
             >
               {models.length === 0 ? <option value={model}>mock-gpt</option> : null}
-              {models.map((m) => (
-                <option key={m.id} value={m.id} title={m.hitl ? 'This agent pauses for your approval before it uses an outside tool.' : undefined}>
-                  {m.label}
-                  {m.hitl ? ' · asks before acting' : ''}
-                </option>
-              ))}
+              {models.map((m) => {
+                const pause = pauseHint(m.hitl);
+                return (
+                  <option key={m.id} value={m.id} title={pause?.title}>
+                    {m.label}
+                    {pause ? ` · ${pause.label}` : ''}
+                  </option>
+                );
+              })}
             </select>
             <button className="ghost" onClick={props.onNewChat}>
               New chat

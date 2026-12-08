@@ -13,7 +13,7 @@ import { api } from '../../api';
 import type { PendingInterrupt, ThreadMessage } from '../../types';
 import { useWorkspaceValue } from '../workspaceContext';
 import { MessageList } from './MessageList';
-import { InterruptCard } from './InterruptCard';
+import { InterruptCard, askRequest, type Answer } from './InterruptCard';
 import { useCustomEvents } from './useCustomEvents';
 import { Composer } from '../composer/Composer';
 import { QueueStrip } from '../composer/QueueStrip';
@@ -139,13 +139,13 @@ function ChatSurface() {
 
   // The answer to a question restored after a reload: the same resume contract
   // the live useInterrupt resolve path sends, built by hand.
-  async function answerRestored(text: string) {
+  async function answerRestored(answer: Answer) {
     if (!restored) return;
     setErrorText('');
-    agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: text });
+    agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: answer.text });
     setBusy(true);
     try {
-      await copilotkit.runAgent({ agent, resume: [{ interruptId: restored.id, status: 'resolved', payload: text }] });
+      await copilotkit.runAgent({ agent, resume: [{ interruptId: restored.id, status: 'resolved', payload: answer.payload }] });
       setRestored(null);
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -178,12 +178,13 @@ function ChatSurface() {
         <InterruptCard
           auth={target?.reason === AUTH_REQUIRED}
           question={target?.message ?? 'The agent is waiting for your answer to continue.'}
-          onAnswer={(text) => {
+          ask={askRequest(hitlOf(target?.metadata))}
+          onAnswer={(answer) => {
             // The resume payload is what the BFF reads; the local bubble only
             // keeps the answer visible in the transcript.
-            agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: text });
+            agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: answer.text });
             setRestored(null);
-            void resolve(text);
+            void resolve(answer.payload);
           }}
           onCancel={() => {
             void cancel();
@@ -218,8 +219,9 @@ function ChatSurface() {
       <InterruptCard
         auth={restored.reason === AUTH_REQUIRED}
         question={restored.message ?? 'The agent is waiting for your answer to continue.'}
-        onAnswer={(text) => {
-          void answerRestored(text);
+        ask={askRequest(restored.metadata?.hitl)}
+        onAnswer={(answer) => {
+          void answerRestored(answer);
         }}
         onCancel={() => {
           void declineRestored();
@@ -261,6 +263,13 @@ function ChatSurface() {
       />
     </div>
   );
+}
+
+// An AG-UI Interrupt carries the harness's typed payload on `metadata` and nowhere else, and
+// its type is opaque JSON, so the one read of it is here: the same `hitl` key the restored
+// card reads off PendingInterrupt.metadata.
+function hitlOf(metadata: unknown): Record<string, unknown> | undefined {
+  return (metadata as { hitl?: Record<string, unknown> } | undefined)?.hitl;
 }
 
 // Text alone travels as a plain string; with attachments the message carries
