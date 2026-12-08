@@ -18,6 +18,13 @@ publishes was measured locally first.
 cloud replaces, what the blog reference gets wrong, and which gaps remain open.
 This file is what the root is and what it deliberately does *not* do.
 
+**How it gets turned on.** `var.stack_enabled` defaults to `false` in `variables.tf`, and that default
+is the contract with every deployment that has never heard of this root: unset means nothing here is
+created. Enablement is therefore a repository variable, not a code change — this fleet runs with
+`OBSERVABILITY_STACK_ENABLED=true`, while the front, the Direct VPC egress pair and the agentevals
+judge stay unset. [`APPLY.md`](./APPLY.md) §10 lists what the CI job forwards and records the current
+state of each.
+
 ## What is installed
 
 | Release | Chart (pinned in `variables.tf`) | Role here |
