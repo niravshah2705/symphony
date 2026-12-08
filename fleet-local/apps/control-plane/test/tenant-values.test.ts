@@ -72,6 +72,7 @@ const cfg = (over: Partial<TenantValuesConfig> = {}): TenantValuesConfig => ({
   qoderApiKeyEnv: 'QODER_API_KEY',
   qoderBearerOrigins: ['https://openapi.qoder.sh', 'https://center.qoder.sh'],
   qoderGrantOrigins: ['https://*.qoder.sh'],
+  npmGrantOrigins: ['https://registry.npmjs.org', 'https://cdn.npmjs.org'],
   qoderModelBaseUrl: 'https://api.qoder.sh',
   // Off by default: every existing assertion renders the pre-BYOK document.
   openRouterByok: false,
@@ -212,7 +213,7 @@ test('the qoder model config points at the Qoder endpoint with a Secret referenc
 
 test('the credential is substituted at the gateway, never written into the release', () => {
   const v = input();
-  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel');
+  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel,npm');
   const policy = v.egress[0];
   assert.equal(policy.name, 'qoder');
   // kagent requires an exact origin for authentication, so only the hosts that send
@@ -229,7 +230,7 @@ test('the credential is substituted at the gateway, never written into the relea
     { origin: 'https://center.qoder.sh', authentication: auth('QODER_API_KEY') },
     { origin: 'https://*.qoder.sh' },
   ]);
-  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.join(','), 'qoder,otel');
+  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.join(','), 'qoder,otel,npm');
 
   // The runtime needs *a* token to put in its header; the gateway swaps the
   // placeholder for the Secret's value outside the sandbox.
@@ -271,6 +272,19 @@ test('the OTLP endpoint the Actor is given is the origin the policy grants', () 
   assert.equal(env.find((e) => e.name === 'OTEL_EXPORTER_OTLP_ENDPOINT')?.value, ACTOR_OTLP);
   assert.deepEqual(v.egress.find((e) => e.name === 'otel')?.destinations, [{ origin: ACTOR_OTLP }]);
   assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.includes('otel'), true);
+});
+
+// The npm sandbox grant is a plain allowlist: the registry is public and the CLI sends no
+// credential on the plain fetch path, so the policy must carry no `authentication` (a header
+// rewrite on an origin that sends none is a 400) and the actor must reference it whenever a
+// BYO runtime is present — otherwise `npm install` has no route and the turn times out.
+test('the npm policy grants the registry origins plainly to every byo agent', () => {
+  const v = input();
+  const npm = v.egress.find((e) => e.name === 'npm');
+  assert.ok(npm, 'the npm egress policy is missing, so npm install would have no route');
+  assert.deepEqual(npm?.destinations, [{ origin: 'https://registry.npmjs.org' }, { origin: 'https://cdn.npmjs.org' }]);
+  assert.equal(npm?.destinations.some((d) => 'authentication' in d), false, 'npm must be a plain grant, not a substitution');
+  assert.equal(v.agents.find((a) => a.name === 'qoder-worker')?.egress?.includes('npm'), true);
 });
 
 test('every byo runtime is granted the collector, and only the byo ones', () => {
@@ -427,7 +441,7 @@ test('deepagent and deepseek bind a byo harness on their pinned images', () => {
     assert.equal(harnessName(name), name);
     const agent = v.agents.find((a) => a.name === `${name}-worker`);
     assert.equal(agent?.harness, name);
-    assert.equal(agent?.egress?.join(','), `litellm-${name},otel`);
+    assert.equal(agent?.egress?.join(','), `litellm-${name},otel,npm`);
   }
 });
 
@@ -460,7 +474,7 @@ test('a byo runtime beyond the first three renders from the shared list alone', 
     false,
     'the qoder job-token envelope belongs to qoder alone',
   );
-  assert.deepEqual(v.agents.find((a) => a.name === 'opencode-worker')?.egress, ['litellm-opencode', 'otel']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'opencode-worker')?.egress, ['litellm-opencode', 'otel', 'npm']);
   assert.ok(v.egress.some((e) => e.name === 'litellm-opencode'), 'the litellm grant must exist for a runtime this file never names');
   assert.ok(v.egress.some((e) => e.name === 'otel'));
 });
@@ -516,7 +530,7 @@ test('the litellm policies substitute each runtime\'s own virtual key on the in-
 test('a byo runtime with no image renders no harness, agent, or egress grant', () => {
   const v = input({ catalog: byoCatalog, cfg: cfg({ byo: byo({ deepagent: '', deepseek: '' }) }) });
   assert.equal(v.harnesses.map((h) => h.name).join(','), 'app,claude,codex,custom-claude,qoder');
-  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel');
+  assert.equal(v.egress.map((e) => e.name).join(','), 'qoder,otel,npm');
   assert.equal(v.agents.some((a) => /deepagent|deepseek/.test(a.name)), false);
   assert.equal(v.models.some((m) => /deepagent|deepseek/.test(m.name)), false);
 });
@@ -597,9 +611,9 @@ test('the memory egress policy substitutes the tenant guard token on the guard o
   // The credential is named as a Secret reference only, exactly like the MCP binding's
   // header, so `helm get values` shows a key name rather than a token.
   assert.equal(JSON.stringify(v).includes('eyJ'), false, 'no minted JWT anywhere in the render');
-  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'claude-mem']);
-  assert.deepEqual(v.agents.find((a) => a.name === 'deepseek-worker')?.egress, ['litellm-deepseek', 'otel']);
-  assert.deepEqual(v.agents.find((a) => a.name === 'deepagent-worker')?.egress, ['litellm-deepagent', 'otel']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'npm', 'claude-mem']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepseek-worker')?.egress, ['litellm-deepseek', 'otel', 'npm']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'deepagent-worker')?.egress, ['litellm-deepagent', 'otel', 'npm']);
   assert.equal(v.agents.find((a) => a.name === 'mock-worker')?.egress, undefined);
 });
 
@@ -613,7 +627,7 @@ test('shared mode grants the guard origin without a per-tenant credential', () =
   const policy = v.egress.find((e) => e.name === 'claude-mem');
   assert.ok(policy, 'the grant must exist even in shared mode: removing it would also block the recall dial');
   assert.deepEqual(policy.destinations, [{ origin: 'http://claude-mem.claude-mem.svc.cluster.local:3124' }]);
-  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'claude-mem']);
+  assert.deepEqual(v.agents.find((a) => a.name === 'qoder-worker')?.egress, ['qoder', 'otel', 'npm', 'claude-mem']);
   // Dedicated and legacy stay on the attributed path.
   for (const naming of [namings.legacy, namings.dedicated]) {
     const d = input({ orgId: naming.orgId, naming, catalog: byoCatalog, cfg: cfg({ claudeMemUrl: GUARD_URL }) })
@@ -629,7 +643,7 @@ test('an empty or unparseable memory URL renders no capture wiring at all', () =
     name: 'qoder-worker',
     template: 'qoder-coding',
     harness: 'qoder',
-    egress: ['qoder', 'otel'],
+    egress: ['qoder', 'otel', 'npm'],
   });
   for (const h of empty.harnesses) {
     assert.equal((h.env ?? []).some((e) => e.name.startsWith('CLAUDE_MEM_')), false, `${h.name} leaked memory env`);
@@ -678,7 +692,7 @@ test('no openrouter egress policy is ever rendered, and litellm keeps its caller
   assert.equal(v.egress.find((e) => e.name === 'openrouter'), undefined);
   // The proxy grant is the per-runtime one: wired or not, the deepagent worker still dials the
   // tenant LiteLLM, which is what keeps the trace and the ai.usage row on the path.
-  assert.equal(v.agents.find((a) => a.name === 'deepagent-worker')?.egress.join(','), 'litellm-deepagent,otel');
+  assert.equal(v.agents.find((a) => a.name === 'deepagent-worker')?.egress.join(','), 'litellm-deepagent,otel,npm');
   const env = v.harnesses.find((h) => h.name === 'deepagent')?.env ?? [];
   assert.deepEqual(env.filter((e) => e.name.startsWith('OPENAI_')), [
     { name: 'OPENAI_API_KEY', value: EGRESS_KEY_PLACEHOLDER },

@@ -84,6 +84,7 @@ export function renderTenantValues(request: RenderRequest) {
       qoderBearerOrigins: config.qoderBearerOrigins,
       qoderGrantOrigins: config.qoderGrantOrigins,
       qoderModelBaseUrl: config.qoderModelBaseUrl,
+      npmGrantOrigins: config.npmGrantOrigins,
       customClaudeImage: config.customClaudeImage,
       byo: config.byo,
       claudeMemUrl: config.claudeMemUrl,

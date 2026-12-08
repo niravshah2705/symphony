@@ -101,7 +101,11 @@ catalog_owned() {
         # which only emits one when that row is present.
         egress:    (($declRuntimes | map(select(. as $r | ($vendor | index($r)) != null)) | unique)
                     + ($declRuntimes | map(select(. as $r | ($vendor | index($r)) == null)) | unique | map("litellm-" + .))
-                    + (if ($selByo | length) > 0 then [] else ["otel"] end)),
+                    # otel and npm are the two grants keyed on BYO presence, not on any
+                    # runtime: they exist while a selected byo row references them, and only
+                    # become prunable once no byo row remains — mirroring the hasByo gate in
+                    # tenant-values.ts.
+                    + (if ($selByo | length) > 0 then [] else ["otel", "npm"] end)),
         mcp:       ["webfetch"] }'
 }
 

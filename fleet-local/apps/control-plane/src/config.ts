@@ -237,6 +237,14 @@ export const config = {
   // substituted jt returns, so it needs a plain network grant, never a credential.
   qoderGrantOrigins: splitList(opt('QODER_GRANT_ORIGINS', 'https://*.qoder.sh,https://*.qoder.com')),
   qoderModelBaseUrl: opt('QODER_MODEL_BASE_URL', 'https://api.qoder.sh'),
+  // Package installs from the agent sandbox. These are plain network grants, never a
+  // credential: the npm registry is public and kagent rewrites headers only, so there is
+  // nothing to substitute. registry.npmjs.org serves the metadata, cdn.npmjs.org the
+  // tarballs, nodejs.org the node headers node-gyp compiles against. Exact origins (not a
+  // wildcard) keep the surface to the three hosts a real install actually dials.
+  npmGrantOrigins: splitList(
+    opt('NPM_GRANT_ORIGINS', 'https://registry.npmjs.org,https://cdn.npmjs.org,https://nodejs.org'),
+  ),
   // Rotate the jt inside its last skew window so a turn never starts on an
   // expired token; the interval only has to be well under the 24h lifetime.
   qoderTokenSkewSeconds: Number(opt('QODER_TOKEN_SKEW_SECONDS', '21600')),

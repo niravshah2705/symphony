@@ -225,6 +225,10 @@ data:
   QODER_BEARER_ORIGINS: "https://openapi.qoder.sh,https://center.qoder.sh"
   # A wildcard replaces exactly one leftmost label.
   QODER_GRANT_ORIGINS: "https://*.qoder.sh,https://*.qoder.com"
+  # npm allowlist for the agent sandbox (a plain grant, no credential). The registry
+  # serves metadata, cdn the tarballs, nodejs.org the headers node-gyp compiles. Extend
+  # here if a package dials another host; never add a wildcard to this list.
+  NPM_GRANT_ORIGINS: "https://registry.npmjs.org,https://cdn.npmjs.org,https://nodejs.org"
   # Rotate inside the last 6h of the 24h lifetime; the tick only has to stay well
   # under the lifetime (each tick is one Secret list, not one per tenant).
   QODER_TOKEN_SKEW_SECONDS: "21600"

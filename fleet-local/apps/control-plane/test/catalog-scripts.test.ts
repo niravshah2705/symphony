@@ -200,6 +200,7 @@ test('a selection of one new litellm-dialing runtime keeps both grants', () => {
   ) as { egress: string[]; harnesses: string[] };
   assert.equal(owned.egress.includes('litellm'), false, 'litellm was pruned from an agent that dials it');
   assert.equal(owned.egress.includes('otel'), false, 'otel was pruned from a byo agent');
+  assert.equal(owned.egress.includes('npm'), false, 'npm was pruned from a byo agent that installs packages');
   assert.equal(owned.harnesses.includes('opencode'), false, 'the selected byo harness must not be re-derived');
 });
 
@@ -218,6 +219,7 @@ test('declining the vendor-dialing row prunes its policy and keeps the LiteLLM g
   assert.ok(owned.egress.includes('qoder'), 'the qoder policy must be owned once no row dials it');
   assert.equal(owned.egress.includes('litellm'), false, 'deepagent still dials the tenant LiteLLM');
   assert.equal(owned.egress.includes('otel'), false, 'a byo row is still selected, so the collector grant stays');
+  assert.equal(owned.egress.includes('npm'), false, 'a byo row is still selected, so the npm grant stays');
   assert.ok(owned.harnesses.includes('qoder'), 'the declined qoder harness is pruned');
 });
 
@@ -234,5 +236,6 @@ test('an override row with a custom id keeps its runtime grants', () => {
   ) as { egress: string[]; harnesses: string[] };
   assert.equal(owned.egress.includes('litellm'), false, 'a runtime the org selected must not be pruned by id');
   assert.equal(owned.egress.includes('otel'), false);
+  assert.equal(owned.egress.includes('npm'), false);
   assert.equal(owned.harnesses.includes('opencode'), false);
 });
