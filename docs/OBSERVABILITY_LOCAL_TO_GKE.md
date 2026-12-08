@@ -189,10 +189,13 @@ bug a plan cannot catch:
    series must be aggregated by `service_name` — never the reverse.
 5. **the CI job and the operator's docs** — the `-var` list forwards only declared
    variables and never re-spells a module default, the greenfield step order is
-   containers → mirror → operator → plan → apply, `deploy_all` cannot tear the plane
-   down, `terraform.tfvars.example` matches `variables.tf` key-for-key, README's chart
-   pins equal the variables' pins, README ends with `## Layout` and every file exists,
-   and every `APPLY.md §N` a source comment cites resolves.
+   containers → mirror → operator → plan → apply, no job message concludes "everything
+   in the plan is a create" from an empty state alone (the claim now lives in the plan
+   step, gated on the create count, because a dark first run plans nothing),
+   `deploy_all` cannot tear the plane down, `terraform.tfvars.example` matches
+   `variables.tf` key-for-key, README's chart pins equal the variables' pins, README ends
+   with `## Layout` and every file exists, and every `APPLY.md §N` a source comment cites
+   resolves.
 6. **the night scale-down** — `substrate-cluster-power.yml` must never name
    `observability-node-pool` nor park `telemetry`/`agentevals`.
 
