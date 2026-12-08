@@ -8,6 +8,9 @@ recovering from an apply that stopped converging.
 Read `README.md` first. It explains the three-release shape, the patched chart
 and the AGPL gate; this file is sequence and commands.
 
+> Dry-run reference: the `fleet-gcp/scripts/setup/` steps s07–s09 print this runbook's
+> commands in order (probes execute, mutations are printed — run them yourself).
+
 ## 0. Prerequisites, in the order they can actually be satisfied
 
 ```bash

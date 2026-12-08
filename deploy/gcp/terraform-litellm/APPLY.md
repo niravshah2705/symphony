@@ -11,6 +11,9 @@ equivalent is the `litellm_reconcile` job in
 the recommended path: it does §2–§4 in the right order and refuses to apply a
 plan that deletes anything without an explicit checkbox.
 
+> Dry-run reference: the `fleet-gcp/scripts/setup/` steps s04–s06 print this runbook's
+> commands in order (probes execute, mutations are printed — run them yourself).
+
 ## 0. Prerequisites, in the order they can actually be satisfied
 
 1. **The cluster exists.** `substrate-multitenant` in `var.zone`, built by

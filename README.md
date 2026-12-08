@@ -384,6 +384,10 @@ Then open http://localhost:4000, go to **Settings**, and paste a Linear
 **personal API key** (create one at https://linear.app/settings/api). The key is
 validated against Linear before it is saved.
 
+For the GKE cloud install, `fleet-gcp/scripts/setup-gcp.sh` is the dry-run twin of
+the CI reconcile jobs: read-only probes execute, every mutating command is printed
+for you to run (`fleet-local/scripts/setup/` is the equivalent for the local stack).
+
 ### Authentication
 
 Authentication is `AUTH_MODE=disabled` by default for the local single-user
