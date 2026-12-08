@@ -353,6 +353,7 @@ function syncSidebarCollapsed(collapsed = state.sidebarCollapsed) {
 
 function copyWithLegacyFallback(text) {
   const field = document.createElement('textarea');
+  field.name = 'copy-buffer';
   field.value = text;
   field.setAttribute('readonly', '');
   field.style.cssText = 'position:fixed;inset:auto auto 0 -9999px;opacity:0';

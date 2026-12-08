@@ -58,9 +58,9 @@ function projectRow(name, description, actions = []) {
 
 // Small inline "name" creator: a text input + submit button wired to onCreate.
 function createForm({ placeholder, submitLabel, onCreate, extra = [] }) {
-  const name = el('input', { type: 'text', placeholder, 'aria-label': placeholder });
+  const name = el('input', { name: `org-create-${String(placeholder).toLowerCase().replace(/[^a-z0-9]+/gu, "-")}`, type: 'text', placeholder, 'aria-label': placeholder });
   const description = extra.includes('description')
-    ? el('input', { type: 'text', placeholder: 'Description (optional)', 'aria-label': 'Description' })
+    ? el('input', { name: 'org-create-description', type: 'text', placeholder: 'Description (optional)', 'aria-label': 'Description' })
     : null;
   const button = el('button', { class: 'primary', type: 'submit' }, submitLabel);
   const form = el('form', { class: 'org-form' }, [name, description, button].filter(Boolean));
@@ -166,11 +166,11 @@ async function renderMembers(host, projectId, orgUsers, rerender) {
     ? members.map((m) => projectRow(m.email || m.full_name || m.user_id, `Role: ${m.role}`))
     : [el('p', { class: 'muted' }, 'No members yet.')];
 
-  const select = el('select', { 'aria-label': 'Org user' },
+  const select = el('select', { name: 'org-project-user', 'aria-label': 'Org user' },
     candidates.length
       ? candidates.map((u) => el('option', { value: u.id }, u.email || u.full_name || u.id))
       : [el('option', { value: '' }, 'No other org users — add people below')]);
-  const roleSelect = el('select', { 'aria-label': 'Project role' }, [
+  const roleSelect = el('select', { name: 'org-project-role', 'aria-label': 'Project role' }, [
     el('option', { value: 'DEVELOPER' }, 'Developer'),
     el('option', { value: 'TEAM_LEAD' }, 'Team lead'),
     el('option', { value: 'PROJECT_ADMIN' }, 'Project admin'),
@@ -201,7 +201,7 @@ async function renderMembers(host, projectId, orgUsers, rerender) {
 // header, so this is only offered for the active project.
 function accessModeControl(project) {
   const current = String(project.access_mode || 'INVITE_ONLY').toUpperCase();
-  const select = el('select', { 'aria-label': 'Project access mode' }, [
+  const select = el('select', { name: 'org-project-access-mode', 'aria-label': 'Project access mode' }, [
     el('option', { value: 'INVITE_ONLY' }, 'Invite only'),
     el('option', { value: 'ORG_WIDE' }, 'Everyone in the org'),
   ]);
@@ -257,8 +257,8 @@ async function renderProjectInvitations(host, projectId, defaultRole) {
       })
     : [el('p', { class: 'muted' }, 'No outside collaborators invited yet.')];
 
-  const email = el('input', { type: 'email', placeholder: 'person@example.com', 'aria-label': 'Collaborator email' });
-  const role = el('select', { 'aria-label': 'Project role' }, [
+  const email = el('input', { name: 'org-collaborator-email', type: 'email', placeholder: 'person@example.com', 'aria-label': 'Collaborator email' });
+  const role = el('select', { name: 'org-collaborator-role', 'aria-label': 'Project role' }, [
     el('option', { value: 'DEVELOPER' }, 'Developer'),
     el('option', { value: 'TEAM_LEAD' }, 'Team lead'),
     el('option', { value: 'PROJECT_ADMIN' }, 'Project admin'),
@@ -321,8 +321,8 @@ async function renderExternalGrants(host, projectId) {
       })
     : [el('p', { class: 'muted' }, 'No partner organizations have access.')];
 
-  const orgId = el('input', { type: 'text', placeholder: 'Partner organization ID', 'aria-label': 'Collaborator organization ID' });
-  const role = el('select', { 'aria-label': 'Default role for partner members' }, [
+  const orgId = el('input', { name: 'org-partner-id', type: 'text', placeholder: 'Partner organization ID', 'aria-label': 'Collaborator organization ID' });
+  const role = el('select', { name: 'org-partner-role', 'aria-label': 'Default role for partner members' }, [
     el('option', { value: 'DEVELOPER' }, 'Developer'),
     el('option', { value: 'TEAM_LEAD' }, 'Team lead'),
   ]);
@@ -499,8 +499,8 @@ async function renderPeople(section, rerender) {
       })
     : [el('p', { class: 'muted' }, 'No pending invitations.')];
 
-  const email = el('input', { type: 'email', placeholder: 'person@company.com', 'aria-label': 'Email' });
-  const role = el('select', { 'aria-label': 'Org role' }, [
+  const email = el('input', { name: 'org-member-email', type: 'email', placeholder: 'person@company.com', 'aria-label': 'Email' });
+  const role = el('select', { name: 'org-member-role', 'aria-label': 'Org role' }, [
     el('option', { value: 'MEMBER' }, 'Member'),
     el('option', { value: 'ORG_ADMIN' }, 'Org admin'),
   ]);
@@ -660,7 +660,7 @@ async function renderOrgBilling(section, organization, isAdmin) {
     // file gets to decide that. The chooser lists `summary.rechargePackages`; a typed amount
     // is a 400 on the server, so it is not offered here either.
     const packages = Array.isArray(summary.rechargePackages) ? summary.rechargePackages : [];
-    const chooser = el('select', { 'aria-label': 'Credit package', style: 'width: 260px;' }, [
+    const chooser = el('select', { name: 'org-credit-package', 'aria-label': 'Credit package', style: 'width: 260px;' }, [
       el('option', { value: '' }, 'Choose a package…'),
       ...packages.map((pkg) => el('option', { value: pkg.packageId }, packageLabel(pkg))),
     ]);
@@ -714,19 +714,19 @@ async function renderOrgBilling(section, organization, isAdmin) {
     ]));
 
     // 2. Organization Billing & Tax Information
-    const billingNameInput = el('input', { type: 'text', placeholder: 'Acme Corp / John Doe', value: pi.billingName || '' });
-    const billingEmailInput = el('input', { type: 'email', placeholder: 'billing@example.com', value: pi.billingEmail || '' });
-    const billingPhoneInput = el('input', { type: 'tel', placeholder: '9876543210', value: pi.billingPhone || '' });
-    const taxIdInput = el('input', { type: 'text', placeholder: 'GSTIN / PAN / VAT (optional)', value: pi.taxId || '' });
+    const billingNameInput = el('input', { name: 'billing-name', autocomplete: 'name', type: 'text', placeholder: 'Acme Corp / John Doe', value: pi.billingName || '' });
+    const billingEmailInput = el('input', { name: 'billing-email', autocomplete: 'email', type: 'email', placeholder: 'billing@example.com', value: pi.billingEmail || '' });
+    const billingPhoneInput = el('input', { name: 'billing-phone', autocomplete: 'tel', type: 'tel', placeholder: '9876543210', value: pi.billingPhone || '' });
+    const taxIdInput = el('input', { name: 'billing-tax-id', type: 'text', placeholder: 'GSTIN / PAN / VAT (optional)', value: pi.taxId || '' });
     // The three states the server keeps: registered (with a number), not registered, and never
     // asked. A blank Tax ID alone cannot tell the first from the third, and the invoice has to.
-    const notRegisteredInput = el('input', { type: 'checkbox', ...(pi.gstRegistered === false ? { checked: 'checked' } : {}) });
+    const notRegisteredInput = el('input', { name: 'billing-gst-not-registered', type: 'checkbox', ...(pi.gstRegistered === false ? { checked: 'checked' } : {}) });
     const notRegisteredHint = el('small', { class: 'muted' }, 'GST is charged on the supplier state instead of your own, and the invoice records that you told us so.');
-    const addressInput = el('input', { type: 'text', placeholder: 'Street address', value: pi.billingAddress?.line1 || '' });
-    const cityInput = el('input', { type: 'text', placeholder: 'City', value: pi.billingAddress?.city || '' });
-    const stateInput = el('input', { type: 'text', placeholder: 'State / Province', value: pi.billingAddress?.state || '' });
-    const postalCodeInput = el('input', { type: 'text', placeholder: 'Postal code', value: pi.billingAddress?.postalCode || '' });
-    const countryInput = el('input', { type: 'text', placeholder: 'IN', value: pi.billingAddress?.country || 'IN' });
+    const addressInput = el('input', { name: 'billing-address', autocomplete: 'street-address', type: 'text', placeholder: 'Street address', value: pi.billingAddress?.line1 || '' });
+    const cityInput = el('input', { name: 'billing-city', autocomplete: 'address-level2', type: 'text', placeholder: 'City', value: pi.billingAddress?.city || '' });
+    const stateInput = el('input', { name: 'billing-state', autocomplete: 'address-level1', type: 'text', placeholder: 'State / Province', value: pi.billingAddress?.state || '' });
+    const postalCodeInput = el('input', { name: 'billing-postal-code', autocomplete: 'postal-code', type: 'text', placeholder: 'Postal code', value: pi.billingAddress?.postalCode || '' });
+    const countryInput = el('input', { name: 'billing-country', autocomplete: 'country', type: 'text', placeholder: 'IN', value: pi.billingAddress?.country || 'IN' });
 
     const syncGstDeclaration = () => {
       taxIdInput.disabled = notRegisteredInput.checked;
@@ -846,13 +846,13 @@ async function renderOrgBilling(section, organization, isAdmin) {
     ]));
 
     // Auto-reload configuration form
-    const arCheckbox = el('input', { type: 'checkbox', ...(isAutoEnabled ? { checked: 'checked' } : {}) });
+    const arCheckbox = el('input', { name: 'org-auto-reload-enabled', type: 'checkbox', ...(isAutoEnabled ? { checked: 'checked' } : {}) });
     const modeAmountRadio = el('input', { type: 'radio', name: 'orgArMode', value: 'amount', ...(currentMode === 'amount' ? { checked: 'checked' } : {}) });
     const modePercentRadio = el('input', { type: 'radio', name: 'orgArMode', value: 'percentage', ...(currentMode === 'percentage' ? { checked: 'checked' } : {}) });
 
-    const thresholdAmountInput = el('input', { type: 'number', min: '0', step: '10', value: String(ar.thresholdCredits ?? 0) });
-    const thresholdPercentInput = el('input', { type: 'number', min: '1', max: '100', step: '1', value: String(ar.thresholdPercent ?? 20) });
-    const reloadAmountInput = el('input', { type: 'number', min: '100', step: '100', value: String(ar.amountCredits ?? 500) });
+    const thresholdAmountInput = el('input', { name: 'org-auto-reload-threshold-credits', type: 'number', min: '0', step: '10', value: String(ar.thresholdCredits ?? 0) });
+    const thresholdPercentInput = el('input', { name: 'org-auto-reload-threshold-percent', type: 'number', min: '1', max: '100', step: '1', value: String(ar.thresholdPercent ?? 20) });
+    const reloadAmountInput = el('input', { name: 'org-auto-reload-amount', type: 'number', min: '100', step: '100', value: String(ar.amountCredits ?? 500) });
 
     const amountField = el('label', { class: 'org-inline-field', id: 'org-ar-amount-field' }, [
       el('span', { class: 'muted' }, 'Threshold (credits)'),

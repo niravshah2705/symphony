@@ -242,7 +242,7 @@ function createCallSession(view) {
     );
     ui.promptButtons = prompts;
 
-    ui.chatInput = el('textarea', {
+    ui.chatInput = el('textarea', { name: 'call-chat-message', 
       class: 'scenario-composer-input call-chat-input',
       rows: '2',
       maxlength: '500',

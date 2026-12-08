@@ -198,11 +198,11 @@ function field(label, control, help = '') {
 }
 
 function textInput(value, attrs = {}) {
-  return el('input', { type: 'text', value: value || '', ...attrs });
+  return el('input', { type: 'text', name: 'workflow-text', value: value || '', ...attrs });
 }
 
 function textArea(value, attrs = {}) {
-  return el('textarea', { rows: '3', ...attrs }, value || '');
+  return el('textarea', { name: 'workflow-textarea', rows: '3', ...attrs }, value || '');
 }
 
 function option(value, label, selected = false) {
@@ -986,7 +986,7 @@ export async function renderWorkflows(view) {
     const withheld = demoView ? 0 : searchableAgents.length - agents.length;
     const contexts = getContextCatalog(state).filter(matches);
     const search = el('input', {
-      type: 'search', value: paletteQuery, placeholder: 'Search agents and contexts',
+      name: 'agent-palette-search', type: 'search', value: paletteQuery, placeholder: 'Search agents and contexts',
       'aria-label': 'Search agents and contexts',
     });
     search.addEventListener('input', () => {
@@ -1459,8 +1459,8 @@ export async function renderWorkflows(view) {
   }
 
   function workflowInspector(workflow) {
-    const name = textInput(workflow.name, { maxlength: '100', disabled: !canEdit });
-    const description = textArea(workflow.description, { maxlength: '600', rows: '4', disabled: !canEdit });
+    const name = textInput(workflow.name, { name: 'workflow-name', maxlength: '100', disabled: !canEdit });
+    const description = textArea(workflow.description, { name: 'workflow-description', maxlength: '600', rows: '4', disabled: !canEdit });
     name.addEventListener('input', () => {
       const next = { ...deepClone(currentWorkflow()), name: name.value };
       acceptWorkflow(next, { canvas: false, inspector: false });
@@ -1716,7 +1716,7 @@ export async function renderWorkflows(view) {
 
     const choice = (label, values, current, key, emptyLabel, { redraw = false, thenFocus = '' } = {}) => {
       const items = values.map((item) => (typeof item === 'string' ? { value: item, label: item, source: 'platform' } : item));
-      const select = el('select', { disabled: !canEdit, dataset: { choice: key } }, [
+      const select = el('select', { name: `workflow-choice-${key}`, disabled: !canEdit, dataset: { choice: key } }, [
         ...(emptyLabel ? [option('', emptyLabel, !current)] : []),
         ...items.map((item) => option(
           item.value,
@@ -1751,10 +1751,10 @@ export async function renderWorkflows(view) {
 
     const envRow = (row) => {
       const name = textInput(row.name, {
-        maxlength: '128', placeholder: 'NAME', disabled: !canEdit, 'aria-label': 'Environment variable name',
+        name: 'workflow-env-name', maxlength: '128', placeholder: 'NAME', disabled: !canEdit, 'aria-label': 'Environment variable name',
       });
       const value = textInput(row.value, {
-        maxlength: '2048', placeholder: 'literal value', disabled: !canEdit, 'aria-label': `Value for ${row.name}`,
+        name: 'workflow-env-value', maxlength: '2048', placeholder: 'literal value', disabled: !canEdit, 'aria-label': `Value for ${row.name}`,
       });
       const commit = () => {
         const index = envDraft.findIndex((item) => item.name === name.dataset.committed);
@@ -1783,10 +1783,10 @@ export async function renderWorkflows(view) {
     // and committing on the first would clear the row before the value is typed
     // while committing on the second would send a nameless row the model drops.
     const scratchName = textInput('', {
-      maxlength: '128', placeholder: 'NAME', disabled: !canEdit, 'aria-label': 'New environment variable name',
+      name: 'workflow-scratch-name', maxlength: '128', placeholder: 'NAME', disabled: !canEdit, 'aria-label': 'New environment variable name',
     });
     const scratchValue = textInput('', {
-      maxlength: '2048', placeholder: 'literal value', disabled: !canEdit, 'aria-label': 'New environment variable value',
+      name: 'workflow-scratch-value', maxlength: '2048', placeholder: 'literal value', disabled: !canEdit, 'aria-label': 'New environment variable value',
     });
     const addVar = el('button', {
       type: 'button', class: 'workflow-env-add', disabled: !canEdit,
@@ -1904,7 +1904,7 @@ export async function renderWorkflows(view) {
     const boundServers = () => (Array.isArray(specOf().tools) ? specOf().tools : [])
       .filter((tool) => tool && tool.kind === 'mcp').map((tool) => tool.server);
 
-    const modelConfig = el('select', { disabled: !canEdit }, [
+    const modelConfig = el('select', { name: 'node-model-config', disabled: !canEdit }, [
       option('', workflowCaps.modelConfigEmptyLabel(caps), !specOf().modelConfig),
       ...workflowCaps.modelConfigChoices(caps)
         .map((item) => option(item.value, item.value, specOf().modelConfig && specOf().modelConfig.name === item.value)),
@@ -1914,7 +1914,7 @@ export async function renderWorkflows(view) {
     const mcpList = el('div', { class: 'workflow-check-list' });
     const mcpChoices = workflowCaps.mcpChoices(caps);
     for (const item of mcpChoices) {
-      const box = el('input', { type: 'checkbox', disabled: !canEdit });
+      const box = el('input', { name: 'workflow-mcp-binding', type: 'checkbox', disabled: !canEdit });
       box.checked = boundServers().includes(item.value);
       box.addEventListener('change', () => {
         const kept = (Array.isArray(specOf().tools) ? specOf().tools : [])
@@ -1936,7 +1936,7 @@ export async function renderWorkflows(view) {
     const egressChoices = workflowCaps.egressPolicyChoices(caps);
     const boundPolicies = () => (Array.isArray(specOf().egressPolicyRefs) ? specOf().egressPolicyRefs : []);
     for (const item of egressChoices) {
-      const box = el('input', { type: 'checkbox', disabled: !canEdit });
+      const box = el('input', { name: 'workflow-egress-policy', type: 'checkbox', disabled: !canEdit });
       box.checked = boundPolicies().includes(item.value);
       box.addEventListener('change', () => patchSpec({
         egressPolicyRefs: box.checked ? [...boundPolicies(), item.value] : boundPolicies().filter((name) => name !== item.value),
@@ -1980,7 +1980,7 @@ export async function renderWorkflows(view) {
     const skillList = el('div', { class: 'workflow-check-list' });
     for (const record of (catalog && catalog.ok ? catalog.plugins : [])) {
       const key = packSourceKey(record.source);
-      const box = el('input', { type: 'checkbox', disabled: !canEdit || !key });
+      const box = el('input', { name: 'workflow-plugin-binding', type: 'checkbox', disabled: !canEdit || !key });
       box.checked = Boolean(key) && boundPlugins().some((entry) => packSourceKey(entry.source) === key);
       box.addEventListener('change', () => {
         const kept = boundPlugins().filter((entry) => packSourceKey(entry.source) !== key);
@@ -2001,7 +2001,7 @@ export async function renderWorkflows(view) {
     }
     for (const record of (catalog && catalog.ok ? catalog.skills : [])) {
       const key = packSourceKey(record.source);
-      const box = el('input', { type: 'checkbox', disabled: !canEdit || !key });
+      const box = el('input', { name: 'workflow-skill-binding', type: 'checkbox', disabled: !canEdit || !key });
       box.checked = boundSkills().some((entry) => entry && entry.name === record.id);
       box.addEventListener('change', () => {
         const kept = boundSkills().filter((entry) => !(entry && entry.name === record.id));
@@ -2128,7 +2128,7 @@ export async function renderWorkflows(view) {
    * ticking this here cannot widen who sees the agent.
    */
   function chatOfferSection(node) {
-    const box = el('input', { type: 'checkbox', disabled: !canEdit });
+    const box = el('input', { name: 'node-chat-offer', type: 'checkbox', disabled: !canEdit });
     box.checked = node.chat === true;
     box.addEventListener('change', () => updateSelectedNode({ chat: box.checked || undefined }));
     return [el('section', { class: 'workflow-inspector-section' }, [
@@ -2145,20 +2145,20 @@ export async function renderWorkflows(view) {
 
   function nodeInspector(node) {
     const workflow = currentWorkflow();
-    const name = textInput(node.name || nodeLabel(node, state), { maxlength: '100', disabled: !canEdit });
-    const description = textArea(node.description || nodeDescription(node, state), { maxlength: '600', rows: '4', disabled: !canEdit });
+    const name = textInput(node.name || nodeLabel(node, state), { name: 'node-name', maxlength: '100', disabled: !canEdit });
+    const description = textArea(node.description || nodeDescription(node, state), { name: 'node-description', maxlength: '600', rows: '4', disabled: !canEdit });
     name.addEventListener('input', () => updateSelectedNode({ name: name.value }));
     description.addEventListener('input', () => updateSelectedNode({ description: description.value }));
     const body = [field('Card name', name), field('Description', description)];
 
     if (node.kind === 'approval') {
-      const role = el('select', { disabled: !canEdit }, APPROVER_ROLES.map(([, label]) => option(label, label, label === node.requiredRole)));
+      const role = el('select', { name: 'node-approver-role', disabled: !canEdit }, APPROVER_ROLES.map(([, label]) => option(label, label, label === node.requiredRole)));
       role.addEventListener('change', () => updateSelectedNode({ requiredRole: role.value }));
-      const criteria = textArea(lines(node.reviewCriteria), { maxlength: '1000', rows: '4', disabled: !canEdit });
+      const criteria = textArea(lines(node.reviewCriteria), { name: 'node-review-criteria', maxlength: '1000', rows: '4', disabled: !canEdit });
       criteria.addEventListener('input', () => updateSelectedNode({ reviewCriteria: lineList(criteria.value) }));
-      const instructions = textArea(node.instructions, { maxlength: '1000', rows: '3', disabled: !canEdit });
+      const instructions = textArea(node.instructions, { name: 'node-instructions', maxlength: '1000', rows: '3', disabled: !canEdit });
       instructions.addEventListener('input', () => updateSelectedNode({ instructions: instructions.value }));
-      const rejection = textArea(node.rejectionHandling, { maxlength: '1000', rows: '3', disabled: !canEdit });
+      const rejection = textArea(node.rejectionHandling, { name: 'node-rejection-handling', maxlength: '1000', rows: '3', disabled: !canEdit });
       rejection.addEventListener('input', () => updateSelectedNode({ rejectionHandling: rejection.value }));
       body.push(field('Approver role', role), field('Review criteria', criteria), field('Approval instructions', instructions), field('On rejection', rejection));
     } else if (node.kind === 'gate') {
@@ -2192,7 +2192,7 @@ export async function renderWorkflows(view) {
       }
     }
 
-    const dependency = el('select', { disabled: !canEdit }, [
+    const dependency = el('select', { name: 'node-dependency', disabled: !canEdit }, [
       option('', 'Choose an upstream node'),
       ...workflow.nodes.filter((candidate) => candidate.id !== node.id).map((candidate) => option(candidate.id, nodeLabel(candidate, state))),
     ]);
@@ -2221,7 +2221,7 @@ export async function renderWorkflows(view) {
     const source = workflow.nodes.find((node) => node.id === edge.source);
     const target = workflow.nodes.find((node) => node.id === edge.target);
     const supportsOutcome = source?.kind === 'approval';
-    const outcome = el('select', { disabled: !canEdit || !supportsOutcome }, [
+    const outcome = el('select', { name: 'node-outcome', disabled: !canEdit || !supportsOutcome }, [
       option('', 'Default continuation', !edge.outcome),
       option('approved', 'Approved', edge.outcome === 'approved'),
       option('rejected', 'Rejected', edge.outcome === 'rejected'),
@@ -2283,30 +2283,30 @@ export async function renderWorkflows(view) {
   }
 
   function agentProfileForm(existing = null) {
-    const name = textInput(existing?.name, { required: true, maxlength: '80', placeholder: 'e.g. Accessibility reviewer' });
+    const name = textInput(existing?.name, { name: 'agent-name', required: true, maxlength: '80', placeholder: 'e.g. Accessibility reviewer' });
     const chosenCategory = designerModel.normalizeCategory(existing?.category || 'Custom');
-    const category = el('select', {}, categoryChoices(existing?.category).map((value) => option(value, value, value === chosenCategory)));
-    const description = textArea(existing?.description, { maxlength: '300', rows: '3', placeholder: 'Short palette description' });
-    const purpose = textArea(existing?.purpose, { maxlength: '800', rows: '4', placeholder: 'What decision or outcome does this agent own?' });
-    const inputs = textArea(lines(existing?.inputs), { maxlength: '1200', rows: '3', placeholder: 'One expected input per line' });
-    const outputs = textArea(lines(existing?.outputs), { maxlength: '1200', rows: '3', placeholder: 'One expected output per line' });
-    const guardrails = textArea(lines(existing?.guardrails), { maxlength: '1600', rows: '4', placeholder: 'One non-negotiable guardrail per line' });
-    const runtime = el('select', {}, [
+    const category = el('select', { name: 'agent-category' }, categoryChoices(existing?.category).map((value) => option(value, value, value === chosenCategory)));
+    const description = textArea(existing?.description, { name: 'agent-description', maxlength: '300', rows: '3', placeholder: 'Short palette description' });
+    const purpose = textArea(existing?.purpose, { name: 'agent-purpose', maxlength: '800', rows: '4', placeholder: 'What decision or outcome does this agent own?' });
+    const inputs = textArea(lines(existing?.inputs), { name: 'agent-inputs', maxlength: '1200', rows: '3', placeholder: 'One expected input per line' });
+    const outputs = textArea(lines(existing?.outputs), { name: 'agent-outputs', maxlength: '1200', rows: '3', placeholder: 'One expected output per line' });
+    const guardrails = textArea(lines(existing?.guardrails), { name: 'agent-guardrails', maxlength: '1600', rows: '4', placeholder: 'One non-negotiable guardrail per line' });
+    const runtime = el('select', { name: 'agent-runtime' }, [
       option('organization-default', 'Organization default', !existing?.runtime || existing?.runtime === 'organization-default'),
       option('deep-agent', 'DeepAgent', existing?.runtime === 'deep-agent'),
       option('codex-sdk', 'Codex SDK', existing?.runtime === 'codex-sdk'),
       option('claude-agent-sdk', 'Claude Agent SDK', existing?.runtime === 'claude-agent-sdk'),
       option('manual', 'Manual handoff', existing?.runtime === 'manual'),
     ]);
-    const model = el('select', {}, [
+    const model = el('select', { name: 'agent-model' }, [
       option('organization-default', 'Organization default', !existing?.modelPreference || existing?.modelPreference === 'organization-default'),
       option('quality', 'Quality', existing?.modelPreference === 'quality'),
       option('balanced', 'Balanced', existing?.modelPreference === 'balanced'),
       option('fast', 'Fast', existing?.modelPreference === 'fast'),
       option('economy', 'Economy', existing?.modelPreference === 'economy'),
     ]);
-    const tools = textInput((existing?.tools || []).join(', '), { maxlength: '500', placeholder: 'e.g. web_search, test_run' });
-    const skills = textInput((existing?.skills || []).join(', '), { maxlength: '500', placeholder: 'e.g. web-research, software-planning' });
+    const tools = textInput((existing?.tools || []).join(', '), { name: 'agent-tools', maxlength: '500', placeholder: 'e.g. web_search, test_run' });
+    const skills = textInput((existing?.skills || []).join(', '), { name: 'agent-skills', maxlength: '500', placeholder: 'e.g. web-research, software-planning' });
     const form = el('form', { class: 'workflow-profile-form' }, [
       field('Name', name), field('Category', category), field('Description', description),
       field('Purpose', purpose), field('Inputs', inputs), field('Outputs', outputs), field('Guardrails', guardrails),
@@ -2340,8 +2340,8 @@ export async function renderWorkflows(view) {
   }
 
   function contextProfileForm(existing = null) {
-    const name = textInput(existing?.name, { required: true, maxlength: '80', placeholder: 'e.g. Staging environment' });
-    const description = textArea(existing?.description, { maxlength: '500', rows: '4', placeholder: 'Describe this non-secret execution context.' });
+    const name = textInput(existing?.name, { name: 'environment-name', required: true, maxlength: '80', placeholder: 'e.g. Staging environment' });
+    const description = textArea(existing?.description, { name: 'environment-description', maxlength: '500', rows: '4', placeholder: 'Describe this non-secret execution context.' });
     const form = el('form', { class: 'workflow-profile-form' }, [
       field('Context name', name), field('Description', description),
       el('p', { class: 'workflow-secret-warning' }, 'Context profiles are descriptive only. Never store credentials or environment-variable values here.'),
@@ -2499,7 +2499,7 @@ export async function renderWorkflows(view) {
   }
 
   function mount() {
-    workflowSelect = el('select', { 'aria-label': 'Active workflow' });
+    workflowSelect = el('select', { name: 'active-workflow', 'aria-label': 'Active workflow' });
     workflowSelect.addEventListener('change', () => activateWorkflow(workflowSelect.value));
     const newWorkflowButton = el('button', { type: 'button', disabled: !orgCanEdit }, 'New blank');
     newWorkflowButton.addEventListener('click', () => {

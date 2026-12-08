@@ -74,15 +74,15 @@ export function openGateReview({ node, gateTemplate, canEdit = true, onApply, on
 
   function cardElement(card) {
     const status = el('span', { class: 'workflow-gate-card-status' }, '');
-    const title = el('input', {
+    const title = el('input', { name: 'gate-card-title', 
       class: 'workflow-gate-card-title', type: 'text', maxlength: '120', disabled: !canEdit,
       'aria-label': 'Assessment card title', value: card.title,
     });
-    const threshold = el('input', {
+    const threshold = el('input', { name: 'gate-required-score', 
       class: 'workflow-gate-number', type: 'number', min: '0', max: '100', step: '1', disabled: !canEdit,
       'aria-label': 'Required threshold percent', value: String(card.threshold),
     });
-    const passRate = el('input', {
+    const passRate = el('input', { name: 'gate-current-pass-rate', 
       class: 'workflow-gate-number', type: 'number', min: '0', max: '100', step: '1', disabled: !canEdit,
       'aria-label': 'Current pass rate percent', value: card.passRate == null ? '' : String(card.passRate),
     });
@@ -112,7 +112,7 @@ export function openGateReview({ node, gateTemplate, canEdit = true, onApply, on
     }));
 
     const items = el('div', { class: 'workflow-gate-items' }, card.items.map((value, index) => {
-      const input = el('input', {
+      const input = el('input', { name: `gate-checklist-${index + 1}`, 
         class: 'workflow-gate-item', type: 'text', maxlength: '300', disabled: !canEdit,
         'aria-label': `Checklist item ${index + 1} for ${card.title || `card ${index + 1}`}`, value,
       });
@@ -164,7 +164,7 @@ export function openGateReview({ node, gateTemplate, canEdit = true, onApply, on
     grid.querySelector('.workflow-gate-card:last-of-type .workflow-gate-card-title')?.focus();
   });
 
-  const titleInput = el('input', {
+  const titleInput = el('input', { name: 'gate-title', 
     class: 'workflow-gate-title-input', type: 'text', maxlength: '160', disabled: !canEdit,
     'aria-label': 'Gate title', value: draft.title,
   });
