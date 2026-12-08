@@ -76,6 +76,11 @@ function ChatSurface() {
   const [seeding, setSeeding] = useState(ws.started);
   const [errorText, setErrorText] = useState('');
   const [restored, setRestored] = useState<PendingInterrupt | null>(null);
+  // The journal lines for this thread, held until a run begins: see the seed effect.
+  const seed = useRef<Message[] | null>(null);
+  // True once a run of this mount owns the transcript. From then on the journal is history the
+  // page already has, and replaying it would delete the streaming answer it produced.
+  const owned = useRef(false);
   const [busy, setBusy] = useState(false);
   const { queue, enqueue, takeNext } = usePromptQueue();
   const { allowQueue, toggle: toggleAllowQueue } = useAllowQueue();
@@ -84,16 +89,21 @@ function ChatSurface() {
   // Resume: a thread opened after its stream closed gets its transcript back,
   // rebuilt from kagent's task journal (the run endpoint keeps no copy), plus
   // any question the run paused on. The composer stays disabled until this has
-  // settled so a first message cannot race the seeded history.
+  // settled so a first message cannot race the seeded history. The lines are kept in a ref
+  // because binding the thread erases them a second later — see the subscription below.
   useEffect(() => {
-    if (!isReady || !ws.started) return;
+    if (!isReady || !ws.started || owned.current) return;
     let cancelled = false;
     setSeeding(true);
     void (async () => {
       try {
         const transcript = await api.threadMessages(ws.org.id, ws.projectId, ws.threadId);
-        if (cancelled) return;
-        if (transcript.messages.length > 0) agent.setMessages(toTranscriptMessages(transcript.messages));
+        if (cancelled || owned.current) return;
+        if (transcript.messages.length > 0) {
+          const lines = toTranscriptMessages(transcript.messages);
+          seed.current = lines;
+          agent.setMessages(lines);
+        }
         if (!transcript.journalAvailable) {
           setErrorText('Older turns of this conversation are no longer in the task journal.');
         }
@@ -112,9 +122,22 @@ function ChatSurface() {
 
   // Run-lifecycle tail: the session row appears/refreshes when a run finalizes,
   // and a RUN_ERROR gets a line in the transcript instead of silence.
+  //
+  // The messages clause is what makes a reopened conversation visible. Binding a thread whose id
+  // the runtime has not seen in this session runs `setMessages([])` (CopilotKit's `connectAgent`,
+  // fresh-restore branch) and that await settles whenever it likes — including after the journal
+  // read above has already written the transcript. The page then shows a conversation that is
+  // open, resumed and empty. Until a run takes the transcript over, an empty message list is
+  // always wrong for a started thread, so put the journal back.
   useEffect(() => {
     if (!isReady) return;
     const sub = agent.subscribe({
+      onRunInitialized: () => {
+        seed.current = null;
+      },
+      onMessagesChanged: ({ messages }) => {
+        if (messages.length === 0 && seed.current) agent.setMessages(seed.current);
+      },
       onRunFinalized: () => ws.refreshSessions(),
       onRunErrorEvent: ({ event }) => setErrorText(event.message || 'The run failed.'),
     });
@@ -124,6 +147,7 @@ function ChatSurface() {
   async function send(text: string, attachments: Attachment[] = []) {
     setErrorText('');
     setRestored(null);
+    owned.current = true;
     agent.addMessage({ id: crypto.randomUUID(), role: 'user', content: userContent(text, attachments) });
     ws.noteRunStart();
     setBusy(true);

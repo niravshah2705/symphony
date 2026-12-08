@@ -71,7 +71,7 @@ export function Workspace({
             models={ws.models}
             model={ws.model}
             onModel={ws.setModel}
-            modelLocked={ws.started || Boolean(ws.active)}
+            modelLocked={ws.started}
             sessions={ws.sessions}
             activeThreadId={ws.threadId}
             onResume={ws.resume}
