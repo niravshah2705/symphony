@@ -46,6 +46,12 @@ func New(cfg Config) *Driver {
 	return &Driver{runtime: cfg.Runtime, workspace: cfg.Workspace, environment: cfg.Environment}
 }
 
+// permissionMode is the CLI mode both turn forms run under. The two forms differ in who answers a
+// prompt, not in what is allowed: an unattended run has no prompt tool attached, so the mode's
+// allow-everything resolver answers for the human, and an attended run attaches one, which leaves
+// the pause exactly where the CLI itself refuses to decide.
+const permissionMode = "bypass_permissions"
+
 // ErrProbeInterrupted is the version probe ending because its deadline expired rather than
 // because the CLI rejected it. It is separate so a boot can tell a slow sandbox from a broken
 // image: the actor's wake window is measured in tens of seconds, and a cold Node CLI can spend
@@ -89,11 +95,32 @@ func (d *Driver) Validate(ctx context.Context) error {
 // The unattended form passes the prompt on stdin and bypasses every permission, because a headless
 // run has no one to answer a prompt: left at the default mode, every tool the agent reaches for
 // comes back declined. The attended form is the opposite, and its flags are what the pinned CLI
-// was measured to need. Asking is a rule rather than a mode — --permission-mode default alone asks
-// for nothing, while an ask rule parks exactly the tools named — and the CLI refuses
-// --input-format stream-json alongside --permission-prompt-tool stdio, so the prompt becomes a
-// positional argument and stdin carries only the answers. --settings takes inline JSON: the flag
-// loader treats a value that starts and ends with braces as a document and otherwise as a path.
+// was measured to need.
+//
+// Attended runs use bypass_permissions with a prompt tool rather than the default mode, because the
+// two gate different things. Under default every tool's own check is in charge, so an unrecognised
+// Bash command parks the turn on a shell rule nobody asked to gate (`shell.no_match.ask`,
+// `shell.dangerous_command.ask`, `shell.network_path.ask`, `shell.nested_execution.ask`): the run
+// stops on the tool instead of on the question. Under bypass_permissions the resolver allows
+// everything (`mode.yolo.allow`) except two classes the CLI will not auto-allow under any mode —
+// interaction tools such as AskUserQuestion (`mode.needs_user.keep_ask`), which is the pause this
+// mode exists to produce, and bypass-immune safety checks such as a dangerous removal. So a person
+// sees the question the model actually asked, plus the operations the vendor itself treats as
+// irreversible.
+//
+// What the mode does NOT do is let the harness widen that list. Measured on the CLI (1.1.107): an
+// entry in `permissions.ask` produced no request at all under bypass — the Bash call ran — and a
+// PreToolUse hook answering `permissionDecision: "ask"` produced none either, even though the hook
+// itself fired. Both levers work under default: there an `allow` rule silences the shell heuristics
+// and a hook `ask` raises a tool the mode would have run. So the ask list below states intent and
+// binds only if a later CLI lets rule verdicts outrank the mode; today the set of things that can
+// pause an attended qoder turn is the CLI's own interaction tools plus its safety checks, and
+// QODER_ASK_TOOLS cannot add to it.
+//
+// Asking also cannot read the prompt from stdin — the CLI rejects --input-format stream-json
+// alongside --permission-prompt-tool stdio — so the prompt becomes a positional argument and stdin
+// carries only the answers. --settings takes inline JSON: the flag loader treats a value that
+// starts and ends with braces as a document and otherwise as a path.
 func (d *Driver) Args() []string {
 	args := make([]string, 0, len(d.runtime.ExtraArgs)+10)
 	args = append(args, "--print", "--output-format", "stream-json", "--include-partial-messages")
@@ -107,12 +134,12 @@ func (d *Driver) Args() []string {
 			settings = []byte("{}")
 		}
 		args = append(args,
-			"--permission-mode", "default",
+			"--permission-mode", permissionMode,
 			"--permission-prompt-tool", "stdio",
 			"--settings", string(settings),
 		)
 	} else {
-		args = append(args, "--input-format", "stream-json", "--permission-mode", "bypass_permissions")
+		args = append(args, "--input-format", "stream-json", "--permission-mode", permissionMode)
 	}
 	args = append(args, d.runtime.ExtraArgs...)
 	if model := strings.TrimSpace(d.runtime.Model); model != "" {
@@ -124,9 +151,11 @@ func (d *Driver) Args() []string {
 	return args
 }
 
-// askRules is the gate list: what the harness configured, plus the CLI's own question tool. An
-// attended turn that auto-approved AskUserQuestion would have the model answer its own question,
-// which is the one thing the pause exists to prevent.
+// askRules is the intent list: what the harness configured, plus the CLI's own question tool. It
+// travels as an ask rule, which under the pinned bypass_permissions mode is inert for everything but
+// the interaction tools (see Args) — the CLI parks those on its own. An attended turn that
+// auto-approved AskUserQuestion would have the model answer its own question, which is the one thing
+// the pause exists to prevent, so that name is always present.
 func (d *Driver) askRules() []string {
 	rules := make([]string, 0, len(d.runtime.AskTools)+1)
 	rules = append(rules, d.runtime.AskTools...)
