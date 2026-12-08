@@ -8,6 +8,7 @@ import { mountThemeToggle } from './theme.mjs';
 var cfg = window.__ADMIN_CONFIG__ || {};
 var auth = null;
 var currentUser = null;
+var adminOk = false;
 var usersPageToken = null;
 var orgsCache = [];
 
@@ -61,18 +62,62 @@ function fmtDate(value) {
 
 // ---------- API ----------
 
-async function api(path, opts) {
-  var token = await currentUser.getIdToken();
-  var res = await fetch(cfg.apiBase + path, {
+var refreshingToken = null;
+
+function refreshAccessToken() {
+  if (!refreshingToken) {
+    refreshingToken = accessToken(true).then(
+      function (token) { refreshingToken = null; return token; },
+      function (err) {
+        refreshingToken = null;
+        throw new Error('Your sign-in could not be refreshed — sign out and in again. (' + err.message + ')');
+      }
+    );
+  }
+  return refreshingToken;
+}
+
+// An ID token lives about an hour, so a tab left open returns 401 with a token
+// the server has stopped accepting. Refreshing once on that answer is the
+// difference between a console that keeps working and one that reports a
+// refusal the operator cannot distinguish from a real one.
+function accessToken(refresh) {
+  if (!currentUser) return Promise.reject(new Error('Your session has ended — sign in again.'));
+  return currentUser.getIdToken(!!refresh);
+}
+
+async function send(path, opts, token) {
+  var headers = { authorization: 'Bearer ' + token };
+  var body;
+  if (opts && opts.body) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+  return fetch(cfg.apiBase + path, {
     method: (opts && opts.method) || 'GET',
-    headers: {
-      authorization: 'Bearer ' + token,
-      'content-type': 'application/json',
-      'cache-control': 'no-store'
-    },
-    body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
+    headers: headers,
+    body: body,
     cache: 'no-store'
   });
+}
+
+async function api(path, opts) {
+  var res;
+  try {
+    res = await send(path, opts, await accessToken());
+    if (res.status === 401) {
+      res = await send(path, opts, await refreshAccessToken());
+    }
+  } catch (err) {
+    // Only a TypeError means no answer came back at all: the browser refused the
+    // cross-origin call (this page's origin is not in the admin service's
+    // ADMIN_UI_ORIGIN) or the host is unreachable. Name the pair, because a bare
+    // "Failed to fetch" is undiagnosable from the screen. Anything else — an
+    // expired session, a refused refresh — is already a readable message.
+    if (!(err instanceof TypeError)) throw err;
+    throw new Error('Cannot reach the admin API at ' + cfg.apiBase + ' from ' + location.origin
+      + ' (' + err.message + '). This page origin must be listed in the admin service ADMIN_UI_ORIGIN.');
+  }
   var data = null;
   try { data = await res.json(); } catch (_) { data = null; }
   if (res.status === 401 || res.status === 403) {
@@ -295,7 +340,7 @@ var PANELS = {
 };
 
 function showPanel(name) {
-  var signed = !!currentUser;
+  var signed = adminOk;
   $('view-auth').hidden = signed || $('view-error').hidden === false;
   Object.keys(PANELS).forEach(function (p) {
     $('panel-' + p).hidden = !signed || p !== name;
@@ -317,10 +362,24 @@ function route() {
 
 function wireSignedIn() {
   $('sign-in').hidden = !!currentUser;
+  // The signed-in bar (and its Sign out) stays available to an authenticated
+  // account: it is their only way off a refused session.
   $('signed-in').hidden = !currentUser;
-  if (currentUser) $('user-email').textContent = currentUser.email || '(signed in)';
-  $('tabs').hidden = !currentUser;
-  route();
+  if (currentUser) $('user-email').textContent = (currentUser.email || '(signed in)') + (adminOk ? '' : ' · checking access…');
+  // Authentication is not authorization: the tabs are revealed only once an
+  // allowlisted read has actually come back, so a Google account outside
+  // ADMIN_ALLOWED_EMAILS never gets the console shell.
+  $('tabs').hidden = !adminOk;
+  if (!currentUser) { route(); return; }
+  if (adminOk) { route(); return; }
+  loadOrgs().then(function () {
+    adminOk = true;
+    $('user-email').textContent = currentUser.email || '(signed in)';
+    $('tabs').hidden = false;
+    route();
+  }).catch(function (e) {
+    if (e.message !== 'unauthorized') fail(e.message);
+  });
 }
 
 async function boot() {
@@ -344,7 +403,9 @@ async function boot() {
   auth = firebase.auth();
   auth.onAuthStateChanged(function (user) {
     currentUser = user;
+    adminOk = false;
     orgsCache = [];
+    usersPageToken = null;
     wireSignedIn();
   });
   $('google-signin').addEventListener('click', function () {

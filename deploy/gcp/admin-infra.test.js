@@ -102,6 +102,31 @@ test('image build: Dockerfile and deploy.yml agree on the service id', () => {
   assert.match(variablesTf, /variable "admin_service_name"[\s\S]*?default\s*=\s*"admin-service"/);
 });
 
+test('the console shell is gated on authorization, not on sign-in', () => {
+  const page = read('admin', 'app.mjs');
+  // Authentication is not authorization: the tabs must follow an allowlisted
+  // read (adminOk), never the mere presence of a Firebase user. Otherwise any
+  // Google account sees the whole console until the first 403 lands.
+  assert.match(page, /var adminOk = false;/);
+  assert.match(page, /\$\('tabs'\)\.hidden = !adminOk;/);
+  assert.match(page, /showPanel\(name\) \{\s*var signed = adminOk;/);
+  assert.ok(!/\$\('tabs'\)\.hidden = !currentUser;/.test(page), 'tabs must not track authentication alone');
+  // A refused session must still be able to sign out, so the signed-in bar
+  // (its Sign out) stays bound to the user, not to adminOk.
+  assert.match(page, /\$\('signed-in'\)\.hidden = !currentUser;/);
+  // And a network-level failure names the origin pair instead of "Failed to fetch".
+  assert.match(page, /Cannot reach the admin API at ' \+ cfg\.apiBase \+ ' from ' \+ location\.origin/);
+  // A 401 on an hour-old ID token is a refresh, not a refusal: without the
+  // forced re-issue, a tab left open reports an allowlist problem it does not have.
+  assert.match(page, /res = await send\(path, opts, await refreshAccessToken\(\)\);/);
+  assert.match(page, /return currentUser\.getIdToken\(!!refresh\);/);
+  // And a call with no session at all says so instead of throwing on null.
+  assert.match(page, /Your session has ended/);
+  // The origin message must not swallow it: only a network TypeError is a
+  // cross-origin refusal.
+  assert.match(page, /if \(!\(err instanceof TypeError\)\) throw err;/);
+});
+
 test('UI deploy pins the config global the page actually reads', () => {
   assert.match(deployAdminYml, /--only hosting:admin/);
   // The workflow overwrites admin/config.js with exactly the global app.mjs reads.
