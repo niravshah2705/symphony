@@ -10,17 +10,26 @@ function remoteJwks(): ReturnType<typeof createRemoteJWKSet> {
   return jwks;
 }
 
+// Firebase ID tokens are signed by the SAME Google Secure Token Service keys as a raw Google
+// ID token, so the platform's Bearer verifies against this one cached JWKS — no firebase-admin,
+// no second key source. Exported for auth/firebase.ts.
+export { remoteJwks };
+
 export interface GoogleIdentity {
   sub: string;
   email: string;
   name?: string;
 }
 
+// jose's jwtVerify key argument: a remote JWKS getter, or (in tests) a local one — the
+// injected default keeps production callers unchanged while making the crypto path offline-testable.
+export type VerifyKey = Parameters<typeof jwtVerify>[1];
+
 // Verify a Google ID token (the Bearer that oauth2-proxy --set-authorization-header
 // delivers). Signature IS verified here — unlike the kagent controller's
 // trusted-proxy mode, the BFF is a real OIDC relying party.
-export async function verifyGoogleIdToken(token: string): Promise<GoogleIdentity> {
-  const { payload } = await jwtVerify(token, remoteJwks(), {
+export async function verifyGoogleIdToken(token: string, key: VerifyKey = remoteJwks()): Promise<GoogleIdentity> {
+  const { payload } = await jwtVerify(token, key, {
     issuer: ['https://accounts.google.com', 'accounts.google.com'],
     audience: config.googleClientId,
   });

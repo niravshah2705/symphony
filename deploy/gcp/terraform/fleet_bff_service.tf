@@ -52,6 +52,18 @@ locals {
       # object because Cloud Run has neither — the old `Secret/google-oauth`
       # keyRef had no equivalent here.
       GOOGLE_CLIENT_ID = var.fleet_bff_google_client_id
+      # Firebase bridge for the platform workspace page. That page (platform.archagentix.com)
+      # carries a Firebase Auth ID token as `Authorization: Bearer`; auth/firebase.ts verifies it
+      # against the SAME Google STS JWKS the Google path uses and merges the identity by email, so
+      # a person signed into the platform resolves to their existing fleet user. Empty ⇒ Google-only
+      # (authPlugin never calls the Firebase verifier), i.e. byte-identical to before this feature.
+      # Required on a hosted edge by the precondition below. NOT named FIREBASE_* — see the guard.
+      FLEET_AUTH_PROJECT_ID = trimspace(var.fleet_bff_auth_project_id)
+      # Cross-origin allowlist for that same page (src/http/cors.ts, comma-joined). The edge runs
+      # on its own *.run.app origin, so the browser call is cross-site: this list is what makes the
+      # preflight answer and echo the Origin. Empty ⇒ registerCors installs nothing and every
+      # platform call fails its preflight — refused below.
+      FLEET_ALLOWED_ORIGINS = join(",", [for o in var.fleet_bff_allowed_origins : trimspace(o) if trimspace(o) != ""])
       # The image bakes SPA_ROOT=/app/apps/spa/dist (deploy/bff/Dockerfile:36) and that directory
       # really exists inside the container, so an edge that inherits it serves the bundled SPA at
       # / — including the not-found fallback that answers a mis-typed /api path with index.html and
@@ -268,6 +280,20 @@ resource "google_cloud_run_v2_service" "fleet_bff" {
     precondition {
       condition     = trimspace(var.fleet_bff_public_origin) != "" && trimspace(var.fleet_bff_google_client_id) != ""
       error_message = "fleet_bff_enabled needs fleet_bff_public_origin and fleet_bff_google_client_id: an empty origin falls back to https://app.fleet.dev and an empty client id makes config.ts refuse to boot, so both must be stated for a hosted stack."
+    }
+    precondition {
+      # The hosted edge's whole purpose is the Fleet page on the platform workspace, and that
+      # page authenticates with a Firebase ID token. Without the project id the edge verifies
+      # only Google tokens, so the page gets a 401 on every call — a live failure that reads as a
+      # broken login, not a missing variable, so it is refused in the plan.
+      condition     = trimspace(var.fleet_bff_auth_project_id) != ""
+      error_message = "fleet_bff_enabled needs fleet_bff_auth_project_id: the platform page sends a Firebase ID token, and with authProjectId unset the edge stays Google-only and rejects it. Set it to the Firebase web project (the value the platform's own config uses)."
+    }
+    precondition {
+      # The edge is reached cross-site from platform.archagentix.com; an empty allowlist means
+      # registerCors is a no-op and the browser fails the OPTIONS preflight before any API call.
+      condition     = length([for o in var.fleet_bff_allowed_origins : trimspace(o) if trimspace(o) != ""]) > 0
+      error_message = "fleet_bff_enabled needs fleet_bff_allowed_origins (the platform site's origin, e.g. https://platform.archagentix.com): with none listed src/http/cors.ts registers no CORS and the cross-origin Fleet page cannot reach the edge."
     }
     precondition {
       # Direct VPC egress is what makes the fronts dialable at all; a service with the default
@@ -566,5 +592,20 @@ check "fleet_bff_sweep_mode" {
   assert {
     condition     = !local.fleet_bff_on || var.fleet_bff_concurrency <= 80
     error_message = "fleet_bff_concurrency above 80 needs a review of the pg pool (db/client.ts max:10) and the in-process SSE fan-out before it is allowed, not after the first saturated instance."
+  }
+}
+
+check "fleet_bff_env_naming" {
+  # The Firebase bridge input is FLEET_AUTH_PROJECT_ID, never FIREBASE_*. Nothing in the edge
+  # imports a Firebase SDK: auth/firebase.ts verifies the ID token with jose against the same
+  # Google STS JWKS as the Google path. A FIREBASE_-prefixed env name would promise a
+  # firebase-admin dependency and a credential path this deployment does not have — the same
+  # reason no provider key here is named after its SDK. Holds for the whole emitted env set.
+  assert {
+    condition = alltrue([
+      for k in concat(keys(local.fleet_bff_plain_env), keys(local.fleet_bff_secret_env)) :
+      !can(regex("FIREBASE", k))
+    ])
+    error_message = "No fleet-bff env name may contain FIREBASE: the Firebase ID-token bridge is verified with jose against the Google STS JWKS, so its input is FLEET_AUTH_PROJECT_ID and its origin allowlist is FLEET_ALLOWED_ORIGINS."
   }
 }

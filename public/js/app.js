@@ -150,6 +150,10 @@ const routes = Object.freeze({
   troubleshooting: route(() => import('./views/troubleshooting.js'), 'renderTroubleshooting', ['/styles/operations.css']),
   identity: route(() => import('./views/identity.js'), 'renderIdentity', ['/styles/operations.css']),
   settings: route(() => import('./views/settings.js'), 'renderSettings', ['/styles/settings.css']),
+  // The hosted fleet control-plane edge (fleet-bff). Reuses the operations stylesheet
+  // for the step/table chrome; its own cross-origin client (fleet-api.js) talks to the
+  // edge, not the gateway.
+  fleet: route(() => import('./views/fleet.js'), 'renderFleet', ['/styles/operations.css']),
   organization: route(() => import('./views/organization.js'), 'renderOrganization'),
   invite: route(() => import('./views/invite.js'), 'renderInvitation'),
   privacy: route(() => import('./views/legal.js'), 'renderPrivacy'),
@@ -179,6 +183,7 @@ const routeMeta = {
   troubleshooting: { titleKey: 'troubleshooting', eyebrowKey: 'system' },
   identity: { title: 'Identity verification', eyebrow: 'System' },
   settings: { titleKey: 'settings', eyebrowKey: 'system' },
+  fleet: { title: 'Fleet control plane', eyebrow: 'System' },
   organization: { titleKey: 'organization', eyebrowKey: 'workspace' },
   invite: { titleKey: 'invitation', eyebrowKey: 'workspace' },
   privacy: { title: 'Privacy Notice', eyebrow: 'Legal' },

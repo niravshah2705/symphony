@@ -90,7 +90,12 @@ export async function copilotKitMount(app: FastifyInstance): Promise<void> {
       const model = typeof modelHeader === 'string' && modelHeader.trim() !== '' ? modelHeader.trim() : undefined;
       // The session cookie is forwarded to loopback verbatim — facadeCtx there
       // mints the BFF bearer from it. It is never logged and never echoed back.
-      const cookie = request.headers.cookie;
+      // A cross-origin caller (the platform page) sends no cookie, so rebuild it
+      // from the token requireAuth minted for THIS request; the loopback hop
+      // authenticates through the cookie branch, so it needs the same value.
+      const cookie =
+        request.headers.cookie ??
+        (request.fleetSessionToken ? `${config.sessionCookie}=${request.fleetSessionToken}` : undefined);
 
       const agent = new FleetModelHttpAgent({
         runUrl: aguiRunPath(`http://127.0.0.1:${config.port}`, orgId, projectId),

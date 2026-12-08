@@ -9,6 +9,7 @@ import { a2aRoutes } from './routes/a2a.ts';
 import { aguiRoutes } from './routes/agui.ts';
 import { internalRoutes } from './routes/internal.ts';
 import { copilotKitMount } from './copilot/mount.ts';
+import { registerCors } from './http/cors.ts';
 import { runsTimers, servesBrowser, servesClusterApi } from './roles.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
@@ -27,6 +28,11 @@ async function build() {
   });
 
   await app.register(authPlugin);
+  // Cross-origin transport (a no-op unless FLEET_ALLOWED_ORIGINS is set) so the platform
+  // workspace page can call the edge on *.run.app. Browser roles only — the in-cluster
+  // provisioner must never answer a browser. Registered before /healthz so the unauthenticated
+  // probe still sits ahead of the auth-guarded routes.
+  if (servesBrowser(config.role)) registerCors(app);
   app.get('/healthz', async () => ({ ok: true }));
   if (servesClusterApi(config.role)) {
     // The provisioner answers only this. It is registered before the browser block so a

@@ -65,14 +65,14 @@ test('the deprecated opt-in does not bypass permissions or sign-in', () => {
 });
 
 test('to-be-released pages are hidden by default and restored by the header opt-in', () => {
-  const toBeReleasedRoutes = ['calls', 'projects', 'organization', 'analytics', 'cost', 'usage', 'troubleshooting', 'settings'];
+  const toBeReleasedRoutes = ['calls', 'projects', 'organization', 'analytics', 'cost', 'usage', 'troubleshooting', 'settings', 'fleet'];
   const optedIn = Object.freeze({ ...viewerSession, toBeReleasedUiEnabled: true });
   for (const route of toBeReleasedRoutes) {
     assert.equal(menuRouteVisible(viewerSession, route), false, `${route} is hidden by default`);
     assert.equal(toBeReleasedBlocked(viewerSession, route), true, `${route} is blocked at render by default`);
-    // Calls needs workspace write, which the viewer session lacks — visibility
-    // returns only for the routes the role already permits.
-    const expectVisible = route !== 'calls';
+    // Calls needs workspace write and Fleet needs settings write, which the viewer session
+    // lacks — visibility returns only for the routes the role already permits.
+    const expectVisible = route !== 'calls' && route !== 'fleet';
     assert.equal(menuRouteVisible(optedIn, route), expectVisible, `${route} nav returns with x-ai-fleet-to-bereleased: true: ${expectVisible}`);
     assert.equal(toBeReleasedBlocked(optedIn, route), false, `${route} renders with the opt-in`);
   }
@@ -89,6 +89,15 @@ test('the to-be-released opt-in does not bypass permissions', () => {
   });
   assert.equal(menuRouteVisible(workspaceOperator, 'calls'), true, 'workspace write unlocks calls once released in');
   assert.equal(menuRouteVisible(workspaceOperator, 'settings'), true);
+  // Fleet is settings:write, so a settings:read operator still cannot see it.
+  assert.equal(menuRouteVisible(workspaceOperator, 'fleet'), false, 'settings write is required for fleet');
+  const settingsAdmin = Object.freeze({
+    authenticated: true,
+    role: 'admin',
+    permissions: { workspace: 'read', settings: 'write' },
+    toBeReleasedUiEnabled: true,
+  });
+  assert.equal(menuRouteVisible(settingsAdmin, 'fleet'), true, 'settings write unlocks fleet once released in');
   // Permission checks themselves never consult the flag.
   assert.equal(canAccessRoute(publicOptIn, 'analytics'), false);
 });

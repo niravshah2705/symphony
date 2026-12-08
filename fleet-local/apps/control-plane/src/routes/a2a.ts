@@ -101,8 +101,10 @@ export async function a2aRoutes(app: FastifyInstance): Promise<void> {
       await assertFacadeCallAllowed(orgId, call.kind);
       // The controller authenticates the BFF's own minted token (the edge hands
       // the browser an ID token, which kagent would not accept); the browser's
-      // Authorization header is deliberately never forwarded.
-      const bearer = request.cookies[config.sessionCookie];
+      // Authorization header is deliberately never forwarded. A cross-origin
+      // caller (the platform page) cannot round-trip the `_fleet_sess` cookie, so
+      // fall back to the token requireAuth minted for THIS request.
+      const bearer = request.cookies[config.sessionCookie] ?? request.fleetSessionToken;
       if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
       const user = request.fleetUser!;
       const ctx: FacadeContext = {

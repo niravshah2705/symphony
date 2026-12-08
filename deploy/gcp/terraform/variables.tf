@@ -1447,6 +1447,30 @@ variable "fleet_bff_google_client_id" {
   default     = ""
 }
 
+variable "fleet_bff_auth_project_id" {
+  type        = string
+  # The name is FLEET_AUTH_PROJECT_ID in the container, never FIREBASE_*: see the guard in
+  # fleet_bff_service.tf. config.ts reads it into authProjectId (auth/firebase.ts issuer/audience).
+  description = "Firebase project id whose ID tokens the edge ALSO accepts (config.authProjectId, emitted as the FLEET_AUTH_PROJECT_ID env), so the platform workspace page can call the edge with its Firebase Bearer. Empty leaves the edge Google-only — byte-identical to before this feature; required when fleet_bff_enabled, because the hosted edge exists to serve that page. Must be DNS-safe to match config.ts's boot-time regex."
+  default     = ""
+
+  validation {
+    condition     = trimspace(var.fleet_bff_auth_project_id) == "" || can(regex("^[a-z0-9-]{6,30}$", trimspace(var.fleet_bff_auth_project_id)))
+    error_message = "fleet_bff_auth_project_id must be empty or a DNS-safe Firebase project id (^[a-z0-9-]{6,30}$), the same shape config.ts refuses to boot without."
+  }
+}
+
+variable "fleet_bff_allowed_origins" {
+  type        = list(string)
+  description = "Origins permitted to call the edge cross-origin — the platform site hosting the Fleet page (emitted as the comma-joined FLEET_ALLOWED_ORIGINS env that src/http/cors.ts reads). Empty registers no CORS, which on a hosted edge means no browser can reach it; refused at plan by fleet_bff_service.tf."
+  default     = []
+
+  validation {
+    condition     = alltrue([for o in var.fleet_bff_allowed_origins : can(regex("^https://[a-z0-9.-]+(:[0-9]{1,5})?$", trimspace(o)))])
+    error_message = "Each fleet_bff_allowed_origins entry must be an HTTPS origin with no path, query, or trailing slash."
+  }
+}
+
 variable "fleet_bff_urls" {
   type        = map(string)
   description = <<-EOT

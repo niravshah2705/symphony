@@ -24,7 +24,7 @@ const BASE = `${SCOPE}/agent`;
 // Every route here dials kagent on the member's behalf, so every route needs the
 // BFF's own bearer off the cookie — the same context, built the same way, once.
 function facadeCtx(request: FastifyRequest, orgId: string, projectId: string): FacadeContext {
-  const bearer = request.cookies[config.sessionCookie];
+  const bearer = request.cookies[config.sessionCookie] ?? request.fleetSessionToken;
   if (!bearer) throw new A2ARequestError(401, 'no session token — sign in again');
   const user = request.fleetUser!;
   return {

@@ -138,9 +138,54 @@ test('no cluster, SPA, or platform-secret input reaches a browser-facing contain
   assert.ok(!/(^|[{,\s])PORT\s*=/.test(tfCode), 'the reserved PORT env must not be declared');
 });
 
+test('the edge accepts a Firebase ID token and answers the platform origin, cross-origin', () => {
+  // The platform workspace page (platform.archagentix.com) calls the hosted edge cross-origin,
+  // carrying its Firebase Auth ID token as `Authorization: Bearer`. Two PLAIN env names carry the
+  // bridge — both audience strings / an allowlist, never a credential — and neither is
+  // FIREBASE_-named, because the token is verified with jose against the Google STS JWKS the
+  // Google path already uses (no firebase-admin, no second key source).
+  const plainEnv = localSource('fleet_bff_plain_env');
+  assert.match(plainEnv, /FLEET_AUTH_PROJECT_ID = trimspace\(var\.fleet_bff_auth_project_id\)/);
+  assert.match(plainEnv, /FLEET_ALLOWED_ORIGINS = join\(",", \[for o in var\.fleet_bff_allowed_origins/);
+  assert.match(configTs, /authProjectId: opt\('FLEET_AUTH_PROJECT_ID', ''\)/);
+  assert.match(configTs, /allowedOrigins: splitList\(opt\('FLEET_ALLOWED_ORIGINS', ''\)\)/);
+
+  // The variables default off (Google-only, no CORS ⇒ byte-identical to before), and the project
+  // id carries the same shape config.ts refuses to boot without.
+  assert.match(variablesTf, /variable "fleet_bff_auth_project_id"[\s\S]*?default\s+= ""/);
+  assert.match(variablesTf, /variable "fleet_bff_allowed_origins"[\s\S]*?default\s+= \[\]/);
+  assert.match(variablesTf, /variable "fleet_bff_auth_project_id"[\s\S]*?\{6,30\}[\s\S]*?validation|validation[\s\S]*?\{6,30\}/);
+
+  // Enabling the edge without the bridge is a plan-time refusal, not a live 401 in a browser.
+  const svc = block(bffTf, 'resource "google_cloud_run_v2_service" "fleet_bff" {');
+  assert.match(svc, /condition\s*=\s*trimspace\(var\.fleet_bff_auth_project_id\) != ""/);
+  assert.match(svc, /condition\s*=\s*length\(\[for o in var\.fleet_bff_allowed_origins : trimspace\(o\) if trimspace\(o\) != ""\]\) > 0/);
+
+  // The naming guard is enforced, not documented: a FIREBASE_* env never reaches the container.
+  assert.match(block(bffTf, 'check "fleet_bff_env_naming" {'), /!can\(regex\("FIREBASE", k\)\)/);
+
+  // The verifier lives in auth/firebase.ts, reuses google.ts's JWKS, and pulls in no SDK.
+  const firebaseTs = read('fleet-local', 'apps', 'control-plane', 'src', 'auth', 'firebase.ts');
+  const googleTs = read('fleet-local', 'apps', 'control-plane', 'src', 'auth', 'google.ts');
+  assert.match(firebaseTs, /export async function verifyFirebaseIdToken/);
+  assert.match(firebaseTs, /securetoken\.google\.com\/\$\{config\.authProjectId\}/);
+  assert.match(googleTs, /export \{ remoteJwks \}/);
+  assert.doesNotMatch(firebaseTs, /firebase-admin/, 'no SDK dependency and no second key source');
+  // The plugin only reaches the Firebase verifier when authProjectId is set, so kind stays Google-only.
+  const pluginTs = read('fleet-local', 'apps', 'control-plane', 'src', 'auth', 'plugin.ts');
+  assert.match(pluginTs, /if \(config\.authProjectId\) \{/);
+  assert.match(pluginTs, /verifyFirebaseIdToken\(token\)/);
+
+  // CORS is Bearer-only: no allow-credentials ever, and an empty allowlist registers nothing.
+  const corsTs = read('fleet-local', 'apps', 'control-plane', 'src', 'http', 'cors.ts');
+  assert.match(corsTs, /export function registerCors/);
+  assert.match(corsTs, /if \(config\.allowedOrigins\.length === 0\) return/);
+  assert.doesNotMatch(corsTs, /setHeader\(\s*['"]Access-Control-Allow-Credentials/i,
+    'the caller never relies on a third-party cookie, so the edge must not advertise credentialed CORS');
+});
+
 test('the edge serves no bundled SPA, even though its image contains one', () => {
   // deploy/bff/Dockerfile:36 bakes SPA_ROOT=/app/apps/spa/dist and that path exists in the
-  // runtime image, so an un-overridden edge mounts fastifyStatic at / — and the SPA not-found
   // fallback then answers a mis-typed /api or /internal call with index.html and a 200. The hosted
   // SPA lives on Firebase Hosting; the fallback exists for kind's single-container shape.
   assert.match(read('fleet-local', 'deploy', 'bff', 'Dockerfile'), /ENV NODE_ENV=production \\\n    SPA_ROOT=\/app\/apps\/spa\/dist/);
@@ -400,6 +445,22 @@ test('CI builds, tags, applies and seeds the edge — and never invents a third-
   // step publishing a version of a secret nothing mounts.
   assert.match(deployYml, /if \[ -n "\$\{FLEET_BFF_SECRET_IDS\/\/\[\[:space:\]\]\/\}" \]; then fleet_ids="\$FLEET_BFF_SECRET_IDS"; fi/);
   assert.match(deployYml, /gcloud secrets versions list "\$id" --project "\$PROJECT_ID" \\\n\s+--filter=state:enabled/);
+
+  // The platform bridge is applied the same way the rest of the edge is. The project id is a
+  // scalar passed unconditionally (empty = the Terraform default, and enabled+empty refuses at
+  // the precondition); the origin allowlist is a list, appended only when set and validated as a
+  // JSON array, because `-var="fleet_bff_allowed_origins="` is not HCL and an empty value must
+  // not silently ship an edge the browser cannot preflight against.
+  assert.match(deployYml, /-var="fleet_bff_auth_project_id=\$\{\{ vars\.FLEET_BFF_AUTH_PROJECT_ID \}\}"/);
+  assert.match(deployYml, /FLEET_BFF_ALLOWED_ORIGINS: \$\{\{ vars\.FLEET_BFF_ALLOWED_ORIGINS \}\}/);
+  assert.match(deployYml, /type == "array"[\s\S]*?fleet_bff_allowed_origins=\$\{FLEET_BFF_ALLOWED_ORIGINS\}/);
+
+  // The SPA gets the edge URL baked into config.js so the Fleet page can dial it. Derivation
+  // mirrors GATEWAY_URL (name-projectnumber-region.run.app) and is empty unless the opt-in is on,
+  // so a stack with no hosted edge keeps __FLEET_BFF__ = '' and the view inert.
+  assert.match(deployYml, /FLEET_BFF_URL="https:\/\/\$\{FLEET_BFF_SERVICE_NAME\}-\$\{PROJECT_NUMBER\}\.\$\{REGION\}\.run\.app"/);
+  assert.match(deployYml, /if \[ "\$FLEET_BFF_ENABLED" = "true" \]; then[\s\S]*?FLEET_BFF_URL=/);
+  assert.match(deployYml, /"window\.__FLEET_BFF__='\$FLEET_BFF_URL';"/);
 });
 
 test('the relay the edge points at is a real route, and the edge dials nothing else', () => {

@@ -58,7 +58,7 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
     const project = await findProjectById(projectId);
     if (!project || project.org_id !== orgId) return reply.code(404).send({ error: 'project not found' });
     if (!project.agent_name || !project.agent_namespace) return reply.code(409).send({ error: 'onboarding incomplete' });
-    const bearer = request.cookies[config.sessionCookie];
+    const bearer = request.cookies[config.sessionCookie] ?? request.fleetSessionToken;
     if (!bearer) return reply.code(401).send({ error: 'no session token' });
     return agentCard(
       project.agent_namespace,

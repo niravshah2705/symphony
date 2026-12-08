@@ -19,6 +19,7 @@ const TRACKED_ROUTES = new Set([
   'cost',
   'troubleshooting',
   'settings',
+  'fleet',
   'organization',
   'invite',
   'privacy',
