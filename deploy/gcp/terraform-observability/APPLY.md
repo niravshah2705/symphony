@@ -178,7 +178,10 @@ kubectl get nodes -L cloud.google.com/gke-nodepool
 An empty first line means the autoscaler is off: set `var.node_autoscaling_enabled = false` (the
 default, which sizes the pool with `node_count = var.node_min_count`), or enable the cluster
 autoscaler. Both halves update in place, so changing the flag resizes the pool rather than replacing
-it. The pool in the middle of a fleet that has been scaled to zero by hand needs the same decision —
+it. The CI pool step waits for a Ready node in the pool before it installs anything, and reads the
+pool's name out of `terraform state show` rather than `terraform output` — this phase is a `-target`ed
+apply, and Terraform says a targeted apply may leave outputs unrefreshed (on a state that never wrote
+them it prints "No outputs found" on stdout and still exits 0). The pool in the middle of a fleet that has been scaled to zero by hand needs the same decision —
 `min_node_count` does not raise it back.
 
 ## 5. Turning on the Cloud Run front — the pairing

@@ -2535,7 +2535,13 @@ jobs:
           # configured, and leaves the instance group at zero. No plan sees this, and each of
           # the five releases would spend a 15-minute atomic rollback discovering it, so the
           # wait belongs here — before anything is installed.
-          POOL="$(terraform output -raw node_pool_name)"
+          # The pool's name comes out of the STATE, not out of `terraform output`: this apply is
+          # -targeted, and Terraform warns that a targeted apply may leave outputs unrefreshed — on
+          # a state that had never written them it prints "No outputs found" on stdout and exits 0,
+          # which previously landed inside the label selector and failed as an API BadRequest.
+          POOL="$(terraform state show 'google_container_node_pool.observability[0]' \
+            | sed -n 's/^[[:space:]]*name[[:space:]]*=[[:space:]]"\([^"]*\)".*/\1/p' | head -1)"
+          [ -n "$POOL" ] || { echo "::error::Could not read the node pool name out of the state, so its nodes cannot be counted. The targeted apply above should have created google_container_node_pool.observability[0]."; exit 1; }
           READY=0
           for _ in $(seq 1 60); do
             READY="$(kubectl get nodes -l "cloud.google.com/gke-nodepool=$POOL" -o json | jq \
