@@ -82,8 +82,8 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 #   registry string, not a source pin, and the `image=` line above stays the
 #   record of what the local stack ran.
 patched_chart_source=flexprice/infrastructure/helm/flexprice
-patched_chart_version=1.12.1+fleet.2
-patched_chart_sha256=a9777e9b599c78cb3f7535183f684f776323def2201ddfeeb6f3a6826dff10f0
+patched_chart_version=1.12.1+fleet.3
+patched_chart_sha256=b2c3413444ed181bd833fe21122841de9f1fc4e62f75a6d6100f6e30cc69d527
 # fleet.1 -> fleet.2: the tracked chart gained pod-level fsGroup on the two
 # infra StatefulSets that had none (clickhouse standalone branch:101, kafka:1000).
 # A freshly provisioned PVC mounts root-owned, so both containers crash-looped at
@@ -91,3 +91,8 @@ patched_chart_sha256=a9777e9b599c78cb3f7535183f684f776323def2201ddfeeb6f3a6826df
 # dub-writable preflight) and the helm_release timed out under `atomic`. postgres
 # and redis already hardcoded theirs; re-versioned rather than re-pushed because
 # Artifact Registry refuses a different chart under a taken version.
+# fleet.2 -> fleet.3: kafka also got a `clear-lost-found` initContainer. With the
+# PVC mounting the whole ext4 filesystem at /var/lib/kafka/data, the CSI-formatted
+# `lost+found` sits inside the log dir and the broker refuses to start on it
+# ("should only contain Kafka topic data") even after fsGroup made it writable —
+# the fsGroup fix alone left kafka crash-looping while clickhouse went Ready.

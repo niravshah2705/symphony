@@ -3,7 +3,7 @@
 // install from Artifact Registry, and record what was changed.
 //
 //   node scripts/flexprice-stage-chart.js --source flexprice/infrastructure/helm/flexprice \
-//                                         --out ./staged/flexprice --version 1.12.1+fleet.2
+//                                         --out ./staged/flexprice --version 1.12.1+fleet.3
 //
 // `--source` is a tree in this repo (the tracked chart, same copy the kind
 // install runs) or the equivalent path in the pinned checkout, not a registry

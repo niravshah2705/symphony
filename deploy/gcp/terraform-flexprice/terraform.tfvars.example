@@ -17,7 +17,7 @@ cluster_name = "substrate-multitenant"  # read, never created — owned by ../te
 # chart_version is OURS (a patched chart is not the upstream chart), and it must
 # equal the version CI packaged and pushed; the tag is what the migration Job's
 # name hash reads, so leave it empty and a schema bump can silently not run.
-chart_version = "1.12.1+fleet.2"
+chart_version = "1.12.1+fleet.3"
 image_tag     = "v2.1.48-fleet1"
 image_digest  = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 

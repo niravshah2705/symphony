@@ -16,7 +16,7 @@ source "$SD/_common.sh"
 
 say "s09 — flexprice: build + chart + apply (printed), verification (executed)"
 
-CHART_VERSION="${FLEXPRICE_CHART_VERSION:-1.12.1+fleet.2}"   # == deploy.yml fallback + module default
+CHART_VERSION="${FLEXPRICE_CHART_VERSION:-1.12.1+fleet.3}"   # == deploy.yml fallback + module default
 FP_KEYS="postgres-password=fleet-postgres-password clickhouse-password=flexprice-clickhouse-password auth-secret=flexprice-auth-secret encryption-key=flexprice-encryption-key api-key-keys=flexprice-api-key-keys"
 
 COMMIT="$(probe sed -n 's/^commit=//p' deploy/flexprice/VERSION)"

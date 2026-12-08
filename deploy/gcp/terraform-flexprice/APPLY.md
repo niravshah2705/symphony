@@ -67,7 +67,7 @@ chart OCI repo answers 401 to an anonymous token request.
 # templates that expose none. It prints the staged tree's sha256.
 node scripts/flexprice-stage-chart.js \
   --source flexprice/infrastructure/helm/flexprice \
-  --out /tmp/staged/flexprice --version 1.12.1+fleet.2        # prints the sha256
+  --out /tmp/staged/flexprice --version 1.12.1+fleet.3        # prints the sha256
 helm lint /tmp/staged/flexprice --values values/base.yaml     # lint WITH the cloud values
 helm package /tmp/staged/flexprice -d /tmp/pkg
 
@@ -76,7 +76,7 @@ helm package /tmp/staged/flexprice -d /tmp/pkg
 # (`_json_key` only accepts a full service-account key file and 401s on a token).
 gcloud auth print-access-token | helm registry login oci://asia-south1-docker.pkg.dev \
   --username=oauth2accesstoken --password-stdin
-helm push "/tmp/pkg/flexprice-1.12.1+fleet.2.tgz" \
+helm push "/tmp/pkg/flexprice-1.12.1+fleet.3.tgz" \
   oci://asia-south1-docker.pkg.dev/adlc-9e72f/flexprice-chart
 
 # The image is a plain Docker build of the pinned checkout, tagged with something
