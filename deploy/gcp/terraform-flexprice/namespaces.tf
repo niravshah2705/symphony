@@ -20,8 +20,9 @@ resource "kubernetes_namespace_v1" "flexprice" {
       # chart's own podSecurityContext sets runAsNonRoot, RuntimeDefault seccomp
       # and drop ALL. The five databases it depends on do not: templates/infra/
       # postgres.yaml renders `runAsUser: 999` with no runAsNonRoot and no
-      # seccompProfile, redis does the same at uid 1000, cp-kafka renders no
-      # securityContext at all, and the temporalio/auto-setup entrypoint has to
+      # seccompProfile, redis does the same at uid 1000, cp-kafka renders a
+      # pod-level fsGroup for its retained PVC but no runAsNonRoot, seccompProfile
+      # or dropped capabilities, and the temporalio/auto-setup entrypoint has to
       # write its rendered config under uid 0. Enforce restricted and the
       # admission controller refuses those pods — the databases never come up,
       # and the symptom (a Pending pod with a namespace-policy annotation in the
