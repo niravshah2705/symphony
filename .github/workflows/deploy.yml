@@ -1784,10 +1784,17 @@ jobs:
           kubectl -n "$FP_NAMESPACE" rollout status deploy/flexprice-temporal --timeout=300s
 
           # The namespace registration is the silent one: a worker crashloop
-          # several minutes later is the only other way it surfaces.
-          kubectl -n "$FP_NAMESPACE" logs job/flexprice-temporal-bootstrap --tail=20
+          # several minutes later is the only other way it surfaces. The bootstrap
+          # Job is a post-install hook with a hook-succeeded delete policy, so on
+          # the healthy path it is GONE before this step runs — the describe is
+          # the assertion, the logs are narration. And the address is the Service,
+          # same one the worker dials: the hand-rolled server binds the pod IP,
+          # so an in-pod 127.0.0.1 connect refused on a fully healthy stack.
+          kubectl -n "$FP_NAMESPACE" logs job/flexprice-temporal-bootstrap --tail=20 2>/dev/null \
+            || echo "bootstrap Job already removed by its hook-succeeded policy — expected after a successful registration"
           kubectl -n "$FP_NAMESPACE" exec deploy/flexprice-temporal -- \
-            temporal operator namespace describe -n default --address 127.0.0.1:7233 >/dev/null
+            temporal operator namespace describe -n default \
+            --address flexprice-temporal-frontend:7233 >/dev/null
 
           # Read the health + auth behaviour over the in-cluster Service, not the
           # public front: the front may still be waiting on a DNS record, and an
