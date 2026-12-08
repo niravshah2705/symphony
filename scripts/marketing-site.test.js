@@ -11,7 +11,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const generator = require('./build-marketing-site.js');
-const { buildMarketingSite, sitemapLocs, run, gaSnippet, CANONICAL_ORIGIN, PLATFORM_ORIGIN, LEGAL_PAGE_SLUGS } = generator;
+const { buildMarketingSite, sitemapLocs, run, gaSnippet, pageEventName, CANONICAL_ORIGIN, PLATFORM_ORIGIN, LEGAL_PAGE_SLUGS } = generator;
 
 const ROOT = path.resolve(__dirname, '..');
 const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'marketing-test-'));
@@ -460,6 +460,17 @@ test('a GA id injects the gtag bootstrap into every marketing page', () => {
       assert.match(html, /analytics_storage: gaConsent/, `${rel} must gate on the stored consent choice`);
       assert.match(html, /ai-fleet\.analytics-consent/, `${rel} must honour the platform opt-out key`);
       assert.match(html, /ad_storage: 'denied'/, `${rel} must keep ad signals denied`);
+      const expected = pageEventName(rel);
+      assert.ok(expected, `${rel} must map to a section view event`);
+      assert.deepEqual(
+        html.match(/gtag\('event', '[a-z0-9_]+'\);/g) || [],
+        [`gtag('event', '${expected}');`],
+        `${rel} must send exactly one section view event named for its own path`
+      );
+      assert.ok(
+        html.indexOf(`gtag('event', '${expected}');`) > html.indexOf("gtag('config', 'G-TEST123'"),
+        `${rel} must queue the section event after the measurement config`
+      );
     }
     // The Search Console token file is served byte-for-byte; no head, no injection.
     assert.equal(
@@ -485,6 +496,18 @@ test('a malformed GA id fails the build instead of shipping a dead tag', () => {
   }
   assert.equal(gaSnippet(''), '');
   assert.match(gaSnippet('G-ABC123'), /gtag\('config', 'G-ABC123'/);
+});
+
+test('a page without a section path ships the tag with no custom event', () => {
+  assert.equal(pageEventName('googleca0fdd26d71dc36f.html'), '');
+  assert.equal(pageEventName('base.css'), '');
+  assert.equal(pageEventName('brand/index.html'), 'view_brand');
+  assert.equal(pageEventName('index.html'), 'view_landing');
+  assert.equal(pageEventName('refund-policy/index.html'), 'view_refund_policy');
+  // Posts share the blog section event; page_location separates them in GA4.
+  assert.equal(pageEventName('blog/getting-started/index.html'), 'view_blog');
+  assert.equal(gaSnippet('G-ABC123'), gaSnippet('G-ABC123', ''), 'no event name must be byte-identical to no argument');
+  assert.ok(!gaSnippet('G-ABC123').includes("gtag('event'"));
 });
 
 test('the www CSP allows the GA tag and its collect endpoints', () => {

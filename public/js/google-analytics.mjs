@@ -174,6 +174,15 @@ export function normalizeTopLevelRoute(value) {
   return TRACKED_ROUTES.has(route) ? route : '';
 }
 
+// One custom view event per measured route: 'agent-jobs' -> view_agent_jobs. Deriving
+// the name from TRACKED_ROUTES keeps the event set in lockstep with the routes that are
+// measured at all, so a route cannot gain a page_view without its own view event. GA4
+// event names are letters, digits and underscores only, which the allowlist guarantees.
+export function routeViewEventName(route) {
+  const topLevelRoute = normalizeTopLevelRoute(route);
+  return topLevelRoute ? `view_${topLevelRoute.replace(/-/gu, '_')}` : '';
+}
+
 export function sanitizedPageTitle(route) {
   const topLevelRoute = normalizeTopLevelRoute(route);
   if (!topLevelRoute) return '';
@@ -295,6 +304,16 @@ export function createGoogleAnalytics({
     if (state.initialized) return true;
     try {
       const gtag = ensureGtag(windowRef);
+      // gtag treats an unconfigured consent area as granted, so the ad defaults
+      // must be declared before the first hit: without them the tag issues the
+      // Google Ads audience pixel and the stats.g.doubleclick.net collect call,
+      // both of which the platform CSP deliberately keeps unlisted.
+      gtag('consent', 'default', {
+        analytics_storage: getAnalyticsConsent({ windowRef, storageRef }) === ANALYTICS_DISABLED ? 'denied' : 'granted',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+      });
       gtag('js', now());
       gtag('config', normalizedMeasurementId, routeConfig(pageLocation, pageTitle, userId));
       loadGtagScript(documentRef, normalizedMeasurementId);
@@ -354,6 +373,14 @@ export function createGoogleAnalytics({
         // Derive the title from the same route allowlist as page_location. A
         // future UI title may contain tenant or record context; never forward it.
         page_title: pageTitle,
+        authentication_status: authenticationStatus,
+        send_to: normalizedMeasurementId,
+      });
+      // The per-route event is what GA4 segments on: page_view alone leaves every
+      // view inside one bucket. Same allowlist, so it counts exactly when the page
+      // view does, and it carries only the route and the authentication status.
+      windowRef.gtag('event', routeViewEventName(route), {
+        route: normalizeTopLevelRoute(route),
         authentication_status: authenticationStatus,
         send_to: normalizedMeasurementId,
       });

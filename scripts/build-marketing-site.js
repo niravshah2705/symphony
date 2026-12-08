@@ -59,12 +59,20 @@ const GA4_MEASUREMENT_ID = /^G-[A-Z0-9]+$/;
 // (public/js/google-analytics.mjs): the ai-fleet.analytics-consent opt-out
 // denies analytics_storage, ad signals are always denied, and the page_title /
 // URL carry no tenant data because these pages are public.
-function gaSnippet(measurementId) {
+//
+// On top of the automatic view, each document sends one custom event named after
+// its own section (see pageEventName) so GA4 reports can split landing, pricing,
+// blog and legal journeys by event name instead of a URL filter. The name is the
+// only parameter: page_location already carries the marketing path, and adding
+// query or content derived values here would put data that varies per visitor on
+// the wire.
+function gaSnippet(measurementId, eventName) {
   const id = String(measurementId || '').trim();
   if (!id) return '';
   if (!GA4_MEASUREMENT_ID.test(id)) {
     throw new Error('GOOGLE_ANALYTICS_MEASUREMENT_ID must be empty or a GA4 id such as G-XXXXXXXXXX, found: ' + id);
   }
+  const viewEvent = eventName ? ["gtag('event', '" + eventName + "');"] : [];
   return [
     '<script>',
     "window.dataLayer = window.dataLayer || [];",
@@ -74,10 +82,25 @@ function gaSnippet(measurementId) {
     "gtag('consent', 'default', { analytics_storage: gaConsent, ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' });",
     "gtag('js', new Date());",
     "gtag('config', '" + id + "', { allow_google_signals: false, allow_ad_personalization_signals: false });",
+    ...viewEvent,
     '</script>',
     '<script async src="https://www.googletagmanager.com/gtag/js?id=' + id + '"></script>',
     '</head>',
   ].join('\n    ');
+}
+
+// Section event for one published document: index.html is the landing page,
+// pricing/index.html is view_pricing, and every blog path (the index and each post)
+// collapses to view_blog, so the event-name set stays bounded by site sections rather
+// than growing per post - page_location still distinguishes them in GA4. Non-page
+// documents (the Search Console token, css, js) get no event. The character class is
+// what makes a name safe to inline into the snippet: it is a path segment from this
+// repo's own source tree, never a request value.
+function pageEventName(rel) {
+  if (!/(?:^|\/)index\.html$/i.test(rel)) return '';
+  if (rel === 'index.html') return 'view_landing';
+  const match = /^([a-z0-9-]+)\//i.exec(rel);
+  return match ? 'view_' + match[1].replace(/-/g, '_') : '';
 }
 
 // Specific rewrites first; the generic path promotion last.
@@ -126,10 +149,11 @@ function walkFiles(dir, prefix) {
   return found;
 }
 
-// The GA head block (gaSnippet output, '' when analytics are off) is injected
-// before the page's single </head> - a string replace so the first occurrence
-// only; the generated pages are verified to carry exactly one.
-function copyFile(srcDir, outDir, rel, gaHead) {
+// The GA head block is per-document (the section event name comes from the output
+// path) and is injected before the page's single </head> - a string replace so the
+// first occurrence only; the generated pages are verified to carry exactly one. An
+// empty gaMeasurementId means analytics are off and no page is touched.
+function copyFile(srcDir, outDir, rel, gaMeasurementId) {
   var dest = path.join(outDir, rel);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   if (isBinary(rel)) {
@@ -137,6 +161,7 @@ function copyFile(srcDir, outDir, rel, gaHead) {
     return;
   }
   var text = rewriteText(fs.readFileSync(path.join(srcDir, rel), 'utf8'));
+  var gaHead = gaSnippet(gaMeasurementId, pageEventName(rel));
   if (gaHead && /\.html$/.test(rel)) text = text.replace('</head>', gaHead);
   fs.writeFileSync(dest, text);
 }
@@ -255,22 +280,24 @@ function buildMarketingSite(options) {
   var gaId = settings.gaMeasurementId !== undefined
     ? settings.gaMeasurementId
     : process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID || '';
-  var gaHead = gaSnippet(gaId);
+  // Validate before outDir is removed: a malformed id must fail the build without
+  // leaving a deleted tree behind. The per-page snippet is built in copyFile.
+  gaSnippet(gaId);
   if (!fs.existsSync(srcDir)) throw new Error('missing source directory ' + srcDir);
   if (settings.clean !== false && fs.existsSync(outDir)) fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
   var adlcDir = path.join(srcDir, ADLC_DIR);
   var promoted = walkFiles(adlcDir);
-  for (var i = 0; i < promoted.length; i += 1) copyFile(adlcDir, outDir, promoted[i], gaHead);
-  for (i = 0; i < PUBLISHED_PAGES.length; i += 1) copyFile(srcDir, outDir, PUBLISHED_PAGES[i] + '/index.html', gaHead);
-  for (i = 0; i < SHARED_SHEETS.length; i += 1) copyFile(srcDir, outDir, SHARED_SHEETS[i], gaHead);
-  for (i = 0; i < DISCOVERY_FILES.length; i += 1) copyFile(srcDir, outDir, DISCOVERY_FILES[i], gaHead);
-  for (i = 0; i < VERIFICATION_FILES.length; i += 1) copyFile(srcDir, outDir, VERIFICATION_FILES[i], gaHead);
+  for (var i = 0; i < promoted.length; i += 1) copyFile(adlcDir, outDir, promoted[i], gaId);
+  for (i = 0; i < PUBLISHED_PAGES.length; i += 1) copyFile(srcDir, outDir, PUBLISHED_PAGES[i] + '/index.html', gaId);
+  for (i = 0; i < SHARED_SHEETS.length; i += 1) copyFile(srcDir, outDir, SHARED_SHEETS[i], gaId);
+  for (i = 0; i < DISCOVERY_FILES.length; i += 1) copyFile(srcDir, outDir, DISCOVERY_FILES[i], gaId);
+  for (i = 0; i < VERIFICATION_FILES.length; i += 1) copyFile(srcDir, outDir, VERIFICATION_FILES[i], gaId);
   var brandDir = path.join(srcDir, BRAND_DIR);
   if (fs.existsSync(brandDir)) {
     var brand = walkFiles(brandDir).map(function (rel) { return BRAND_DIR + '/' + rel; });
-    for (i = 0; i < brand.length; i += 1) copyFile(srcDir, outDir, brand[i], gaHead);
+    for (i = 0; i < brand.length; i += 1) copyFile(srcDir, outDir, brand[i], gaId);
   }
   fs.writeFileSync(path.join(outDir, 'sitemap.xml'), buildSitemap(srcDir));
 
@@ -351,6 +378,7 @@ module.exports = {
   fileForUrl: fileForUrl,
   gaSnippet: gaSnippet,
   legacyRewrites: legacyRewrites,
+  pageEventName: pageEventName,
   parseArgs: parseArgs,
   rewriteText: rewriteText,
   run: run,
