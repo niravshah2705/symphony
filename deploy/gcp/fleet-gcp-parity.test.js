@@ -83,7 +83,7 @@ test('chart version fallbacks equal the Terraform module defaults', () => {
   assert.match(read('fleet-gcp', 'scripts', 'setup', 's06-litellm.sh'), new RegExp(llDefault.replace('.', '\\.')),
     's06 must carry the same chart pin the module defaults to (CI smoke-render parity)');
   const fpDefault = read('deploy', 'gcp', 'terraform-flexprice', 'variables.tf').match(/variable "chart_version"[\s\S]*?default\s*=\s*"([^"]+)"/)[1];
-  assert.equal(fpDefault, '1.12.1+fleet.1');
+  assert.equal(fpDefault, '1.12.1+fleet.2');
   assert.ok(read('fleet-gcp', 'scripts', 'setup', 's09-flexprice.sh').includes(fpDefault),
     's09 fallback must equal the flexprice module default and the deploy.yml fallback');
   assert.ok(read('.github', 'workflows', 'deploy.yml').includes(fpDefault));

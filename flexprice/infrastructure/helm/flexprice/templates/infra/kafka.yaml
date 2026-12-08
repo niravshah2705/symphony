@@ -51,6 +51,14 @@ spec:
         {{- include "flexprice.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: kafka
     spec:
+      securityContext:
+        # cp-kafka runs as uid 1000 (the image default) and its preflight fails
+        # outright when /var/lib/kafka/data is not writable — which it never is on
+        # a freshly provisioned, root-owned PVC without a pod-level fsGroup. Same
+        # guarantee postgres (999) and redis (1000) hardcode; OnRootMismatch keeps
+        # the chown a one-time fixup on a data directory that can be large.
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: kafka
           image: "{{ .Values.kafkaConfig.internal.image.repository }}:{{ .Values.kafkaConfig.internal.image.tag }}"

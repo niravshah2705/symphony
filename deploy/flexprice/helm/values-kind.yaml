@@ -6,7 +6,7 @@
 # is absent. The script stages that chart (its subchart dependencies stripped —
 # see "Subcharts" below) and installs it in three phases: infra -> migrations ->
 # app. The GKE root (deploy/gcp/terraform-flexprice) stages the SAME tracked copy
-# as `<version>+fleet.1`, so local and cloud run one template set; the parity is
+# as `<version>+fleet.2`, so local and cloud run one template set; the parity is
 # pinned by deploy/gcp/flexprice-infra.test.js.
 #
 # THIS FILE IS THE HELM TWIN OF deploy/flexprice/compose.yaml. The compose stack

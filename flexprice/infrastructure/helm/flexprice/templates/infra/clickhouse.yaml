@@ -65,6 +65,14 @@ spec:
         checksum/clickhouse-syslogs: {{ $syslogs | sha256sum }}
       {{- end }}
     spec:
+      securityContext:
+        # The container runs as uid/gid 101 (standalone.securityContext) against a
+        # freshly provisioned PVC that arrives root-owned: without a pod-level
+        # fsGroup kubelet never chowns the mount and the server dies at startup on
+        # `mkdir /var/lib/clickhouse/tmp`. postgres/redis hardcode the same
+        # guarantee; this branch had no pod securityContext at all.
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
       {{- with .Values.clickhouse.standalone.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

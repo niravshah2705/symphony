@@ -1414,7 +1414,7 @@ jobs:
       # must be re-versioned deliberately, because pushing different templates
       # under a version the module already installed is how an unreviewed chart
       # reaches a cluster.
-      FP_CHART_VERSION: ${{ vars.FLEXPRICE_CHART_VERSION || '1.12.1+fleet.1' }}
+      FP_CHART_VERSION: ${{ vars.FLEXPRICE_CHART_VERSION || '1.12.1+fleet.2' }}
       UPSTREAM: https://github.com/flexprice/flexprice
       # The chart is staged from the repo-TRACKED copy — the same chart
       # scripts/flexprice-helm.js installs into kind locally — while the image
