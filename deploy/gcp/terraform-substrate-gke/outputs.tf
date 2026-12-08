@@ -127,3 +127,47 @@ output "kagent_tenant_roles" {
   description = "Atespace -> name of the Role this root grants for workflow publishing, per tenant namespace"
   value       = { for atespace in keys(kubectl_manifest.kagent_publisher_role) : atespace => var.kagent_publisher_role_name }
 }
+
+# ---------------------------------------------------------------------------
+# Internal fronts (empty unless internal_fronts_enabled)
+# ---------------------------------------------------------------------------
+# Consumed by fleet_bff_service.tf (P3) as the env that replaces the
+# `*.svc.cluster.local` defaults in the control plane's config. These are the URLs a
+# Cloud Run instance on Direct VPC egress can actually dial; the cluster-DNS forms are
+# still correct for role=all on kind, which is why the defaults stay there and the
+# override arrives here.
+
+output "internal_front_urls" {
+  description = "Front label -> http URL for every internal L4 front, on the port the source Service publishes"
+  value = {
+    for name, s in kubernetes_service_v1.internal_front :
+    name => "http://${name}.${var.internal_dns_suffix}:${s.spec[0].port[0].port}"
+  }
+}
+
+output "internal_front_ips" {
+  description = "Front label -> reserved VIP inside the front carve; the DNS records point here"
+  value       = { for name, a in google_compute_address.internal_front : name => a.address }
+}
+
+output "internal_front_service_names" {
+  description = <<-EOT
+    Front label -> namespace/Service this root created, for the operator who has to delete
+    one front without deleting the rest. The source Service is NOT listed here and was
+    never edited: `kubectl -n <ns> delete svc <name>-internal` plus a destroy of the address
+    and record is the whole rollback for one target.
+  EOT
+  value = {
+    for name, s in kubernetes_service_v1.internal_front :
+    name => "${s.metadata[0].namespace}/${s.metadata[0].name}"
+  }
+}
+
+output "internal_front_dns_hint" {
+  description = "The one obligation this root cannot satisfy for itself: fronts with no zone to publish them in"
+  value = (
+    var.internal_fronts_enabled && !var.internal_dns_enabled ? join("\n", [
+      for name, a in google_compute_address.internal_front : "${name}=${a.address} has no record"
+    ]) : null
+  )
+}

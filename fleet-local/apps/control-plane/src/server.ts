@@ -7,7 +7,9 @@ import { orgRoutes } from './routes/orgs.ts';
 import { chatRoutes } from './routes/chat.ts';
 import { a2aRoutes } from './routes/a2a.ts';
 import { aguiRoutes } from './routes/agui.ts';
+import { internalRoutes } from './routes/internal.ts';
 import { copilotKitMount } from './copilot/mount.ts';
+import { runsTimers, servesBrowser, servesClusterApi } from './roles.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
 import { startApprovalTimeoutSweep } from './hitl/timeout.ts';
@@ -26,6 +28,13 @@ async function build() {
 
   await app.register(authPlugin);
   app.get('/healthz', async () => ({ ok: true }));
+  if (servesClusterApi(config.role)) {
+    // The provisioner answers only this. It is registered before the browser block so a
+    // mis-typed /internal path cannot fall through to the SPA fallback below, which would
+    // answer a machine caller with index.html and a 200.
+    await app.register(internalRoutes);
+    return app;
+  }
   await app.register(authRoutes);
   await app.register(orgRoutes);
   await app.register(chatRoutes);
@@ -43,10 +52,10 @@ async function build() {
   // parser that no other route should inherit.
   await app.register(copilotKitMount);
 
-  if (config.spaRoot) {
+  if (config.spaRoot && servesBrowser(config.role)) {
     await app.register(fastifyStatic, { root: config.spaRoot, prefix: '/' });
     app.setNotFoundHandler((request, reply) => {
-      if (request.method === 'GET' && !request.url.startsWith('/api')) {
+      if (request.method === 'GET' && !request.url.startsWith('/api') && !request.url.startsWith('/internal')) {
         return reply.sendFile('index.html');
       }
       reply.code(404).send({ error: 'not found' });
@@ -57,20 +66,20 @@ async function build() {
 }
 
 async function main() {
-  await migrate();
+  // The provisioner owns no schema and no timers. Two processes calling migrate() on boot is a
+  // race on the same DDL, and the edge is the one that owns fleet_control.
+  if (servesBrowser(config.role)) await migrate();
   const app = await build();
-  const sweeper = startSweeper();
   // Same interval as the metering sweep, separate timer: an approval that never gets
   // answered is a stuck task, not a billing problem, and the two must not share an error
   // boundary.
-  const approvalSweep = startApprovalTimeoutSweep();
-  const qoderTokens = startQoderTokenLoop();
+  const timers = runsTimers(config.role, config.sweepMode)
+    ? [startSweeper(), startApprovalTimeoutSweep(), startQoderTokenLoop()]
+    : [];
   await app.listen({ port: config.port, host: config.host });
 
   const shutdown = async () => {
-    clearInterval(sweeper);
-    clearInterval(approvalSweep);
-    clearInterval(qoderTokens);
+    for (const timer of timers) clearInterval(timer);
     await app.close();
     await shutdownMetrics().catch(() => undefined);
     await close();

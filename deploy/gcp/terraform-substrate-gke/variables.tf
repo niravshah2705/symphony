@@ -57,6 +57,103 @@ variable "services_cidr" {
   default     = "10.24.0.0/20"
 }
 
+variable "internal_dns_enabled" {
+  description = <<-EOT
+    Create the private Cloud DNS zone that publishes internal front addresses to the VPC
+    (network.tf). Off by default: kind has no Cloud DNS, and on GKE the zone is only worth
+    its name servers once a workload outside the cluster — a Cloud Run control plane on
+    Direct VPC egress — has to dial a Service by name.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "internal_dns_suffix" {
+  description = <<-EOT
+    Zone suffix the fronts are published under, with its trailing dot ("fleet.internal." →
+    front names like provisioner.fleet.internal). Deliberately not "svc.cluster.local.":
+    claiming that in the VPC would make every in-VPC resolver answer for names that belong to
+    whichever cluster it points at, including clusters that do not have those Services.
+  EOT
+  type        = string
+  default     = "fleet.internal."
+
+  validation {
+    condition     = endswith(var.internal_dns_suffix, ".")
+    error_message = "internal_dns_suffix must be a fully qualified zone name ending in a dot."
+  }
+}
+
+variable "internal_fronts_enabled" {
+  description = <<-EOT
+    Provision the internal L4 fronts in internal_fronts.tf: a reserved VIP from the
+    subnet's PRIMARY range, a second Service cloning the workload's own selector, and a
+    record in the private zone. Off by default, and it must stay off against a kind
+    cluster — kind has no LB controller, so `type: LoadBalancer` sits at `<pending>`
+    forever and reads as deployed.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "internal_fronts" {
+  description = <<-EOT
+    One entry per Service the hosted edge must dial, keyed by the DNS label it gets under
+    internal_dns_suffix. `host` is the address taken from the front carve (16 + host →
+    10.10.0.<host>) and is stated rather than derived: changing it moves a live front,
+    which is destructive to every pool and cached record pointed at the old IP, so a new
+    front gets the next free host and no existing entry is ever renumbered.
+
+    Only the `service` is read from the cluster; the front never edits it. Point entries at
+    the REAL Service, not at an in-cluster alias: `flexprice-postgresql` is an ExternalName
+    alias of `flexprice-postgres` created by fleet-local/scripts/setup/s03-litellm.sh, and
+    an alias has no selector to clone.
+
+    Hosts .16-.63 belong to this root; .64 upward belongs to ../terraform-flexprice, whose
+    own fronts live there because that root owns the `flexprice` Namespace object. A front
+    created here into a Namespace another root owns is deleted by that root's destroy and
+    then fails to reapply, which is a worse failure than two files.
+  EOT
+  type = map(object({
+    namespace    = string
+    service      = string
+    host         = number
+    front_labels = optional(map(string), {})
+  }))
+  default = {
+    # The cluster-mutation leg: the only thing the edge needs kubectl/helm for.
+    provisioner = { namespace = "fleet-system", service = "fleet-provisioner", host = 16 }
+    # Admin API: per-tenant virtual keys, teams, budgets. Not covered by the agentgateway
+    # front, which sits in front of the LLM data path only.
+    litellm = { namespace = "litellm", service = "litellm", host = 17 }
+    # Langfuse is deliberately absent. GKE installs no Langfuse — it is a client of the
+    # hosted service (docs/LANGFUSE_LOCAL_TO_GKE.md), so Analytics dials its public HTTPS
+    # URL and there is no in-cluster Service to front. A front here would point at the
+    # fleet-local kind cluster's `langfuse-web` Service, which does not exist on GKE.
+    # OTLP metrics push, and the PromQL the cost reconciler runs.
+    otel-collector = { namespace = "otel-system", service = "opentelemetry-collector", host = 19 }
+    prometheus     = { namespace = "otel-system", service = "prometheus", host = 20 }
+    # kagent-controller:8083 is deliberately absent. Fronting it would widen an
+    # impersonation boundary (the controller parses the Bearer JWT without verifying the
+    # signature) and its NetworkPolicy admits by pod/namespace selector only, so an LB
+    # path is silently dropped anyway. The A2A/AG-UI hops stay on the in-cluster leg.
+  }
+
+  validation {
+    condition = alltrue([
+      for name, f in var.internal_fronts : can(regex("^[a-z][a-z0-9-]{0,62}$", name))
+    ])
+    error_message = "Every internal_fronts key must be a DNS label: lowercase, hyphens, no dots (the zone suffix is appended)."
+  }
+
+  validation {
+    condition = alltrue([
+      for name, f in var.internal_fronts : f.host >= 16 && f.host <= 63
+    ])
+    error_message = "This root allocates internal front VIPs from host 16 to 63 of the carve; 64 and above belong to terraform-flexprice, and a shared host is two fronts on one address."
+  }
+}
+
 variable "cert_email" {
   description = "Email address for ACME / Let's Encrypt certificates"
   type        = string

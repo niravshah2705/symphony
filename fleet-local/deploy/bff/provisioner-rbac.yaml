@@ -1,0 +1,33 @@
+# The identity that actually mutates the cluster. Mirrors deploy/bff/rbac.yaml for now —
+# cluster-admin, because this prototype has no scoped role yet (the comments there list what
+# it must be narrowed to). The split's point is not that this SA is weaker than fleet-bff's
+# today; it is that after the migration exactly one workload holds it, and that workload is
+# not the one facing the public internet.
+#
+# Once fleet-bff runs on Cloud Run as role=edge it needs NO kubernetes RBAC at all: the
+# delegation route here is guarded by a bearer token, and every verb the edge uses is
+# enumerated in src/routes/internal.ts. Shrinking fleet-bff's own binding to nothing is the
+# follow-up phase; until it lands, both SAs can reach the cluster and this file is the
+# forward-looking half of the split rather than the enforcing one.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-provisioner
+  namespace: fleet-system
+  # On hosted GKE this is the SA the in-cluster leg runs as; no GCP identity is bound to
+  # it. The edge authenticates to the kube-apiserver never — it authenticates to THIS
+  # service with FLEET_PROVISIONER_TOKEN, which is why the token is a secret and the
+  # service is cluster-internal only.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fleet-provisioner-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: fleet-provisioner
+    namespace: fleet-system

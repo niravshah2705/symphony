@@ -10,11 +10,12 @@
 // old routing, and reads as switched on.
 //
 // The second half is scope. Egress changes the SOURCE IP of everything the
-// service sends into the VPC range, so a block that leaked onto a second service
-// would move traffic nobody reviewed. Today the gateway is the only one, on
-// purpose — the ateapi front this was meant to reach is still headless, so no
-// other workload has a reason to be on the VPC; this file pins that so widening
-// it stays a decision rather than a copy-paste.
+// service sends into the VPC range, so a block that leaked onto another service
+// would move traffic nobody reviewed. Two services are on the VPC today: the
+// gateway (substrate control-plane addresses) and the fleet BFF edge, which
+// joined when its upstreams became internal L4 fronts — a Cloud Run instance
+// cannot dial a ClusterIP. This file pins the set so widening it stays a
+// decision rather than a copy-paste.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -127,19 +128,27 @@ test('egress, network and subnetwork all come from variables, not literals', () 
   assert.match(block[0], /subnetwork\s*=\s*var\.vpc_subnet\b/);
 });
 
-test('only the gateway has egress, and enabling it requires both names', () => {
+test('only the gateway and the fleet edge have egress, and enabling it requires both names', () => {
   const withEgress = Object.entries(services).filter(([, body]) => /vpc_access/.test(body)).map(([name]) => name);
-  assert.deepEqual(withEgress, ['gateway'], `Direct VPC egress leaked onto: ${withEgress.join(', ')}`);
-  // Every service in the root, not just cloud_run.tf's three: the other thirteen
-  // live in their own files, and a block copied into one of them would not show
-  // up in the check above.
+  assert.deepEqual(withEgress, ['gateway'], `Direct VPC egress leaked onto a cloud_run.tf service: ${withEgress.join(', ')}`);
+  // Every service in the root, not just cloud_run.tf's: the others live in their own files, and
+  // a block copied into one of them would not show up in the check above. Exactly two may join,
+  // and each has a reason written where it is declared — the gateway for the substrate
+  // control-plane addresses, fleet_bff_service.tf because every internal front (P2) lives in the
+  // subnet's primary range and a Cloud Run instance is off-node. A third entry means someone
+  // found a destination; it should arrive with that sentence, not as a copy-paste.
   const all = fs.readdirSync(TF).filter((f) => f.endsWith('.tf'));
   const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f)));
-  assert.deepEqual(joinsVpc, ['cloud_run.tf'], `another file joined the VPC: ${joinsVpc.join(', ')}`);
+  assert.deepEqual(joinsVpc, ['cloud_run.tf', 'fleet_bff_service.tf'], `unexpected file joined the VPC: ${joinsVpc.join(', ')}`);
   assert.equal(
     (cloudRunTf.match(/^\s+network_interfaces \{/gm) || []).length,
     1,
-    'exactly one service may join the VPC until an internal front for ateapi exists',
+    'exactly one service in cloud_run.tf may join the VPC until an internal front for ateapi exists',
+  );
+  assert.equal(
+    (tfFile('fleet_bff_service.tf').match(/^\s+network_interfaces \{/gm) || []).length,
+    1,
+    'the fleet edge joins once, with the same network and subnetwork names as the gateway',
   );
   const lifecycle = /lifecycle \{([\s\S]*?)\n  \}/.exec(services.gateway);
   assert.ok(lifecycle, 'the gateway resource lost its lifecycle block');

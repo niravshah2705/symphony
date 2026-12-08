@@ -6,6 +6,9 @@ instead of adopting them. There is no import pass, no `terraform state rm`, and
 no `gke_allow_destroy` gate — if you find yourself looking for one of those, stop
 and check which state prefix you are pointed at.
 
+> Dry-run reference: the `fleet-gcp/scripts/setup/` steps s01–s03 print every command
+> in this runbook's order (probes execute, mutations are printed — run them yourself).
+
 ## 1. Init with the remote bucket
 
 ```bash

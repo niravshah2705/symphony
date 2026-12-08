@@ -1,0 +1,85 @@
+# The cluster leg of a split control plane (roles.ts). Same image as fleet-bff — the
+# role is configuration, not a build variant, so there is one artifact to pin and one
+# Dockerfile that bundles helm and kubectl. FLEET_ROLE=cluster makes this Deployment
+# serve exactly two routes: POST /internal/cluster/exec (kubectl and helm) and POST
+# /internal/cluster/a2a (the kagent turn relay — see kagent/relay.ts for why the edge
+# cannot dial :8083 itself, and the NetworkPolicy that already admits this pod).
+#
+# It is separate from fleet-bff because it is the workload that holds the privileged
+# ServiceAccount. The hosted edge (role=edge, Cloud Run) answers browsers and holds no
+# kube credential at all; everything it mutates crosses here. That is the same reason the
+# repo keeps services/provisioner out of the gateway (deploy/gcp/provisioner.tf).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-provisioner
+  namespace: fleet-system
+  labels:
+    app: fleet-provisioner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fleet-provisioner
+  template:
+    metadata:
+      labels:
+        app: fleet-provisioner
+    spec:
+      serviceAccountName: fleet-provisioner
+      containers:
+        - name: provisioner
+          image: fleet-bff:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          # The same env surface as the BFF: config.ts requires the same names whatever
+          # the role, so a divergent Secret list fails at boot here rather than mid-rotation.
+          # FLEET_PROVISIONER_TOKEN arrives from fleet-bff-env with the rest — both legs
+          # read the one key, which is why rotation is a single edit and a rollout of both.
+          envFrom:
+            - configMapRef:
+                name: fleet-bff-config
+            - secretRef:
+                name: fleet-bff-env
+          env:
+            - name: FLEET_ROLE
+              value: cluster
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleet-provisioner
+  namespace: fleet-system
+  # ClusterIP is correct for in-cluster callers and unreachable from Cloud Run: the secondary
+  # ranges are never routed off-node. The hosted edge reaches this through
+  # `fleet-provisioner-internal`, created by deploy/gcp/terraform-substrate-gke/internal_fronts.tf
+  # (front key `provisioner`, VIP .16 of the carve, published as provisioner.fleet.internal).
+  # This Service is NOT edited by that front — the front is a second object with the same
+  # selector, so kind keeps working and rollback destroys one object.
+spec:
+  selector:
+    app: fleet-provisioner
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
