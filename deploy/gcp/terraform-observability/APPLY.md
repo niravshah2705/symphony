@@ -337,6 +337,25 @@ authoritative:
 | `OBSERVABILITY_NAMESPACE` / `OBSERVABILITY_AGENTEVALS_NAMESPACE` | `var.namespace` / `var.agentevals_namespace` | defaults `telemetry` / `agentevals` |
 | `OBSERVABILITY_GRAFANA_SECRET_NAME` / `OBSERVABILITY_AGENTEVALS_SECRET_NAME` | the k8s Secret the mirror step writes | must equal `var.grafana_admin_secret_name` / `var.agentevals_judge_secret_name` |
 
+**This fleet's current state (2026-12-08).** `OBSERVABILITY_STACK_ENABLED=true` is set, so the master
+gate is open and the next `observability_reconcile` run creates the pool, the two namespaces, the
+Secret containers and the five releases. Every other row above stays unset on purpose: the front, the
+Direct VPC egress pair, the VPC network/subnet/CIDR triple and the judge remain dark, so
+`telemetry_front_enabled`, `telemetry_vpc_egress_enabled`, `agentevals_enabled` keep their module
+defaults and §5's pairing is still ahead of this fleet. Two consequences of opening the gate:
+
+- The module default is **still** `stack_enabled = false`. Enablement lives in this table, not in
+  `variables.tf`, because a default of `true` would make every deployment of this repository pay for
+  an always-on tainted pool, and because the destroy-block step's advice ("check the variable first")
+  is only correct while an unset variable means the plane is absent rather than the plane intended.
+- The first run after the gate opens is expected to fail at *Mirror the Secret Manager values into the
+  cluster*, not at the apply: this root creates the containers, and nothing has seeded the Grafana
+  pair yet. §2 is the seeding step; run it once, then re-dispatch.
+- Alerting stays dark even with the gate open. `var.alertmanager_receiver_url` is not one of the rows
+  above — the job never forwards it — so the routes terminate in the named `blackhole` receiver until
+  an operator applies this root with that `-var` (or adds the forwarding, which is a change to the job
+  and to the table above, not a value to paste once).
+
 Chart and image pins are **not** variables here: they are the module defaults, and
 `deploy/gcp/observability-infra.test.js` asserts each pin against what fleet-local installs. A bump is
 a commit, reviewed with the parity test, not a repository variable that leaves cloud and kind running

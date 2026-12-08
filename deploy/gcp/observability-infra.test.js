@@ -1064,6 +1064,22 @@ test('the docs this root leans on still state the facts its comments assert', ()
   assert.ok(read('docs', 'OBSERVABILITY_LOCAL_TO_GKE.md').includes('## '), 'the parity map must exist — README.md links to it, and docs/OBSERVABILITY_LOCAL_TO_GKE.md is where every deliberate divergence is recorded');
 });
 
+// The plane is live on the reference fleet (OBSERVABILITY_STACK_ENABLED=true, 2026-12-08), so the
+// two facts that make that sentence safe have to stay true: the enable switch is a repository
+// variable, and the module default is still off. If either moves, every fleet that pulls this
+// repository either silently inherits a tainted always-on pool plus three stateful stores, or loses
+// the plane on a run whose operator meant to update it.
+test('enablement is a repository variable, and the module default stays off', () => {
+  assert.equal(varDefault('stack_enabled'), false, 'var.stack_enabled must default to false: enablement is the operator\'s variable, not a value in this repository');
+  const forwarded = obsJob.match(/\[ -n "\$\{STACK_ENABLED:-\}" \] +&& ARGS="\$ARGS -var=stack_enabled=\$STACK_ENABLED"/);
+  assert.ok(forwarded, 'the job must forward stack_enabled only when the variable is set, so an unset one leaves the module default authoritative');
+  assert.ok(!/STACK_ENABLED: \$\{\{ vars\.OBSERVABILITY_STACK_ENABLED \|\|/.test(obsJob), 'no workflow-side default for the master gate: `|| true` would enable the plane in every fleet that never set the variable');
+  assert.ok(applyMd.includes('OBSERVABILITY_STACK_ENABLED=true'), 'APPLY.md §10 must record that this fleet has opened the gate — an operator reading the runbook cannot otherwise tell a dark fleet from a live one');
+  assert.ok(/telemetry_front_enabled[\s\S]{0,200}?agentevals_enabled/.test(applyMd.slice(applyMd.indexOf('OBSERVABILITY_STACK_ENABLED=true'))), 'APPLY.md must also name what stays unset (front, egress pair, judge): those are the rows §5 still has to pair');
+  assert.ok(read('deploy', 'gcp', 'terraform-observability', 'README.md').includes('OBSERVABILITY_STACK_ENABLED'), 'README points at the variable rather than at a default');
+  assert.ok(!/ALERTMANAGER/.test(obsJob), 'the job does not forward var.alertmanager_receiver_url; if that changes, APPLY.md §10 and the dark-Alertmanager sentence in README both need editing');
+});
+
 // --- 9. the CI job ------------------------------------------------------------
 
 const obsJob = workflow.slice(workflow.indexOf('\n  observability_reconcile:'));

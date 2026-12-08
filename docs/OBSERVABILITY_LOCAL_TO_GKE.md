@@ -112,6 +112,13 @@ The four decisions that are *this* root's, not a translation of a local file:
   `fleet-local/deploy/charts/kagent-tenant/ci/values-fleet.yaml:91-96` spells the
   local form.
 
+**Enablement state, so a reader knows which side of the table is live.** `var.stack_enabled` stays
+`false` in the module, and the plane is turned on by the repository variable
+`OBSERVABILITY_STACK_ENABLED` — set to `true` on the reference fleet on 2026-12-08, with the front,
+the Direct VPC egress pair and the judge still unset. A deployment that never sets the variable
+therefore matches the left column of every row below, byte for byte; the right column describes the
+reference fleet. `deploy/gcp/terraform-observability/APPLY.md` §10 is the per-variable list.
+
 ## 3. Parity map — every local area versus its GKE counterpart
 
 | Area | fleet-local | GKE | Verdict |
