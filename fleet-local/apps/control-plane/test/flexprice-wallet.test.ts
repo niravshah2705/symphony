@@ -81,3 +81,40 @@ test('flexpriceStep mints its own wallet when only foreign wallets are listed', 
   assert.equal(sub.body.currency, 'INR');
   assert.equal(sub.body.billing_period, 'MONTHLY');
 });
+
+// The metering sweeper stamps events with external_customer_id = sessions.org_id, a uuid
+// column Postgres normalises to lowercase. If onboarding keys the customer on a different
+// spelling of the same org — a mixed-case id, or a legacy slug != id — Flexprice's Revenue
+// rollup cannot join the usage to the customer and it falls into "Unknown", while the
+// per-customer Analytics tab still resolves it and hides the mismatch. The step must adopt
+// the canonical uuid the org step returned, not the raw ctx.orgId handed to the machine.
+test('flexpriceStep keys the customer on the canonical org UUID from the org step, not ctx.orgId', async (t) => {
+  const canonical = '08a25e64-b1ad-4b80-9c00-000000000000';
+  const stale = '08A25E64-B1AD-4B80-9C00-000000000000';
+  const calls = stubWalletApi(t, {
+    '/v1/customers': { items: [] },
+    '/v1/wallets': { items: [FOREIGN] },
+    '/v1/subscriptions': { items: [] },
+    'POST /v1/customers': { id: 'cust_new', external_id: canonical },
+    'POST /v1/wallets': MINE,
+    'POST /v1/subscriptions': { id: 'subs_new' },
+  });
+
+  const result = await flexpriceStep({
+    orgId: stale,
+    orgName: 'tesaa',
+    results: { org: { orgId: canonical }, plan: { planId: 'plan_named' } },
+  } as never);
+
+  assert.equal(result.externalId, canonical);
+
+  // Both the lookup and the create must carry the canonical uuid so the metered usage joins
+  // to this customer; the stale spelling must appear nowhere.
+  const lookup = calls.find((c) => c.method === 'GET' && c.path.startsWith('/v1/customers?'));
+  assert.ok(lookup, 'expected a customer lookup');
+  assert.ok(lookup.path.includes(`external_id=${canonical}`), `lookup used ${lookup.path}`);
+  const create = calls.find((c) => c.method === 'POST' && c.path === '/v1/customers');
+  assert.ok(create, 'expected a customer create');
+  assert.equal(create.body.external_id, canonical);
+  assert.notEqual(create.body.external_id, stale, 'the customer keyed on the stale ctx.orgId');
+});
