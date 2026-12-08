@@ -87,7 +87,16 @@ function contextFields(meta) {
 
 /** Cloud Logging jumps from a line to its trace only given a trace resource name. */
 function withTraceLink(fields) {
-  const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT || '';
+  // GCP_PROJECT_ID is the name a deployment sets: it is the key in the shared env
+  // map (deploy/gcp/terraform/locals.tf common_env) and what CONFIG.GCP reads
+  // first. Neither GOOGLE_CLOUD_PROJECT nor GCP_PROJECT is exported by anything in
+  // deploy/gcp, CI, or fleet-local — they are names the Google client libraries
+  // honour — so the old chain resolved to '' on every deployed service, and each
+  // line carried a traceId with no jump to its trace. They stay as fallbacks for an
+  // operator who does export one. Resolved per line rather than from
+  // CONFIG.GCP.projectId: that map freezes at module load, so anything setting the
+  // id after requiring shared-core — every test in this package — would link nothing.
+  const project = process.env.GCP_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT || '';
   return fields.traceId && project
     ? { ...fields, [TRACE_FIELD]: `projects/${project}/traces/${fields.traceId}` }
     : fields;

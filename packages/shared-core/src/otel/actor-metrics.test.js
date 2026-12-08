@@ -102,10 +102,21 @@ test('empty project/user identifiers are omitted from every datapoint', async ()
   }
 });
 
-test('disabled exporter does not read the session, log, or make a network call', async () => {
-  const exporter = createActorMetrics({ endpoint: '', fetchImpl: () => assert.fail('network'),
-    log: () => assert.fail('log') });
+test('an unset endpoint never reads the session or reaches the network, and says so once', async () => {
+  const logs = [];
+  const exporter = createActorMetrics({ endpoint: '   ', fetchImpl: () => assert.fail('network'),
+    log: (...args) => logs.push(args) });
+  assert.equal(exporter.configured, false);
   assert.equal(await exporter.emit(null), false);
+  assert.equal(await exporter.emit(session(), BASE * 1000), false);
+  assert.deepEqual(logs, [['actor_metrics_export_unconfigured',
+    { requiredEnv: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT' }]]);
+});
+
+test('a configured exporter reports itself and stays silent', async () => {
+  const { exporter } = capture();
+  assert.equal(exporter.configured, true);
+  assert.equal(await exporter.emit(session(), BASE * 1000), true);
 });
 
 test('defaults use the operator endpoint and Date.now', async () => {

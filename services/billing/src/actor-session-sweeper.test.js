@@ -19,8 +19,11 @@ function fixture(overrides = {}) {
       getActorSession: () => row,
       updateActorSession: (_id, patch) => {
         row = row.status === 'CLOSED' ? {
-          ...row, metered: row.metered || patch.metered,
-          metricsExported: row.metricsExported || patch.metricsExported,
+          ...row,
+          metered: Boolean(row.metered || patch.metered),
+          metricsExported: Boolean(row.metricsExported || patch.metricsExported),
+          metricsSkipped: row.metricsSkipped || patch.metricsSkipped || '',
+          metricsAttempts: Math.max(Number(row.metricsAttempts) || 0, Number(patch.metricsAttempts) || 0),
         }
           : { ...row, ...patch };
         return row;
@@ -93,4 +96,77 @@ test('invalid grace or clock is refused, not an immediate mass close', async () 
     await assert.rejects(sweepActorSessions({ ...fixture(), graceSeconds }), TypeError);
   }
   await assert.rejects(sweepActorSessions({ ...fixture(), now: 'bad' }), TypeError);
+});
+
+test('an unconfigured OTLP endpoint skips once and still books the money', async () => {
+  const deps = fixture();
+  const emits = [];
+  const first = await sweepActorSessions({
+    ...deps,
+    metrics: { configured: false, emit: async (session) => { emits.push(session); return false; } },
+  });
+  assert.equal(first.settled, 1);
+  assert.equal(deps.recorded.length, 1);
+  assert.deepEqual(emits, []);
+  assert.equal(first.metricsPending, 0);
+  assert.equal(first.metricsDropped, 1);
+  assert.equal(deps.row().metricsSkipped, 'otel_endpoint_unset');
+  assert.equal(Boolean(deps.row().metricsExported), false);
+  const second = await sweepActorSessions(deps);
+  assert.equal(second.metricsRetried, 0);
+  assert.equal(second.metricsDropped, 0);
+  assert.equal(second.deferred, 0);
+  assert.equal(deps.recorded.length, 1);
+});
+
+test('a flapping endpoint caps retries and drains the queue instead of retrying forever', async () => {
+  const deps = fixture();
+  let emits = 0;
+  const metrics = { configured: true, emit: async () => { emits += 1; return false; } };
+  for (const now of [1794000400, 1794000700, 1794001000, 1794001300, 1794001600, 1794001900]) {
+    const result = await sweepActorSessions({ ...deps, now, metrics, maxAttempts: 5 });
+    assert.ok(result.metricsPending + result.metricsDropped >= 1);
+  }
+  assert.equal(emits, 5);
+  assert.equal(deps.row().metricsAttempts, 5);
+  assert.equal(deps.row().metricsSkipped, 'export_attempts_exhausted');
+  const drained = await sweepActorSessions({ ...deps, now: 1794009999, metrics });
+  assert.equal(drained.retried, 0);
+  assert.equal(drained.metricsRetried, 0);
+  assert.equal(drained.metricsPending, 0);
+  assert.equal(drained.metricsDropped, 0);
+});
+
+test('backlog beyond the per-tick cap is deferred and picked up next tick', async () => {
+  const rows = [0, 1, 2, 3, 4].map((index) => ({
+    id: `session-${index}`, agentId: `actor-${index}`, orgId: 'org-1', tier: 'standard-1v1g',
+    startedAt: 1794000000, lastSeenAt: 1794000090, stoppedAt: 1794000090, durationSeconds: 90,
+    hourlyRateTokenCredits: 0, status: 'CLOSED', metered: true, metricsExported: false,
+  }));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const sweep = (maxSessions) => sweepActorSessions({
+    now: 1794000400,
+    maxSessions,
+    metrics: { configured: true, emit: async () => true },
+    store: {
+      listActorSessions: () => [...byId.values()],
+      getActorSession: (id) => byId.get(id),
+      updateActorSession: (id, patch) => {
+        const row = byId.get(id);
+        Object.assign(row, patch);
+        return row;
+      },
+    },
+  });
+  const first = await sweep(2);
+  assert.equal(first.metricsRetried, 2);
+  assert.equal(first.deferred, 3);
+  assert.equal([...byId.values()].filter((row) => !row.metricsExported).length, 3);
+  const second = await sweep(2);
+  assert.equal(second.metricsRetried, 2);
+  assert.equal(second.deferred, 1);
+  const third = await sweep(2);
+  assert.equal(third.metricsRetried, 1);
+  assert.equal(third.deferred, 0);
+  assert.equal([...byId.values()].filter((row) => !row.metricsExported).length, 0);
 });
