@@ -15,7 +15,13 @@ function isConflict(err: unknown): boolean {
 export const flexpriceStep: StepExecutor = async (ctx) => {
   const planId = ctx.results.plan?.planId as string | undefined;
   if (!planId) throw new Error('flexprice step: plan step result missing');
-  const externalId = customerId(ctx.orgId);
+  // Keep the canonical org UUID the `org` step adopted from the DB rather than the raw
+  // `ctx.orgId` handed to the machine. Postgres normalises a uuid column, so a mixed-case
+  // or legacy `slug != id` id would key the customer on a different string than the
+  // `external_customer_id` the metering sweeper stamps from `sessions.org_id`; Flexprice's
+  // Revenue rollup then cannot join the usage to the customer and it falls into "Unknown".
+  const orgId = (ctx.results.org?.orgId as string | undefined) ?? ctx.orgId;
+  const externalId = customerId(orgId);
   const customer = await flexprice.findOrCreateCustomer(externalId, ctx.orgName);
 
   // listWallets is scoped to this customer (the API does not scope it — see the client).
