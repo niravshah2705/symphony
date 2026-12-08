@@ -343,6 +343,21 @@ test('the shared store is Retain-backed and expandable, and destroy cannot take 
   assert.match(block(variablesTf, 'variable "postgres_size"'), /default\s*=\s*"20Gi"/);
 });
 
+test('the postgres exec probes pass pg_isready a flag set it actually accepts', () => {
+  // pg_isready has -h for the host and no -i. With "-i localhost" every probe
+  // invocation exits "invalid option", so a healthy database never turns Ready,
+  // liveness restarts it on a loop, the db-init Job waits forever on the empty
+  // Service endpoints, and the litellm-migrations pre-install hook dies with
+  // BackoffLimitExceeded (the CI apply of 2026-12-08).
+  const probes = storesTf.match(/(readiness|liveness)Probe = \{[\s\S]*?\n            \}/g) ?? [];
+  assert.equal(probes.length, 2, 'the StatefulSet must carry both exec probes');
+  for (const probe of probes) {
+    assert.match(probe, /"pg_isready"/);
+    assert.match(probe, /"-h",\s*"localhost"/);
+    assert.doesNotMatch(probe, /"-i"/, 'pg_isready has no -i option: the probe can never pass');
+  }
+});
+
 // --- Placement and posture ----------------------------------------------------
 
 test('every pod this root creates selects and tolerates the dedicated pool', () => {
