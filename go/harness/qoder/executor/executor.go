@@ -4,16 +4,18 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
 	"github.com/niravshah2705/symphony/go/harness/qoder/config"
 	"github.com/niravshah2705/symphony/go/harness/qoder/internal/adapter"
+	"github.com/niravshah2705/symphony/go/harness/qoder/internal/driver"
 	runtimea2a "github.com/niravshah2705/symphony/go/harness/runtime/a2a"
 	"github.com/niravshah2705/symphony/go/harness/runtime/continuation"
+	"github.com/niravshah2705/symphony/go/pkg/logging"
 )
 
 // Config is the input to New.
@@ -39,18 +41,24 @@ func New(ctx context.Context, cfg Config) (a2asrv.AgentExecutor, io.Closer, erro
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Qoder Harness: %w", err)
 	}
-	validateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if err := runner.Validate(validateCtx); err != nil {
-		_ = runner.Close()
+	parsed, _, err := config.Load(cfg.ConfigJSON)
+	if err != nil {
 		return nil, nil, err
+	}
+	if err := runner.Validate(ctx); err != nil {
+		// A BYO Harness pins its CLI in the image, not in the bundle, so this probe asserts
+		// nothing the configuration claims. Losing it to a cold sandbox would otherwise fail
+		// the wake: the process never reaches the A2A listener, the readiness probe expires,
+		// and kagent reports the turn as refused rather than slow. The first turn still runs
+		// the same CLI and reports a genuine install fault.
+		if parsed.StrictVersion || !errors.Is(err, driver.ErrProbeInterrupted) {
+			_ = runner.Close()
+			return nil, nil, err
+		}
+		logging.FromContext(ctx).WarnContext(ctx, "CLI version probe did not finish; continuing",
+			"error", err, "executable", "qodercli")
 	}
 	store, err := continuation.New(cfg.DataDir+"/adapter", "qoder", validateContinuationID)
-	if err != nil {
-		_ = runner.Close()
-		return nil, nil, err
-	}
-	parsed, _, err := config.Load(cfg.ConfigJSON)
 	if err != nil {
 		_ = runner.Close()
 		return nil, nil, err

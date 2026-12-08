@@ -2,10 +2,12 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/niravshah2705/symphony/go/harness/internal/attachmentstest"
 	"github.com/niravshah2705/symphony/go/harness/qoder/config"
@@ -202,6 +204,37 @@ func TestRunPlacesAttachmentsInTheWorkspace(t *testing.T) {
 			}
 			return string(raw)
 		})
+}
+
+// A CLI that never answers must read as an interrupted probe, not as a broken install: the
+// executor keeps booting on that distinction, because the alternative is a wake that expires
+// with a refused turn and no hint that the sandbox was merely slow.
+func TestValidateReportsAnInterruptedProbe(t *testing.T) {
+	budget := versionProbeBudget
+	versionProbeBudget = 100 * time.Millisecond
+	t.Cleanup(func() { versionProbeBudget = budget })
+	start := time.Now()
+	err := newDriver(stubCLI(t, "sleep 30")).Validate(context.Background())
+	if !errors.Is(err, ErrProbeInterrupted) {
+		t.Fatalf("err = %v, want ErrProbeInterrupted", err)
+	}
+	// The whole point of the sentinel is a bounded wake, so the wall clock is part of the claim:
+	// a probe that reports interruption only after its child has finished is no bound at all.
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Validate returned after %v, want the probe bounded near its %v deadline", elapsed, versionProbeBudget)
+	}
+}
+
+// A CLI that answers and refuses is a real install fault, so it must not carry the sentinel —
+// a boot may not continue past it.
+func TestValidateDoesNotCallAFastFailureInterrupted(t *testing.T) {
+	err := newDriver(stubCLI(t, "echo 'not installed' >&2; exit 3")).Validate(context.Background())
+	if err == nil {
+		t.Fatal("Validate accepted a CLI that refused")
+	}
+	if errors.Is(err, ErrProbeInterrupted) {
+		t.Fatalf("err = %v must not read as an interrupted probe", err)
+	}
 }
 
 func shellQuote(s string) string {

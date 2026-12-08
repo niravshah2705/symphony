@@ -46,14 +46,31 @@ func New(cfg Config) *Driver {
 	return &Driver{runtime: cfg.Runtime, workspace: cfg.Workspace, environment: cfg.Environment}
 }
 
+// ErrProbeInterrupted is the version probe ending because its deadline expired rather than
+// because the CLI rejected it. It is separate so a boot can tell a slow sandbox from a broken
+// image: the actor's wake window is measured in tens of seconds, and a cold Node CLI can spend
+// all of it here.
+var ErrProbeInterrupted = errors.New("CLI version probe interrupted")
+
+// versionProbeBudget bounds the version probe inside a wake that must reach readiness in
+// seconds. A test shrinks it; production reads the constant.
+var versionProbeBudget = 15 * time.Second
+
 // Validate confirms the native CLI is installed and, when strict, at the pinned version.
 func (d *Driver) Validate(ctx context.Context) error {
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, versionProbeBudget)
 	defer cancel()
 	checkCmd := exec.CommandContext(checkCtx, d.runtime.Executable, "--version")
 	checkCmd.Env = d.environment
+	// Without a WaitDelay the deadline does not bound the probe: killing the CLI leaves any
+	// child it spawned holding the output pipe, and CombinedOutput blocks until that closes.
+	checkCmd.WaitDelay = 2 * time.Second
 	out, err := checkCmd.CombinedOutput()
 	if err != nil {
+		if checkCtx.Err() != nil {
+			return fmt.Errorf("%w: validate %s install: %w: %s", ErrProbeInterrupted,
+				d.runtime.Executable, err, strings.TrimSpace(string(out)))
+		}
 		return fmt.Errorf("validate %s install: %w: %s", d.runtime.Executable, err, strings.TrimSpace(string(out)))
 	}
 	if d.runtime.StrictVersion && !strings.Contains(string(out), d.runtime.ExpectedVersion) {
