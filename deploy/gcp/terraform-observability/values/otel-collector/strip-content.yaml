@@ -1,0 +1,33 @@
+# Merged into the collector release only when var.capture_content == false, which is the
+# default: on a multi-tenant plane, prompt and completion payloads must not be written
+# into a second store that has a different retention window (var.trace_retention, 72h) and
+# a different access list from the one the tenant agreed to.
+#
+# This is redaction in transit, not producer-side capture control: the kagent/substrate
+# capture flag (config.runtimeDefaults.telemetry.captureContent) still decides whether the
+# attributes are emitted at all. What this block guarantees is that when they are, they
+# stop at Tempo and Cloud Trace rather than also landing in a durable trace store.
+config:
+  processors:
+    transform/redact_prompt_content:
+      # ignore rather than prop: a span whose attributes are a different shape than
+      # expected should reach the store, not fail the pipeline.
+      error_mode: ignore
+      trace_statements:
+        - context: span
+          statements:
+            # The GenAI semantic-convention payload keys, plus the chatml-shaped attribute
+            # fleet's own metering writes (packages/shared-core/src/otel/agent-telemetry.js).
+            - delete_key(span.attributes, "gen_ai.input.messages")
+            - delete_key(span.attributes, "gen_ai.output.messages")
+            - delete_key(span.attributes, "gen_ai.prompt")
+            - delete_key(span.attributes, "gen_ai.completion")
+            - delete_key(span.attributes, "gen_ai.tool.call.arguments")
+            - delete_key(span.attributes, "gen_ai.tool.call.result")
+  service:
+    pipelines:
+      traces:
+        # A list replaces rather than appends under helm's merge, so this restates base.yaml
+        # with the redactor inserted: limiter first (it is the shed point), redact before the
+        # exporter batch sees the span.
+        processors: [memory_limiter, transform/redact_prompt_content, batch]

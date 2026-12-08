@@ -66,6 +66,36 @@ test('logger: LOG_FORMAT=json emits one Cloud Logging-shaped record per line', (
   assert.deepEqual(record.meta, { upstream: 'openrouter', attempt: 2 });
 });
 
+test('logger: the deployed project name alone produces the trace link', (t) => {
+  // This is the shape a Cloud Run service actually has. common_env sets
+  // GCP_PROJECT_ID and nothing sets GOOGLE_CLOUD_PROJECT, so a logger that
+  // resolved only the latter emitted a traceId with no
+  // logging.googleapis.com/trace — a trace that exists and a log line that
+  // cannot jump to it, which reads as "Langfuse lost the run".
+  process.env.LOG_FORMAT = 'json';
+  process.env.GCP_PROJECT_ID = 'fleet-prod';
+  t.after(() => {
+    delete process.env.LOG_FORMAT;
+    delete process.env.GCP_PROJECT_ID;
+  });
+  const [line] = capture(t, () => log.withContext({ traceparent: TP }).info('stage finished'));
+  const record = JSON.parse(line);
+  assert.equal(record.traceId, TRACE_ID);
+  assert.equal(record['logging.googleapis.com/trace'], `projects/fleet-prod/traces/${TRACE_ID}`);
+  // And the order is a precedence, not a union: an operator who exported a
+  // different project under the library name must not silently relink lines.
+  process.env.GOOGLE_CLOUD_PROJECT = 'other-project';
+  const [wins] = capture(t, () => log.withContext({ traceparent: TP }).info('still fleet-prod'));
+  assert.match(wins, /projects\/fleet-prod\/traces\//);
+  delete process.env.GOOGLE_CLOUD_PROJECT;
+  // No name at all is no link — a fabricated project id would be worse, because
+  // it renders as a trace that 404s in every UI.
+  delete process.env.GCP_PROJECT_ID;
+  const [bare] = capture(t, () => log.withContext({ traceparent: TP }).info('unlinked'));
+  assert.equal(JSON.parse(bare)['logging.googleapis.com/trace'], undefined);
+  assert.equal(JSON.parse(bare).traceId, TRACE_ID);
+});
+
 test('logger: a credential in the meta payload stays masked in both formats', (t) => {
   const secret = { openrouterApiKey: 'sk-or-v1-secret', githubToken: 'ghp_secret', ok: 'visible' };
   process.env.LOG_FORMAT = 'json';

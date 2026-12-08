@@ -9,9 +9,23 @@ function createActorMetrics({
   log = console.warn,
 } = {}) {
   let pending = Promise.resolve();
+  let announced = false;
+  const configured = Boolean(String(endpoint).trim());
 
   function failed() {
     try { log?.('actor_metrics_export_failed'); } catch {}
+    return false;
+  }
+
+  // An unset endpoint used to fail in silence: every emit returned false, so the
+  // sweeper re-queued CLOSED sessions forever and the metering gap never surfaced.
+  function unconfigured() {
+    if (!announced) {
+      announced = true;
+      try {
+        log?.('actor_metrics_export_unconfigured', { requiredEnv: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT' });
+      } catch {}
+    }
     return false;
   }
 
@@ -47,7 +61,7 @@ function createActorMetrics({
   }
 
   function emit(session, now = Date.now()) {
-    if (!endpoint) return Promise.resolve(false);
+    if (!configured) return Promise.resolve(unconfigured());
     let body;
     try {
       const attributes = [
@@ -79,7 +93,7 @@ function createActorMetrics({
     return pending;
   }
 
-  return { emit };
+  return { configured, emit };
 }
 
 module.exports = { createActorMetrics };

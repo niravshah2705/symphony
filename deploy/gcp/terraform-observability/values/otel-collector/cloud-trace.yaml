@@ -1,0 +1,39 @@
+# Merged into the collector release only when var.cloud_trace_enabled.
+#
+# Traces only. Fleet JS already writes its own logs and metrics through the
+# google-cloud-logging / cloud monitoring clients (packages/shared-core/src/logger.js,
+# otel/gcp-metrics.js), so a logs or metrics pipeline here would be a second copy of the
+# same signal under different naming, with a second quota and a second place to look.
+# What Cloud Trace cannot fill by itself is the span side: logger.js prints a
+# logging.googleapis.com/trace link that resolves only if the trace exists there, and
+# in-cluster spans (actors, kagent, the gateway) reach Cloud Trace solely through this
+# exporter.
+#
+# Auth is the collector's own workload identity: iam.tf binds roles/cloudtrace.agent to
+# the ServiceAccount this release creates, and node_pool.tf's GKE_METADATA mode is what
+# makes the ADC resolve to it. No producer receives a Google credential and no key file
+# exists anywhere in this root.
+config:
+  exporters:
+    googlecloud:
+      # sending_queue, not queue: the googlecloud exporter at this binary keeps its own
+      # mapstructure names (exporter/googlecloudexporter/config.go at v0.163.0 declares
+      # QueueSettings `mapstructure:"sending_queue"`), so the name the newer core
+      # exporters use is an unknown field here — and an unknown field is a collector that
+      # refuses to start, which with wait + atomic is a failed release.
+      sending_queue:
+        enabled: true
+        num_consumers: 2
+        queue_size: 1000
+      retry_on_failure:
+        enabled: true
+      # destination_project_quota and project stay unset: the collector's identity is in
+      # the cluster's own project, which is the quota project an operator of this plane
+      # can already account for.
+  service:
+    pipelines:
+      traces:
+        # A list replaces rather than appends under helm's merge, so this restates the
+        # whole exporter list of base.yaml with Cloud Trace added. Tempo stays first: a
+        # span should land in the store the UI queries before it is mirrored outward.
+        exporters: [otlp_grpc/tempo, googlecloud]

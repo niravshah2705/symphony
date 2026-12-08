@@ -675,6 +675,41 @@ expecting a control plane.
 The CI contract is
 [`deploy/gcp/gateway-vpc-egress.test.js`](../deploy/gcp/gateway-vpc-egress.test.js).
 
+## Telemetry producers on the same VPC (`billing_service.tf`, `pipeline.tf`)
+
+The observability plane's OTLP front is an internal LB on the *same* subnet, and two
+Cloud Run services have a reason to reach it: billing's actor-session sweeper and the
+orchestrator's substrate runner — the only two workloads that push
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` (see
+[SUBSTRATE_METRICS.md](SUBSTRATE_METRICS.md)). They share the gateway's
+`vpc_network`/`vpc_subnet`/`vpc_egress_mode` names and add their own pair of switches:
+
+```bash
+# 1. in deploy/gcp/terraform-observability — the front itself (ILB + firewall + NetworkPolicy)
+gh variable set TELEMETRY_FRONT_ENABLED --body "true"
+# 2. read the bound address back from that root, then hand it to the root stack:
+terraform output -raw otel_otlp_front_metrics_endpoint   # http://10.10.x.x:4318/v1/metrics
+gh variable set TELEMETRY_VPC_EGRESS_ENABLED      --body "true"
+gh variable set TELEMETRY_OTLP_METRICS_ENDPOINT   --body "<the output above>"
+```
+
+- **Both halves or neither.** Front without `vpc_access`: the push leaves Cloud Run on
+  the public path and the ILB refuses it. `vpc_access` without the front: the address
+  resolves and nothing listens. Either way `emit()` returns false and the symptom is a
+  *missing series* (`FleetActorSessionPushGap`), not an error — which is why
+  `telemetry_otlp_metrics_endpoint` is a `precondition` on both services and not just a
+  variable.
+- **The env is emitted conditionally.** `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=""` is not
+  inert to the producer; absence is the honest "no plane" state, so `local.telemetry_otlp_env`
+  is a `{}` when the flag is off.
+- **Only the gateway flag has no destination.** `gateway_vpc_egress_enabled` is still
+  plumbing to a headless service; the telemetry flag is the one with something on the
+  other end.
+
+`APPLY.md` §5 of that root is the ordering and the probe;
+[OBSERVABILITY_LOCAL_TO_GKE.md](OBSERVABILITY_LOCAL_TO_GKE.md) records what the plane does
+and does not yet cover.
+
 ## Observability and alerting (`observability.tf`)
 
 OFF by default. `observability_enabled = true` creates one GCS log bucket
@@ -688,7 +723,7 @@ the hourly money run), four log-based metrics and an alert policy per metric.
 | `fleet_egress_cred_unavailable` | `egress cred_unavailable` (sidecar) | the egress boundary refused to inject a credential — fail-closed, so a run either died or fell back to a key nobody meant it to have |
 | `fleet_egress_no_route` | `egress no_route` (sidecar) | unmatched prefix. One is a mis-set base URL; a burst is somebody testing whether the sidecar relays |
 | `fleet_cost_price_fallback` | `cost estimate priced an unmodeled provider…` | a usage row was priced by guess (`priceMatch=Default`); add the provider to `billing/pricing.js` |
-| `fleet_balance_under_<paise>` | `billing balance crossed an alert threshold` | an org's ledger crossed a threshold; the in-product notice already fired, this is the operator-side copy |
+| `fleet_balance_under_<token_credits>` | `billing balance crossed an alert threshold` | an org's ledger crossed a threshold; the in-product notice already fired, this is the operator-side copy |
 
 Two prerequisites, both silent if wrong:
 
@@ -703,8 +738,15 @@ Two prerequisites, both silent if wrong:
   channel by hand and let a subscriber fan out. Metrics are still collected with
   an empty list; nothing will tell anyone.
 
+The two `fleet_egress_*` signals count lines from the egress **sidecar**, which is
+a container of the orchestrator revision (`pipeline.tf` names it `egress-proxy`),
+not a Cloud Run service of its own. Cloud Run labels a container's stdout with its
+host service, so the sidecar's decisions reach the bucket through the
+`orchestrator` sink; `observability_log_services` must not name `proxy`, and the
+default list contains only services this root actually creates.
+
 The balance thresholds are **not written in HCL**: `alert_thresholds.json` is
-generated from `DEFAULT_ALERT_THRESHOLDS_PAISE` in
+generated from `DEFAULT_ALERT_THRESHOLDS_TOKEN_CREDITS` in
 `packages/shared-core/src/billing/ledger.js` and read by `observability.tf` with
 `jsondecode(file(...))`. Do not "tidy" it into a `*.auto.tfvars.json` — that root
 gitignores `*.tfvars*` because those files hold real secrets, so a generated
@@ -716,13 +758,26 @@ npm run observability:inputs        # regenerate after changing the ledger const
 npm run observability:inputs:check  # CI gate
 ```
 
-Not here, on purpose: GKE Managed Prometheus (disabled in the GKE root because
-nothing in this repo scrapes it — log-based metrics answer these four questions),
-per-route/per-org metric labels (the `no_route` prefix is attacker-selected, so
-labelling it hands anyone on the internet a cardinality-billing lever), a latency
-histogram (bucket boundaries for a 404 and a five-minute agent stream in one
-histogram would be a guess that renders as a chart), and the Python services
-(`org`, `settings` don't use `logger.js`, so they emit no `jsonPayload.meta.*`).
+Not here, on purpose: per-route/per-org metric labels (the `no_route` prefix is
+attacker-selected, so labelling it hands anyone on the internet a
+cardinality-billing lever), a latency histogram (bucket boundaries for a 404 and a
+five-minute agent stream in one histogram would be a guess that renders as a
+chart), and the Python services (`org`, `settings` don't use `logger.js`, so they
+emit no `jsonPayload.meta.*`).
+
+What **is** elsewhere, and used to be described wrongly here: GKE Managed
+Prometheus is **enabled** in the GKE root
+(`terraform-substrate-gke/gke.tf`'s `monitoring_config.managed_prometheus`) and it
+is read — [`deploy/gcp/terraform-observability`](terraform-observability/) installs
+the agentic telemetry stack (kube-prometheus-stack with Grafana as code and
+Alertmanager, an OpenTelemetry Collector, Tempo, Loki, agentevals) in namespace
+`telemetry`, and that root sets `nodeExporter.enabled = false` precisely because
+Managed Prometheus already supplies the node/kubelet/container series. This file
+stays log-only: it is the billing oracle, while PromQL is the twin
+([`docs/SUBSTRATE_METRICS.md`](SUBSTRATE_METRICS.md)). Both stores scrape in-cluster
+targets, so the cost lever is the `managed_prometheus` flag in `gke.tf`, not
+anything in this root. The parity map, the pinned chart versions and the recorded
+gaps are in [`docs/OBSERVABILITY_LOCAL_TO_GKE.md`](OBSERVABILITY_LOCAL_TO_GKE.md).
 
 Cost, since both halves are billed: user-defined log-based metrics count as Cloud
 Monitoring custom metrics, and the sink bills GCS storage plus write requests.

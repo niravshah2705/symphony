@@ -1,0 +1,50 @@
+# Merged into the collector release only when var.agentevals_enabled.
+#
+# Self-contained on purpose: the two filters exist for the judge and for nothing else, so
+# shipping them in base.yaml would leave unreferenced processors in a config that runs
+# without the judge, and a pipeline exporting to a service that does not exist retries
+# forever and logs — indistinguishable from a broken judge.
+#
+# The endpoint is the service this root creates (agentevals.tf) in the judge's own
+# namespace: agentevals is a consumer of the plane, not part of it, so restarting it must
+# never take a trace store with it (namespaces.tf).
+config:
+  processors:
+    filter/agent_runtimes_only:
+      error_mode: ignore
+      traces:
+        span:
+          # Forward only agent-runtime telemetry: without this, substrate, agentgateway
+          # and controller background traces each become a "session" in the judge, and the
+          # score board fills with rows nobody ran.
+          - resource.attributes["kagent.runtime"] == nil
+      logs:
+        log_record:
+          - resource.attributes["kagent.runtime"] == nil
+    filter/kagent_taskstore:
+      error_mode: ignore
+      traces:
+        span:
+          # kagent writes one TaskStore RPC span per streamed chunk, and the judge keeps
+          # only the first 10,000 spans of a trace — so a long turn would arrive with its
+          # invoke_agent span already evicted. Dropping the chunk spans is what makes a
+          # long turn scoreable.
+          - IsMatch(span.attributes["rpc.method"], "^kagent\\.runtime\\.v1\\.TaskStoreService/")
+          - IsMatch(span.name, "^kagent\\.runtime\\.v1\\.TaskStoreService/")
+
+  exporters:
+    otlp_http/agentevals:
+      endpoint: @@AGENTEVALS_ENDPOINT@@
+
+  service:
+    pipelines:
+      traces/agentevals:
+        receivers: [otlp]
+        processors: [filter/agent_runtimes_only, filter/kagent_taskstore, batch]
+        exporters: [otlp_http/agentevals]
+      # The judge writes its scores back as logs; the logs pipeline in base.yaml delivers
+      # them to Loki, which is where the Agent Evaluations panel reads them.
+      logs/agentevals:
+        receivers: [otlp]
+        processors: [filter/agent_runtimes_only, batch]
+        exporters: [otlp_http/agentevals]

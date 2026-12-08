@@ -1,0 +1,282 @@
+# kube-prometheus-stack: the metrics plane (operator + Prometheus + Grafana +
+# Alertmanager) that the blog installs and fleet-local has no equivalent of — kind's
+# prometheus-deep is a bare Prometheus with one ConfigMap-scrape job, no Grafana, no
+# alerts and no operator.
+#
+# The blog's two `*SelectorNilUsesHelmValues: false` flags are deliberately NOT copied.
+# On a shared multi-tenant cluster those flags mean "scrape every ServiceMonitor,
+# PodMonitor and rule in every namespace", which is a cardinality and cost surface this
+# root cannot bound. The equivalent effect, with a bound, is commonLabels below (the
+# chart adds it to every object it creates) plus explicit selectors: the plane reads
+# what carries fleet.dev/telemetry, and a monitor without that label is simply not
+# read. The failure direction is a panel with no series — visible in the APPLY.md verify
+# step — not an unbounded bill.
+# The release name injected by kps.tf rather than written here: kube-prometheus-stack
+# builds the Grafana object names from .Release.Name and everything else from this value
+# (main.tf records the asymmetry), so the two are one variable or they drift.
+fullnameOverride: @@KPS_FULLNAME@@
+
+# Every object this release creates carries the scrape selector, which is what lets the
+# explicit selectors keep the chart's own built-in monitors.
+commonLabels:
+  fleet.dev/component: observability
+  fleet.dev/root: terraform-observability
+  fleet.dev/telemetry: enabled
+
+# --- alertmanager ------------------------------------------------------------
+alertmanager:
+  enabled: true
+  # The fleet's page-worthy conditions live in alerts/fleet-agentic.yaml (a
+  # PrometheusRule, so they are reviewable and reversible) and route through here.
+  # With var.alertmanager_receiver_url empty this dark shape stands: the route
+  # terminates in a named receiver with no config, so "nothing is wired yet" is a
+  # configuration rather than an accidentally empty ingest route. kps.tf replaces the
+  # whole config block when an operator sets a URL.
+  config:
+    route:
+      receiver: blackhole
+      group_by: [alertname, namespace]
+      group_interval: 5m
+      group_wait: 30s
+      repeat_interval: 4h
+    receivers:
+      - name: blackhole
+  alertmanagerSpec:
+    image:
+      registry: quay.io
+      repository: prometheus/alertmanager
+      # tag "" is the chart default (its appVersion). fleet-local has no alertmanager,
+      # so there is no measured digest to inherit; APPLY.md's verify reads the running
+      # tag back out of the StatefulSet.
+      tag: ""
+    # Silence state on a PVC: a plane that forgets its silences on every restart mutes
+    # nothing, and an operator who mutes an alert during an incident and then loses it
+    # gets a second page for the same fire. Size and StorageClass come from kps.tf.
+    storage:
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+    resources:
+      requests: {cpu: 10m, memory: 64Mi}
+      limits: {memory: 256Mi}
+
+# --- grafana -----------------------------------------------------------------
+grafana:
+  enabled: true
+  # Fleet-local ships no Grafana object of any kind: its actor panel is a static HTML
+  # page rendered by packages/shared-core/src/views (see docs/OBSERVABILITY_LOCAL_TO_GKE.md
+  # §3), so there is no dashboard JSON to port. Dashboards here are therefore NEW,
+  # written against the metric names both stacks actually emit rather than copied from a
+  # local file — and they are files in dashboards/, loaded by the sidecar, so a redeploy
+  # cannot lose a panel the way UI state does.
+  admin:
+    # CI mirrors this Secret from Secret Manager, the same way grafana-admin-password
+    # arrives for the other roots. The chart reads TWO keys from it — admin-user and
+    # admin-password (_pod.tpl) — so the mirrored Secret must carry both; Terraform names
+    # the Secret, never a value.
+    existingSecret: @@GRAFANA_ADMIN_SECRET@@
+  rbac:
+    # The subchart default is namespaced: false, which binds the sidecar's ServiceAccount
+    # to a CLUSTERROLE granting get/watch/list on configmaps and secrets in EVERY
+    # namespace — a cluster-wide credential read from a pod whose only job is to find
+    # dashboards in one namespace. With searchNamespace below set to this namespace, a
+    # namespaced Role is strictly sufficient, and role.yaml renders it automatically.
+    namespaced: true
+  # Recreate, not RollingUpdate: with no persistence the new pod would bind its own
+  # emptyDir sqlite while the old one is still up, and a rollout that needs a second
+  # pod on a one-node pool blocks until `atomic` rolls it back.
+  deploymentStrategy:
+    type: Recreate
+  persistence:
+    enabled: false
+    # Explicit, not inherited: with `enabled: false` the grafana subchart mounts an emptyDir for
+    # /var/lib/grafana and DOES honour this key (templates/pvc.yaml / deployment.yaml read
+    # `.Values.persistence.emptyDir` on the no-PVC branch), so the sqlite file the sidecar's
+    # imported dashboards are written into has a ceiling. Left at the chart default the same is
+    # true but invisible; stated here it is a number this repository owns, and the pool's single
+    # node has a finite disk that a runaway dashboard import would otherwise consume.
+    emptyDir:
+      sizeLimit: 100Mi
+  # Tempo and Loki as data sources, so a trace or a log line is one click from the metric
+  # that paged. Prometheus (uid `prometheus`) and Alertmanager (uid `alertmanager`) are
+  # already provisioned by the chart: configmaps-datasources.yaml emits both from
+  # sidecar.datasources.uid and sidecar.datasources.alertmanager, with URLs it builds from
+  # this release's own service names. Alertmanager is deliberately NOT repeated here —
+  # two file providers with the same uid is a datasource Grafana refuses to load.
+  additionalDataSources:
+    - name: Tempo
+      type: tempo
+      uid: tempo
+      access: proxy
+      url: @@TEMPO_URL@@
+    - name: Loki
+      type: loki
+      uid: loki
+      access: proxy
+      url: @@LOKI_URL@@
+  sidecar:
+    dashboards:
+      enabled: true
+      # Stated rather than inherited from the chart default, because this pair is a CONTRACT with
+      # dashboards.tf: every ConfigMap this root creates carries exactly these labels, and a sidecar
+      # watching `grafana_dashboard: "1"` against a ConfigMap labelled `grafana_dashboard: "true"`
+      # imports nothing and logs one line nobody reads. deploy/gcp/observability-infra.test.js pins
+      # the two spellings against each other.
+      label: grafana_dashboard
+      labelValue: "1"
+      # This namespace only. The chart default is ALL, which needs a cluster-wide
+      # configmaps watch, and every dashboard this root ships is created here.
+      searchNamespace: @@NAMESPACE@@
+      provider:
+        # `provider.folder` is the Grafana UI folder. The sibling key `folder` is the
+        # sidecar container's mount PATH (/tmp/dashboards) — setting that one instead
+        # yields a dashboard collection that reads a relative directory and imports
+        # nothing, with no error anywhere.
+        folder: Fleet
+  ingress:
+    enabled: false
+  service:
+    type: ClusterIP
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 512Mi}
+  # Grafana state is intentionally ephemeral: the dashboards that matter are files in
+  # this repository, so anything built in the UI is disposable by design.
+
+# --- the metrics store -------------------------------------------------------
+prometheus:
+  ingress:
+    enabled: false
+  prometheusSpec:
+    # One interval for the whole plane: this is the global the operator's Prometheus starts
+    # from, and monitors.yaml stamps the same value on every endpoint it declares. Two
+    # numbers here would mean a monitor whose `interval` silently disagrees with the rest of
+    # the scrape.
+    scrapeInterval: @@SCRAPE_INTERVAL@@
+    externalLabels: {}
+    image:
+      registry: quay.io
+      repository: prometheus/prometheus
+      # tag "" is the chart default. fleet-local runs
+      # prom/prometheus:v3.15.1@sha256:fa330227 (otel-system.json), a version this chart
+      # has not been reconciled against; the series contract is identical and the gap is
+      # recorded in docs/OBSERVABILITY_LOCAL_TO_GKE.md rather than closed by guessing.
+      tag: ""
+    # The three selectors are the bound described at the top of this file; kps.tf fills
+    # them from var.monitor_selector_labels.
+    podMonitorNamespaceSelector: {}
+    podMonitorSelector: {}
+    podMonitorSelectorNilUsesHelmValues: true
+    retention: @@PROMETHEUS_RETENTION@@
+    # A size ceiling as well as a time window: without it a cardinality spike fills the
+    # volume and Prometheus restart-loops instead of truncating history.
+    retentionSize: @@PROMETHEUS_RETENTION_SIZE@@
+    ruleNamespaceSelector: {}
+    ruleSelector: {}
+    ruleSelectorNilUsesHelmValues: true
+    serviceMonitorNamespaceSelector: {}
+    serviceMonitorSelector: {}
+    serviceMonitorSelectorNilUsesHelmValues: true
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+    resources:
+      requests: {cpu: 100m, memory: 512Mi}
+      # No CPU limit (throttling a scrape produces stale targets, not slow ones) and a
+      # memory limit above which retentionSize is the thing that truncates rather than
+      # the OOM killer.
+      limits: {memory: 2Gi}
+
+prometheusOperator:
+  # The operator's own metrics are scraped by the built-in monitor (it carries
+  # commonLabels), which is what the prometheus_operator_* series in CI verify read.
+  admissionWebhooks:
+    # The validating webhook is the one component here needing a cluster-scoped WRITE
+    # (a ValidatingWebhookConfiguration) plus a hook Job that binds a ClusterRole. What
+    # it buys is "a malformed monitor is rejected at apply time" — and a malformed
+    # monitor already fails the check that matters, which is a panel with no series.
+    enabled: false
+  tls:
+    # NOT optional once the webhooks are off: templates/prometheus-operator/deployment.yaml:4
+    # fails the render outright when tls.enabled (the default) has no certgen job and no
+    # cert-manager behind it — "prometheusOperator.tls.enabled is true, but neither the
+    # certgen job … nor cert-manager … is enabled to create the TLS secret". With this false
+    # the operator serves plain HTTP on its internal port (deployment.yaml:150-198, probes
+    # included), and the operator's ServiceMonitor switches its scheme to match. That is the
+    # right shape in-cluster: the only caller is this release's own Prometheus, and the
+    # alternative — re-enabling the webhook patch Job — is the cluster-scoped write this
+    # block exists to avoid.
+    enabled: false
+  ingress:
+    enabled: false
+  resources:
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+# --- scrape scope ------------------------------------------------------------
+kubeApiServer:
+  enabled: true
+
+kubeControllerManager:
+  # These four are off because GKE runs the control plane behind a Google-managed,
+  # firewalled endpoint: KPS builds their Endpoints from `master` nodes, GKE has none,
+  # so each becomes a permanently down target whose upstream alert
+  # (KubeControllerManagerDown and friends) fires from the moment the release lands.
+  # kind runs the same components on node-local addresses, which is why the blog does
+  # not need this.
+  enabled: false
+
+kubeEtcd:
+  enabled: false
+
+kubeProxy:
+  # kube-proxy runs on GKE with /metrics bound to 127.0.0.1, so the ServiceMonitor
+  # scrapes nothing.
+  enabled: false
+
+kubelet:
+  # On: container_* (cadvisor) and kubelet_* series are what the resource panels and
+  # the actor pod's own CPU/memory read use. GKE Managed Prometheus also collects
+  # them, but the in-cluster Prometheus is what Grafana queries.
+  enabled: true
+
+nodeExporter:
+  # Off, for the two reasons that compound here: GKE Managed Prometheus already
+  # provides node and kubelet series (terraform-substrate-gke/gke.tf enables it, so the
+  # same nodes are measured twice), and the DaemonSet needs hostPath + hostPID, which
+  # this namespace's Pod Security posture (namespaces.tf: enforce baseline) refuses.
+  enabled: false
+
+kube-state-metrics:
+  collectors:
+    # The chart's default list includes configmaps and secrets. This plane needs
+    # neither: kube_configmap_info and kube_secret_info are metadata series no panel
+    # here reads, and keeping them means a cluster-wide watch of the two resource
+    # types that hold credentials. Everything else is the chart default.
+    - certificatesigningrequests
+    - cronjobs
+    - daemonsets
+    - deployments
+    - endpointslices
+    - horizontalpodautoscalers
+    - ingresses
+    - jobs
+    - leases
+    - limitranges
+    - mutatingwebhookconfigurations
+    - namespaces
+    - networkpolicies
+    - nodes
+    - persistentvolumeclaims
+    - persistentvolumes
+    - poddisruptionbudgets
+    - pods
+    - replicasets
+    - replicationcontrollers
+    - resourcequotas
+    - services
+    - statefulsets
+    - storageclasses
+    - validatingwebhookconfigurations
+    - volumeattachments

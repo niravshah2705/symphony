@@ -49,10 +49,14 @@
 #     `jsonPayload.meta.*` and a metric over them would be permanently zero.
 #     Their logs still reach Cloud Run's own logs; they are simply not alertable
 #     by this file.
-#   - Managed Prometheus / GKE advanced metering. Disabled on purpose in the GKE
-#     root: nothing in this repo scrapes or reads those metrics, so the
-#     collection is pure per-target cost. Log-based metrics answer the four
-#     questions above instead.
+#   - Managed Prometheus / GKE advanced metering. ENABLED in the GKE root
+#     (terraform-substrate-gke/gke.tf) and read by ../terraform-observability: it is
+#     the node/kubelet/container source, which is why that root's kube-prometheus-stack
+#     sets nodeExporter.enabled = false. What stays out of HERE is a Prometheus of its
+#     own: this file answers the four questions above from logs, and the metric series
+#     for the agentic/substrate side live in the telemetry namespace. Cost note: both
+#     stores scrape in-cluster targets, so the double-collection lever is the
+#     managed_prometheus flag in gke.tf, not anything below.
 #   - Per-route / per-org metric labels. A counter log metric creates one time
 #     series per label-value combination, and the `no_route` prefix is
 #     attacker-selected — labelling it would hand anyone on the internet a
@@ -84,10 +88,18 @@ locals {
   # Services whose logs are part of the durable trail. The billing service and
   # job together are the money path: a GCS copy of every threshold crossing is
   # what makes a disputed debit answerable after Firestore has pruned the rows.
+  #
+  # Every name here must be a google_cloud_run_v2_service in this root. The egress
+  # proxy deliberately is not one: pipeline.tf:203 runs it as the `egress-proxy`
+  # CONTAINER of the orchestrator revision, and Cloud Run labels a container's
+  # stdout with its host service — so a service_name="proxy" filter matched nothing
+  # and the DECISION lines behind fleet_egress_* were missing from the durable copy
+  # while the metric still counted them. The sidecar's logs are therefore captured
+  # by the orchestrator sink above. var.proxy_service_name stays: it names the AR
+  # package and the image, not a loggable service.
   observability_sink_services = length(var.observability_log_services) > 0 ? var.observability_log_services : [
     var.gateway_service_name,
     var.orchestrator_service_name,
-    var.proxy_service_name,
     var.billing_service_name,
     var.provisioner_service_name,
   ]
@@ -158,7 +170,7 @@ locals {
     }
     },
     {
-      for t in local.billing_alert_thresholds_token_credits : "balance under ${t} paise" => {
+      for t in local.billing_alert_thresholds_token_credits : "balance under ${t} token credits" => {
         metric   = "fleet_balance_under_${t}"
         window_s = 3600
         above    = 0

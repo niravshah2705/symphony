@@ -1350,6 +1350,10 @@ function updateActorSession(id, patch) {
     ? {
       ...existing, metered: Boolean(existing.metered || patch.metered),
       metricsExported: Boolean(existing.metricsExported || patch.metricsExported),
+      // Give-up state has to be as sticky as metered/metricsExported. Without it the
+      // sweeper re-queues a CLOSED session it already abandoned on every tick, forever.
+      metricsSkipped: existing.metricsSkipped || patch.metricsSkipped || '',
+      metricsAttempts: Math.max(Number(existing.metricsAttempts) || 0, Number(patch.metricsAttempts) || 0),
     }
     : {
       ...existing,

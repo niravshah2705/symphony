@@ -1,0 +1,133 @@
+# Copy to terraform.tfvars and adjust.
+#
+# These are the module defaults spelled out, so a diff against a plan shows what an operator
+# actually changed. project_id is the only input with no default at all. Nothing here transcribes
+# a running cluster: this root has never been applied, which is the honest state of this file, and
+# deploy/gcp/observability-infra.test.js keeps this list against variables.tf so a new variable
+# cannot arrive without a line here.
+#
+# Apply order is ../terraform-litellm -> this root -> ../terraform-substrate-gke -> ../terraform
+# (APPLY.md §1). The plane is a CLIENT of LiteLLM only through the agentevals judge, and it is a
+# PROVIDER of an address to the two later roots, so a plane installed after them needs one more
+# apply there to move their producers.
+
+project_id   = "example-project"
+region       = "us-central1"
+zone         = "us-central1-c"        # must equal the cluster's location: the stores' PDs are zonal
+cluster_name = "substrate-multitenant" # read, never created — owned by ../terraform-substrate-gke
+
+# --- Kill switch ---------------------------------------------------------------
+# False renders every kubernetes and helm object at count 0 (the pool and the Secrets still
+# exist, so a destroy of a disabled stack is not a surprise). This is NOT a cutover switch: the
+# fleet-local kind stack stays the development oracle, and the GCS/log-based metrics in
+# ../terraform/observability.tf keep running — docs/OBSERVABILITY_LOCAL_TO_GKE.md is the parity
+# map, not a migration plan.
+stack_enabled = false
+
+# --- Namespaces ---------------------------------------------------------------
+namespace             = "telemetry"  # the whole plane: collector, stores, operator, Grafana, Alertmanager
+agentevals_namespace  = "agentevals" # the judge alone: a consumer of the plane, not part of it
+
+# --- Supply chain -------------------------------------------------------------
+# Pinned, because an unpinned chart version turns a reconcile into an upgrade nobody reviewed, and
+# because docs/OBSERVABILITY_LOCAL_TO_GKE.md compares rendered shapes at these numbers.
+kps_chart_version        = "94.5.0"  # kube-prometheus-stack
+collector_chart_version  = "0.184.3" # opentelemetry-collector
+tempo_chart_version      = "1.24.4"
+loki_chart_version       = "7.7.0"
+agentevals_chart_version = "0.15.1"
+
+# Empty means "run exactly the collector binary fleet-local runs": values are read from
+# fleet-local/deploy/observability/otel-system.json at plan time (main.tf), so a local bump moves
+# cloud with it. A non-empty value is the operator's override and the only supported divergence.
+collector_image_repository = ""
+collector_image_tag        = ""
+collector_image_digest     = ""
+
+# --- Node pool ----------------------------------------------------------------
+node_pool_name    = "observability-node-pool"
+node_machine_type = "e2-standard-4"
+node_disk_gb      = 100
+node_min_count    = 1 # 1, not 0: the three stores are RWO PVCs on one node, so a scale-to-zero pool cannot place them
+node_max_count    = 3 # only the collector and the operator benefit; the stores stay single-replica
+
+# --- Storage and retention ----------------------------------------------------
+storage_class = "fleet-retained" # the Retain-class in ../terraform, so a destroy keeps the telemetry
+
+prometheus_retention      = "15d"
+prometheus_retention_size = "80%" # a fraction of the PVC: without it a spike restart-loops instead of truncating
+prometheus_pvc_size       = "50Gi"
+trace_retention           = "72h"
+tempo_pvc_size            = "30Gi"
+loki_retention            = "15d"
+loki_pvc_size             = "30Gi"
+alertmanager_pvc_size     = "2Gi"
+
+# --- Scrape contract ----------------------------------------------------------
+scrape_interval = "15s" # one interval for the plane: monitors.yaml stamps this same value per endpoint
+
+# The labels an operator's own ServiceMonitor/PodMonitor/PrometheusRule must carry to be read at
+# all. Deliberately narrow: the blog's *SelectorNilUsesHelmValues: false scrapes the whole cluster,
+# which on a multi-tenant plane pulls every tenant's cardinality into one billable pool.
+monitor_selector_labels = { "fleet.dev/telemetry" = "enabled" }
+
+substrate_namespace   = "ate-system"
+gateway_scrape_apps   = ["atenet-router", "atenet-egress"]
+substrate_scrape_apps = ["atelet", "ate-api-server", "atenet-router"]
+substrate_metrics_port = 9090
+gateway_router_port    = 15020
+gateway_stats_port     = 9191
+gateway_metrics_path   = "/metrics"
+
+# --- Collector ----------------------------------------------------------------
+collector_replicas     = 1    # keep at 1: a second replica splits the cumulative counters (values/otel-collector/base.yaml)
+collector_memory_limit = "1Gi" # GOMEMLIMIT is 80% of this, and memory_limiter sheds batches below the cgroup kill
+collector_cpu_limit    = "1000m"
+
+# false keeps prompts and completions OUT of the traces: strip-content.yaml removes them before
+# export. Set true only on a plane whose actors hold no customer data, because the trace store is
+# then a copy of every prompt the fleet sent.
+capture_content = false
+
+# Extra exporter to Cloud Trace via Workload Identity. Both halves of the WI pair (the k8s SA
+# annotation and the workloadIdentityUser binding) disappear with this flag.
+cloud_trace_enabled = true
+
+# --- Agent evaluations judge --------------------------------------------------
+agentevals_enabled = false # the dashboard, the alert group, the judge namespace and the Secret all appear with this
+agentevals_otlp_port = 4318 # ONE number: agentevals.tf's Service port and the collector's @@AGENTEVALS_ENDPOINT@@
+agentevals_judge_secret_name = "agentevals-judge" # k8s Secret NAME; the value lives in Secret Manager
+# The judge's model endpoint. Configuration, not a credential, so it is an env value rather than a
+# Secret key. Point it at LiteLLM's in-cluster service so the judge's spend is metered like every
+# other model call; empty uses the image's default (api.openai.com), which bypasses the plane.
+agentevals_model_base_url = ""
+
+# --- kagent UI link -----------------------------------------------------------
+kagent_namespace   = "kagent"
+kagent_ui_port     = 8080
+kagent_ingress_host = "kagent.fleet.dev" # the host the plane's ingress serves; the blog uses kagent.dev
+
+# --- Grafana / Alertmanager ---------------------------------------------------
+grafana_admin_secret_name = "grafana-admin-password" # k8s Secret name; CI mirrors admin-user + admin-password into it
+# Empty is the dark shape: routes terminate in a named `blackhole` receiver, so rules fire and page
+# nobody. Set to an Alertmanager-compatible webhook to start paging.
+alertmanager_receiver_url = ""
+
+# --- Cloud Run transport (dark by default) ------------------------------------
+# Must be true in BOTH this root (which creates the front) and ../terraform (which adds the
+# services' vpc_access). APPLY.md states the pairing and the verify step that reads the bound
+# address back.
+telemetry_vpc_egress_enabled = false
+telemetry_front_enabled      = false
+
+vpc_network = "" # required once the front is on
+vpc_subnet  = "" # the subnet the ILB is allocated inside
+# The CIDR the Cloud Run instances' Direct VPC egress sources its IPs from — the SUBNET's primary
+# range (`substrate-subnet`, 10.10.0.0/20 in ../terraform-substrate-gke/network.tf), not the GKE
+# services/pods secondary ranges and not a `serverless` range (those belong to paid Serverless VPC
+# connectors, which this fleet does not use). Read by the firewall's source_ranges and the collector
+# NetworkPolicy's ipBlock; front.tf refuses a non-CIDR value rather than shipping a rule that matches
+# nothing.
+cloud_run_egress_cidr = ""
+# Existing address to reuse instead of allocating observability-otlp-ilb.
+telemetry_ilb_ip = ""

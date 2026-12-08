@@ -1,0 +1,63 @@
+# fleet-local's Jaeger all-in-one replacement: the durable trace store the collector
+# exports to, and the Grafana data source behind the Agent Trace Search panel.
+#
+# Image pinning: the tempo chart composes its reference as
+# `<tempo.registry>/<tempo.repository>:<tempo.tag>` (values.yaml:23-26), and `tempo.tag`
+# is empty, so the image is the chart appVersion — Tempo 2.9.0 for chart 1.24.4. There is
+# no fleet-local digest to inherit here: kind traces into Jaeger
+# (jaegertracing/jaeger:2.22.0@sha256:836b967b5abcf1f7758066aa6b348619267a2f1459f72d472840570f9bd88a17,
+# read out of fleet-local/deploy/observability/otel-system.json), which is a different
+# binary. `pinLater` keeps that visible rather than pretending a parity pin exists, and
+# APPLY.md's verify reads the running tag out of the pod spec.
+fullnameOverride: tempo
+
+persistence:
+  enabled: true
+  size: @@PVC_SIZE@@
+  # storageClassName, not the loki chart's storageClass: the two charts spell the same
+  # intent differently, and a misspelled key here is a PVC on the cluster default
+  # (pd-balanced) that does not survive a node pool deletion.
+  storageClassName: @@STORAGE_CLASS@@
+  # Off: with auto-delete enabled the StatefulSet removes the volume when the release is
+  # deleted, which turns a planned removal into lost history.
+  enableStatefulSetAutoDeletePVC: false
+
+service:
+  type: ClusterIP
+  # A ClusterIP is right even though GKE's ADVANCED_DATAPATH makes ClusterIPs unroutable
+  # off-node: nothing outside the cluster queries Tempo. Grafana reaches it in-cluster,
+  # and the only externally reachable front in this root is the collector's OTLP ILB
+  # (front.tf), which exists for the collector, not for a trace UI.
+  clusterIP: ""
+
+tempo:
+  # Compactor block retention — the durable answer to the question Jaeger could not
+  # answer locally, where spans died with the pod. Rendered as
+  # `compactor.compaction.block_retention` in the ConfigMap.
+  retention: @@TRACE_RETENTION@@
+  # The chart's default is 1024, and templates/statefulset.yaml:62 hardcodes it into the
+  # container args as `-mem-ballast-size-mbs=1024`. Ballast is a real reserved heap
+  # allocation — a 1024Mi ballast inside the 1Gi memory limit below is a pod the kubelet
+  # kills on startup, and the failure reads as a CrashLoopBackOff on the trace store rather
+  # than a values mistake. The flag is a Tempo 1.x device (GOMEMLIMIT replaced it, which
+  # this chart does NOT set for you — an operator who wants it adds it through
+  # tempo.extraEnv, values.yaml:190), so zero is the correct value here rather than a
+  # bigger limit bought to feed an obsolete knob.
+  memBallastSizeMbs: 0
+  # One tenant per cluster: the collector stamps no tenant ID, so enabling multitenancy
+  # without a tenant-header source makes every query answer 403 rather than partition.
+  multitenancyEnabled: false
+  # Tempo's anonymous deployment-shape report to Grafana Labs, on by default. A telemetry
+  # plane holding a tenant's traces should not itself phone home, and nothing in this
+  # root depends on that payload.
+  reportingEnabled: false
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {memory: 1Gi}
+
+# The blog's `tempo.receivers.otlp.protocols` block is a verbatim restatement of the
+# chart's own defaults (values.yaml:163-180 already bind 0.0.0.0:4317 and 0.0.0.0:4318),
+# so it is not copied here: a values block that re-declares a default is a future drift
+# surface, not a guarantee. APPLY.md's verify asserts the port actually answers.
+nodeSelector: {}
+tolerations: []

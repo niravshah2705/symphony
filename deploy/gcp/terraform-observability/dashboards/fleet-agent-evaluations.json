@@ -1,0 +1,99 @@
+{
+  "uid": "fleet-agent-evaluations",
+  "title": "Fleet / Agent evaluations",
+  "tags": ["fleet", "agentevals", "loki"],
+  "timezone": "utc",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "",
+  "time": { "from": "now-24h", "to": "now" },
+  "description": "Evaluation events as they land in Loki. The judge keeps nothing durable (agentevals.tf storage.backend = memory): what survives a restart is the gen_ai.evaluation.result event the collector exports to Loki, which is why this dashboard reads logs and not a judge API. This ConfigMap exists only when var.agentevals_enabled is true (dashboards.tf count), so the dashboard appearing at all is the signal that the judge is installed.",
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "Service (exported_job)",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "loki" },
+        "query": "label_values(exported_job)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Evaluation events per hour",
+      "description": "A count of log lines carrying the evaluation event name, from the stream labels Loki derives from the OTLP resource (exported_job). The SCORE VALUES are structured metadata on those lines, and LogQL cannot aggregate on them without an explicit attribute-to-label mapping on the exporter: that mapping is a recorded gap (docs/OBSERVABILITY_LOCAL_TO_GKE.md, the §6 agentevals entry), so this panel answers 'is the judge scoring' rather than 'what did it score'.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "normal" } } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{exported_job}}",
+          "expr": "sum by (exported_job) (count_over_time({exported_job=~\"$service\"} |= \"gen_ai.evaluation.result\" [1h]))",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "logs",
+      "title": "Evaluation event stream",
+      "description": "Each line carries the trace_id and span_id of the agent turn it scored, which is the join back to panel 3 of Fleet / Agent traces. Filter to one turn there and read its scores here.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 15, "w": 12, "x": 12, "y": 0 },
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "sortOrder": "Descending",
+        "dedupStrategy": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{exported_job=~\"$service\"} |= \"gen_ai.evaluation.result\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Judge pipeline health",
+      "description": "The collector side of the same contract: values/otel-collector/agentevals.yaml adds a logs pipeline exporting to the judge's OTLP HTTP receiver, so a judge that is unreachable shows here as failed sends while Loki's stream above goes quiet. If both are flat, the judge is scoring nothing and the traces still look healthy. These otelcol_exporter_* counters are PLANE-WIDE, not per-exporter: this collector version's internal telemetry carries the exporter TYPE rather than the config key, so otlp_http/agentevals and otlp/grafana-loki cannot be separated by a label match. A judge-only series is a recorded gap (docs/OBSERVABILITY_LOCAL_TO_GKE.md §6); a rising send-failed count here means a store or the judge is refusing writes, and the collector's logs name which.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 9 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 0, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        { "refId": "A", "legendFormat": "logs exported by the collector", "expr": "sum(increase(otelcol_exporter_sent_log_records_total{namespace=\"@@NAMESPACE@@\"}[1h]))" },
+        { "refId": "B", "legendFormat": "judge send failures", "expr": "sum(increase(otelcol_exporter_send_failed_log_records_total{namespace=\"@@NAMESPACE@@\"}[1h]))" }
+      ]
+    }
+  ]
+}

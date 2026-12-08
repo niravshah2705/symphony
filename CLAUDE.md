@@ -141,6 +141,17 @@ over a shared library. npm
 workspaces: `packages/*` (shared libs, CLI) and `services/*` (gateway,
 orchestrator, provisioner, org, settings, proxy). Product docs and setup live in [`README.md`](./README.md).
 
+The fleet's telemetry has **two conveyances and one vocabulary**: fleet-local runs a
+three-Deployment `otel-system` stack (collector + Jaeger + a hand-written
+Prometheus), and GKE runs `deploy/gcp/terraform-observability` (OTel collector,
+kube-prometheus-stack with Grafana as code, Tempo, Loki, optional agentevals judge)
+on a dedicated tainted pool. The metric names are the shared contract — never invent
+one in a panel or a rule. [`docs/OBSERVABILITY_LOCAL_TO_GKE.md`](./docs/OBSERVABILITY_LOCAL_TO_GKE.md)
+is the parity map and the list of open gaps (no sampling knob anywhere, the
+collector's NetworkPolicy admitted but not enforced, the producers' OTLP endpoint is
+installer-owned); [`docs/SUBSTRATE_METRICS.md`](./docs/SUBSTRATE_METRICS.md) §4 is
+the pushed-vs-scraped label rule (`exported_job` versus `service_name`).
+
 ## Egress isolation: the proxy sidecar (agents hold no raw secrets)
 
 The agent workloads — the orchestrator and the substrate actors it dispatches —

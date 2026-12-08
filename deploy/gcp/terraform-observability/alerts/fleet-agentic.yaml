@@ -1,0 +1,172 @@
+# ---------------------------------------------------------------------------
+# The plane's own alert rules, in the shape a PrometheusRule `spec` takes.
+#
+# Why a file and not an HCL string: a rule is PromQL plus prose, and both are
+# unreadable inside yamlencode. This is loaded by alerts.tf into ONE
+# PrometheusRule whose labels come from local.monitor_selector, which is what makes
+# the operator read it (base.yaml's ruleSelector is that same map) — the identical
+# reason the monitors live inside the kube-prometheus-stack release
+# (values/kps/monitors.yaml).
+#
+# Why these rules and not the blog's: every expression below names a series this
+# repository has already measured (docs/SUBSTRATE_METRICS.md,
+# deploy/flexprice/kind/prometheus-configmap.yaml) or a kubelet/kube-state-metrics
+# series the operator's own monitors provide. There is no fleet_* rule here because
+# no fleet_* series exists in the JS code: the names an alert fires on must be names
+# that scrape, and a rule against a absent series is a pager that never goes off.
+#
+# The @@NAMESPACE@@ tokens are substituted by alerts.tf from var.namespace for the
+# same reason base.yaml's are: an alert whose selector names the wrong namespace is
+# silent, and silence in an alerting rule is indistinguishable from health.
+# ---------------------------------------------------------------------------
+spec:
+  groups:
+    # ------------------------------------------------------------------
+    # Is the plane collecting?
+    # ------------------------------------------------------------------
+    - name: fleet-telemetry-plane
+      rules:
+        - alert: FleetTelemetryCollectorDown
+          # Two halves, because a bare `up == 0` misses the worse case: if the
+          # ServiceMonitor's selector stopped matching, the target disappears and
+          # `up` has no series at all — the rule would never fire on the exact
+          # drift this root is most exposed to. absent() covers the missing-target
+          # case; the max_over_time arm covers a target that exists and is down.
+          expr: |
+            absent(up{namespace="@@NAMESPACE@@", service="otel-collector"})
+            or
+            (max_over_time(up{namespace="@@NAMESPACE@@", service="otel-collector"}[5m]) == 0)
+          for: 10m
+          labels:
+            severity: critical
+            fleet_component: observability
+          annotations:
+            summary: "The OTLP collector is not scrapeable, so the plane is blind."
+            description: >-
+              No healthy otel-collector target in this namespace for 10m. Producers
+              still get HTTP 200 from anything that answers, so the symptom is a panel
+              that stops moving rather than an error. Check the pod on the observability
+              pool first (kubectl -n @@NAMESPACE@@ get pods -l app.kubernetes.io/instance=otel-collector),
+              then whether the front's firewall rule still targets the pool's node tag.
+
+        - alert: FleetTelemetryExportFailing
+          # One regex across the three exporter counters rather than three rules: the
+          # failure is the same (a store refused a write) and the fix is the same (read
+          # the collector's logs for which exporter). Metric-name regex needs __name__.
+          # No grouping label: the collector's own telemetry carries exporter= (which is
+          # the answer), and per docs/SUBSTRATE_METRICS.md §4 exported_job only exists on
+          # metrics the collector PUSHES, so grouping by it here would collapse every
+          # series into one nil-labelled group.
+          expr: |
+            sum(rate({__name__=~"otelcol_exporter_send_failed_(spans|metric_points|log_records)_total", namespace="@@NAMESPACE@@"}[10m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            fleet_component: observability
+          annotations:
+            summary: "A durable store is refusing the collector's writes."
+            description: >-
+              The collector is exporting to Tempo (traces), the Prometheus exporter
+              (metrics) or Loki (logs) and at least one target is rejecting batches for
+              15m. Data is being dropped, not delayed: none of these exporters has a
+              persistent queue. Disk pressure shows up here before it shows up as a
+              crash, which is what FleetStoreVolumeLow is for.
+
+        - alert: FleetTelemetrySheddingBatches
+          # memory_limiter refusing is the designed behaviour under pressure (it is why
+          # a loaded collector keeps its deltatocumulative stream state instead of being
+          # OOMKilled), so this is a capacity signal, not an outage signal.
+          expr: |
+            sum(rate(otelcol_processor_refused_spans_total{namespace="@@NAMESPACE@@"}[15m])) > 0
+            or
+            sum(rate(otelcol_processor_refused_log_records_total{namespace="@@NAMESPACE@@"}[15m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            fleet_component: observability
+          annotations:
+            summary: "The collector is shedding batches to stay inside its memory limit."
+            description: >-
+              Half an hour of refusals means var.collector_memory_limit is below this
+              plane's steady volume. Raise the limit or add replicas — but read
+              values/otel-collector/base.yaml's replicaCount comment first: a second
+              replica splits the cumulative counters, so the limit is usually the right
+              knob and the replica count is not.
+
+        - alert: FleetTelemetryRulesNotLoaded
+          # Prometheus exposes its own config-reload gauge; if a PrometheusRule failed
+          # validation the operator's reload fails and every rule in this file stops
+          # firing while Grafana keeps showing historical alerts. Silent in the wrong
+          # direction, which is why it is a rule and not a note.
+          expr: |
+            min(prometheus_config_last_reload_successful{namespace="@@NAMESPACE@@"}) == 0
+          for: 15m
+          labels:
+            severity: critical
+            fleet_component: observability
+          annotations:
+            summary: "Prometheus has not reloaded its configuration; rules and monitors may be stale."
+            description: >-
+              The last config reload failed, so new PrometheusRules (including this
+              file) and new ServiceMonitors are not in effect. Read the prometheus
+              operator's logs for the rejected object; the usual cause is a monitor or
+              rule whose labels stopped matching the selector in
+              values/kps/base.yaml.
+
+    # ------------------------------------------------------------------
+    # Is the money-path telemetry arriving?
+    # ------------------------------------------------------------------
+    - name: fleet-actor-sessions
+      rules:
+        - alert: FleetActorSessionPushGap
+          # The reason the OTLP front exists: billing's sweeper pushes actor-session
+          # gauges over OTLP/HTTP (packages/shared-core/src/otel/actor-metrics.js) and an
+          # unreachable endpoint is NOT an error in that service — emit() returns false,
+          # the session is re-queued, and the metering gap only shows as a missing series.
+          # 45m is deliberately longer than the sweeper's own interval and the collector's
+          # 60m metric_expiration, so a scrape gap cannot trip it.
+          expr: |
+            absent_over_time(substrate_actor_running_seconds_total[45m])
+          for: 45m
+          labels:
+            severity: warning
+            fleet_component: observability
+          annotations:
+            summary: "No actor-session gauge has reached Prometheus for 45m."
+            description: >-
+              Either no actor session has run (fine), or billing's OTLP push has no
+              route to the collector. Distinguish them from the panel Fleet / Actor
+              sessions (panel 4 shows the age of the newest datapoint), then check
+              that OTEL_EXPORTER_OTLP_METRICS_ENDPOINT on billing points at the front's
+              address and that telemetry_front_enabled and the services' vpc_access
+              were applied together — APPLY.md's pairing note.
+
+    # ------------------------------------------------------------------
+    # Are the stores going to fill?
+    # ------------------------------------------------------------------
+    - name: fleet-store-capacity
+      rules:
+        - alert: FleetStoreVolumeLow
+          # All three stores are RWO PVCs on one node, so a full volume is not a
+          # per-pod problem: Prometheus keeps writing until it restart-loops, and
+          # Tempo and Loki stop accepting writes for the whole plane. 15% is the
+          # point at which a compaction (Tempo) or a retention delete (Loki) still
+          # fits in the remaining space.
+          expr: |
+            (
+              kubelet_volume_stats_available_bytes{namespace="@@NAMESPACE@@"}
+              /
+              kubelet_volume_stats_capacity_bytes{namespace="@@NAMESPACE@@"}
+            ) < 0.15
+          for: 30m
+          labels:
+            severity: warning
+            fleet_component: observability
+          annotations:
+            summary: "A telemetry volume is below 15% free."
+            description: >-
+              Which claim is in the labels. Shorten the matching retention
+              (var.trace_retention, var.loki_retention, var.prometheus_retention) or
+              grow the matching PVC size — a Prometheus whose retentionSize is a
+              fraction of a too-small volume truncates history rather than failing, but
+              Tempo and Loki simply stop taking writes.

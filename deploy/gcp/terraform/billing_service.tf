@@ -145,7 +145,7 @@ resource "google_cloud_run_v2_service" "billing" {
       }
 
       dynamic "env" {
-        for_each = merge(local.common_env, local.billing_flexprice_env, {
+        for_each = merge(local.common_env, local.billing_flexprice_env, local.telemetry_otlp_env, {
           BILLING_SERVICE_PORT  = "8080"
           STORE_BACKEND         = "firestore"
           BILLING_SWEEP_ENABLED = "true"
@@ -239,6 +239,35 @@ resource "google_cloud_run_v2_service" "billing" {
         cpu_idle          = true
         startup_cpu_boost = true
       }
+    }
+
+    # Direct VPC egress for the OTLP push to the telemetry plane's internal front. Same
+    # network/subnet the gateway's block uses — the front lives on the substrate VPC, so
+    # a third CIDR would be the bug: an egress path onto a network the firewall does not
+    # allow. Gated on local.telemetry_vpc_access so the block disappears entirely when the
+    # plane is dark rather than rendering an empty vpc_access.
+    dynamic "vpc_access" {
+      for_each = local.telemetry_vpc_access
+      content {
+        egress = var.vpc_egress_mode
+
+        network_interfaces {
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.telemetry_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
+      error_message = "vpc_network and vpc_subnet are required when telemetry_vpc_egress_enabled is true: billing's egress block needs both, and a service that renders vpc_access with an empty network is a service Cloud Run refuses to start (which, unlike a missing series, at least fails loudly)."
+    }
+
+    precondition {
+      condition     = !var.telemetry_vpc_egress_enabled || var.telemetry_otlp_metrics_endpoint != ""
+      error_message = "telemetry_otlp_metrics_endpoint is required when telemetry_vpc_egress_enabled is true. The route without the destination is the half-apply that reads as configured: the sweeper sees no endpoint, logs actor_metrics_export_unconfigured once per tick, and the actor-session gauges never exist — which is FleetActorSessionPushGap firing 45m later for what was a missing input."
     }
   }
 

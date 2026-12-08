@@ -57,7 +57,13 @@ otel/opentelemetry-collector-contrib:0.163.2@sha256:7f22d2a6…
 Prometheus is a plain `Deployment` + `ConfigMap` (`otel-system/prometheus-config`),
 **not** kube-prometheus-stack. That matters operationally: the scrape config is
 one YAML blob we can patch in-tree rather than values spread across Helm
-templates and CRDs.
+templates and CRDs. The GKE side does use kube-prometheus-stack
+(`deploy/gcp/terraform-observability`), and the parity map
+[`OBSERVABILITY_LOCAL_TO_GKE.md`](./OBSERVABILITY_LOCAL_TO_GKE.md) records which of
+these measurements are identical across the two: the `count` connector's three
+series, `deltatocumulative`, the 15s interval, and the §4 label rules all carry over
+unchanged; the scrape *definition* is what changes shape (ConfigMap here, CRD
+monitors there).
 
 Two scrape jobs, both fully healthy at measurement time (all 6 targets `up=1`):
 

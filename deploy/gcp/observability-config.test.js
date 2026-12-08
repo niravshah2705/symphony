@@ -120,6 +120,29 @@ test('each metric filter names a field the emitting code actually writes', () =>
   assert.notEqual(pricing.priceMatchOf({ provider: 'huggingface' }), cost[0].value, 'modeled at zero is still modeled');
 });
 
+test('the log→trace link resolves the project name a deployment actually sets', () => {
+  // Cloud Logging joins a line to its trace through ONE field,
+  // `logging.googleapis.com/trace = projects/<id>/traces/<traceId>`, and `<id>` is
+  // read from the environment. Drift here is invisible from both ends: the line
+  // still carries `traceId`, the trace still exists, and only the jump is missing —
+  // which an operator experiences as "the logs and the trace are different runs".
+  assert.match(localsTf, /GCP_PROJECT_ID\s*=\s*var\.project_id/, 'the shared env map no longer names the project');
+  const link = /function withTraceLink\(fields\) \{([\s\S]*?)\n\}/.exec(loggerSrc);
+  assert.ok(link, 'logger.js lost withTraceLink');
+  // Comments aside: the function's own rationale names CONFIG.GCP, and a shape
+  // check on prose is a test that fails for the wrong reason.
+  const linkCode = link[1].split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+  assert.match(
+    linkCode,
+    /process\.env\.GCP_PROJECT_ID\s*\|\|/,
+    'logger.js must read GCP_PROJECT_ID first: it is the only project name common_env gives a Cloud Run service',
+  );
+  // Per line, not from CONFIG.GCP.projectId: that map freezes at module load, so
+  // anything setting the id after requiring shared-core — every test in
+  // packages/shared-core/src/logger.test.js — would link nothing.
+  assert.doesNotMatch(linkCode, /CONFIG\./, 'the trace link must not resolve from the frozen CONFIG');
+});
+
 test('observability is dark by default, and every resource is gated', () => {
   const decl = /variable "observability_enabled" \{([\s\S]*?)\n\}/.exec(varsTf);
   assert.ok(decl && /default\s*=\s*false/.test(decl[1]), 'observability_enabled must default to false');

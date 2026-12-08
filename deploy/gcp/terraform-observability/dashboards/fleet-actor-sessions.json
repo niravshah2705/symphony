@@ -1,0 +1,189 @@
+{
+  "uid": "fleet-actor-sessions",
+  "title": "Fleet / Actor sessions",
+  "tags": ["fleet", "substrate", "billing"],
+  "timezone": "utc",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-7d", "to": "now" },
+  "description": "Actor-session metering as the plane actually sees it: the three gauges packages/shared-core/src/otel/actor-metrics.js pushes (substrate_actor_start_timestamp_seconds, substrate_actor_first_seen_timestamp_seconds, substrate_actor_running_seconds_total) through the collector's Prometheus exporter. The money is never read from here: docs/SUBSTRATE_METRICS.md records that settlement comes from FlexPrice usage rows, and these panels exist to explain a number, not to produce one.",
+  "templating": {
+    "list": [
+      {
+        "name": "org",
+        "label": "Organization (fleet_org_id)",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(substrate_actor_running_seconds_total, fleet_org_id)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": false,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Actors with a running gauge",
+      "description": "Distinct agent_ids that reported at least one session in the window. Empty is not zero cost: it is either no actors ran or billing's push never reached the collector — panel 6 separates the two.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "palette-classic" } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "actors",
+          "expr": "count(max by (agent_id) (substrate_actor_running_seconds_total{fleet_org_id=~\"$org\"}))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Observed seconds in window",
+      "description": "Sum of each actor's last-reported cumulative running seconds — the same last_over_time form savings-panel.js uses (docs/SUBSTRATE_METRICS.md:347), because a backwards-clock STOP corrects the gauge downward and a historical max would keep the longer number.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": { "defaults": { "unit": "s", "color": { "mode": "palette-classic" } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "seconds",
+          "expr": "sum(max by (agent_id) (last_over_time(substrate_actor_running_seconds_total{fleet_org_id=~\"$org\"}[1h])))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "Observed seconds by tier",
+      "description": "substrate_tier is a datapoint attribute of the push, so it is present only on the billing gauges — never on the connector counts.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true
+      },
+      "fieldConfig": { "defaults": { "unit": "s", "color": { "mode": "palette-classic" } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "{{substrate_tier}}",
+          "expr": "sum by (substrate_tier) (max by (agent_id, substrate_tier) (last_over_time(substrate_actor_running_seconds_total{fleet_org_id=~\"$org\"}[1h])))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Scrape freshness of the push",
+      "description": "Age of the newest actor-session datapoint the exporter served. Above ~2 minutes the sweeper is not pushing or the OTLP front is dropping: the gauge is a per-heartbeat snapshot, so a stale one is a metering gap, not a slow actor.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "amber", "value": 120 },
+              { "color": "red", "value": 600 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "age",
+          "expr": "time() - max(timestamp(substrate_actor_running_seconds_total))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Always-on baseline vs observed seconds, per agent",
+      "description": "The oracle pair from docs/SUBSTRATE_METRICS.md:343-348, scoped to one org to keep the two series comparable. The gap between them is what the savings panel reports, and it is an estimate: the money comes from FlexPrice usage rows.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 10, "w": 18, "x": 0, "y": 5 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "baseline (first seen) {{agent_id}}",
+          "expr": "max by (agent_id) (min_over_time(substrate_actor_first_seen_timestamp_seconds{fleet_org_id=~\"$org\"}[1h]))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "observed running {{agent_id}}",
+          "expr": "max by (agent_id) (last_over_time(substrate_actor_running_seconds_total{fleet_org_id=~\"$org\"}[1h]))"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Collector ingest health",
+      "description": "Whether the OTLP listener that receives the push is up, and whether anything is failing to leave the collector. A gap in panel 2 with these two green is a producer problem; a gap with them red is this plane's.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 10, "w": 6, "x": 18, "y": 5 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 1, "fillOpacity": 20, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showContent": ["lastNotNull"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "collector targets up",
+          "expr": "sum(up{namespace=\"@@NAMESPACE@@\", service=\"otel-collector\"})"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "export send failures",
+          "expr": "sum(increase(otelcol_exporter_send_failed_metric_points_total{namespace=\"@@NAMESPACE@@\"}[15m]))"
+        }
+      ]
+    }
+  ]
+}
