@@ -183,7 +183,7 @@ const routeMeta = {
   troubleshooting: { titleKey: 'troubleshooting', eyebrowKey: 'system' },
   identity: { title: 'Identity verification', eyebrow: 'System' },
   settings: { titleKey: 'settings', eyebrowKey: 'system' },
-  fleet: { title: 'Fleet control plane', eyebrow: 'System' },
+  fleet: { title: 'Fleet control plane', eyebrowKey: 'workspace' },
   organization: { titleKey: 'organization', eyebrowKey: 'workspace' },
   invite: { titleKey: 'invitation', eyebrowKey: 'workspace' },
   privacy: { title: 'Privacy Notice', eyebrow: 'Legal' },
