@@ -35,10 +35,12 @@ state of each.
 | `loki` | `loki` 7.7.0 | log store, single-binary, `replicas: 1`, RWO PVC |
 | `agentevals` | `agentevals` 0.15.1 | optional judge, in its own namespace, `storage.backend = memory` |
 
-Plus, outside Helm: a dedicated node pool (`observability-node-pool`, tainted),
-two namespaces with a PodSecurity posture, the ILB front for Cloud Run producers,
-the collector's NetworkPolicy, the Workload Identity pair for Cloud Trace export,
-and the Secret Manager containers CI mirrors values into.
+Plus, outside Helm: a dedicated node pool (`observability-node-pool`, tainted, sized by
+`node_count = var.node_min_count` unless `var.node_autoscaling_enabled` says the cluster runs an
+autoscaler — an `autoscaling` block on a cluster whose autoscaler is off reserves nothing, so the
+static shape is the default), two namespaces with a PodSecurity posture, the ILB front for Cloud Run
+producers, the collector's NetworkPolicy, the Workload Identity pair for Cloud Trace export, and the
+Secret Manager containers CI mirrors values into.
 
 ## The metric vocabulary — read this before writing a panel
 

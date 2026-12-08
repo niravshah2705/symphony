@@ -50,6 +50,11 @@ node_machine_type = "e2-standard-4"
 node_disk_gb      = 100
 node_min_count    = 1 # 1, not 0: the three stores are RWO PVCs on one node, so a scale-to-zero pool cannot place them
 node_max_count    = 3 # only the collector and the operator benefit; the stores stay single-replica
+# false = the pool reserves node_min_count. Set true only where the cluster autoscaler runs:
+# gcloud container clusters describe <cluster> --format='value(autoscaling.enabled)' prints True.
+# On a cluster that prints nothing an autoscaling block is accepted, read back as configured, and
+# leaves the pool at zero nodes — which is a Pending pod, not an error (node_pool.tf, APPLY.md §7).
+node_autoscaling_enabled = false
 
 # --- Storage and retention ----------------------------------------------------
 storage_class = "fleet-retained" # the Retain-class in ../terraform, so a destroy keeps the telemetry

@@ -481,6 +481,32 @@ test('the node pool, the placement selector and the firewall tag all name one po
   assert.ok(!pool.includes('prometheus.dev/'), 'the pool is labelled with the root-owned tag/label set, not a blog-invented node label');
 });
 
+// The failure mode a plan cannot see: GKE accepts an autoscaling block on a cluster whose
+// autoscaler is off, reads it back as configured, and leaves the instance group at zero. The pool
+// is then RUNNING, every pod is Pending on a taint that matches perfectly, and `atomic` spends
+// 900s per release discovering it. So the static shape is the default, and the job's pool step
+// waits for a Ready node rather than assuming one.
+test('the pool reserves a node whether or not the cluster runs an autoscaler', () => {
+  const pool = blockOf(nodePoolTf, 'resource "google_container_node_pool" "observability" {', 'node_pool.tf');
+  assert.equal(varDefault('node_autoscaling_enabled'), false, 'sizing a pool through an autoscaler that may not exist cannot be the default');
+  assert.ok(/dynamic "autoscaling" \{\s*\n\s*for_each = var\.node_autoscaling_enabled \? \[1\] : \[\]/.test(pool),
+    'the autoscaling block must be gated on var.node_autoscaling_enabled');
+  assert.ok(pool.includes('node_count = var.node_autoscaling_enabled ? null : var.node_min_count'),
+    'a pool is autoscaled OR statically sized; declaring both is the shape the API rejects');
+  assert.ok(!/\n  autoscaling \{/.test(pool), 'a bare autoscaling block is the silent zero-node pool');
+  assert.equal(varDefault('node_min_count'), 1, 'the static shape reserves node_min_count, so it must reserve at least one');
+  assert.ok(tfvarsExample.includes('node_autoscaling_enabled = false'), 'the example must show the static default');
+  assert.ok(variablesTf.includes("value(autoscaling.enabled)"), 'the variable description must carry the gcloud check that decides the flag');
+  const poolStep = obsJob.slice(obsJob.indexOf('- name: Create the pool, namespaces and Secret containers'),
+    obsJob.indexOf('- name: Mirror the Secret Manager values'));
+  assert.ok(poolStep.includes('terraform output -raw node_pool_name'), 'the pool step reads the name from this root rather than re-spelling the default');
+  assert.ok(/gke-nodepool=\$POOL/.test(poolStep) && /"Ready" and \.status == "True"/.test(poolStep),
+    'the job must wait for a Ready node in the pool, not for the pool to report RUNNING');
+  assert.ok(/node_autoscaling_enabled = false/.test(poolStep) && /autoscaling\.enabled/.test(poolStep),
+    'the failure message must name both the check and the flag that fixes it');
+  assert.ok(applyMd.includes("--format='value(autoscaling.enabled)'"), 'APPLY.md §4 is where an operator learns the pool may be sized by an autoscaler that is not running');
+});
+
 // --- 3. the kube-prometheus-stack shape ---------------------------------------
 
 test('Grafana arrives as code: no persistence, a bounded emptyDir, Recreate, and a namespaced role', () => {

@@ -25,11 +25,27 @@ resource "google_container_node_pool" "observability" {
   location = var.zone
   cluster  = var.cluster_name
 
-  autoscaling {
-    min_node_count  = var.node_min_count
-    max_node_count  = var.node_max_count
-    location_policy = "BALANCED"
+  # Two sizing shapes, and a pool is one or the other (GKE's own model: a node pool is
+  # either autoscaled or statically sized). Picking the wrong one produces no error: an
+  # autoscaling block on a cluster whose autoscaler is DISABLED is accepted, read back as
+  # configured, and never raises the instance group. The pool then sits at zero nodes, the
+  # five releases go Pending against a taint that matches perfectly, and `atomic` rolls each
+  # one back ~15 minutes later. This fleet's substrate cluster is in that state
+  # (`clusters describe --format='value(autoscaling.enabled)'` prints nothing), which is
+  # why the default is the static form: reserve var.node_min_count and let an operator who
+  # runs a cluster autoscaler opt in. Each half updates in place (the provider calls
+  # SetNodePoolSize or SetNodePoolAutoscaling), so flipping the flag resizes the pool
+  # rather than replacing it.
+  dynamic "autoscaling" {
+    for_each = var.node_autoscaling_enabled ? [1] : []
+    content {
+      min_node_count  = var.node_min_count
+      max_node_count  = var.node_max_count
+      location_policy = "BALANCED"
+    }
   }
+
+  node_count = var.node_autoscaling_enabled ? null : var.node_min_count
 
   management {
     auto_repair  = true
@@ -95,7 +111,7 @@ resource "google_container_node_pool" "observability" {
   lifecycle {
     precondition {
       condition     = var.node_min_count >= 1
-      error_message = "node_min_count must be at least 1: three stateful stores with zonal PVCs cannot be scheduled onto a node that the autoscaler has not created yet."
+      error_message = "node_min_count must be at least 1: three stateful stores with zonal PVCs cannot be scheduled onto a node that does not exist yet, and with var.node_autoscaling_enabled = false this pool's own reservation is the only thing that ever makes one."
     }
     precondition {
       # var.region and var.zone BOTH default to us-central1 (this root's own defaults),
