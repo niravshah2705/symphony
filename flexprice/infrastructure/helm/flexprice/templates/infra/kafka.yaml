@@ -59,6 +59,20 @@ spec:
         # the chown a one-time fixup on a data directory that can be large.
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
+      initContainers:
+        # The PVC mounts the whole filesystem, so the ext4 `lost+found` that the CSI
+        # driver formats into the root lands inside the log dir — and Kafka refuses
+        # to start rather than guess what it is ("Found directory
+        # /var/lib/kafka/data/lost+found ... should only contain Kafka topic data").
+        # Only this database hits it: the others write into a subdirectory or are
+        # in-memory. Broker's own image, so no extra image is pulled and no new
+        # registry dependency is introduced.
+        - name: clear-lost-found
+          image: "{{ .Values.kafkaConfig.internal.image.repository }}:{{ .Values.kafkaConfig.internal.image.tag }}"
+          command: ["sh", "-c", "rm -rf /var/lib/kafka/data/lost+found"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kafka/data
       containers:
         - name: kafka
           image: "{{ .Values.kafkaConfig.internal.image.repository }}:{{ .Values.kafkaConfig.internal.image.tag }}"

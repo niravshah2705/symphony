@@ -134,7 +134,7 @@ The staged chart's `sha256` is recorded in `deploy/flexprice/VERSION` next to th
 image digest and chart version. If you are reviewing this and the sha does not
 match what CI pushed, you are deploying templates nobody re-derived.
 
-`var.chart_version` is `1.12.1+fleet.2` rather than `1.12.1`, and the build
+`var.chart_version` is `1.12.1+fleet.3` rather than `1.12.1`, and the build
 metadata suffix is the point: Helm resolves a chart by name and version, so a
 staged chart published under the untouched upstream version would be
 indistinguishable from one pulled from elsewhere — and `helm list` in a live
