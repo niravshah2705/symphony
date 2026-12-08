@@ -57,6 +57,11 @@ registry-bundle/
 # substrate-cleanup.sh snapshot mirror (cluster config; never commit)
 .substrate-state/
 
+# litellm-cleanup.sh snapshot mirror (pool config + manifest, no secret VALUES): the
+# same rule as .substrate-state/, one directory later. It is written by a run on
+# someone's laptop, and pools.json carries node labels a cluster rename would expose.
+.litellm-state/
+
 # FlexPrice spike output: re-written on every run, and its ids/amounts are run
 # fixtures. docs/FLEXPRICE_FINDINGS.md is the graded record of what was observed.
 docs/flexprice-spike/results.json
