@@ -238,6 +238,17 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   catalog: `HITL_CAPABLE_RUNTIMES` lets a qoder row claim the live tier only, and a resume after the
   process is reaped is refused (`runtime.ErrSessionAbandoned`) rather than paid for with a model turn
   the human never saw.
+- **The boot-time version probe must not consume the wake window.** A Harness actor boots on
+  restore with a `wakeup_probe` against `:8081/readyz` that expires in 30 seconds, so a Node CLI
+  that starts slowly must not make the harness exit: `qoder`'s `Validate` bounds the probe
+  (`versionProbeBudget`, plus a `WaitDelay` so the deadline actually holds — killing a shell leaves
+  a grandchild holding the output pipe and `CombinedOutput` would block past it) and reports an
+  expired probe as `driver.ErrProbeInterrupted`. The executor treats that sentinel as advisory when
+  the configuration is non-strict: it logs and continues to the listener, because a BYO Harness
+  pins its CLI in the image rather than in the bundle and the first turn runs the same CLI anyway.
+  A strict-pinned version, or any other probe failure, still fails the boot. Without this, kagent
+  reports a merely slow sandbox as a refused turn (`input was not accepted; retry after the session
+  becomes available`) and a parked ask cannot be answered at all.
 - **deepagent and deepseek use glibc bases, alpine is not an option for them.**
   `deepagents-code` depends on `langgraph-checkpoint-sqlite` → `sqlite-vec`, which
   publishes manylinux/mac/win wheels and **no musl wheel**, so `uv tool install`
