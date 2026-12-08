@@ -385,6 +385,41 @@ variable "gateway_vpc_egress_enabled" {
   default     = false
 }
 
+variable "telemetry_vpc_egress_enabled" {
+  type        = bool
+  description = <<-EOT
+    Attach Direct VPC egress to the BILLING and ORCHESTRATOR services so their OTLP
+    actor-session pushes reach the telemetry plane's internal front
+    (deploy/gcp/terraform-observability/front.tf, output otel_otlp_front_ip). The
+    gateway's flag above is a separate switch with a separate destination — it is
+    needed for the ateapi/substrate control plane, this one only for the telemetry
+    path — and the gateway is NOT in this list: billing and orchestrator are the only
+    services that push actor-session metrics.
+
+    This is a network-adjacency change to two money-path services, so it is dark by
+    default, and it must be applied TOGETHER with telemetry_otlp_metrics_endpoint:
+    the endpoint alone is a push that goes out the public path and is refused, and
+    the egress alone is a service with a route and nothing to send. The failure of
+    either half is a missing series, not an error (packages/shared-core/src/otel/
+    actor-metrics.js returns false when the push does not land).
+  EOT
+  default     = false
+}
+
+variable "telemetry_otlp_metrics_endpoint" {
+  type        = string
+  description = <<-EOT
+    The literal placed as OTEL_EXPORTER_OTLP_METRICS_ENDPOINT on billing and the
+    orchestrator: the full /v1/metrics URL of the observability plane's front, which
+    is `terraform -chdir=terraform-observability output -raw
+    otel_otlp_front_metrics_endpoint`. Empty with the egress flag off is the default
+    and changes nothing about the rendered services; empty WITH the flag on is refused
+    at plan, because the alternative is a deployment that reads as switched on and
+    meters nothing.
+  EOT
+  default     = ""
+}
+
 variable "settings_ingress" {
   type        = string
   description = "Ingress for the IAM-gated settings service. ALL permits the direct operator CLI over run.app; the service still has no allUsers invoker binding."

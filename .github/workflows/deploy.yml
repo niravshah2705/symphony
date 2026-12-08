@@ -830,6 +830,17 @@ jobs:
             -var="vpc_network=${{ vars.VPC_NETWORK }}"
             -var="vpc_subnet=${{ vars.VPC_SUBNET }}"
             -var="vpc_egress_mode=${{ vars.VPC_EGRESS_MODE || 'PRIVATE_RANGES_ONLY' }}"
+            # The telemetry plane's half of the same pairing, and it reuses the
+            # VPC_NETWORK/VPC_SUBNET names above on purpose: the front is an ILB on
+            # that subnet, so an egress path onto any other network is a route the
+            # firewall does not admit. TELEMETRY_OTLP_METRICS_ENDPOINT is not
+            # invented here — it is `terraform output -raw
+            # otel_otlp_front_metrics_endpoint` from deploy/gcp/terraform-observability
+            # (APPLY.md §5), and both flags must be true or the push leaves Cloud
+            # Run with nothing listening. Empty + false is the dark default, which
+            # renders no vpc_access block and no OTEL_EXPORTER_OTLP_METRICS_ENDPOINT.
+            -var="telemetry_vpc_egress_enabled=${{ vars.TELEMETRY_VPC_EGRESS_ENABLED || 'false' }}"
+            -var="telemetry_otlp_metrics_endpoint=${{ vars.TELEMETRY_OTLP_METRICS_ENDPOINT }}"
             # Agent Substrate is the only execution pattern (#283 retired the Cloud
             # Run planner/coder harnesses), so these names are how a deployed agent
             # reaches a control plane at all. None of them had a CI path before:

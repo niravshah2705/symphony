@@ -189,6 +189,37 @@ handles for you, and that any manual apply must too:
   instance group manager. Nothing is `-target`ed: an enumerated target list
   stops covering the stack the moment the module grows a resource.
 
+## Observability: this root forwards nothing
+
+The telemetry plane lives in [`../terraform-observability`](../terraform-observability/README.md),
+and the OTLP contract between the two is **not** wired here. This root declares no `otel_*` variable
+and installs no `helm_release` for the substrate or the kagent controller (only `envoy_gateway`,
+`cert_manager`, and the two `agentgateway` releases); like the `ate-system` namespace, it claims the
+surroundings and leaves the workload contents to the installer. A Terraform owner for those releases
+would fight `helm upgrade` on every reconcile, which is the split that file's §3 records.
+
+So the settings that decide whether a span from an actor reaches the collector are applied by whoever
+runs that install. Three of them, spelled the way this repository already spells them:
+
+| Setting | Where it is read | What the plane needs |
+|---|---|---|
+| the agent's OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_PROPAGATORS` and `OTEL_RESOURCE_ATTRIBUTES`) | the kagent tenant values' agent `env` — the local oracle is `fleet-local/deploy/charts/kagent-tenant/ci/values-fleet.yaml:91-96` | the in-cluster address: `terraform -chdir=../terraform-observability output -raw otel_collector_otlp_http_base_url` (4318, OTLP/HTTP, no credential — the collector takes none, so a rewrite on its `Authorization` would be a 400) |
+| the egress grant naming that endpoint (`egress: [… otel]`, destination `origin: http://<collector FQDN>:4318`) | the same values file, `:190-224` and `:281-283` | the FQDN, because an Actor's resolver appends no search domain. On GKE the actor egress gateway enforces this list, so a missing entry reads as "the agent never exported" rather than as a refusal |
+| span content capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`) | `deploy/kagent/ecc-plugin/ecc-agent.yaml:140` | off by default: span content is model output, and the plane's stores sit on a pool whose disk is retained |
+
+There is deliberately **no sampling knob in either root**. The blog's stack sets a
+`traces.samplingRatio` on the substrate install; nothing in this repository does, and the plane's
+collector pipeline has no probabilistic or tail-sampling processor
+(`../terraform-observability/values/otel-collector/base.yaml`). What that means operationally: a
+deployment exports everything it points at the collector, and volume is controlled at the producer,
+not the plane — which is the honest shape until someone measures the ingest cost.
+
+What this root *does* provide the plane is the cluster and its `workload_identity_config`
+(`gke.tf:38`), which is how the collector's own GSA assumes identity for Cloud Trace export
+(`../terraform-observability/iam.tf`). The scrape contract — which Pods Prometheus may read — is
+`../terraform-observability/values/kps/monitors.yaml`, and the reason no `nodes/proxy` grant exists
+anywhere is [`docs/SUBSTRATE_METRICS.md`](../../../docs/SUBSTRATE_METRICS.md).
+
 ## Known hardening TODOs
 
 - `master_authorized_networks_cidr` is `0.0.0.0/0`. Restrict to operator/CI

@@ -10,12 +10,15 @@
 // old routing, and reads as switched on.
 //
 // The second half is scope. Egress changes the SOURCE IP of everything the
-// service sends into the VPC range, so a block that leaked onto another service
-// would move traffic nobody reviewed. Two services are on the VPC today: the
-// gateway (substrate control-plane addresses) and the fleet BFF edge, which
-// joined when its upstreams became internal L4 fronts — a Cloud Run instance
-// cannot dial a ClusterIP. This file pins the set so widening it stays a
-// decision rather than a copy-paste.
+// service sends into the VPC range, so a block that leaked onto a service nobody
+// reviewed would move unreviewed traffic. Three flags therefore exist, and each
+// one names its own service set: `gateway_vpc_egress_enabled` reaches the gateway
+// (substrate control-plane addresses) and the fleet BFF edge, which joined when its
+// upstreams became internal L4 fronts — a Cloud Run instance cannot dial a
+// ClusterIP; `telemetry_vpc_egress_enabled` reaches exactly the two OTLP producers
+// — billing's actor-session sweeper and the orchestrator's substrate runner —
+// because the observability plane's ILB front is a real destination. This file pins
+// every list so widening one stays a decision rather than a copy-paste.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -34,6 +37,15 @@ const deployDoc = read('docs', 'GCP_DEPLOY.md');
 const statusDoc = read('docs', 'SUBSTRATE_STATUS.md');
 
 const VARS = ['vpc_network', 'vpc_subnet', 'vpc_egress_mode', 'gateway_vpc_egress_enabled'];
+// The telemetry plane's pair: the switch, and the destination that makes the
+// switch mean something. Both are in the egress `VPC_*` names' scope, so they are
+// checked by the same CI round-trip tests below.
+const TELEMETRY_VARS = ['telemetry_vpc_egress_enabled', 'telemetry_otlp_metrics_endpoint'];
+
+/** Terraform source with whole-line comments removed, for value-shape checks. */
+function stripComments(text) {
+  return text.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+}
 
 /** The body of `variable "<name>" { … }` from variables.tf, or null. */
 function varBlock(name) {
@@ -62,6 +74,18 @@ function resourceBlocks(text, type) {
 
 const services = resourceBlocks(cloudRunTf, 'google_cloud_run_v2_service');
 
+/**
+ * Every Cloud Run service in the root, keyed `"<file>:<name>"`. The gateway lives
+ * in cloud_run.tf; billing and the orchestrator are one-service-per-file, so a
+ * scope check that only read cloud_run.tf could not see them leaking.
+ */
+const allServices = {};
+for (const file of fs.readdirSync(TF).filter((f) => f.endsWith('.tf'))) {
+  for (const [name, body] of Object.entries(resourceBlocks(tfFile(file), 'google_cloud_run_v2_service'))) {
+    allServices[`${file}:${name}`] = body;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The variables: present, typed, and inert without an operator.
 // ---------------------------------------------------------------------------
@@ -88,13 +112,16 @@ test('vpc_egress_mode accepts only the two values the API defines', () => {
   assert.match(validation[1], /contains\(\s*\[/);
 });
 
-test('the flag says it is plumbing, and the docs say there is no destination yet', () => {
+test('the flag says it is plumbing, and the docs keep the missing destination scoped to it', () => {
   // The failure this guards is an operator reading "gateway_vpc_egress_enabled"
   // as "the planner can now reach ateapi". It cannot: `Service api` is headless.
+  // The other flag on the same network does have a destination (the plane's ILB
+  // front), so the doc must not let the two read as one switch.
   assert.match(varBlock('gateway_vpc_egress_enabled'), /plumbing/i);
   assert.match(statusDoc, /ClusterIP: None|headless/);
   assert.match(statusDoc, /gateway_vpc_egress_enabled/);
   assert.match(deployDoc, /headless/);
+  assert.match(deployDoc, /[Oo]nly the gateway flag has no destination/);
 });
 
 // ---------------------------------------------------------------------------
@@ -128,28 +155,30 @@ test('egress, network and subnetwork all come from variables, not literals', () 
   assert.match(block[0], /subnetwork\s*=\s*var\.vpc_subnet\b/);
 });
 
-test('only the gateway and the fleet edge have egress, and enabling it requires both names', () => {
+test('only the reviewed services join the VPC, and each flag answers for its own set', () => {
   const withEgress = Object.entries(services).filter(([, body]) => /vpc_access/.test(body)).map(([name]) => name);
   assert.deepEqual(withEgress, ['gateway'], `Direct VPC egress leaked onto a cloud_run.tf service: ${withEgress.join(', ')}`);
   // Every service in the root, not just cloud_run.tf's: the others live in their own files, and
-  // a block copied into one of them would not show up in the check above. Exactly two may join,
-  // and each has a reason written where it is declared — the gateway for the substrate
-  // control-plane addresses, fleet_bff_service.tf because every internal front (P2) lives in the
-  // subnet's primary range and a Cloud Run instance is off-node. A third entry means someone
-  // found a destination; it should arrive with that sentence, not as a copy-paste.
+  // a block copied into one of them would not show up in the check above. The legal set is
+  // exactly the services the two flags name, and each has a reason written where it is declared
+  // — the gateway for the substrate control-plane addresses, fleet_bff_service.tf because every
+  // internal front (P2) lives in the subnet's primary range and a Cloud Run instance is off-node,
+  // billing and the orchestrator for the plane's ILB front. A fifth file joining the VPC means
+  // someone found a destination; it should arrive with that sentence, not as a copy-paste.
   const all = fs.readdirSync(TF).filter((f) => f.endsWith('.tf'));
-  const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f)));
-  assert.deepEqual(joinsVpc, ['cloud_run.tf', 'fleet_bff_service.tf'], `unexpected file joined the VPC: ${joinsVpc.join(', ')}`);
-  assert.equal(
-    (cloudRunTf.match(/^\s+network_interfaces \{/gm) || []).length,
-    1,
-    'exactly one service in cloud_run.tf may join the VPC until an internal front for ateapi exists',
+  const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f))).sort();
+  assert.deepEqual(
+    joinsVpc,
+    ['billing_service.tf', 'cloud_run.tf', 'fleet_bff_service.tf', 'pipeline.tf'],
+    `unexpected files joined the VPC: ${joinsVpc.join(', ')}`,
   );
-  assert.equal(
-    (tfFile('fleet_bff_service.tf').match(/^\s+network_interfaces \{/gm) || []).length,
-    1,
-    'the fleet edge joins once, with the same network and subnetwork names as the gateway',
-  );
+  for (const file of joinsVpc) {
+    assert.equal(
+      (tfFile(file).match(/^\s+network_interfaces \{/gm) || []).length,
+      1,
+      `${file} must carry exactly one vpc_access block; a second service on the VPC needs its own review, not a copy of this one`,
+    );
+  }
   const lifecycle = /lifecycle \{([\s\S]*?)\n  \}/.exec(services.gateway);
   assert.ok(lifecycle, 'the gateway resource lost its lifecycle block');
   const preconditions = [...lifecycle[1].matchAll(/precondition \{([\s\S]*?)\n    \}/g)];
@@ -162,14 +191,94 @@ test('only the gateway and the fleet edge have egress, and enabling it requires 
 });
 
 // ---------------------------------------------------------------------------
+// The telemetry producers: the two services that push OTLP to the plane's front.
+// ---------------------------------------------------------------------------
+
+const TELEMETRY_PRODUCERS = ['billing_service.tf:billing', 'pipeline.tf:orchestrator'];
+
+test('the telemetry variables exist and are inert without an operator', () => {
+  assert.equal(varDefault('telemetry_vpc_egress_enabled'), 'false');
+  assert.equal(varDefault('telemetry_otlp_metrics_endpoint'), '""');
+  for (const name of TELEMETRY_VARS) {
+    assert.match(varBlock(name), /description\s*=\s*<<-EOT|description\s*=\s*"/, `${name} needs a description`);
+  }
+  // The endpoint is the half that used to be missing everywhere: a route with no
+  // destination is indistinguishable from a configured producer until someone
+  // looks for a series that never arrives, so the pairing is in the description.
+  assert.match(varBlock('telemetry_vpc_egress_enabled'), /telemetry_otlp_metrics_endpoint/);
+});
+
+test('the env and the route are gated on one local each, and never rendered empty', () => {
+  const locals = tfFile('locals.tf');
+  assert.match(
+    locals,
+    /telemetry_vpc_access\s*=\s*var\.telemetry_vpc_egress_enabled\s*\?\s*\[1\]\s*:\s*\[\]/,
+    'the dynamic must key off a 0/1-element list: an empty `vpc_access { }` is a request for a VPC, not the absence of one',
+  );
+  // Conditional EMISSION, not `= ""`: the producer reads an empty endpoint as
+  // "configured but unreachable" on some paths and retries forever.
+  assert.match(
+    locals,
+    /telemetry_otlp_env\s*=\s*var\.telemetry_vpc_egress_enabled\s*\?\s*\{[\s\S]*?OTEL_EXPORTER_OTLP_METRICS_ENDPOINT\s*=\s*var\.telemetry_otlp_metrics_endpoint/,
+    'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT must be emitted only when the flag is on',
+  );
+  assert.doesNotMatch(stripComments(locals), /OTEL_EXPORTER_OTLP_METRICS_ENDPOINT\s*=\s*""/, 'an unconditional empty endpoint leaked into the shared env');
+  // Only the producers. The gateway is not an OTLP source, and settings/org/email
+  // importing the same config is not a reason to hand them a push destination.
+  assert.doesNotMatch(cloudRunTf, /telemetry_otlp_env/, 'a cloud_run.tf service carries the telemetry env without being a producer');
+});
+
+test('both producers merge the env, carry the gated block, and refuse a half-apply', () => {
+  for (const key of TELEMETRY_PRODUCERS) {
+    const svc = allServices[key];
+    assert.ok(svc, `${key} is not a google_cloud_run_v2_service in its file`);
+    const [file] = key.split(':');
+    // The env may be merged in the resource (billing) or in a local the resource
+    // merges (the orchestrator, whose env is one map for the app container).
+    // The env is merged either in the resource's own `for_each = merge(…)` (billing)
+    // or in a local that the resource then merges (the orchestrator, whose container
+    // env is one map built in the file's locals block).
+    const envSource = /local\.telemetry_otlp_env/.test(svc) ? svc : tfFile(file);
+    assert.match(
+      envSource,
+      /(?:[a-z_]+_env\s*=\s*merge|for_each\s*=\s*merge)\([\s\S]*?local\.telemetry_otlp_env/,
+      `${file} never merges local.telemetry_otlp_env into the container env`,
+    );
+    assert.match(
+      svc,
+      /dynamic "vpc_access" \{\s*\n\s*for_each = local\.telemetry_vpc_access/,
+      `${file} must render vpc_access only when the flag is on`,
+    );
+    assert.match(svc, /network_interfaces \{/);
+    assert.doesNotMatch(svc, /connector\s*=/, `${file} must use Direct VPC egress, not a paid Serverless connector`);
+    assert.match(svc, /network\s*=\s*var\.vpc_network\b/);
+    assert.match(svc, /subnetwork\s*=\s*var\.vpc_subnet\b/);
+    const lifecycle = /lifecycle \{([\s\S]*?)\n  \}/.exec(svc);
+    assert.ok(lifecycle, `${file} lost the lifecycle block holding the telemetry preconditions`);
+    const preconditions = [...lifecycle[1].matchAll(/precondition \{([\s\S]*?)\n    \}/g)];
+    assert.ok(
+      preconditions.some(([, b]) => /var\.telemetry_vpc_egress_enabled/.test(b)
+        && /var\.vpc_network/.test(b)
+        && /var\.vpc_subnet/.test(b)),
+      `${file}: telemetry_vpc_egress_enabled=true with an empty network or subnetwork must fail the plan`,
+    );
+    assert.ok(
+      preconditions.some(([, b]) => /var\.telemetry_vpc_egress_enabled/.test(b)
+        && /var\.telemetry_otlp_metrics_endpoint/.test(b)),
+      `${file}: telemetry_vpc_egress_enabled=true with no endpoint must fail the plan (a route with no destination meters nothing)`,
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
 // CI: every switch is reachable from a repo variable, with the same default.
 // ---------------------------------------------------------------------------
 
 test('deploy.yml passes every egress variable it declares, and vice versa', () => {
-  for (const name of VARS) {
+  for (const name of [...VARS, ...TELEMETRY_VARS]) {
     assert.match(deployYml, new RegExp(`-var="${name}=\\$\\{\\{`), `deploy.yml never sets ${name}`);
   }
-  for (const [, name] of deployYml.matchAll(/-var="(vpc_[a-z_]+|gateway_vpc_egress_enabled)=/g)) {
+  for (const [, name] of deployYml.matchAll(/-var="((?:vpc_|telemetry_)[a-z_]+|gateway_vpc_egress_enabled)=/g)) {
     assert.ok(varBlock(name), `deploy.yml sets ${name}, which variables.tf does not declare`);
   }
 });
@@ -178,25 +287,34 @@ test("CI's fallbacks match the Terraform defaults", () => {
   // A `|| 'true'` here would turn the switch on for every deployment that never
   // set the repo variable — the default would live in two places and disagree.
   const lines = Object.fromEntries(
-    [...deployYml.matchAll(/-var="(vpc_[a-z_]+|gateway_vpc_egress_enabled)=\$\{\{ vars\.([A-Z_]+)(?: \|\| '([^']*)')? \}\}/g)]
+    [...deployYml.matchAll(/-var="((?:vpc_|telemetry_)[a-z_]+|gateway_vpc_egress_enabled)=\$\{\{ vars\.([A-Z_]+)(?: \|\| '([^']*)')? \}\}/g)]
       .map(([, tfVar, , fallback]) => [tfVar, fallback]),
   );
   assert.equal(lines.gateway_vpc_egress_enabled, 'false');
+  assert.equal(lines.telemetry_vpc_egress_enabled, 'false');
   assert.equal(lines.vpc_egress_mode, 'PRIVATE_RANGES_ONLY');
-  // The two names have no fallback on purpose: unset must stay empty, and an
-  // empty name is what the precondition above refuses the plan for.
+  // The names have no fallback on purpose: unset must stay empty, and an
+  // empty value is what the precondition above refuses the plan for. A `||
+  // '<addr>'` for the endpoint would be the worst of the two — a route pointing
+  // somewhere nobody reviewed, on a service that then looks configured.
   assert.equal(lines.vpc_network, undefined, 'vpc_network must not gain a hardcoded CI default');
   assert.equal(lines.vpc_subnet, undefined, 'vpc_subnet must not gain a hardcoded CI default');
+  assert.equal(lines.telemetry_otlp_metrics_endpoint, undefined, 'telemetry_otlp_metrics_endpoint must not gain a hardcoded CI default');
 });
 
-test('the docs name the same four switches CI sets', () => {
+test('the docs name every switch CI sets, on both flags', () => {
   for (const [ciVar, tfVar] of [
     ['GATEWAY_VPC_EGRESS_ENABLED', 'gateway_vpc_egress_enabled'],
     ['VPC_NETWORK', 'vpc_network'],
     ['VPC_SUBNET', 'vpc_subnet'],
     ['VPC_EGRESS_MODE', 'vpc_egress_mode'],
+    ['TELEMETRY_VPC_EGRESS_ENABLED', 'telemetry_vpc_egress_enabled'],
+    ['TELEMETRY_OTLP_METRICS_ENDPOINT', 'telemetry_otlp_metrics_endpoint'],
   ]) {
     assert.ok(deployDoc.includes(ciVar), `docs/GCP_DEPLOY.md never mentions the ${ciVar} repo variable (${tfVar})`);
   }
   assert.match(deployDoc, /Cloud NAT/, 'ALL_TRAFFIC depends on Cloud NAT; the doc must say so');
+  // The endpoint is not a value an operator may invent: it is the other root's
+  // output, and the doc has to say so or the pairing is guessed.
+  assert.match(deployDoc, /terraform output -raw otel_otlp_front_metrics_endpoint/);
 });

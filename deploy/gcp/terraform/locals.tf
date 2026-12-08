@@ -179,4 +179,22 @@ locals {
     [for d in local.admin_domains : "https://${d}"]
   )
   admin_ui_origin = join(",", local.admin_ui_origins)
+
+  # --- Telemetry plane egress (deploy/gcp/terraform-observability) -----------
+  #
+  # 0/1-element list, exactly like local.gateway_vpc_access two hundred lines away:
+  # an empty `vpc_access { }` block is not "no VPC config", it is a rendered request
+  # for one, and Cloud Run then expects a connector or a network it was not given.
+  telemetry_vpc_access = var.telemetry_vpc_egress_enabled ? [1] : []
+
+  # Conditional EMISSION rather than an empty value, the rule pinned at
+  # deploy/gcp/langfuse-cloud.test.js:135-138. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=""`
+  # is not inert to the producer: packages/shared-core/src/otel/actor-metrics.js reads
+  # it as "configured but unreachable" on some paths and "unconfigured" on others, and
+  # the difference decides whether the sweeper logs actor_metrics_export_unconfigured
+  # once or retries forever. Absent means unconfigured, which is the honest state of a
+  # deployment with no plane.
+  telemetry_otlp_env = var.telemetry_vpc_egress_enabled ? {
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = var.telemetry_otlp_metrics_endpoint
+  } : {}
 }

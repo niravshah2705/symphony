@@ -18,7 +18,12 @@ locals {
   # SUBSTRATE_ACTOR_MODE here as a plain env on a normal deployment — it comes
   # only through substrate_actor_env, which is all-or-nothing with the matching
   # run.invoker binding in iam.tf.
-  orchestrator_env = merge(local.common_env, local.egress_env, local.skills_env, local.memory_env, local.substrate_env, {
+  # The actor-session metrics the orchestrator pushes come from the SAME module as
+  # billing's (createActorMetrics in substrate-runner.js:22), so it needs the same
+  # endpoint and the same egress route — hence local.telemetry_otlp_env inside the map
+  # rather than a separate `env` block: one merge, one place to see which services are
+  # telemetry sources.
+  orchestrator_env = merge(local.common_env, local.egress_env, local.skills_env, local.memory_env, local.substrate_env, local.telemetry_otlp_env, {
     ORCHESTRATOR_SERVICE_PORT       = "8080"
     AGENT_SERVICE_PORT              = "8080"
     ORCHESTRATOR_URL                = local.orchestrator_url
@@ -99,6 +104,14 @@ resource "google_cloud_run_v2_service" "orchestrator" {
     precondition {
       condition     = !local.pipeline_on || var.min_instances <= 1
       error_message = "with pipeline_orchestrator_enabled, the orchestrator caps at one instance for synchronous stage execution; min_instances must be 0 or 1 to match."
+    }
+    precondition {
+      condition     = !var.telemetry_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
+      error_message = "vpc_network and vpc_subnet are required when telemetry_vpc_egress_enabled is true; the orchestrator's egress block names both, and it must be the SAME pair the observability plane's front firewall allows."
+    }
+    precondition {
+      condition     = !var.telemetry_vpc_egress_enabled || var.telemetry_otlp_metrics_endpoint != ""
+      error_message = "telemetry_otlp_metrics_endpoint is required when telemetry_vpc_egress_enabled is true — the route without the destination meters nothing on either service that carries it."
     }
   }
 
@@ -230,6 +243,23 @@ resource "google_cloud_run_v2_service" "orchestrator" {
       resources {
         limits   = { cpu = var.cloud_run_proxy_cpu, memory = "512Mi" }
         cpu_idle = true
+      }
+    }
+
+    # The orchestrator pushes actor-session metrics through the same module billing does
+    # (createActorMetrics in packages/shared-core/src/agent/substrate-runner.js:22), so the
+    # service that carries the env must carry the route with it. The sidecar container above
+    # shares this pod's network namespace, so a VPC-attached instance reaches the front once
+    # and not twice — and the block is the whole service's, not per container.
+    dynamic "vpc_access" {
+      for_each = local.telemetry_vpc_access
+      content {
+        egress = var.vpc_egress_mode
+
+        network_interfaces {
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet
+        }
       }
     }
   }
