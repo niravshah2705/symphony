@@ -1181,9 +1181,14 @@ jobs:
       # must be re-versioned deliberately, because pushing different templates
       # under a version the module already installed is how an unreviewed chart
       # reaches a cluster.
-      FP_CHART_VERSION: ${{ vars.FLEXPRICE_CHART_VERSION || '1.10.0+fleet.1' }}
+      FP_CHART_VERSION: ${{ vars.FLEXPRICE_CHART_VERSION || '1.12.1+fleet.1' }}
       UPSTREAM: https://github.com/flexprice/flexprice
-      CHART_SRC: internal/ee/infrastructure/helm/flexprice
+      # The chart is staged from the repo-TRACKED copy — the same chart
+      # scripts/flexprice-helm.js installs into kind locally — while the image
+      # keeps building from the pinned upstream commit. Reading the chart out of
+      # the checkout too would deploy an older template set than the one the
+      # dev stack was measured against.
+      CHART_SRC: flexprice/infrastructure/helm/flexprice
     steps:
       - uses: actions/checkout@v6
 
@@ -1246,7 +1251,9 @@ jobs:
           git clone --filter=blob:none --no-checkout "$UPSTREAM" /tmp/fp-upstream
           git -C /tmp/fp-upstream fetch --depth 1 origin '${{ steps.pin.outputs.commit }}'
           git -C /tmp/fp-upstream checkout --quiet FETCH_HEAD
-          test -f "/tmp/fp-upstream/$CHART_SRC/Chart.yaml"
+          # The checkout exists to BUILD THE IMAGE; the chart comes from the
+          # tracked copy (env CHART_SRC), which actions/checkout already placed.
+          test -f "$CHART_SRC/Chart.yaml"
           echo "dir=/tmp/fp-upstream" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v5
@@ -1326,7 +1333,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/flexprice-stage-chart.js \
-            --source '${{ steps.src.outputs.dir }}/'"$CHART_SRC" \
+            --source "$CHART_SRC" \
             --out /tmp/fp-staged/flexprice \
             --version "$FP_CHART_VERSION" | tee /tmp/stage.log
           SHA="$(sed -n 's/^chart sha256: //p' /tmp/stage.log)"

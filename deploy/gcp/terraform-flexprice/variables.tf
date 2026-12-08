@@ -76,8 +76,12 @@ variable "chart_version" {
   # A chart whose templates were patched is not the upstream chart, so its
   # version is ours to pin rather than inherited: an accidental `>=` would pull a
   # different template set than the one the probe widening was derived from.
-  description = "Exact version of the staged chart in var.chart_repo. Must match the version CI pushed from the pinned commit."
-  default     = "1.10.0+fleet.1"
+  # The staged tree is derived from THIS REPO's tracked chart
+  # (flexprice/infrastructure/helm/flexprice), the same one the local kind
+  # install runs — 1.12.1 is the version whose infra.probes values seam makes
+  # the probe widening values-driven (see values/base.yaml).
+  description = "Exact version of the staged chart in var.chart_repo. Must match the version CI pushed from the tracked chart."
+  default     = "1.12.1+fleet.1"
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z+.\\-]*$", var.chart_version))
     error_message = "chart_version must be an exact SemVer (optionally with a build suffix), not a range."

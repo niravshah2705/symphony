@@ -5,7 +5,11 @@ This root installs and reconciles the same FlexPrice stack that
 does not create the cluster: it reads the existing `substrate-multitenant`
 cluster (`../terraform-substrate-gke`) with a data source and installs into it,
 the way `../terraform-substrate-gke/agentgateway.tf` installs LiteLLM and that
-root's fronts build their Gateways.
+root's fronts build their Gateways. The side-by-side mapping of every local
+script step to its GKE counterpart — and the deliberate deviations — is
+[`docs/FLEXPRICE_LOCAL_TO_GKE.md`](../../../docs/FLEXPRICE_LOCAL_TO_GKE.md);
+the local dev stack itself is unchanged and stays the measured shape
+([`deploy/flexprice/README.md`](../../flexprice/README.md)).
 
 **Gate first, because it governs everything below.** `docs/FLEXPRICE_AGPL_MEMO.md`
 is *NOT CLEARED for production*. Nothing in this root cuts a tenant over: the
@@ -17,14 +21,14 @@ bill a tenant is a separate, deliberate change with counsel behind it, not a
 missing `vars.` entry.
 
 One honest wrinkle in that framing, which is why the memo's §4.3 is the section to
-read before opening the gate: this root does not install the upstream chart, it
-installs a *patched* one (next section), and the templates it patches live under
-`internal/ee/` in the pinned checkout. The edits are packaging metadata and
-scheduling knobs rather than product logic, and no patched byte is committed here
-— only the transform and the sha256 of its output — but "is a manifest edit a
-modification under AGPL" is a legal question, not an engineering one. It is
-recorded as question 4 in the memo's §7 and it is a reason the cutover stays a
-separate switch.
+read before opening the gate: this root does not install the chart byte-for-byte,
+it installs a *staged* one (next section). The chart itself is this repo's tracked
+copy — `flexprice/infrastructure/helm/flexprice`, the same 1.12.1 tree the local
+kind install runs — and the staging edits are packaging metadata and scheduling
+knobs rather than product logic. No patched byte is committed here — only the
+transform and the sha256 of its output — but "is a manifest edit a modification
+under AGPL" is a legal question, not an engineering one. It is recorded as question
+4 in the memo's §7 and it is a reason the cutover stays a separate switch.
 
 ## What is installed
 
@@ -59,44 +63,43 @@ inspect, which is why `APPLY.md` tells you to have CI dump pod status and events
 The migration release adds `wait_for_jobs`: `--wait` on its own does not treat a
 completed Job as ready, and that release is nothing but Jobs.
 
-## What we patch, and why it is honest
+## What we stage, and why it is honest
 
-The chart is **not** upstream byte-for-byte. `scripts/flexprice-stage-chart.js`
-derives a staged copy from the pinned commit (`deploy/flexprice/VERSION`) at every
-build and does three things to it:
+The chart is **not** installed byte-for-byte. `scripts/flexprice-stage-chart.js`
+derives a staged copy from the tracked chart
+(`flexprice/infrastructure/helm/flexprice`, the same source
+`scripts/flexprice-helm.js` installs locally) at every build and does its parts:
 
 1. **Strips `dependencies:` and deletes `Chart.lock`.** The four subchart deps
    (bitnami postgresql/kafka/redis + temporal) are all conditioned off in this
    values shape, and Helm refuses to install a chart whose deps are not vendored.
    This is what `flexprice-helm.js` already does locally; it is a packaging fact,
    not a fix.
-2. **Widens the fragile probes — or proves the chart no longer needs it.** A chart
-   whose `templates/infra/*.yaml` hardcode `timeoutSeconds` / `failureThreshold` cannot be
-   tuned from a `helm_release`'s `set`/`values`: those write values, not templates. On a
-   busy node a cold Postgres loses that race and the pod restarts forever, so the staged
-   chart raises them to `20`/`6` inside `livenessProbe` and `readinessProbe`. This is the
-   same widening `relaxInfraProbes()` performed out-of-band locally; doing it at staging is
-   what makes `--force-conflicts` and `force_update` unnecessary. The tracked chart
-   (`flexprice/infrastructure/helm/flexprice`, 1.12.1+) has since moved both fields into
-   `.Values.infra.probes`, so staging detects the seam, leaves the template untouched and
-   requires the **values file** to widen — text-editing a values-driven field is how the
-   local cluster ended up re-rendering four pod templates on every upgrade. A partially
-   threaded template (say `liveness` from values, `readiness` still literal) fails the
-   build rather than being guessed past.
+2. **Verifies the probe windows are values-driven.** The chart moved them into
+   `.Values.infra.probes` at 1.12.1, so a `helm_release`'s values can widen them
+   and staging leaves `templates/infra/*.yaml` untouched — the widening lives in
+   `values/base.yaml`, mirroring `deploy/flexprice/helm/values-kind.yaml`
+   (20/6 timeout/failure). Staging fails rather than guessing past a *partial*
+   seam, and a chart that reverted to hardcoded literals would re-expose the old
+   failure: on a busy node a cold Postgres loses a 3-5 s exec-probe race, gets
+   SIGTERM'd mid-`dbmate`, and `backoffLimit: 0` fails the whole migration.
+   (Text-editing a values-driven field is precisely what made the local cluster's
+   every `helm upgrade` a four-database cold start; the §2 render check in
+   `APPLY.md` is the guard.)
 3. **Injects global placement into `postgres`/`kafka`/`redis`.** The node pool is
    tainted `fleet.dev/dedicated=flexprice:NoSchedule`, so a pod must both select
    and tolerate it. Those three templates expose **no** placement key (unlike
    `clickhouse.standalone.*`, `api.*`, `migration.*`, which do), so without this
    the databases would be Pending and only the app pods would land.
 
-The patched chart's `sha256` is recorded in `deploy/flexprice/VERSION` next to the
+The staged chart's `sha256` is recorded in `deploy/flexprice/VERSION` next to the
 image digest and chart version. If you are reviewing this and the sha does not
 match what CI pushed, you are deploying templates nobody re-derived.
 
-`var.chart_version` is `1.10.0+fleet.1` rather than `1.10.0`, and the build
+`var.chart_version` is `1.12.1+fleet.1` rather than `1.12.1`, and the build
 metadata suffix is the point: Helm resolves a chart by name and version, so a
-patched chart published under the untouched upstream version would be
-indistinguishable from one pulled from upstream — and `helm list` in a live
+staged chart published under the untouched upstream version would be
+indistinguishable from one pulled from elsewhere — and `helm list` in a live
 namespace is where that difference stops being visible. The staging script
 rewrites `version:` in `Chart.yaml` to match, so the packaged chart, the registry
 entry and the `helm_release` all carry the same claim about what it is.

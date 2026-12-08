@@ -2,12 +2,13 @@
 // Stage the upstream FlexPrice Helm chart into a chart this repo can actually
 // install from Artifact Registry, and record what was changed.
 //
-//   node scripts/flexprice-stage-chart.js --source <checkout>/internal/ee/infrastructure/helm/flexprice \
-//                                         --out ./staged/flexprice --version 1.10.0+fleet.1
+//   node scripts/flexprice-stage-chart.js --source flexprice/infrastructure/helm/flexprice \
+//                                         --out ./staged/flexprice --version 1.12.1+fleet.1
 //
-// `--source` is a checkout at the commit named by deploy/flexprice/VERSION, not
-// a registry pull: `oci://ghcr.io/flexprice/charts/flexprice` answers 401 to an
-// anonymous token request, so there is nothing to pull.
+// `--source` is a tree in this repo (the tracked chart, same copy the kind
+// install runs) or the equivalent path in the pinned checkout, not a registry
+// pull: `oci://ghcr.io/flexprice/charts/flexprice` answers 401 to an anonymous
+// token request, so there is nothing to pull.
 //
 // Three edits, each one closing a gap that a `helm_release` cannot express:
 //
@@ -53,7 +54,7 @@ if (!SOURCE || !OUT) {
   process.exit(2);
 }
 if (!fs.existsSync(path.join(SOURCE, 'Chart.yaml'))) {
-  console.error(`no Chart.yaml under ${SOURCE} — point --source at internal/ee/infrastructure/helm/flexprice`);
+  console.error(`no Chart.yaml under ${SOURCE} — point --source at the tracked chart (flexprice/infrastructure/helm/flexprice) or its checkout copy`);
   process.exit(2);
 }
 

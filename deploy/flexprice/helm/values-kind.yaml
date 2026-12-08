@@ -1,9 +1,13 @@
 # FlexPrice on the local kind cluster, installed with the upstream Helm chart.
 #
-# Chart: internal/ee/infrastructure/helm/flexprice (v1.10.0) at the commit pinned
-# in deploy/flexprice/VERSION. scripts/flexprice-helm.js stages that chart (its
-# four subchart dependencies stripped — see "Subcharts" below) and installs it in
-# three phases: infra -> migrations -> app.
+# Chart: the tracked copy flexprice/infrastructure/helm/flexprice (v1.12.1),
+# which scripts/flexprice-helm.js prefers; it falls back to the pinned checkout's
+# internal/ee/infrastructure/helm/flexprice (v1.10.0) only when the tracked copy
+# is absent. The script stages that chart (its subchart dependencies stripped —
+# see "Subcharts" below) and installs it in three phases: infra -> migrations ->
+# app. The GKE root (deploy/gcp/terraform-flexprice) stages the SAME tracked copy
+# as `<version>+fleet.1`, so local and cloud run one template set; the parity is
+# pinned by deploy/gcp/flexprice-infra.test.js.
 #
 # THIS FILE IS THE HELM TWIN OF deploy/flexprice/compose.yaml. The compose stack
 # is the configuration that was actually run and probed through Phases 0-5, so

@@ -29,6 +29,34 @@ nameOverride: ""
 # stack's and the release split is invisible to anything talking to the API.
 fullnameOverride: flexprice
 
+# ── Infrastructure probe windows ─────────────────────────────────────────────
+# Same widening as deploy/flexprice/helm/values-kind.yaml, and on this chart
+# version it is the ONLY mechanism: the tracked chart (1.12.1+) reads these two
+# timing fields from `.Values.infra.probes`, so scripts/flexprice-stage-chart.js
+# detects the seam, leaves templates/infra/*.yaml untouched, and the widening
+# must live here. A values edit is also what keeps `helm upgrade` honest — a
+# template-patched or kubectl-patched probe window makes the deployed pod
+# template differ from the render, so every upgrade cold-restarts all four
+# databases at once (the local node's global_oom, recorded in the kind file).
+# Only timeoutSeconds/failureThreshold; commands, periods and delays stay as
+# the chart chose them, and kafka's startupProbe was never part of the widening.
+infra:
+  probes:
+    postgres:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    kafka:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    redis:
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+    clickhouse:
+      # The chart set no timeoutSeconds at all here, so the kubelet's 1 s
+      # default applied to a `/ping` a busy server can take longer to answer.
+      liveness: { timeoutSeconds: 20, failureThreshold: 6 }
+      readiness: { timeoutSeconds: 20, failureThreshold: 6 }
+
 image:
   # Overridden by the Terraform overlay to the Artifact Registry path built from
   # the pinned checkout. ghcr.io/flexprice/flexprice is a private package, so a
@@ -110,6 +138,12 @@ worker:
     limits:
       cpu: 500m
       memory: 512Mi
+
+# The NON-bulk meter-usage rollup (topic `events`). Inert on this shape — every
+# real lever is a FLEXPRICE_* key in `env` — but kept explicit, as in the kind
+# file, so a reader finds the switch next to its bulk counterpart below.
+meterUsageTracking:
+  enabled: true
 
 frontend:
   # Separate image (flexprice-front), separate question. The billing service
@@ -431,6 +465,18 @@ env:
   FLEXPRICE_BULK_EVENT_CONSUMPTION_TOPIC_DLQ: events_dlq
   FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC: events_bulk
   FLEXPRICE_BULK_METER_USAGE_TRACKING_TOPIC_DLQ: events_dlq
+  # The baked /app/config/config.yaml ships bulk_meter_usage_tracking.enabled:
+  # false, and no meterUsageTracking chart value exists for it (the upstream
+  # chart only renders the NON-bulk meter_usage_tracking block). Every fleet
+  # event — the sweeper's fleet.actor_compute and the LiteLLM callback's
+  # ai.usage — arrives via /v1/events/bulk, so without this the rollup consumer
+  # never subscribes to events_bulk, meter_usage stays empty, and usage invoice
+  # lines come back zero/absent even though /v1/events/usage (which computes
+  # live) shows the numbers. The key exists in the baked config, so the
+  # FLEXPRICE_-prefixed viper override applies (fleet-local TROUBLESHOOTING T-24;
+  # identical to deploy/flexprice/helm/values-kind.yaml, and pinned by
+  # deploy/gcp/flexprice-infra.test.js).
+  FLEXPRICE_BULK_METER_USAGE_TRACKING_ENABLED: "true"
   # Full replacement for the image's kafka.topics block: the 11 upstream topics,
   # the per-consumer-group DLQs those groups name, the two activity topics (the
   # publisher retries `activity_logs` even when the consumer is idle, and a
