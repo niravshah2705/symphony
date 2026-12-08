@@ -288,7 +288,7 @@ function drawTrend(host, trend, breakdown) {
   }, key)));
 
   const values = Array.isArray(breakdown.values) ? breakdown.values : [];
-  const picker = el('select', { class: 'usage-filter', 'aria-label': t('usageFilter', 'Filter'), onchange: (event) => reload({ value: event.target.value }) }, [
+  const picker = el('select', { name: 'usage-filter', class: 'usage-filter', 'aria-label': t('usageFilter', 'Filter'), onchange: (event) => reload({ value: event.target.value }) }, [
     el('option', { value: '', selected: dimensionValue ? null : 'selected' }, t('usageAllValues', 'All {dimension}', { dimension })),
     ...values.map((entry) => el('option', {
       value: entry.value,
@@ -445,7 +445,7 @@ function purchasePanel(view, summary, overview) {
     // org cannot buy credits", so the page names what is actually missing.
     form.append(el('span', { class: 'muted' }, t('usageNoPackages', 'No credit packages are configured on this deployment, so credits cannot be purchased from here.')));
   } else {
-    const chooser = el('select', { 'aria-label': t('usagePackageAria', 'Credit package') }, [
+    const chooser = el('select', { name: 'usage-credit-package', 'aria-label': t('usagePackageAria', 'Credit package') }, [
       el('option', { value: '' }, t('usagePackagePick', 'Choose a package…')),
       ...packages.map((pkg) => el('option', { value: pkg.packageId }, packageLabel(pkg))),
     ]);

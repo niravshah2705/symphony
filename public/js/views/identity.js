@@ -113,7 +113,7 @@ export async function renderIdentity(view) {
   const selected = new Set(['pan', 'ageProof', 'degree', 'apaar']);
   const render = () => {
     const checks = CHECKS.map((check) => {
-      const input = el('input', { type: 'checkbox', value: check.id, checked: selected.has(check.id), style: 'width:auto' });
+      const input = el('input', { name: 'identity-document-check', type: 'checkbox', value: check.id, checked: selected.has(check.id), style: 'width:auto' });
       input.addEventListener('change', () => {
         if (input.checked) selected.add(check.id);
         else selected.delete(check.id);

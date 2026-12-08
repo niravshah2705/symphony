@@ -813,7 +813,7 @@ function sxComplexity(ctx, scopeState) {
     const currentIdx = tiers.findIndex((t) => t.id === current);
     const value = currentIdx >= 0 ? currentIdx : tiers.length; // last+1 → Custom
     const sourceChip = el('span', { class: 'sx-src' }, currentIdx >= 0 ? 'Applied' : 'Custom');
-    const slider = el('input', {
+    const slider = el('input', { name: 'complexity-tier', 
       type: 'range', min: '0', max: String(tiers.length), step: '1', value: String(value),
       style: 'width:100%', 'aria-label': 'Solution complexity',
     });
@@ -985,7 +985,7 @@ function runtimeTiles(ctx, scopeState) {
       if (!supported) {
         options.unshift(el('option', { value: inherited, selected: 'selected', disabled: 'disabled' }, `${harnessLabel(inherited, ctx)} (unsupported for this stage)`));
       }
-      const select = el('select', { style: 'width:100%' }, options);
+      const select = el('select', { name: `stage-harness-${stage.pref}`, style: 'width:100%' }, options);
       select.addEventListener('change', async () => {
         select.disabled = true;
         try {
@@ -1004,7 +1004,7 @@ function runtimeTiles(ctx, scopeState) {
         el('div', { class: 'sx-tile-meta' }, stage.hint),
       ]));
     }
-    const workflow = el('select', { style: 'width:100%' }, [
+    const workflow = el('select', { name: 'agent-workflow-pattern', style: 'width:100%' }, [
       ['sequential', 'Sequential'], ['parallel', 'Fan-out'], ['evaluator', 'Evaluator / retry'], ['supervisor', 'Supervisor handoff'],
     ].map(([v, l]) => el('option', { value: v, ...((ctx.settings.workflowPattern || 'sequential') === v ? { selected: 'selected' } : {}) }, l)));
     workflow.addEventListener('change', async () => {
@@ -1015,7 +1015,7 @@ function runtimeTiles(ctx, scopeState) {
         toast('Workflow pattern saved.', 'ok');
       } catch (err) { toast(err.message, 'err'); }
     });
-    const tracing = el('select', { style: 'width:100%' }, [
+    const tracing = el('select', { name: 'langfuse-tracing-mode', style: 'width:100%' }, [
       ['on', 'Langfuse (on)'], ['off', 'Off'],
     ].map(([v, l]) => el('option', { value: v, ...((ctx.settings.langfuseTracing ? 'on' : 'off') === v ? { selected: 'selected' } : {}) }, l)));
     tracing.addEventListener('change', async () => {
@@ -1058,8 +1058,8 @@ const AGENT_PATTERNS = [
 function patternSection(ctx, scopeState) {
   const editable = canEditPolicyScope(scopeState.identity, scopeState.scope);
   const card = el('div', { class: 'sx-card sx-card-pad' });
-  const text = (value, placeholder, type = 'text') =>
-    el('input', { class: 'input', type, value: value == null ? '' : String(value), placeholder });
+  const text = (value, placeholder, type = 'text', name = '') =>
+    el('input', { name: name || undefined, class: 'input', type, value: value == null ? '' : String(value), placeholder });
 
   const render = () => {
     clear(card);
@@ -1112,14 +1112,14 @@ function patternSection(ctx, scopeState) {
 function substrateConfigCard(ctx, scopeState, text) {
   const editable = canEditPolicyScope(scopeState.identity, scopeState.scope);
   const s = ctx.settings;
-  const url = text(s.substrateUrl, 'https://substrate.<domain> (ateapi path-prefixed)');
-  const ingress = text(s.substrateIngressUrl, 'https://substrate.<domain>');
-  const atespace = text(s.substrateAtespace, 'tenant-a');
-  const pool = text(s.substrateWorkerPool, 'planner-pool');
-  const template = text(s.substrateActorTemplate, 'planner');
-  const image = text(s.substratePlannerImage, 'ghcr.io/org/planner@sha256:...');
-  const timeout = text(s.substrateTimeoutMs, '60000', 'number');
-  const ttl = text(s.substrateActorTtlMs, '120000', 'number');
+  const url = text(s.substrateUrl, 'https://substrate.<domain> (ateapi path-prefixed)', 'text', 'substrate-url');
+  const ingress = text(s.substrateIngressUrl, 'https://substrate.<domain>', 'text', 'substrate-ingress-url');
+  const atespace = text(s.substrateAtespace, 'tenant-a', 'text', 'substrate-atespace');
+  const pool = text(s.substrateWorkerPool, 'planner-pool', 'text', 'substrate-worker-pool');
+  const template = text(s.substrateActorTemplate, 'planner', 'text', 'substrate-actor-template');
+  const image = text(s.substratePlannerImage, 'ghcr.io/org/planner@sha256:...', 'text', 'substrate-planner-image');
+  const timeout = text(s.substrateTimeoutMs, '60000', 'number', 'substrate-timeout-ms');
+  const ttl = text(s.substrateActorTtlMs, '120000', 'number', 'substrate-ttl-ms');
   const statusLine = el('div', { class: 'muted', style: 'font-size:12px;margin-top:8px' }, 'Status not loaded.');
 
   const saveBtn = el('button', { type: 'button', class: 'btn btn-primary', disabled: !editable || undefined }, 'Save substrate config');
@@ -1177,7 +1177,7 @@ function substrateConfigCard(ctx, scopeState, text) {
 function guardrailsCard(ctx, scopeState, text) {
   void text;
   const editable = canEditPolicyScope(scopeState.identity, scopeState.scope);
-  const area = el('textarea', { class: 'input', rows: '12', style: 'font-family:ui-monospace,monospace;font-size:12px;width:100%' }, '');
+  const area = el('textarea', { name: 'guardrails-json', class: 'input', rows: '12', style: 'font-family:ui-monospace,monospace;font-size:12px;width:100%' }, '');
   const preview = el('pre', { class: 'muted', style: 'font-size:11px;white-space:pre-wrap;margin-top:8px' }, 'Preview loads from the server.');
 
   const saveBtn = el('button', { type: 'button', class: 'btn btn-primary', disabled: !editable || undefined }, 'Save guardrails');
@@ -1552,9 +1552,9 @@ function parsePolicyList(text) {
 function policyDomainEditor(domain, policy, universe, editors) {
   const dp = (policy && policy.domains && policy.domains[domain]) || { include: [], exclude: [] };
   const items = (universe && universe[domain]) || [];
-  const include = el('textarea', { class: 'policy-input', rows: '2', placeholder: 'Empty = all. ids or globs (e.g. security:*)' });
+  const include = el('textarea', { name: 'policy-include', class: 'policy-input', rows: '2', placeholder: 'Empty = all. ids or globs (e.g. security:*)' });
   include.value = (dp.include || []).join('\n');
-  const exclude = el('textarea', { class: 'policy-input', rows: '2', placeholder: 'ids or globs to block' });
+  const exclude = el('textarea', { name: 'policy-exclude', class: 'policy-input', rows: '2', placeholder: 'ids or globs to block' });
   exclude.value = (dp.exclude || []).join('\n');
   editors[domain] = { include, exclude };
   const useRecommended = el('button', { type: 'button', class: 'btn btn-small' }, 'Use recommended');
@@ -1638,7 +1638,7 @@ function vaultSecretsEditor(scopeState) {
         ? entry.allowed_sources : ['managed', 'customer'];
       let source = allowedSources.includes(entry.source) ? entry.source : allowedSources[0];
       const status = el('span', { class: 'muted' }, describeVaultStatus(entry.set, source));
-      const input = pwd(entry.set ? 'Configured — paste a new key to replace' : 'Paste your key');
+      const input = pwd(entry.set ? 'Configured — paste a new key to replace' : 'Paste your key', `provider-key-${item.key}`);
       const saveBtn = el('button', { type: 'button', class: 'btn' }, 'Save customer key');
       const clearBtn = el('button', { type: 'button', class: 'btn' }, 'Clear');
       const managedBtn = el('button', { type: 'button', class: `btn btn-small${source === 'managed' ? ' primary' : ''}` }, 'Managed');
@@ -1765,7 +1765,7 @@ const JSON_EDITOR_STYLE =
   'width:100%;min-height:320px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;padding:10px;box-sizing:border-box';
 
 function jsonSection({ view, doc }) {
-  const editor = el('textarea', { class: 'settings-json-editor', spellcheck: 'false', style: JSON_EDITOR_STYLE });
+  const editor = el('textarea', { name: 'settings-json-editor', class: 'settings-json-editor', spellcheck: 'false', style: JSON_EDITOR_STYLE });
   editor.value = JSON.stringify(doc || {}, null, 2);
   const status = el('span', { class: 'muted', role: 'status', style: 'font-size:11px' });
   const save = el('button', { class: 'primary', type: 'button' }, 'Save JSON');
@@ -1853,7 +1853,7 @@ const field = (label, control, hint) => {
   ]);
 };
 
-const pwd = (placeholder) => el('input', { type: 'password', autocomplete: 'off', placeholder });
+const pwd = (placeholder, name = '') => el('input', { name: name || undefined, type: 'password', autocomplete: 'off', placeholder });
 
 /* ------------------------- Keys & connection ---------------------------- */
 
@@ -1862,8 +1862,8 @@ function keysSection(ctx, scopeState) {
   const vault = scopedVaultClient(scopeState);
   const status = el('div', { class: 'muted', style: 'font-size:13px;margin-top:6px' });
 
-  const linearInput = pwd(settings.hasKey ? 'Configured — paste to replace' : 'lin_api_…');
-  const tracingInput = el('input', { type: 'checkbox', style: 'width:auto', ...(settings.langfuseTracing ? { checked: 'checked' } : {}) });
+  const linearInput = pwd(settings.hasKey ? 'Configured — paste to replace' : 'lin_api_…', 'linear-api-key');
+  const tracingInput = el('input', { name: 'langfuse-tracing-enabled', type: 'checkbox', style: 'width:auto', ...(settings.langfuseTracing ? { checked: 'checked' } : {}) });
 
   const saveBtn = el('button', { class: 'primary' }, 'Save keys');
   saveBtn.addEventListener('click', async () => {
@@ -1949,31 +1949,31 @@ function keysSection(ctx, scopeState) {
 function integrationsSection(ctx, scopeState) {
   const settings = ctx.settings;
   const vault = scopedVaultClient(scopeState);
-  const planningProvider = el('select', {}, [
+  const planningProvider = el('select', { name: 'planning-provider', }, [
     el('option', { value: 'linear', selected: settings.planningProvider === 'linear' }, 'Linear'),
     el('option', { value: 'jira', selected: settings.planningProvider === 'jira' }, 'Jira'),
     el('option', { value: 'asana', selected: settings.planningProvider === 'asana' }, 'Asana'),
   ]);
-  const repositoryProvider = el('select', {}, [
+  const repositoryProvider = el('select', { name: 'repository-provider', }, [
     el('option', { value: 'github', selected: settings.repositoryProvider !== 'gitlab' }, 'GitHub'),
     el('option', { value: 'gitlab', selected: settings.repositoryProvider === 'gitlab' }, 'GitLab'),
   ]);
 
-  const repositoryUrl = el('input', {
+  const repositoryUrl = el('input', { name: 'repository-url', 
     value: settings.repositoryUrl || '',
     placeholder: settings.repositoryProvider === 'gitlab' ? 'group/project' : 'owner/repository',
   });
-  const githubToken = pwd(settings.hasGithubToken ? 'Configured — paste to replace' : 'github_pat_… / ghp_…');
-  const gitlabToken = pwd(settings.hasGitlabToken ? 'Configured — paste to replace' : 'glpat-…');
-  const jiraBaseUrl = el('input', { value: settings.jiraBaseUrl || '', placeholder: 'https://company.atlassian.net' });
-  const jiraEmail = el('input', { value: settings.jiraEmail || '', type: 'email', placeholder: 'you@company.com' });
-  const jiraToken = pwd(settings.hasJiraToken ? 'Configured — paste to replace' : 'Jira API token');
-  const asanaWorkspaceId = el('input', { value: settings.asanaWorkspaceId || '', placeholder: 'Workspace GID' });
-  const asanaToken = pwd(settings.hasAsanaToken ? 'Configured — paste to replace' : 'Asana personal access token');
+  const githubToken = pwd(settings.hasGithubToken ? 'Configured — paste to replace' : 'github_pat_… / ghp_…', 'github-token');
+  const gitlabToken = pwd(settings.hasGitlabToken ? 'Configured — paste to replace' : 'glpat-…', 'gitlab-token');
+  const jiraBaseUrl = el('input', { name: 'jira-base-url', value: settings.jiraBaseUrl || '', placeholder: 'https://company.atlassian.net' });
+  const jiraEmail = el('input', { name: 'jira-email', value: settings.jiraEmail || '', type: 'email', placeholder: 'you@company.com' });
+  const jiraToken = pwd(settings.hasJiraToken ? 'Configured — paste to replace' : 'Jira API token', 'jira-token');
+  const asanaWorkspaceId = el('input', { name: 'asana-workspace-id', value: settings.asanaWorkspaceId || '', placeholder: 'Workspace GID' });
+  const asanaToken = pwd(settings.hasAsanaToken ? 'Configured — paste to replace' : 'Asana personal access token', 'asana-token');
   const status = el('div', { class: 'muted', style: 'font-size:12px;min-height:18px' });
 
   const removalControl = (saved, label, tokenInput) => {
-    const checkbox = el('input', { type: 'checkbox', style: 'width:auto' });
+    const checkbox = el('input', { name: 'connector-remove', type: 'checkbox', style: 'width:auto' });
     const row = el('label', { class: 'row connector-remove', style: 'gap:8px;cursor:pointer' }, [
       checkbox,
       el('span', {}, label),
@@ -2361,7 +2361,8 @@ function presetSlot(ctx, role, rebuild) {
 
   const providerSelect = optionSelect(
     ROLE_PROVIDERS[role].map((value) => [value, PROVIDER_LABELS[value] || value]),
-    provider
+    provider,
+    'model-provider',
   );
   providerSelect.className = 'llm-provider-select';
   providerSelect.disabled = pending;
@@ -2415,7 +2416,8 @@ function presetSlot(ctx, role, rebuild) {
         `${option.label}${option.value === modelDefaultReasoning ? ' (default)' : ''}`,
       ]),
     ],
-    currentReasoning
+    currentReasoning,
+    'model-reasoning',
   );
   reasoningSelect.className = 'llm-reasoning-select';
   reasoningSelect.disabled = pending || !reasoningOptions.length;
@@ -2666,7 +2668,7 @@ function modelSelectControl(entries, current) {
   if (recommended.length) groups.push(el('optgroup', { label: 'Recommended' }, recommended.map(option)));
   if (available.length) groups.push(el('optgroup', { label: 'Available' }, available.map(option)));
   if (other.length) groups.push(el('optgroup', { label: 'Catalog / current' }, other.map(option)));
-  return el('select', { class: 'llm-model-select' }, groups);
+  return el('select', { name: 'llm-model', class: 'llm-model-select' }, groups);
 }
 
 function normalizeReasoningOptions(raw) {
@@ -2884,16 +2886,16 @@ function costSuffix(cost) {
   return text ? `  ·  ${text}` : '';
 }
 
-function optionSelect(options, current) {
-  return el('select', {}, options.map(([value, label]) => el('option', { value, selected: value === current }, label)));
+function optionSelect(options, current, name = '') {
+  return el('select', { name: name || undefined }, options.map(([value, label]) => el('option', { value, selected: value === current }, label)));
 }
 
 function parameterEditor(ctx, role, preset, params, rebuild) {
-  const contextInput = el('input', {
+  const contextInput = el('input', { name: 'model-context-window', 
     type: 'number', min: '512', max: String(preset.limits.contextWindow), value: String(params.contextWindow),
     ...(preset.capabilities.contextWindowConfigurable ? {} : { disabled: 'disabled' }),
   });
-  const outputInput = el('input', {
+  const outputInput = el('input', { name: 'model-max-output-tokens', 
     type: 'number', min: '128',
     max: String(preset.limits.maxOutputTokens), value: String(params.maxOutputTokens),
   });
@@ -2903,19 +2905,19 @@ function parameterEditor(ctx, role, preset, params, rebuild) {
   // preset paths (streamingConfigurable is set on both, but provider is surest).
   const streamingConfigurable = preset.provider === 'claude' || (preset.capabilities && preset.capabilities.streamingConfigurable);
   const streamingInput = streamingConfigurable
-    ? optionSelect([['on', 'On'], ['off', 'Off']], params.streaming === false ? 'off' : 'on')
+    ? optionSelect([['on', 'On'], ['off', 'Off']], params.streaming === false ? 'off' : 'on', 'param-streaming')
     : null;
   const temperatureInput = preset.capabilities.temperature
-    ? el('input', { type: 'number', min: '0', max: '2', step: '0.1', value: String(params.temperature ?? 0) })
-    : el('input', { value: 'Provider managed', disabled: 'disabled' });
+    ? el('input', { name: 'param-temperature', type: 'number', min: '0', max: '2', step: '0.1', value: String(params.temperature ?? 0) })
+    : el('input', { name: 'param-temperature-managed', value: 'Provider managed', disabled: 'disabled' });
   const topPInput = preset.parameters.topP !== null
-    ? el('input', { type: 'number', min: '0', max: '1', step: '0.05', value: String(params.topP ?? preset.parameters.topP) })
+    ? el('input', { name: 'param-top-p', type: 'number', min: '0', max: '1', step: '0.05', value: String(params.topP ?? preset.parameters.topP) })
     : null;
   const topKInput = preset.parameters.topK !== null
-    ? el('input', { type: 'number', min: '1', max: '1000', step: '1', value: String(params.topK ?? preset.parameters.topK) })
+    ? el('input', { name: 'param-top-k', type: 'number', min: '1', max: '1000', step: '1', value: String(params.topK ?? preset.parameters.topK) })
     : null;
   const repeatPenaltyInput = preset.parameters.repeatPenalty !== null
-    ? el('input', { type: 'number', min: '0', max: '2', step: '0.01', value: String(params.repeatPenalty ?? preset.parameters.repeatPenalty) })
+    ? el('input', { name: 'param-repeat-penalty', type: 'number', min: '0', max: '2', step: '0.01', value: String(params.repeatPenalty ?? preset.parameters.repeatPenalty) })
     : null;
   const info = el('div', { class: 'muted preset-save-info', role: 'status', 'aria-live': 'polite' });
 
@@ -3035,7 +3037,7 @@ function codexConnection(ctx) {
 function claudeConnection(ctx) {
   const c = ctx.claude || { connected: false };
   const info = el('div', { class: 'muted preset-save-info', role: 'status', 'aria-live': 'polite' });
-  const codeInput = el('input', { placeholder: 'Paste code#state from Anthropic', style: 'flex:1;min-width:200px' });
+  const codeInput = el('input', { name: 'anthropic-approval-code', placeholder: 'Paste code#state from Anthropic', style: 'flex:1;min-width:200px' });
   const status = c.connected
     ? `Connected · token ${c.maskedToken || '••••'}${c.expiresAt ? ` · expires ${new Date(c.expiresAt).toLocaleString()}` : ''}`
     : 'Not connected. Sign in to use this hosted preset.';
@@ -3084,16 +3086,16 @@ function claudeConnection(ctx) {
 // server-side (masked here) and cleared via the checkbox.
 function huggingfaceConnection(ctx, role, preset, params, rebuild) {
   const s = ctx.settings;
-  const hostInput = el('input', {
+  const hostInput = el('input', { name: 'huggingface-host', 
     type: 'url', value: s.huggingfaceHost || 'https://router.huggingface.co',
     placeholder: 'https://router.huggingface.co', autocomplete: 'url', spellcheck: 'false',
   });
-  const modelInput = el('input', {
+  const modelInput = el('input', { name: 'huggingface-model', 
     type: 'text', value: params.model || '',
     placeholder: 'meta-llama/Llama-3.3-70B-Instruct', spellcheck: 'false',
   });
-  const keyInput = pwd(s.hasHuggingfaceApiKey ? 'Configured — paste to replace' : 'hf_… access token');
-  const clearKey = s.hasHuggingfaceApiKey ? el('input', { type: 'checkbox', style: 'width:auto' }) : null;
+  const keyInput = pwd(s.hasHuggingfaceApiKey ? 'Configured — paste to replace' : 'hf_… access token', 'huggingface-api-key');
+  const clearKey = s.hasHuggingfaceApiKey ? el('input', { name: 'huggingface-clear-key', type: 'checkbox', style: 'width:auto' }) : null;
   if (clearKey) {
     clearKey.addEventListener('change', () => {
       keyInput.disabled = clearKey.checked;
@@ -3246,7 +3248,7 @@ function labelDropdown(available, selected) {
     panel.append(el('div', { class: 'muted', style: 'padding:8px' }, 'No project labels found in Linear.'));
   }
   for (const name of options) {
-    const cb = el('input', { type: 'checkbox', style: 'width:auto', ...(sel.has(name) ? { checked: 'checked' } : {}) });
+    const cb = el('input', { name: 'linear-label-filter', type: 'checkbox', style: 'width:auto', ...(sel.has(name) ? { checked: 'checked' } : {}) });
     cb.addEventListener('change', () => {
       if (cb.checked) sel.add(name);
       else sel.delete(name);
@@ -3281,19 +3283,19 @@ function labelDropdown(available, selected) {
 function agentSection({ config, intervals, labels, view }) {
   const inputs = {};
   const num = (key, label, min, max) => {
-    const input = el('input', { type: 'number', min: String(min), max: String(max), value: String(config[key]) });
+    const input = el('input', { name: `agent-config-${key}`, type: 'number', min: String(min), max: String(max), value: String(config[key]) });
     inputs[key] = () => Number(input.value);
     return field(label, input);
   };
   const toggle = (key, label) => {
-    const input = el('input', { type: 'checkbox', style: 'width:auto', ...(config[key] ? { checked: 'checked' } : {}) });
+    const input = el('input', { name: `agent-config-${key}-enabled`, type: 'checkbox', style: 'width:auto', ...(config[key] ? { checked: 'checked' } : {}) });
     inputs[key] = () => input.checked;
     return el('label', { class: 'row', style: 'gap:8px;cursor:pointer;margin-bottom:8px' }, [input, el('span', {}, label)]);
   };
 
   const intervalSelect = el(
     'select',
-    {},
+    { name: 'agent-config-interval-minutes' },
     intervals.map((m) => el('option', { value: String(m), selected: Number(m) === Number(config.intervalMinutes) }, `${m} minutes`))
   );
   const labelsCtl = labelDropdown(labels, config.enrichLabels || []);

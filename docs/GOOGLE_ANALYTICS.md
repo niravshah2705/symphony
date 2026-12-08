@@ -21,11 +21,16 @@ persistent **Cookie Preferences** control in the application footer.
    enabling both mechanisms can double-count navigation. This follows Google's
    guidance for [manual SPA page
    views](https://developers.google.com/analytics/devguides/collection/ga4/views).
-4. In **Admin → Data display → Custom definitions**, create one custom
-   dimension with these values:
+4. In **Admin → Data display → Custom definitions**, create these custom
+   dimensions:
    - **Dimension name:** `Authentication status`
-   - **Scope:** Event
-   - **Event parameter:** `authentication_status`
+     · **Scope:** Event · **Event parameter:** `authentication_status`
+   - **Dimension name:** `Route`
+     · **Scope:** Event · **Event parameter:** `route`
+
+   `Route` only appears on the SPA's route-scoped view events (see below); skip it
+   if you do not intend to build reports that group on it, since the platform
+   already reports every view through `page_location`.
 
 Do not create a custom dimension for `user_id`. GA4 handles it through the
 built-in **Signed in with user ID** dimension; registering raw IDs as a custom
@@ -43,6 +48,19 @@ and UI-derived titles are discarded, so an invitation token, conversation ID,
 organization ID, or project ID is never included in `page_location`. Google
 signals and ad-personalization signals are disabled by the client configuration.
 
+The SPA also sends `gtag('consent', 'default', …)` as the first queued command,
+with `ad_storage`, `ad_user_data` and `ad_personalization` denied and
+`analytics_storage` mirroring the stored preference. This is not redundant with
+the config-scoped flags: an unconfigured consent area is treated by gtag as
+*granted*, and a granted ad consent makes the tag issue a second collect hit to
+`stats.g.doubleclick.net` and load the Google Ads audience pixel from
+`www.google.<tld>/ads/ga-audiences`. Those hosts are deliberately absent from the
+`app` CSP in `firebase.json`, so on a deployment that omitted the consent default
+the two requests appear as blocked CSP violations in the console while the
+page-view data itself still flows. Keep the default denied rather than adding the
+ad hosts to `connect-src`/`img-src`: admitting them would enable the advertising
+traffic this configuration intends to suppress.
+
 Every manual page view also includes `authentication_status`, with an
 allowlisted value of `anonymous` or `authenticated`. For an authenticated
 Firebase deployment, the client configures GA4 `user_id` from the
@@ -52,6 +70,26 @@ and URL values are never used. Values with common PII/URL shapes or more than
 256 characters are rejected. The ID is configured at tag scope, never copied
 into an event parameter, and is cleared with JavaScript `null` if an in-page
 session expires. A visitor who has never signed in has no `user_id` setting.
+
+## Per-page events
+
+`page_view` alone puts every visit in one GA4 bucket, so each measured surface also
+sends one custom event named for the page it belongs to. Both sides derive the name
+from a static allowlist, never from content, so no tenant data can reach an event name.
+
+- **Platform SPA** — `routeViewEventName()` in `public/js/google-analytics.mjs` maps a
+  tracked route to `view_<route>` (`agent-jobs` → `view_agent_jobs`) and sends it
+  immediately after the matching `page_view`, with `route`,
+  `authentication_status` and `send_to`. It shares `page_view`'s deduplication: a shell
+  rerender of the same route sends neither, and revisiting the route sends both again.
+  `user_id` stays on the config command; the view event never carries it.
+- **Marketing pages** — `pageEventName()` in `scripts/build-marketing-site.js` maps each
+  document to its section: the promoted root is `view_landing`,
+  `pricing/index.html` is `view_pricing`, and every blog path (the index and each post)
+  is `view_blog`. Section-level names keep event-name cardinality bounded as posts are
+  added; `page_location` still separates individual posts in reports. The event carries
+  no parameters and is injected after `gtag('config', …)` so it queues in the right
+  order. A build with an empty measurement id still emits no snippet at all.
 
 ## Configure a deployment
 
@@ -126,10 +164,13 @@ Republish the SPA, open the deployed site, and navigate between two sidebar
 routes. Verify the tag with [Google Tag
 Assistant](https://tagassistant.google.com/) or GA4 DebugView/Realtime:
 
-- exactly one `page_view` appears for the initial route;
-- one additional `page_view` appears per route transition; and
+- exactly one `page_view` appears for the initial route, paired with one
+  `view_<route>` event;
+- one additional `page_view` (plus its `view_<route>` pair) appears per route
+  transition; and
 - `page_location` contains only the normalized route, with no hash query string
-  or internal identifier.
+  or internal identifier, and `view_<route>` carries only `route`,
+  `authentication_status` and `send_to`.
 
 For an anonymous visit, the page view should contain
 `authentication_status=anonymous` and no `user_id`. For an authenticated visit,
@@ -139,8 +180,9 @@ only on the GA configuration command. In reports, compare the custom
 dimension. Historical events are not reprocessed after either feature is added.
 For the marketing site, republish `www`, open `https://www.archagentix.com/`, and
 confirm exactly one `page_view` for the landing URL carries the full
-`https://www.archagentix.com/` location; setting the stored consent key to
-`disabled` before load must flip `analytics_storage` to `denied`.
+`https://www.archagentix.com/` location, followed by one `view_landing` event; open a
+`/pricing/` page and confirm it sends `view_pricing` instead. Setting the stored consent
+key to `disabled` before load must flip `analytics_storage` to `denied`.
 
 Software Factory intentionally does not show a first-visit banner because the selected
 model is opt-out by default. The footer control and Privacy Notice do not replace

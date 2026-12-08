@@ -94,15 +94,15 @@ function openBusinessModal(view, { business = null, projects = [], repositoryPro
   });
 
   const nameInput = el('input', { value: business ? business.name : '', placeholder: 'e.g. OTA' });
-  const descInput = el('textarea', { rows: '2', placeholder: 'Optional description' }, business ? business.description || '' : '');
+  const descInput = el('textarea', { name: 'business-description', rows: '2', placeholder: 'Optional description' }, business ? business.description || '' : '');
   const selectedRepoProvider = business
     ? (business.repoProvider === 'gitlab' ? 'gitlab' : 'github')
     : repositoryProvider;
-  const repoProviderSelect = el('select', { 'aria-label': 'Repository provider' }, [
+  const repoProviderSelect = el('select', { name: 'business-repository-provider', 'aria-label': 'Repository provider' }, [
     el('option', { value: 'github', selected: selectedRepoProvider !== 'gitlab' }, 'GitHub'),
     el('option', { value: 'gitlab', selected: selectedRepoProvider === 'gitlab' }, 'GitLab'),
   ]);
-  const repoInput = el('input', {
+  const repoInput = el('input', { name: 'business-repository', 
     value: business ? business.repo || '' : '',
     'aria-label': 'Repository namespace or URL',
   });
@@ -118,7 +118,7 @@ function openBusinessModal(view, { business = null, projects = [], repositoryPro
   syncRepoFields();
 
   // Link mode: existing project, create new project, or none.
-  const linkSelect = el('select', {}, [
+  const linkSelect = el('select', { name: 'business-link-mode', }, [
     el('option', { value: 'existing' }, 'Link an existing Linear project'),
     el('option', { value: 'new' }, 'Create a new Linear project'),
     el('option', { value: 'none' }, 'No project (link later)'),
@@ -126,14 +126,14 @@ function openBusinessModal(view, { business = null, projects = [], repositoryPro
 
   const projectSelect = el(
     'select',
-    {},
+    { name: 'business-linear-project' },
     [el('option', { value: '' }, '— select a project —')].concat(
       projects.map((p) => el('option', { value: p.id, selected: business && business.projectId === p.id, dataset: { userContent: 'true' } }, p.name))
     )
   );
 
-  const teamSelect = el('select', {}, [el('option', { value: '' }, 'Loading teams…')]);
-  const newProjectName = el('input', { placeholder: 'New project name (defaults to business name)' });
+  const teamSelect = el('select', { name: 'business-team', }, [el('option', { value: '' }, 'Loading teams…')]);
+  const newProjectName = el('input', { name: 'business-project-name', placeholder: 'New project name (defaults to business name)' });
 
   const existingWrap = el('div', { class: 'field' }, [el('label', {}, 'Linear project'), projectSelect]);
   const newWrap = el('div', { style: 'display:none' }, [

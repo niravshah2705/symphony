@@ -94,7 +94,7 @@ async function paint(controls, grid, generation) {
 function renderControls(controls, payload, view, rerender) {
   const projects = activeProjects();
   const projectId = selectedProject();
-  const select = el('select', {
+  const select = el('select', { name: 'actors-project-filter', 
     class: 'actors-project-filter',
     'aria-label': t('actorsProjectFilter', 'Filter by project'),
     onchange: () => { projectFilter = select.value; rerender(); },

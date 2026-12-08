@@ -183,7 +183,9 @@ the tag stops loading and a consent-revocation update is sent to GA4 if the tag
 was already loaded.
 
 The integration sends a normalized top-level route, a generic page title, and an
-`anonymous` or `authenticated` status for page-view measurement. For a signed-in
+`anonymous` or `authenticated` status for page-view measurement. It also sends one
+analytics event per view whose name is derived from that same normalized route, so
+sections of the product can be counted without any per-account detail. For a signed-in
 Firebase user, it can configure GA4 with the stable, opaque account subject as
 Google's `user_id`. It does not send email addresses, display names,
 organization or project identifiers, invitation tokens, browser query strings,
@@ -191,8 +193,9 @@ or dynamic UI titles. Google may set `_ga` and `_ga_*` cookies and process the
 resulting telemetry under the [Google Privacy
 Policy](https://policies.google.com/privacy).
 
-Disabling Analytics persists the opt-out, stops future page views, expires GA
-cookies accessible to the application, and reloads the same application route.
+Disabling Analytics persists the opt-out, stops future page views and route
+events, expires GA cookies accessible to the application, and reloads the same
+application route.
 On later startup, the application does not create Google analytics globals or
 download the Google tag while the stored choice remains disabled. An opt-out
 does not remove data that Google or the deployment operator received before the

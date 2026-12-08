@@ -9,6 +9,7 @@ import {
   normalizeGa4UserId,
   normalizeAnalyticsConsent,
   normalizeTopLevelRoute,
+  routeViewEventName,
   sanitizedPageLocation,
   sanitizedPageTitle,
   setAnalyticsConsent,
@@ -52,6 +53,12 @@ function fakeBrowser({
 function callsOf(windowRef, command) {
   return windowRef.dataLayer
     .filter((args) => args[0] === command)
+    .map((args) => Array.from(args));
+}
+
+function eventsNamed(windowRef, name) {
+  return windowRef.dataLayer
+    .filter((args) => args[0] === 'event' && args[1] === name)
     .map((args) => Array.from(args));
 }
 
@@ -155,6 +162,21 @@ test('loads gtag once and configures privacy-safe manual page views', () => {
     src: 'https://www.googletagmanager.com/gtag/js?id=G-ABC123',
   });
   assert.deepEqual(callsOf(windowRef, 'js'), [['js', instant]]);
+  assert.deepEqual(callsOf(windowRef, 'consent'), [[
+    'consent',
+    'default',
+    {
+      analytics_storage: 'granted',
+      ad_storage: 'denied',
+      ad_user_data: 'denied',
+      ad_personalization: 'denied',
+    },
+  ]]);
+  const commandOrder = windowRef.dataLayer.map(([command]) => command);
+  assert.ok(
+    commandOrder.indexOf('consent') < commandOrder.indexOf('config'),
+    'the consent default must be queued before the first config'
+  );
   assert.deepEqual(callsOf(windowRef, 'config'), [
     ['config', 'G-ABC123', {
       send_page_view: false,
@@ -180,9 +202,19 @@ test('loads gtag once and configures privacy-safe manual page views', () => {
       authentication_status: 'authenticated',
       send_to: 'G-ABC123',
     }],
+    ['event', 'view_agent', {
+      route: 'agent',
+      authentication_status: 'authenticated',
+      send_to: 'G-ABC123',
+    }],
     ['event', 'page_view', {
       page_location: 'https://fleet.example/#/settings',
       page_title: 'Settings',
+      authentication_status: 'authenticated',
+      send_to: 'G-ABC123',
+    }],
+    ['event', 'view_settings', {
+      route: 'settings',
       authentication_status: 'authenticated',
       send_to: 'G-ABC123',
     }],
@@ -252,10 +284,15 @@ test('sets user_id after login and clears invalid identity or logout without lea
     callsOf(windowRef, 'config').map(([, , config]) => config.user_id),
     [undefined, 'firebase|ada', null, null]
   );
-  const pageViews = callsOf(windowRef, 'event').map(([, , event]) => event);
+  const pageViews = eventsNamed(windowRef, 'page_view').map(([, , event]) => event);
   assert.deepEqual(
     pageViews.map((event) => event.authentication_status),
     ['anonymous', 'authenticated', 'anonymous']
+  );
+  assert.deepEqual(
+    callsOf(windowRef, 'event').filter(([, name]) => name !== 'page_view').map(([, name]) => name),
+    ['view_agent', 'view_settings', 'view_agent'],
+    'each counted page view carries exactly one route-scoped view event'
   );
   assert.equal(pageViews.some((event) => Object.hasOwn(event, 'user_id')), false);
   assert.equal(JSON.stringify(windowRef.dataLayer).includes('firebase|must-ignore'), false);
@@ -277,7 +314,9 @@ test('same-route auth expiry clears target config without sending another page v
     callsOf(windowRef, 'config').map(([, , config]) => config.user_id),
     ['firebase|ada', null]
   );
-  assert.equal(callsOf(windowRef, 'event').length, 1);
+  assert.equal(eventsNamed(windowRef, 'page_view').length, 1);
+  assert.equal(eventsNamed(windowRef, 'view_agent').length, 1,
+    'a shell rerender sends neither a second page view nor a second route view');
 });
 
 test('persisted revocation updates a loaded tag, clears GA cookies, and suppresses future views', () => {
@@ -299,23 +338,37 @@ test('persisted revocation updates a loaded tag, clears GA cookies, and suppress
     storageRef,
   }), 'disabled');
   assert.equal(storageRef.value(ANALYTICS_CONSENT_KEY), 'disabled');
-  assert.deepEqual(callsOf(windowRef, 'consent'), [[
-    'consent',
-    'update',
-    {
-      analytics_storage: 'denied',
-      ad_storage: 'denied',
-      ad_user_data: 'denied',
-      ad_personalization: 'denied',
-    },
-  ]]);
+  assert.deepEqual(callsOf(windowRef, 'consent'), [
+    [
+      'consent',
+      'default',
+      {
+        analytics_storage: 'granted',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+      },
+    ],
+    [
+      'consent',
+      'update',
+      {
+        analytics_storage: 'denied',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+      },
+    ],
+  ]);
   assert.ok(cookieWrites.length >= 2);
   assert.ok(cookieWrites.every((value) => /^_ga(?:=|_FLEET=)/u.test(value)));
   assert.ok(cookieWrites.every((value) => value.includes('Max-Age=0') && value.includes('Path=/')));
   assert.equal(cookieWrites.some((value) => value.includes('session') || value.includes('_gat')), false);
 
   assert.equal(analytics.trackPageView('settings'), false);
-  assert.equal(callsOf(windowRef, 'event').length, 1);
+  assert.equal(eventsNamed(windowRef, 'page_view').length, 1);
+  assert.equal(eventsNamed(windowRef, 'view_agent').length, 1,
+    'a shell rerender sends neither a second page view nor a second route view');
 });
 
 test('a failed preference write does not revoke loaded consent or clear cookies', () => {
@@ -334,7 +387,8 @@ test('a failed preference write does not revoke loaded consent or clear cookies'
     documentRef,
     storageRef: { setItem: () => { throw new Error('quota'); } },
   }), /quota/);
-  assert.equal(callsOf(windowRef, 'consent').length, 0);
+  assert.deepEqual(callsOf(windowRef, 'consent').map(([, action]) => action), ['default'],
+    'the initialization default is the only consent command; the failed write must not emit an update');
   assert.deepEqual(cookieWrites, []);
   assert.equal(analytics.trackPageView('settings'), true);
 });
@@ -351,12 +405,17 @@ test('deduplicates shell rerenders but tracks a route when it is revisited', () 
   assert.equal(analytics.trackPageView('invite', { authenticated: false }), true);
 
   assert.deepEqual(
-    callsOf(windowRef, 'event').map(([, , event]) => event.page_location),
+    eventsNamed(windowRef, 'page_view').map(([, , event]) => event.page_location),
     [
       'https://fleet.example/#/invite',
       'https://fleet.example/#/settings',
       'https://fleet.example/#/invite',
     ]
+  );
+  assert.deepEqual(
+    callsOf(windowRef, 'event').filter(([, name]) => name !== 'page_view').map(([, name]) => name),
+    ['view_invite', 'view_settings', 'view_invite'],
+    'a revisited route is counted again in both events'
   );
 });
 
@@ -384,4 +443,43 @@ test('the analytics allowlist covers every application route and nothing else', 
   for (const route of ['unknown', 'user-123', 'project-private', '']) {
     assert.equal(normalizeTopLevelRoute(route), '');
   }
+});
+
+test('every measured route maps to one GA4-safe view event', () => {
+  assert.equal(routeViewEventName('#/agent-jobs/job-123?token=secret'), 'view_agent_jobs');
+  assert.equal(routeViewEventName('refund'), 'view_refund');
+  for (const route of ['unknown', 'user-123', '', '#/project-private/p-1']) {
+    assert.equal(routeViewEventName(route), '', 'an unmeasured route must not produce an event name');
+  }
+  // GA4 accepts [A-Za-z0-9_] up to 40 characters; a route that broke the rule would
+  // make Google drop the event while the page_view still landed, silently.
+  const names = ['agent', 'workflows', 'agent-jobs', 'calls', 'business', 'projects', 'board',
+    'analytics', 'cost', 'troubleshooting', 'settings', 'organization', 'invite', 'privacy',
+    'terms', 'refund', 'shipping'].map((route) => routeViewEventName(route));
+  assert.equal(new Set(names).size, names.length, 'each route needs its own event name');
+  for (const name of names) {
+    assert.match(name, /^[A-Za-z0-9_]{1,40}$/u, `${name} is not a valid GA4 event name`);
+  }
+});
+
+test('route view events carry no identifiers beyond the allowlisted route', () => {
+  const secret = 'conversation-thread-do-not-send';
+  const { documentRef, windowRef } = fakeBrowser({ hash: `#/agent/${secret}?project=org-private` });
+  const analytics = createGoogleAnalytics({ windowRef, documentRef });
+
+  assert.equal(analytics.trackPageView(undefined, {
+    authenticated: true,
+    userId: 'firebase|ada',
+  }), true);
+  const [[, name, parameters]] = eventsNamed(windowRef, 'view_agent');
+  assert.equal(name, 'view_agent');
+  assert.deepEqual(parameters, {
+    route: 'agent',
+    authentication_status: 'authenticated',
+    send_to: 'G-ABC123',
+  });
+  assert.equal(JSON.stringify(windowRef.dataLayer).includes(secret), false);
+  assert.equal(JSON.stringify(windowRef.dataLayer).includes('org-private'), false);
+  assert.equal(Object.hasOwn(parameters, 'user_id'), false,
+    'user_id belongs to the config command only, never a route view event');
 });

@@ -156,7 +156,7 @@ test('Google Analytics receives one sanitized virtual page view per SPA route', 
 
   await page.goto(`/#/invite?token=${secret}`, { waitUntil: 'domcontentloaded' });
   await expect.poll(() => page.evaluate(() => (
-    window.dataLayer?.filter(([command]) => command === 'event').length || 0
+    window.dataLayer?.filter(([command, event]) => command === 'event' && event === 'page_view').length || 0
   ))).toBe(1);
 
   await page.evaluate((privateValue) => {
@@ -164,7 +164,7 @@ test('Google Analytics receives one sanitized virtual page view per SPA route', 
   }, secret);
   await expect(page.locator('body')).toHaveAttribute('data-route', 'settings');
   await expect.poll(() => page.evaluate(() => (
-    window.dataLayer?.filter(([command]) => command === 'event').length || 0
+    window.dataLayer?.filter(([command, event]) => command === 'event' && event === 'page_view').length || 0
   ))).toBe(2);
 
   const { commands, entryTypes } = await page.evaluate(() => ({
@@ -172,6 +172,9 @@ test('Google Analytics receives one sanitized virtual page view per SPA route', 
     entryTypes: window.dataLayer.map((entry) => Object.prototype.toString.call(entry)),
   }));
   const configs = commands.filter(([command]) => command === 'config');
+  const routeViews = commands
+    .filter(([command, event]) => command === 'event' && event !== 'page_view')
+    .map(([command, event, parameters]) => [event, parameters]);
   const pageViews = commands
     .filter(([command, event]) => command === 'event' && event === 'page_view')
     .map(([, , parameters]) => parameters);
@@ -206,6 +209,20 @@ test('Google Analytics receives one sanitized virtual page view per SPA route', 
       authentication_status: 'authenticated',
       send_to: 'G-TEST123',
     },
+  ]);
+  // One route-scoped view event per counted page view, named for the canonical
+  // route only: the hash token and the settings path segment stay out of GA.
+  expect(routeViews).toEqual([
+    ['view_invite', {
+      route: 'invite',
+      authentication_status: 'authenticated',
+      send_to: 'G-TEST123',
+    }],
+    ['view_settings', {
+      route: 'settings',
+      authentication_status: 'authenticated',
+      send_to: 'G-TEST123',
+    }],
   ]);
   expect(JSON.stringify(commands)).not.toContain(secret);
   expect(tagRequests).toBe(1);

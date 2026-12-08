@@ -906,7 +906,7 @@ function paintCoverageRail(host, report) {
     el('label', { class: 'coverage-filter' }, [
       el('span', {}, 'Category'),
       (() => {
-        const select = el('select', { 'aria-label': 'Filter coverage by category' }, [
+        const select = el('select', { name: 'coverage-category-filter', 'aria-label': 'Filter coverage by category' }, [
           el('option', { value: 'all' }, 'All categories'),
           ...Object.entries(COVERAGE_CATEGORY_LABELS).map(([value, label]) =>
             el('option', { value, selected: value === coverageFilter ? 'selected' : null }, label)),
@@ -1099,6 +1099,7 @@ function renderWelcome(stream, status) {
 
 function buildComposer(stream, railBody, generation = renderGeneration) {
   const input = el('textarea', {
+    name: 'agent-message',
     rows: '3',
     maxlength: '8000',
     placeholder: 'Ask anything or describe what you want done…',
@@ -1321,7 +1322,7 @@ function buildComposer(stream, railBody, generation = renderGeneration) {
   // submit() above) — a brand-new, never-sent thread has nowhere server-side
   // to scope an attachment to yet.
   const chipRow = el('div', { class: 'attachment-chip-row' });
-  const fileInput = el('input', { type: 'file', multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true' });
+  const fileInput = el('input', { type: 'file', name: 'agent-attachment', multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true' });
   // Lazy, not fetched at mount: the public/anonymous Agent view reuses this
   // same buildComposer (hydratePublicAgent), which must never fire a tenant
   // network call just from rendering — only from an actual attach attempt.
@@ -2074,7 +2075,7 @@ function threadItem(summary) {
 function startRename(open, summary) {
   const row = open.closest('.conversation-thread');
   if (!row) return;
-  const input = el('input', { class: 'conversation-rename-input', type: 'text', maxlength: '120', value: summary.title || '', 'aria-label': 'Conversation title' });
+  const input = el('input', { name: 'conversation-title', class: 'conversation-rename-input', type: 'text', maxlength: '120', value: summary.title || '', 'aria-label': 'Conversation title' });
   const commit = async () => {
     const title = input.value.trim();
     if (title && title !== summary.title) {
@@ -2145,7 +2146,7 @@ function renderBuildProjectStep(body, ctx) {
   createBtn.addEventListener('click', () => renderBuildCreateStep(body, ctx));
   actions.append(createBtn);
   if (ctx.projects.length) {
-    const picker = el('select', { 'aria-label': 'Existing project' }, [
+    const picker = el('select', { name: 'project-picker', 'aria-label': 'Existing project' }, [
       el('option', { value: '' }, 'Pick an existing project…'),
       ...ctx.projects.map((project) => el('option', { value: project.id }, project.name || project.id)),
     ]);
@@ -2160,8 +2161,8 @@ function renderBuildProjectStep(body, ctx) {
 
 async function renderBuildCreateStep(body, ctx) {
   buildStepHead(body, 'Step 1 · Create project', 'Confirm the team and name. This creates a business-backed project the planner can pick up.');
-  const nameInput = el('input', { type: 'text', maxlength: '120', value: projectNameFromGoal(ctx.goal), 'aria-label': 'Project name' });
-  const teamSelect = el('select', { 'aria-label': 'Team' }, [el('option', { value: '' }, 'Loading teams…')]);
+  const nameInput = el('input', { name: 'project-name', type: 'text', maxlength: '120', value: projectNameFromGoal(ctx.goal), 'aria-label': 'Project name' });
+  const teamSelect = el('select', { name: 'project-team', 'aria-label': 'Team' }, [el('option', { value: '' }, 'Loading teams…')]);
   const feedback = el('div', { class: 'task-create-feedback', role: 'status', 'aria-live': 'polite' });
   const create = el('button', { class: 'primary', type: 'button', disabled: true }, 'Create project');
   const back = el('button', { class: '', type: 'button' }, 'Back');
@@ -2339,11 +2340,11 @@ function renderKnowledgeRail(host, result) {
  */
 function memoryDraftBlock(draft) {
   const scopes = ['user', 'business', 'project', 'task', 'workspace'];
-  const scope = el('select', { 'aria-label': 'Memory scope' }, scopes.map((value) =>
+  const scope = el('select', { name: 'memory-scope', 'aria-label': 'Memory scope' }, scopes.map((value) =>
     el('option', { value, selected: value === draft.scope ? 'selected' : null }, value)
   ));
-  const title = el('input', { type: 'text', maxlength: '160', value: draft.title || '', 'aria-label': 'Memory title' });
-  const text = el('textarea', { rows: '3', maxlength: '2000', 'aria-label': 'What to remember' }, draft.text || '');
+  const title = el('input', { name: 'memory-title', type: 'text', maxlength: '160', value: draft.title || '', 'aria-label': 'Memory title' });
+  const text = el('textarea', { name: 'memory-text', rows: '3', maxlength: '2000', 'aria-label': 'What to remember' }, draft.text || '');
   const save = el('button', { class: 'primary', type: 'button' }, 'Save to memory');
   const feedback = el('div', { class: 'task-create-feedback', role: 'status', 'aria-live': 'polite' });
   save.addEventListener('click', async () => {
@@ -2608,7 +2609,7 @@ function renderEvaluationGate(host, result) {
 function renderGateHold(host, result, gate) {
   const countdown = el('p', { class: 'rail-inline-notice gate-countdown' }, gateCountdownText(gate));
 
-  const refine = el('textarea', { class: 'evaluation-refine', rows: '3', placeholder: 'Refine the requirement to address the gaps, then re-check…' });
+  const refine = el('textarea', { name: 'evaluation-refine', class: 'evaluation-refine', rows: '3', placeholder: 'Refine the requirement to address the gaps, then re-check…' });
   const refineBtn = el('button', { type: 'button' }, 'Re-check requirement');
   refineBtn.addEventListener('click', async () => {
     const input = refine.value.trim();
@@ -2754,12 +2755,12 @@ function renderImplementationRail(host, result) {
     description: `${fallbackInput}\n\nAcceptance criteria:\n- Confirm the requested behavior.\n- Add focused automated coverage.`,
   };
   const projects = payload.projects || [];
-  const project = el('select', { 'aria-label': 'Project for this task' }, [
+  const project = el('select', { name: 'task-project', 'aria-label': 'Project for this task' }, [
     el('option', { value: '' }, projects.length ? 'Choose a project…' : 'No connected projects'),
     ...projects.map((item) => el('option', { value: item.id }, item.name || item.id)),
   ]);
-  const title = el('input', { type: 'text', maxlength: '255', value: draft.title, 'aria-label': 'Task title' });
-  const description = el('textarea', { rows: '9', maxlength: '20000', 'aria-label': 'Task description' }, draft.description);
+  const title = el('input', { name: 'task-title', type: 'text', maxlength: '255', value: draft.title, 'aria-label': 'Task title' });
+  const description = el('textarea', { name: 'task-description', rows: '9', maxlength: '20000', 'aria-label': 'Task description' }, draft.description);
   const confirm = el('input', { type: 'checkbox', id: `confirm-task-${Date.now()}` });
   const create = el('button', { class: 'primary', type: 'button', disabled: true }, 'Create project task');
   const feedback = el('div', { class: 'task-create-feedback', role: 'status', 'aria-live': 'polite' });
@@ -3432,7 +3433,7 @@ function paintLanePicker(host, graphs, capability) {
     host.append(el('a', { class: 'rail-action-link', href: '#/workflows' }, 'Open the workflow designer'));
     return;
   }
-  const select = el('select', { class: 'lane-graph-select', 'aria-label': 'Workflow to run' }, [
+  const select = el('select', { name: 'lane-workflow', class: 'lane-graph-select', 'aria-label': 'Workflow to run' }, [
     el('option', { value: '' }, 'Choose a workflow…'),
     ...graphs.map((graph) => el('option', {
       value: graph.id,
@@ -3457,7 +3458,7 @@ function paintLanePicker(host, graphs, capability) {
 
 /** The bound graph, with no lane started yet: the brief, the Start control, history. */
 function paintLaneIdle(host, capability) {
-  const brief = el('textarea', {
+  const brief = el('textarea', { name: 'lane-brief', 
     class: 'lane-brief',
     rows: '3',
     maxlength: String(2000),
@@ -3621,7 +3622,7 @@ function laneControls(host, run, park) {
     return item;
   };
   if (park && park.questions.length) {
-    const answer = el('textarea', {
+    const answer = el('textarea', { name: 'lane-answer', 
       class: 'lane-answer',
       rows: '2',
       'aria-label': 'Answer for the agent',

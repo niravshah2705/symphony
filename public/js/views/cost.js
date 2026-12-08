@@ -270,7 +270,7 @@ export async function renderCost(view) {
     btn.addEventListener('click', () => { groupBy = g.key; loadUsage(tableHost, groupControls); syncSeg(groupControls, groupBy); });
     return btn;
   }));
-  const periodSelect = el('select', {}, PERIODS.map((p) => el('option', { value: p.key, ...(p.key === period ? { selected: 'selected' } : {}) }, p.label)));
+  const periodSelect = el('select', { name: 'cost-period', }, PERIODS.map((p) => el('option', { value: p.key, ...(p.key === period ? { selected: 'selected' } : {}) }, p.label)));
   periodSelect.addEventListener('change', () => { period = periodSelect.value; loadUsage(tableHost, groupControls); });
 
   content.push(
@@ -442,7 +442,7 @@ function adminPanel(view, summary) {
   // order will be created from.
   const packages = Array.isArray(summary.rechargePackages) ? summary.rechargePackages : [];
   const chooser = packages.length
-    ? el('select', { 'aria-label': 'Credit package' }, [
+    ? el('select', { name: 'recharge-package', 'aria-label': 'Credit package' }, [
       el('option', { value: '' }, 'Choose a package…'),
       ...packages.map((pkg) => el('option', { value: pkg.packageId }, packageLabel(pkg))),
     ])
@@ -463,7 +463,7 @@ function adminPanel(view, summary) {
   const neverAsked = !String(declared.taxId || '').trim()
     && declared.gstRegistered !== true && declared.gstRegistered !== false;
   const askNote = el('small', { class: 'muted' }, 'GST is added to every recharge. Registered organizations are billed on their GSTIN state; everyone else on the supplier state.');
-  const gstinInput = el('input', { type: 'text', maxlength: '15', placeholder: 'GSTIN (15 characters)', 'aria-label': 'GSTIN' });
+  const gstinInput = el('input', { name: 'recharge-gstin', type: 'text', maxlength: '15', placeholder: 'GSTIN (15 characters)', 'aria-label': 'GSTIN' });
   const saveGstinBtn = el('button', { type: 'button', class: 'btn' }, 'Save GSTIN');
   const notRegisteredBtn = el('button', { type: 'button', class: 'btn' }, 'We are not registered');
   const say = (msg) => clear(askNote).append(el('span', { class: 'muted' }, msg));
@@ -571,16 +571,16 @@ function adminPanel(view, summary) {
     }
   });
 
-  const thresholds = el('input', { type: 'text', value: (summary.alertThresholdsCredits || []).join(', '), placeholder: 'e.g. 100, 0' });
-  const arEnabled = el('input', { type: 'checkbox', ...(ar.enabled ? { checked: 'checked' } : {}) });
+  const thresholds = el('input', { name: 'alert-thresholds', type: 'text', value: (summary.alertThresholdsCredits || []).join(', '), placeholder: 'e.g. 100, 0' });
+  const arEnabled = el('input', { name: 'alert-auto-reload-enabled', type: 'checkbox', ...(ar.enabled ? { checked: 'checked' } : {}) });
 
   // Mode selection: Specific Amount vs Percentage
   const modeAmountRadio = el('input', { type: 'radio', name: 'arMode', value: 'amount', ...(currentMode === 'amount' ? { checked: 'checked' } : {}) });
   const modePercentRadio = el('input', { type: 'radio', name: 'arMode', value: 'percentage', ...(currentMode === 'percentage' ? { checked: 'checked' } : {}) });
 
-  const arThresholdCredits = el('input', { type: 'number', step: '1', value: String(ar.thresholdCredits ?? 0), placeholder: 'Threshold (credits)' });
-  const arThresholdPercent = el('input', { type: 'number', min: '1', max: '100', step: '1', value: String(ar.thresholdPercent ?? 20), placeholder: 'Threshold (%)' });
-  const arAmount = el('input', { type: 'number', step: '1', value: String(ar.amountCredits ?? 0), placeholder: 'Reload Amount (credits)' });
+  const arThresholdCredits = el('input', { name: 'alert-auto-reload-threshold-credits', type: 'number', step: '1', value: String(ar.thresholdCredits ?? 0), placeholder: 'Threshold (credits)' });
+  const arThresholdPercent = el('input', { name: 'alert-auto-reload-threshold-percent', type: 'number', min: '1', max: '100', step: '1', value: String(ar.thresholdPercent ?? 20), placeholder: 'Threshold (%)' });
+  const arAmount = el('input', { name: 'alert-auto-reload-amount', type: 'number', step: '1', value: String(ar.amountCredits ?? 0), placeholder: 'Reload Amount (credits)' });
 
   const amountGroup = el('label', { class: 'field', id: 'ar-amount-field' }, [el('span', {}, 'When balance falls below (credits)'), arThresholdCredits]);
   const percentGroup = el('label', { class: 'field', id: 'ar-percent-field' }, [el('span', {}, 'When balance falls below (% of credit)'), arThresholdPercent]);
@@ -598,10 +598,10 @@ function adminPanel(view, summary) {
   modeAmountRadio.addEventListener('change', updateModeVisibility);
   modePercentRadio.addEventListener('change', updateModeVisibility);
 
-  const chBrowser = el('input', { type: 'checkbox', ...(summary.notifyChannels.browser !== false ? { checked: 'checked' } : {}) });
-  const chEmail = el('input', { type: 'checkbox', ...(summary.notifyChannels.email ? { checked: 'checked' } : {}) });
-  const chSlack = el('input', { type: 'checkbox', ...(summary.notifyChannels.slack ? { checked: 'checked' } : {}) });
-  const gateEnabled = el('input', { type: 'checkbox', ...(summary.gateEnabled !== false ? { checked: 'checked' } : {}) });
+  const chBrowser = el('input', { name: 'alert-channel-browser', type: 'checkbox', ...(summary.notifyChannels.browser !== false ? { checked: 'checked' } : {}) });
+  const chEmail = el('input', { name: 'alert-channel-email', type: 'checkbox', ...(summary.notifyChannels.email ? { checked: 'checked' } : {}) });
+  const chSlack = el('input', { name: 'alert-channel-slack', type: 'checkbox', ...(summary.notifyChannels.slack ? { checked: 'checked' } : {}) });
+  const gateEnabled = el('input', { name: 'alert-gate-enabled', type: 'checkbox', ...(summary.gateEnabled !== false ? { checked: 'checked' } : {}) });
 
   const saveBtn = el('button', { type: 'button', class: 'btn' }, 'Save settings');
   saveBtn.addEventListener('click', async () => {
