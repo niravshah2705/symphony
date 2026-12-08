@@ -7,6 +7,7 @@ import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { parseLastEventId, tailOnboarding, type TailEvent } from '../onboarding/tail.ts';
 import { isOnboardBusy } from '../queue/onboard-lease.ts';
 import { byokStatus, hasManagementKey, isOpenRouterWired, wireOpenRouter } from '../onboarding/byok.ts';
 import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
@@ -20,6 +21,35 @@ import { consume as consumeShare } from '../clients/secretShare.ts';
 
 function sseHeaders(): Record<string, string> {
   return { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' };
+}
+
+// One SSE writer for a hijacked reply. A dead socket is dropped rather than thrown, because the
+// machine must outrun the browser: an unguarded `write` throws out of the step loop the moment the
+// tab closes, which for onboarding meant a refresh during `namespace` abandoned a helm install
+// halfway and left the org holding a lease nobody would ever release.
+function sseWriter(reply: FastifyReply) {
+  return (event: string, data: unknown, id?: string) => {
+    if (reply.raw.writableEnded || reply.raw.destroyed) return;
+    try {
+      reply.raw.write(`${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      /* the client is gone; the run is not */
+    }
+  };
+}
+
+// Did the browser go away? `close` also fires after a clean end, so it is only a disconnect when
+// the reply never finished.
+function closeWatcher(reply: FastifyReply): () => boolean {
+  let gone = false;
+  reply.raw.once('close', () => {
+    if (!reply.raw.writableEnded) gone = true;
+  });
+  return () => gone;
+}
+
+function forward(send: (event: string, data: unknown, id?: string) => void): (event: TailEvent) => void {
+  return (event) => send(event.event, event.data, event.id);
 }
 
 async function orgContext(request: FastifyRequest, orgId: string) {
@@ -196,6 +226,11 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Live onboarding: stream each step transition, then a terminal done/error event.
+  //
+  // The run belongs to the lease, not to this socket: `send` drops a dead client instead of
+  // throwing, because a refresh at the wrong second must not abandon a helm install halfway, and
+  // `watching` turns the case the lease exists for — another instance won the claim — into the same
+  // stream the browser already knows how to read.
   app.post('/api/orgs/:orgId/onboard', { preHandler: requireAuth }, async (request, reply) => {
     const { orgId } = request.params as { orgId: string };
     const { user, org } = await orgContext(request, orgId);
@@ -207,7 +242,8 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     }
     reply.hijack();
     reply.raw.writeHead(200, sseHeaders());
-    const send = (event: string, data: unknown) => reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const send = sseWriter(reply);
+    const clientGone = closeWatcher(reply);
     try {
       const { states, complete } = await runOrgOnboarding(
         {
@@ -219,20 +255,41 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
           userId: user.id,
           userEmail: user.email,
         },
-        ({ state }) => send('step', state),
+        ({ state }) => send('step', state, String(Date.now())),
       );
       send('done', { complete, states });
     } catch (err) {
-      // `busy` is the case the wizard can act on: another edge instance holds this org's lease,
-      // so the run is happening and the right move is to watch it, not to retry it. Without the
-      // flag a second browser tab shows a red error for work being done correctly next door.
-      send('error', {
-        busy: isOnboardBusy(err),
-        message: err instanceof Error ? err.message : String(err),
-      });
+      if (isOnboardBusy(err)) {
+        // The run is happening on another instance, so this connection becomes a reader of the
+        // durable rows rather than an error the user retries into a third run.
+        send('watching', { message: 'another onboarding run holds this organisation — following it' });
+        await tailOnboarding({ orgId, onEvent: forward(send), clientGone });
+      } else {
+        send('error', { message: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
       reply.raw.end();
     }
+  });
+
+  // Watch without driving. Every transition is already a row (`machine.ts` saves before it emits),
+  // so any instance can bring a browser up to date and follow the run to its end — including the
+  // one a reload landed on, which is the case that used to leave a spinner nobody owned.
+  // `Last-Event-ID` resumes from the client's cursor; a junk header degrades to a full snapshot,
+  // which is always correct because the state is a map per step, not a log.
+  app.get('/api/orgs/:orgId/onboard/events', { preHandler: requireAuth }, async (request, reply) => {
+    const { orgId } = request.params as { orgId: string };
+    await orgContext(request, orgId);
+    reply.hijack();
+    reply.raw.writeHead(200, sseHeaders());
+    const send = sseWriter(reply);
+    const outcome = await tailOnboarding({
+      orgId,
+      cursorMs: parseLastEventId(request.headers['last-event-id']),
+      onEvent: forward(send),
+      clientGone: closeWatcher(reply),
+    });
+    if (outcome !== 'client-gone') reply.raw.end();
   });
 
   app.get('/api/orgs/:orgId/offboard', { preHandler: requireAuth }, async (request) => {

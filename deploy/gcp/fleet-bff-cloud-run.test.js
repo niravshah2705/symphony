@@ -473,10 +473,50 @@ test('an onboarding run is fenced by a session-held database lease, not by a pro
   const guarded = block(onboardingRunTs, 'await lease(ctx.orgId, async () => {');
   assert.match(guarded, /resetStaleOnboardStates|deps\.resetStale \?\? resetStaleOnboardStates/,
     'resetting another instance\'s running rows is the damage the lease exists to prevent');
-  const beforeClaim = tsOnly(onboardingRunTs.split('await lease(ctx.orgId')[0]);
+    const beforeClaim = tsOnly(onboardingRunTs.split('await lease(ctx.orgId')[0]);
   assert.doesNotMatch(beforeClaim, /resetStaleOnboardStates\(/, 'no reset before the claim');
 
   // A refused claim is a distinct answer from a failed step: the wizard must watch, not retry.
   assert.match(onboardingRunTs, /if \(!outcome\.acquired\) throw new OnboardBusyError/);
-  assert.match(orgsTs, /busy: isOnboardBusy\(err\)/);
+  assert.match(orgsTs, /if \(isOnboardBusy\(err\)\) \{/, 'the route branches on the refusal, not on its wording');
+});
+
+const tailTs = read('fleet-local', 'apps', 'control-plane', 'src', 'onboarding', 'tail.ts');
+const onboardingDbTs = read('fleet-local', 'apps', 'control-plane', 'src', 'db', 'onboarding.ts');
+
+// The lease turns "someone else is running this" from impossible into routine, so the watcher is
+// what makes the refusal a good answer instead of a dead end. Two things fail silently here: a
+// `running` row whose write time arrives as a Date makes the grace arithmetic NaN, so a finished
+// run never settles and a dead one is indistinguishable from it; and a tail that could write would
+// be a second driver of a machine two instances already contend over.
+test('a browser that did not start the run can follow it', () => {
+  // The row's own instant, as a number: `timestamptz` is a Date and `int8` a string to node-pg.
+  assert.match(onboardingDbTs, /\(extract\(epoch from updated_at\) \* 1000\)::double precision AS updated_at_ms/,
+    'the SSE cursor has to be one comparable number on every path');
+
+  // A reader only: nothing in the tail may start, reset or advance a run.
+  assert.match(tailTs, /import \{ loadStates[^}]*\} from '\.\.\/db\/onboarding\.ts'/);
+  assert.doesNotMatch(tsOnly(tailTs), /saveState|resetStale|runMachine/, 'a watcher that writes is a second driver');
+  // Settle on "nothing running AND nothing has moved for a grace window", never on the first alone.
+  assert.match(tailTs, /if \(running === 0 && \(rows === 0 \|\| now\(\) - newest >= graceMs\)\)/,
+    'the gap between two steps of a wave looks like a finished run unless the grace window is applied');
+  assert.match(tailTs, /deps\.onEvent\(\{ event: 'step', data: state, id: String\(state\.updatedAtMs\) \}\)/,
+    'the event id is the write instant, so any instance can resume a reconnect');
+
+  // The POST: a busy org is watched, not failed.
+  const busyBranch = block(orgsTs, 'if (isOnboardBusy(err)) {');
+  assert.match(busyBranch, /tailOnboarding\(/, 'a second tab follows the run that is happening next door');
+  assert.doesNotMatch(busyBranch, /send\('error'/, 'busy is not an error: nothing failed');
+
+  // The GET: the same tail, reachable on a page load with a reconnecting cursor.
+  const eventsRoute = orgsTs.split("app.get('/api/orgs/:orgId/onboard/events'")[1];
+  assert.ok(eventsRoute, 'the tail needs its own route: a reload must attach, not start');
+  const head = eventsRoute.slice(0, 1_200);
+  assert.match(head, /\{ preHandler: requireAuth \}/, 'a run another tenant is holding is not public');
+  assert.match(head, /await orgContext\(request, orgId\)/, 'the org in the path is the org the session may read');
+  assert.match(head, /parseLastEventId\(request\.headers\['last-event-id'\]\)/,
+    'the browser\'s cursor is the only way a reconnect does not replay the whole run');
+  assert.match(head, /tailOnboarding\(/);
+  assert.match(head, /clientGone: closeWatcher\(reply\)/,
+    'a watcher that outlives its browser holds a poll loop and a connection for nothing');
 });

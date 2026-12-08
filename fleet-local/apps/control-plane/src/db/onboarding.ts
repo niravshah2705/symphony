@@ -8,7 +8,15 @@ interface RunRow {
   idempotency_key: string;
   result_json: Record<string, unknown> | null;
   error: string | null;
+  updated_at_ms: number;
 }
+
+// A row as stored: the machine's state plus the instant it was last written. The machine never
+// sets that itself — it only reads it back, in `onboarding/tail.ts`, where it is the SSE event id
+// and the watermark a reconnecting browser resumes from. Epoch milliseconds rather than the
+// timestamp column because node-postgres hands `timestamptz` back as a Date and `int8` as a
+// string, and a cursor has to be one comparable number on every path.
+export type StoredStepState<S extends string> = StepState<S> & { updatedAtMs: number };
 
 // The two machines have identical row shapes and different step vocabularies
 // (key, namespace and flexprice mean different things to each), so they live in
@@ -16,12 +24,17 @@ interface RunRow {
 // never sourced from a request.
 type RunsTable = 'onboarding_runs' | 'offboarding_runs';
 
-async function load<S extends string>(orgId: string, table: RunsTable): Promise<Partial<Record<S, StepState<S>>>> {
+async function load<S extends string>(
+  orgId: string,
+  table: RunsTable,
+): Promise<Partial<Record<S, StoredStepState<S>>>> {
   const res = await query<RunRow>(
-    `SELECT step, status, attempt, idempotency_key, result_json, error FROM ${table} WHERE org_id = $1`,
+    `SELECT step, status, attempt, idempotency_key, result_json, error,
+            (extract(epoch from updated_at) * 1000)::double precision AS updated_at_ms
+       FROM ${table} WHERE org_id = $1`,
     [orgId],
   );
-  const out: Partial<Record<S, StepState<S>>> = {};
+  const out: Partial<Record<S, StoredStepState<S>>> = {};
   for (const r of res.rows) {
     const step = r.step as S;
     out[step] = {
@@ -31,6 +44,7 @@ async function load<S extends string>(orgId: string, table: RunsTable): Promise<
       idempotencyKey: r.idempotency_key,
       result: r.result_json ?? undefined,
       error: r.error ?? undefined,
+      updatedAtMs: r.updated_at_ms,
     };
   }
   return out;
@@ -61,7 +75,7 @@ async function save<S extends string>(orgId: string, state: StepState<S>, table:
 
 export async function loadStates(
   orgId: string,
-): Promise<Partial<Record<OnboardingStepId, StepState<OnboardingStepId>>>> {
+): Promise<Partial<Record<OnboardingStepId, StoredStepState<OnboardingStepId>>>> {
   return load<OnboardingStepId>(orgId, 'onboarding_runs');
 }
 
@@ -71,7 +85,7 @@ export async function saveState(orgId: string, state: StepState<OnboardingStepId
 
 export async function loadOffboardStates(
   orgId: string,
-): Promise<Partial<Record<OffboardingStepId, StepState<OffboardingStepId>>>> {
+): Promise<Partial<Record<OffboardingStepId, StoredStepState<OffboardingStepId>>>> {
   return load<OffboardingStepId>(orgId, 'offboarding_runs');
 }
 
