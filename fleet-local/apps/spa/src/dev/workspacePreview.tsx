@@ -2,7 +2,10 @@
 // over fixture responses, so the CopilotKit screens can be opened, themed and
 // screenshotted without a BFF, a cluster, or a live run.
 //
-//   /dev/workspace-preview.html?state=full|running|empty|loading|error|interrupt|blocked&theme=light|dark
+//   /dev/workspace-preview.html?state=full|running|empty|loading|error|interrupt|restored|blocked&theme=light|dark
+//
+// `restored` is the reload of a conversation that ended paused on a question: the journal
+// replay plus the pending card, which is the state a blank transcript shows up in.
 //
 // `fetch` is stubbed below the same /api paths src/api.ts calls, so useWorkspace
 // runs its real state machine; only the wire is fake. The chat body is the
@@ -11,11 +14,11 @@
 
 import { createRoot } from 'react-dom/client';
 import type { Message } from '@ag-ui/client';
-import type { ModelOption, Org, Project, Session, WorkspaceCapabilities } from '../types';
+import type { ModelOption, Org, Project, Session, ThreadMessage, WorkspaceCapabilities } from '../types';
 import type { FleetEventStore } from '../copilot/chat/useCustomEvents';
 import { Workspace } from '../copilot/Workspace';
 import { MessageList } from '../copilot/chat/MessageList';
-import { InterruptCard } from '../copilot/chat/InterruptCard';
+import { InterruptCard, askRequest } from '../copilot/chat/InterruptCard';
 import { Composer } from '../copilot/composer/Composer';
 import { QueueStrip } from '../copilot/composer/QueueStrip';
 import '../theme/tokens.css';
@@ -166,6 +169,29 @@ const STORE: FleetEventStore = {
 
 const EMPTY_STORE: FleetEventStore = { files: [], sources: [], usage: null, lastRun: null, thinkingSeconds: {} };
 
+// A paused ask exactly as the harness declares it (go/api/a2a/hitl.go AskUserRequest), routed
+// through the card's own parser: the fixture must be the wire shape, or a preview would render
+// a form the real interrupt never produces.
+const ASK_WIRE = {
+  type: 'ask_user_request',
+  id: 'toolu_ask_1',
+  questions: [
+    { question: 'Push the branch and open the pull request, or stop after the commit?', choices: ['Push and open the PR', 'Commit only'], multiple: false },
+    { question: 'Which checks must pass before it merges?', choices: ['unit', 'calibration bench', 'lint'], multiple: true },
+  ],
+  hint: 'I can finish this two ways, and the difference is a push someone else has to review.',
+};
+const ASK = askRequest(ASK_WIRE);
+
+// The journal lines a reload replays (apps/control-plane/src/agui/history.ts): the same
+// conversation above, with the tool arguments dropped — which is what makes the restored
+// transcript a different render from the live one.
+const JOURNAL: ThreadMessage[] = [
+  { id: 'm-1', role: 'user', content: 'The gripper calibration job dies on the second attempt. Find where the retry loop loses the torque limit and fix it.' },
+  { id: 'm-2', role: 'assistant', content: '', toolCalls: [{ id: 'c-1', name: 'grep', done: true }, { id: 'c-2', name: 'read', done: true }] },
+  { id: 'm-3', role: 'assistant', content: 'The retry loop captured the calibration config before the first attempt, so the second attempt applied a torque limit that was two cycles stale.', toolCalls: [{ id: 'c-3', name: 'edit', done: true }] },
+];
+
 // The BFF's shape, path by path. Ends-with matching so /models never answers a
 // /projects request: both paths end in the same segment.
 function fixtureFor(url: string): unknown | undefined {
@@ -173,8 +199,16 @@ function fixtureFor(url: string): unknown | undefined {
   if (path.endsWith('/api/me')) return { user: { id: 'nirav', email: 'nirav@archagentix.com', name: 'Nirav Shah' }, orgs: [ORG] };
   if (path.endsWith('/models')) return { models: MODELS };
   if (path.endsWith('/capabilities')) return CAPABILITIES;
-  if (path.endsWith('/messages')) return { messages: [], journalAvailable: true };
-  if (path.endsWith('/interrupt')) return { interrupt: null };
+  // A reload of a paused conversation: the journal replay plus the pending card it paused on.
+  // Any other state has nothing to restore, and an empty transcript is the honest fixture for it.
+  if (path.endsWith('/messages')) {
+    return state === 'restored' ? { messages: JOURNAL, journalAvailable: true } : { messages: [], journalAvailable: true };
+  }
+  if (path.endsWith('/interrupt')) {
+    return state === 'restored'
+      ? { interrupt: { id: 'task-9f2c', reason: 'input-required', message: 'The agent is waiting for your answer to continue.', metadata: { hitl: ASK_WIRE } } }
+      : { interrupt: null };
+  }
   if (path.endsWith('/sessions')) return { sessions: SESSIONS };
   if (path.endsWith('/projects')) return { projects: PROJECTS };
   return undefined;
@@ -194,6 +228,7 @@ const CHOSEN = MODELS[0]!;
 function PreviewChat() {
   const running = state === 'running';
   const seeding = state === 'loading';
+  const paused = state === 'interrupt' || state === 'restored';
   const messages = running ? STREAMING_TRANSCRIPT : state === 'empty' || seeding ? [] : TRANSCRIPT;
   const errorText =
     state === 'error'
@@ -212,10 +247,11 @@ function PreviewChat() {
         agentLabel={CHOSEN.label}
         queue={<QueueStrip running={running} startedAt={startedAt} queued={running ? [{ id: 'q1', text: '/review the diff for risks' }] : []} />}
         interrupts={
-          state === 'interrupt' ? (
+          paused ? (
             <InterruptCard
               auth={false}
-              question="I can push the branch and open the pull request, or stop after the commit and leave the push to you. Which do you want?"
+              question={state === 'restored' ? 'The agent is waiting for your answer to continue.' : ASK_WIRE.hint}
+              ask={ASK}
               onAnswer={() => undefined}
               onCancel={() => undefined}
             />

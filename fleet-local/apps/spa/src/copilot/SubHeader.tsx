@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ModelOption, Session } from '../types';
+import { pauseHint } from '../pauseHint';
 import { btnQuiet, btnSecondary, field, num, panel, th } from './ui/controls';
 
 interface Props {
@@ -37,12 +38,15 @@ export function SubHeader({ projectName, models, model, onModel, modelLocked, se
             className={`${field} max-w-72`}
           >
             {models.length === 0 ? <option value="">No agent attached yet</option> : null}
-            {models.map((m) => (
-              <option key={m.id} value={m.id} title={m.hitl ? 'This agent pauses for your approval before it uses an outside tool.' : undefined}>
-                {m.label}
-                {m.hitl ? ' (asks before acting)' : ''}
-              </option>
-            ))}
+            {models.map((m) => {
+              const pause = pauseHint(m.hitl);
+              return (
+                <option key={m.id} value={m.id} title={pause?.title}>
+                  {m.label}
+                  {pause ? ` (${pause.label})` : ''}
+                </option>
+              );
+            })}
           </select>
         </label>
 

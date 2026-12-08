@@ -65,6 +65,27 @@ export function toolHistogram(calls: ToolCallView[]): string {
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** One step of a turn in the order it happened: a thinking message or a tool call. */
+export type TurnStepKind = 'think' | 'tool';
+
+export interface TurnStep {
+  kind: TurnStepKind;
+  id: string;
+}
+
+/** The turn's steps collapsed into runs: three thoughts in a row read as `3 Thinking`, not as
+ *  three chips. The ledger's trail shows the order the agent worked in, which the reasoning and
+ *  tool-call lists lose by being separate. */
+export function stepRuns(steps: readonly TurnStep[]): { kind: TurnStepKind; count: number }[] {
+  const runs: { kind: TurnStepKind; count: number }[] = [];
+  for (const step of steps) {
+    const last = runs[runs.length - 1];
+    if (last && last.kind === step.kind) last.count += 1;
+    else runs.push({ kind: step.kind, count: 1 });
+  }
+  return runs;
+}
+
 export function shortName(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, '');

@@ -1,5 +1,5 @@
 import type { Message } from '@ag-ui/client';
-import { argsSketch, headWords, isRecord, prettyToolJson, tailWords, toolHistogram, type ToolCallView } from './format';
+import { argsSketch, headWords, isRecord, prettyToolJson, stepRuns, tailWords, toolHistogram, type ToolCallView, type TurnStep } from './format';
 import { num, th } from '../ui/controls';
 
 /** One assistant turn: everything the agent said between two user messages. */
@@ -8,6 +8,9 @@ export interface Turn {
   reasoning: { id: string; text: string }[];
   toolCalls: ToolCallView[];
   texts: string[];
+  /** thinking and tool steps in the order they happened; the two lists above stay the
+   *  detail sources, this one carries the interleaving they lose. */
+  steps: TurnStep[];
 }
 
 // The AG-UI transcript splits a turn across a reasoning message, assistant
@@ -23,7 +26,7 @@ export function buildTurns(messages: readonly Message[]): (Turn | Extract<Messag
   };
   const openTurn = (key: string): Turn => {
     if (!turn) {
-      turn = { key, reasoning: [], toolCalls: [], texts: [] };
+      turn = { key, reasoning: [], toolCalls: [], texts: [], steps: [] };
       out.push(turn);
     }
     return turn;
@@ -36,7 +39,9 @@ export function buildTurns(messages: readonly Message[]): (Turn | Extract<Messag
       continue;
     }
     if (message.role === 'reasoning') {
-      openTurn(message.id).reasoning.push({ id: message.id, text: message.content });
+      const t = openTurn(message.id);
+      t.reasoning.push({ id: message.id, text: message.content });
+      t.steps.push({ kind: 'think', id: message.id });
       continue;
     }
     if (message.role === 'assistant') {
@@ -55,6 +60,7 @@ export function buildTurns(messages: readonly Message[]): (Turn | Extract<Messag
         } else {
           callsById.set(call.id, view);
           t.toolCalls.push(view);
+          t.steps.push({ kind: 'tool', id: call.id });
         }
       }
       continue;
@@ -88,8 +94,10 @@ export function TurnLedger({
     <article className="border-l-2 border-cobalt-accent pl-gutter-md flex flex-col gap-gutter-sm">
       <header className="flex flex-wrap items-baseline gap-gutter-md">
         <span className="font-headline text-headline-md text-on-surface">{agentLabel}</span>
-        {live ? <span className="font-label text-label-sm text-warning">Running</span> : null}
+        {live && turn.steps.length === 0 ? <span className="font-label text-label-sm text-warning">Running</span> : null}
       </header>
+
+      {turn.steps.length > 0 ? <StepTrail steps={turn.steps} live={live} /> : null}
 
       {turn.reasoning.map((reasoning, index) => (
         <Reasoning
@@ -117,6 +125,43 @@ export function TurnLedger({
         </p>
       ) : null}
     </article>
+  );
+}
+
+// How many runs of steps the trail shows before it counts the rest. A turn that
+// alternates thought and call every few seconds would otherwise out-length the
+// transcript it summarises.
+const MAX_STEP_RUNS = 6;
+
+// The turn's sequence in one line: thinking and running, in the order they happened. The
+// disclosures below carry the content; this carries the shape of the work.
+function StepTrail({ steps, live }: { steps: TurnStep[]; live: boolean }) {
+  const runs = stepRuns(steps);
+  const shown = runs.slice(0, MAX_STEP_RUNS);
+  const active = live ? shown.length - 1 : -1;
+  return (
+    <div className="flex flex-wrap items-center gap-gutter-2xs font-label text-label-sm text-on-surface-variant">
+      {shown.map((run, index) => (
+        <span key={`${run.kind}-${index}`} className="inline-flex items-center gap-gutter-2xs">
+          {index > 0 ? (
+            <span className="material-symbols-outlined text-body-sm" aria-hidden="true">
+              chevron_right
+            </span>
+          ) : null}
+          <span className={`inline-flex items-center gap-gutter-2xs ${index === active ? 'text-on-surface' : ''}`}>
+            <span
+              className={`material-symbols-outlined text-body-sm ${index === active ? 'motion-safe:animate-spin' : ''}`}
+              aria-hidden="true"
+            >
+              {index === active ? 'progress_activity' : run.kind === 'think' ? 'bolt' : 'terminal'}
+            </span>
+            {run.count > 1 ? <span className={num}>{run.count}</span> : null}
+            {run.kind === 'think' ? 'Thinking' : 'Running'}
+          </span>
+        </span>
+      ))}
+      {runs.length > shown.length ? <span className={num}>+{runs.length - shown.length}</span> : null}
+    </div>
   );
 }
 
