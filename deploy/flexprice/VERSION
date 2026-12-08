@@ -96,3 +96,11 @@ patched_chart_sha256=b2c3413444ed181bd833fe21122841de9f1fc4e62f75a6d6100f6e30cc6
 # `lost+found` sits inside the log dir and the broker refuses to start on it
 # ("should only contain Kafka topic data") even after fsGroup made it writable —
 # the fsGroup fix alone left kafka crash-looping while clickhouse went Ready.
+#
+# Operational trap that cost two more reconcile timeouts after the templates were
+# right: a StatefulSet does NOT replace a pod that is crash-looping at an old
+# revision, so `helm --atomic` waits 15m on a zombie that ignores the new template,
+# then the rollback deletes the release's syslogs ConfigMap while the `keep`-policy
+# StatefulSet survives still referencing it. Recovery is `kubectl delete pod
+# flexprice-{clickhouse,kafka}-0` between reconciles — the replacement is built
+# from the current (fixed) template and the next install recreates the ConfigMap.
