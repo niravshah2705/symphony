@@ -1262,6 +1262,13 @@ jobs:
           # claim the provisioner-created ones). Values, not pairs: an org id is
           # meaningless to a RoleBinding.
           SUBSTRATE_ATESPACE_BY_ORG: ${{ vars.SUBSTRATE_ATESPACE_BY_ORG }}
+          # The internal L4 fronts the hosted fleet edge dials (internal_fronts.tf). Both
+          # switches default false and nothing here passed them, so turning the edge on meant
+          # a hand apply in this directory — and the next reconcile would plan the fronts away
+          # the same way kagent_rbac.tf once did. Forwarding them keeps enablement a repo
+          # variable in both directions.
+          INTERNAL_FRONTS_ENABLED: ${{ vars.INTERNAL_FRONTS_ENABLED }}
+          INTERNAL_DNS_ENABLED: ${{ vars.INTERNAL_DNS_ENABLED }}
         run: |
           set -euo pipefail
           if [ "$WILL_APPLY" = "true" ]; then MODE_LABEL="plan + apply"; else MODE_LABEL="plan only"; fi
@@ -1275,6 +1282,12 @@ jobs:
           [ -n "$SUBSTRATE_CONTROL_PLANE_PUBLIC" ] && substrate_args+=(-var="substrate_control_plane_public=$SUBSTRATE_CONTROL_PLANE_PUBLIC")
           [ -n "$SUBSTRATE_LIVE_MIN" ]         && substrate_args+=(-var="substrate_min_nodes=$SUBSTRATE_LIVE_MIN")
           [ -n "$SUBSTRATE_LIVE_MAX" ]         && substrate_args+=(-var="substrate_max_nodes=$SUBSTRATE_LIVE_MAX")
+          # Empty leaves both fronts switches at the module default (false), which is what
+          # internal-fronts.test.js asserts: kind has no LB controller, so an enabled front
+          # there sits at <pending> and reads as deployed.
+          front_args=()
+          [ -n "$INTERNAL_FRONTS_ENABLED" ] && front_args+=(-var="internal_fronts_enabled=$INTERNAL_FRONTS_ENABLED")
+          [ -n "$INTERNAL_DNS_ENABLED" ]    && front_args+=(-var="internal_dns_enabled=$INTERNAL_DNS_ENABLED")
           # Empty when the pool does not exist yet (fresh stack): the module
           # defaults describe it, so keep the defaults in the plan rather than
           # passing -var="min_nodes=" and failing Terraform's type check.
@@ -1305,6 +1318,7 @@ jobs:
             "${system_args[@]}" \
             "${substrate_args[@]}" \
             "${kagent_args[@]}" \
+            "${front_args[@]}" \
             -out=gke.tfplan
           terraform show -json gke.tfplan > gke.json
           {
@@ -1676,6 +1690,13 @@ jobs:
           INGRESS_HOSTNAME: ${{ vars.FLEXPRICE_INGRESS_HOSTNAME }}
           CERT_EMAIL: ${{ vars.FLEXPRICE_CERT_EMAIL }}
           REGISTRY_PREFIX: ${{ vars.FLEXPRICE_IMAGE_REGISTRY_PREFIX }}
+          # The two fronts this root owns (host .64-.79 of the carve): flexprice-api and
+          # flexprice-postgres. terraform-flexprice writes its records into the zone
+          # terraform-substrate-gke creates, so these must match that root's values — one
+          # repo variable pair for both roots, because a split switch leaves the edge with a
+          # DSN front that resolves nowhere.
+          INTERNAL_FRONTS_ENABLED: ${{ vars.INTERNAL_FRONTS_ENABLED }}
+          INTERNAL_DNS_ENABLED: ${{ vars.INTERNAL_DNS_ENABLED }}
         run: |
           set -euo pipefail
           if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
@@ -1691,6 +1712,8 @@ jobs:
             ${INGRESS_HOSTNAME:+-var="ingress_hostname=$INGRESS_HOSTNAME"} \
             ${CERT_EMAIL:+-var="cert_email=$CERT_EMAIL"} \
             ${REGISTRY_PREFIX:+-var="image_registry_prefix=$REGISTRY_PREFIX"} \
+            ${INTERNAL_FRONTS_ENABLED:+-var="internal_fronts_enabled=$INTERNAL_FRONTS_ENABLED"} \
+            ${INTERNAL_DNS_ENABLED:+-var="internal_dns_enabled=$INTERNAL_DNS_ENABLED"} \
             -out=fp.tfplan
           terraform show -json fp.tfplan > fp.json
           {
