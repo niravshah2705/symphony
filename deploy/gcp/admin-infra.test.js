@@ -62,8 +62,11 @@ test('operator inputs default to the intended console access', () => {
   const domain = variablesTf.match(/variable "admin_custom_domain"[\s\S]*?default\s*=\s*"([^"]*)"/);
   assert.equal(domain[1], 'admin.archagentix.com');
   // The CORS allowlist is the whole set of origins the console is served from.
-  // Dropping the Hosting site defaults makes the page die at its first call.
-  assert.match(localsTf, /admin_ui_origins\s*=\s*concat\(\s*\[\s*"https:\/\/\$\{local\.admin_site_id\}\.web\.app",\s*"https:\/\/\$\{local\.admin_site_id\}\.firebaseapp\.com"/);
+  // Both halves come from local.admin_site_hosts so CORS and authorized_domains
+  // cannot drift; dropping a host from CORS kills boot, dropping it from the
+  // auth list lets the page load and then refuses sign-in.
+  assert.match(localsTf, /admin_site_hosts\s*=\s*\[\s*"\$\{local\.admin_site_id\}\.web\.app",\s*"\$\{local\.admin_site_id\}\.firebaseapp\.com"\s*\]/);
+  assert.match(localsTf, /admin_ui_origins\s*=\s*concat\(\s*\[\s*for h in local\.admin_site_hosts : "https:\/\/\$\{h\}"/);
   assert.match(localsTf, /for d in local\.admin_domains : "https:\/\/\$\{d\}"/);
   assert.match(localsTf, /admin_ui_origin\s*=\s*join\(","\s*,\s*local\.admin_ui_origins\)/);
 });
@@ -71,7 +74,7 @@ test('operator inputs default to the intended console access', () => {
 test('firebase hosting: site, domain and authorized domains all carry admin', () => {
   assert.match(firebaseTf, /resource "google_firebase_hosting_site" "admin"[\s\S]*?site_id\s*=\s*local\.admin_site_id/);
   assert.match(firebaseTf, /resource "google_firebase_hosting_custom_domain" "admin"/);
-  assert.match(firebaseTf, /authorized_domains = concat\(\[[\s\S]*?local\.admin_domains\)/);
+  assert.match(firebaseTf, /authorized_domains = concat\(\[[\s\S]*?local\.admin_domains, local\.admin_site_hosts\)/);
   // The gateway's custom-domain join lists admin too (single source of the set).
   assert.ok(cloudRunTf.includes('local.admin_domains'));
 });
@@ -97,6 +100,33 @@ test('image build: Dockerfile and deploy.yml agree on the service id', () => {
   assert.match(deployYml, /-var="admin_image_tag=\$\{\{ steps\.tags\.outputs\.admin \}\}"/);
   assert.match(localsTf, /admin_image\s*=\s*"\$\{local\.image_base\}\/\$\{var\.admin_service_name\}:\$\{local\.admin_tag\}"/);
   assert.match(variablesTf, /variable "admin_service_name"[\s\S]*?default\s*=\s*"admin-service"/);
+});
+
+test('the console shell is gated on authorization, not on sign-in', () => {
+  const page = read('admin', 'app.mjs');
+  // Authentication is not authorization: the tabs must follow an allowlisted
+  // read (adminOk), never the mere presence of a Firebase user. Otherwise any
+  // Google account sees the whole console until the first 403 lands.
+  assert.match(page, /var adminOk = false;/);
+  assert.match(page, /\$\('tabs'\)\.hidden = !adminOk;/);
+  assert.match(page, /showPanel\(name\) \{\s*var signed = adminOk;/);
+  assert.ok(!/\$\('tabs'\)\.hidden = !currentUser;/.test(page), 'tabs must not track authentication alone');
+  // A refused session must still be able to sign out, so the signed-in bar
+  // (its Sign out) stays bound to the user, not to adminOk.
+  assert.match(page, /\$\('signed-in'\)\.hidden = !currentUser;/);
+  // And a network-level failure names the origin pair instead of "Failed to fetch".
+  assert.match(page, /Cannot reach the admin API at ' \+ cfg\.apiBase \+ ' from ' \+ location\.origin/);
+  // A 401 on an hour-old ID token is a refresh, not a refusal: without the
+  // forced re-issue, a tab left open reports an allowlist problem it does not have.
+  assert.match(page, /res = await send\(path, opts, await refreshAccessToken\(\)\);/);
+  assert.match(page, /return currentUser\.getIdToken\(!!refresh\);/);
+  // And a call with no session at all says so instead of throwing on null.
+  assert.match(page, /Your session has ended/);
+  // The origin message must not swallow it: only a network TypeError is a
+  // cross-origin refusal.
+  assert.match(page, /if \(!\(err instanceof TypeError\)\) throw err;/);
+  // 401 and 403 stay separate answers: one is a re-sign-in, the other a refusal.
+  assert.match(page, /if \(res\.status === 401\) \{[\s\S]*?if \(res\.status === 403\) \{/);
 });
 
 test('UI deploy pins the config global the page actually reads', () => {
