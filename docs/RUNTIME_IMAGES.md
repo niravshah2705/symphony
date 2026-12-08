@@ -200,8 +200,13 @@ exit, e.g. `docker run --rm claude-runtime:local --check`.
   executor streams as its own artifact run of text parts marked
   `kagent.dev/a2a/thought` — the marker the BFF and the SPA's "Thinking…" row
   read. `dsh`'s `thinking` and opencode's `reasoning` part carry text today;
-  the claude dialect and the codex
-  driver report thinking only as a token count, and gemini reports neither. opencode
+  the claude dialect — the vocabulary the `claude` and `qoder` drivers both read —
+  carries it on `content_block_delta` with a `thinking_delta`,
+  and, for a run that streams no partial messages, as a `thinking` block restated
+  inside the `assistant` envelope — the two halves are deduplicated so a block is
+  reported once, and a `redacted_thinking` block stays the token count it always
+  was. The codex
+  driver reports thinking only as a token count, and gemini reports neither. opencode
   additionally has to be asked: `run --thinking` is what projects the
   block into the stream, and without it a turn still counts reasoning tokens on
   `step_finish` while emitting no reasoning event, so the driver passes it. A

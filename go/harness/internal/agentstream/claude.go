@@ -22,8 +22,11 @@ import (
 type parser struct {
 	// dialect names the CLI in the errors this parser reports, because several CLIs
 	// speak this stream and only one of them is Claude Code.
-	dialect               string
-	emitted               map[string]string
+	dialect string
+	emitted map[string]string
+	// reasoned accumulates each thinking block's text, kept apart from emitted: a thinking
+	// block and a text block can share a message:id key once the block index is remapped.
+	reasoned              map[string]string
 	currentMessageID      string
 	activeBlock           *contentBlockRef
 	tools                 map[string]string
@@ -115,7 +118,7 @@ func (u claudeUsage) merge(delta claudeUsage) claudeUsage {
 func newParser(dialect string, now func() time.Time) *parser {
 	return &parser{
 		dialect: dialect,
-		emitted: map[string]string{}, tools: map[string]string{},
+		emitted: map[string]string{}, reasoned: map[string]string{}, tools: map[string]string{},
 		emittedToolCalls: map[string]struct{}{}, emittedResults: map[string]struct{}{},
 		now: now, streamedMessages: map[string]struct{}{}, snapshots: map[string]snapshotCall{}, callStart: map[string]time.Time{},
 		emittedUsage: map[string]ModelUsage{},
@@ -538,6 +541,9 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 		Delta struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
+			// Thinking is the streamed half of a thinking content block; a signature_delta
+			// authenticates the block and carries nothing we can render.
+			Thinking string `json:"thinking"`
 
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
@@ -589,10 +595,18 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 		p.callStart[""] = call.End
 		return emit(Event{Kind: EventModelCall, ModelCall: call})
 	case "content_block_delta":
-		if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
-			key := p.blockKey(event.Index)
-			p.emitted[key] += event.Delta.Text
-			return emit(Event{Kind: EventTextDelta, Text: event.Delta.Text})
+		key := p.blockKey(event.Index)
+		switch event.Delta.Type {
+		case "text_delta":
+			if event.Delta.Text != "" {
+				p.emitted[key] += event.Delta.Text
+				return emit(Event{Kind: EventTextDelta, Text: event.Delta.Text})
+			}
+		case "thinking_delta":
+			if event.Delta.Thinking != "" {
+				p.reasoned[key] += event.Delta.Thinking
+				return emit(Event{Kind: EventReasoning, Text: event.Delta.Thinking})
+			}
 		}
 	case "content_block_start":
 		p.activeBlock = &contentBlockRef{messageID: p.currentMessageID, index: event.Index}
@@ -623,11 +637,12 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 	var message struct {
 		ID      string `json:"id"`
 		Content []struct {
-			Type  string         `json:"type"`
-			Text  string         `json:"text"`
-			ID    string         `json:"id"`
-			Name  string         `json:"name"`
-			Input map[string]any `json:"input"`
+			Type     string         `json:"type"`
+			Text     string         `json:"text"`
+			Thinking string         `json:"thinking"`
+			ID       string         `json:"id"`
+			Name     string         `json:"name"`
+			Input    map[string]any `json:"input"`
 		} `json:"content"`
 
 		Model      string      `json:"model"`
@@ -675,21 +690,15 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 		}
 		switch content.Type {
 		case "text":
-			previous := p.emitted[key]
-			if previous == "" {
-				p.emitted[key] = content.Text
-				if content.Text != "" {
-					if err := emit(Event{Kind: EventTextDelta, Text: content.Text}); err != nil {
-						return err
-					}
+			if delta := unseenSuffix(p.emitted, key, content.Text); delta != "" {
+				if err := emit(Event{Kind: EventTextDelta, Text: delta}); err != nil {
+					return err
 				}
-			} else if len(content.Text) > len(previous) && content.Text[:len(previous)] == previous {
-				suffix := content.Text[len(previous):]
-				p.emitted[key] = content.Text
-				if suffix != "" {
-					if err := emit(Event{Kind: EventTextDelta, Text: suffix}); err != nil {
-						return err
-					}
+			}
+		case "thinking":
+			if delta := unseenSuffix(p.reasoned, key, content.Thinking); delta != "" {
+				if err := emit(Event{Kind: EventReasoning, Text: delta}); err != nil {
+					return err
 				}
 			}
 		case "tool_use":
@@ -832,6 +841,22 @@ func (p *parser) endSubagent(ctx context.Context, parent string, toolUseResult j
 
 func (p *parser) blockKey(index int) string {
 	return p.currentMessageID + ":" + strconv.Itoa(index)
+}
+
+// unseenSuffix returns the part of a content block's text that the stream has not already
+// produced, and records the block's new text when the value extends it. A snapshot that repeats
+// or diverges from what was streamed contributes nothing.
+func unseenSuffix(seen map[string]string, key, text string) string {
+	previous := seen[key]
+	if previous == "" {
+		seen[key] = text
+		return text
+	}
+	if len(text) > len(previous) && strings.HasPrefix(text, previous) {
+		seen[key] = text
+		return text[len(previous):]
+	}
+	return ""
 }
 
 // claudeFinishReason maps an Anthropic stop_reason onto the GenAI finish reasons;
