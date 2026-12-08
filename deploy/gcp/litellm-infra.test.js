@@ -8,11 +8,12 @@
 // host, a callback edit that reaches a ConfigMap and no process — rather than an
 // error a plan would raise.
 //
-// The tests split into five groups:
+// The tests split into six groups:
 //   * parity with fleet-local (the values twin, the callback set, the chart pin),
 //   * the cross-root contract with terraform-flexprice (one shared database,
 //     asserted from source because no single plan can see both roots),
 //   * the CI wiring that is the only thing that makes either of the above real,
+//   * the CI face of the pool teardown (litellm-nodepools.yml + cleanup/recreate),
 //   * the runbook, whose numbered sections the source comments cite,
 //   * the operator-facing tfvars examples of both roots.
 
@@ -40,6 +41,10 @@ const namespacesTf = readTf('namespaces.tf');
 const outputsTf = readTf('outputs.tf');
 const workflow = read('.github', 'workflows', 'deploy.yml');
 const powerWorkflow = read('.github', 'workflows', 'substrate-cluster-power.yml');
+const nodepoolWorkflow = read('.github', 'workflows', 'litellm-nodepools.yml');
+const nodePoolTf = readTf('node_pool.tf');
+const cleanupScript = read('deploy', 'gcp', 'litellm-cleanup.sh');
+const recreateScript = read('deploy', 'gcp', 'litellm-recreate.sh');
 
 const cloud = YAML.parse(fs.readFileSync(LL_VALUES, 'utf8'));
 const localBase = YAML.parse(read('fleet-local', 'deploy', 'litellm', 'values-base.yaml'));
@@ -452,6 +457,129 @@ test('langfuse is off by default, enabling it needs a host, and nothing is guess
   // makes the same choice for cert_email).
   assert.match(block(helmTf, 'resource "helm_release" "litellm"'), /precondition \{\s*\n\s*condition\s*=\s*!var\.langfuse_enabled \|\| trimspace\(var\.langfuse_host\) != ""/);
   assert.match(block(variablesTf, 'variable "langfuse_host"'), /^ {2}default\s*=\s*""$/m);
+});
+
+// --- CI face of the pool teardown (litellm-nodepools.yml + cleanup/recreate) -----
+
+// Same discipline as the flexprice root's teardown tests: neither code graph parses YAML or
+// shell, so these assertions are the only thing between a flag rename in a script `case` and a
+// workflow that silently stops passing it.
+
+test('the node-pool teardown workflow is manual-only and rehearses by default', () => {
+  // One of these two scripts deletes the pool carrying the database THREE consumers dial
+  // (FlexPrice metadata, Temporal schemas, LiteLLM spend rows). A push or cron trigger here
+  // would make an unrelated merge a gateway-and-billing outage.
+  const on = nodepoolWorkflow.match(/^on:\n([\s\S]*?)^\n/m)[1];
+  assert.match(on, /^ {2}workflow_dispatch:/m);
+  assert.doesNotMatch(on, /^\s{2}(push|schedule|pull_request|workflow_call|repository_dispatch):/m,
+    'litellm-nodepools.yml gained a non-manual trigger');
+  assert.doesNotMatch(nodepoolWorkflow, /^\s+cron:/m);
+  assert.match(nodepoolWorkflow, /dry_run:\n(?:.*\n){1,4}        default: true/,
+    'dry_run defaulting to false is how a click becomes a teardown');
+});
+
+test('every flag the teardown workflow passes is one the script parses', () => {
+  const run = nodepoolWorkflow.match(/- name: Run\n        run: \|\n([\s\S]*?)\n\n      - name:/)[1];
+  const flags = [...new Set([...run.matchAll(/FLAGS\+=\((--[a-z-]+)/g)].map((m) => m[1]))];
+  assert.ok(flags.length >= 5, `expected the flag matrix, saw ${flags.join(' ')}`);
+  const accepts = (src) => new Set([...src.matchAll(/^\s*--([a-z-]+)[=*][^)]*\)|^\s*--([a-z-]+)\)/gm)]
+    .map((m) => `--${m[1] || m[2]}`));
+  const want = { '--dry-run': [cleanupScript, recreateScript], '--keep-pool': [cleanupScript],
+    '--backup-only': [cleanupScript], '--destroy-pvc': [cleanupScript], '--yes': [cleanupScript],
+    '--with-disk-snapshot': [cleanupScript], '--skip-backup': [cleanupScript],
+    '--snapshot': [recreateScript] };
+  for (const flag of flags) {
+    const scripts = want[flag];
+    assert.ok(scripts, `the workflow passes ${flag}, which nothing here declares — add it to the table`);
+    for (const src of scripts) {
+      assert.ok(accepts(src).has(flag.replace(/=$/, '')), `${flag} is not in that script's argument case`);
+    }
+  }
+  // No --release-ip, and that absence is the claim about this root having no public front:
+  // the substrate teardown needs it because substrate-ip is a named static address, and this
+  // stack creates nothing of the kind (asserted above in the posture group).
+  assert.doesNotMatch(run, /--release-ip/,
+    'this pool has no static address to release; a flag naming one would be a phantom step');
+});
+
+test('the teardown workflow names the pool, both namespaces and cluster the module owns', () => {
+  // The literals here are pinned to variables.tf because the chart placement (main.tf
+  // litellm_placement) and stores.tf read the SAME defaults: a workflow pointing at another
+  // pool or namespace tears down compute nothing selects and leaves the stores Pending.
+  const pool = block(variablesTf, 'variable "node_pool_name"').match(/default\s*=\s*"([^"]+)"/)[1];
+  const ns = block(variablesTf, 'variable "namespace"').match(/default\s*=\s*"([^"]+)"/)[1];
+  const shared = block(variablesTf, 'variable "shared_stores_namespace"').match(/default\s*=\s*"([^"]+)"/)[1];
+  assert.match(nodepoolWorkflow, new RegExp(`POOL: '${pool}'`), 'workflow pool literal is not the module default');
+  assert.match(nodepoolWorkflow, new RegExp(`LL_NS: '${ns}'`), 'workflow gateway-namespace literal is not the module default');
+  assert.match(nodepoolWorkflow, new RegExp(`PG_NS: '${shared}'`), 'workflow shared-stores literal is not the module default');
+  // And the scripts must default to the same three, so a local run without the workflow's env
+  // block cannot quietly aim at a different namespace.
+  assert.match(cleanupScript, new RegExp(`POOL="\\$\{POOL:-${pool}\\}"`), 'cleanup pool default diverged from the module');
+  assert.match(cleanupScript, new RegExp(`LL_NS="\\$\{LL_NS:-${ns}\\}"`));
+  assert.match(cleanupScript, new RegExp(`PG_NS="\\$\{PG_NS:-${shared}\\}"`));
+  assert.match(recreateScript, new RegExp(`POOL_NAME_DEFAULT=${pool}\\b`), 'recreate pool default diverged from the module');
+  for (const key of ['CLUSTER', 'ZONE']) {
+    const wf = nodepoolWorkflow.match(new RegExp(`${key}: \\$\\{\\{ vars\\.[A-Z0-9_]+ \\|\\| '([^']+)' \\}\\}`));
+    const job = workflow.match(new RegExp(`^\\s+${key}: \\$\\{\\{ vars\\.[A-Z0-9_]+ \\|\\| '([^']+)' \\}\\}`, 'm'));
+    assert.ok(wf && job, `${key} is not bound to a vars fallback in both workflows`);
+    assert.equal(wf[1], job[1], `the teardown workflow and deploy.yml disagree on ${key}`);
+  }
+});
+
+test('the teardown workflow serialises with its own Terraform owner, not the power group', () => {
+  // The structural guarantee cuts both ways: naming litellm-pool in the substrate power
+  // workflow is forbidden above, and JOINING its concurrency group here would queue a
+  // gateway-and-database restore behind a 03:00 drain it must never wait for. The only other
+  // writer of this pool is deploy.yml's litellm_reconcile job.
+  assert.match(nodepoolWorkflow, /^\s+group: litellm-reconcile$/m);
+  assert.match(nodepoolWorkflow, /cancel-in-progress: false/);
+  assert.doesNotMatch(nodepoolWorkflow, /group: substrate-cluster-power/,
+    'joining the power group makes a pool the power workflow must never see a shared resource');
+});
+
+test('the recreate defaults and cleanup abort-gates mirror the module design', () => {
+  // The taint is what makes the pool dedicated rather than merely named; the module spells it
+  // in HCL form and the script in the gcloud form. Equal values, or a restore leaves every
+  // gateway and database pod Pending on a toleration mismatch.
+  for (const part of ['fleet.dev/dedicated', 'litellm', 'NO_SCHEDULE']) {
+    assert.ok(nodePoolTf.includes(part), `node_pool.tf no longer carries the taint part ${part}`);
+  }
+  assert.match(recreateScript, /POOL_TAINT_DEFAULT="fleet\.dev\/dedicated=litellm:NoSchedule"/);
+  assert.match(recreateScript, /POOL_MIN_DEFAULT=1/, 'min 0 would violate the node_min_count validation');
+  // The instance labels are the module's own local (main.tf gcp_labels) in its GCE-legal
+  // underscore form; a restore that stamped another root's component would mislabel the node.
+  assert.match(recreateScript, /POOL_LABELS_DEFAULT="fleet_dev_managed_by=terraform,fleet_dev_component=llm-gateway,fleet_dev_root=terraform-litellm"/);
+  // The two abort gates of the substrate design, restated for Retain volumes: no clear unless
+  // every PV is Retain, and the PVC tier needs the explicit --yes.
+  assert.match(cleanupScript, /are NOT Retain/, 'the reclaim-policy gate left the cleanup script');
+  assert.match(cleanupScript, /--destroy-pvc needs --yes/);
+  // A live run is typed-consent gated, strongest word wins.
+  const gate = nodepoolWorkflow.match(/- name: Check the inputs agree[\s\S]*?\n      - name: Run/)[0];
+  for (const word of ['teardown', 'destroy-shared-db', 'restore']) {
+    assert.match(gate, new RegExp(`REQUIRED=${word.replace(/-/g, '\\-')}`), `no gate word ${word}`);
+  }
+  assert.match(gate, /\[ "\$CONFIRM" = "\$REQUIRED" \]/);
+});
+
+test('the teardown names the neighbour whose database this pool carries', () => {
+  // This is the difference between this pool and flexprice-pool, and the thing an operator
+  // is most likely to forget: shared-stores/fleet-postgres is FlexPrice's database too, so the
+  // cleanup must (a) inventory that namespace, (b) record what depended on it, and (c) refuse
+  // a claim delete with no dump. A script edit that drops any one of the three still "works".
+  assert.match(cleanupScript, /PG_NS="\$\{PG_NS:-shared-stores\}/);
+  assert.match(cleanupScript, /PV_SOURCE_NS="\$PG_NS \$LL_NS"/, 'the Retain proof must cover the shared namespace, not just the gateway');
+  assert.match(cleanupScript, /flexprice-dependency\.json/, 'the blast radius has to be written down, not remembered');
+  assert.match(cleanupScript, /--destroy-pvc would delete every claim in \$PG_NS with no dump taken/,
+    'the dump is the precondition for a claim delete that reaches two stacks');
+  assert.match(recreateScript, /rollout status statefulset\/\$PG_STS/, 'a restore that skips the database can report green while billing is down');
+  assert.match(recreateScript, /FP_NS:-flexprice/, 'and it must still look at the neighbour');
+  // The workflow gate refuses skip_backup + destroy_pvc, the one combination that deletes the
+  // shared claim with no copy anywhere.
+  assert.match(nodepoolWorkflow, /skip_backup \+ destroy_pvc deletes the shared database's claim/,
+    'the skip_backup + destroy_pvc refusal left the gate');
+  // Nothing here may claim to restore the workloads: that is the Terraform apply's job, in the
+  // order APPLY.md §1 records.
+  assert.match(recreateScript, /does NOT restore: the workloads/);
 });
 
 // --- Secrets ------------------------------------------------------------------

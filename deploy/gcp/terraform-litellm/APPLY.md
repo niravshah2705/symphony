@@ -366,3 +366,25 @@ Step 4 is irreversible in the ordinary sense: the versions go with it. If traces
 that stack, export the pair before deleting. The Kubernetes Secret of the same name stays —
 `fleet-local/scripts/verify-e2e.sh` reads that literal, and §5 explains why only its
 *source* moved.
+
+## 9. Tearing the pool down, and bringing it back
+
+`deploy/gcp/litellm-cleanup.sh` and `litellm-recreate.sh` are the terminal half; the CI half is
+`.github/workflows/litellm-nodepools.yml` (`workflow_dispatch` only, `dry_run` default true, and a
+live destructive run needs `confirm` typed to the word the run prints). Read
+[`docs/LITELLM_LOCAL_TO_GKE.md`](../../../docs/LITELLM_LOCAL_TO_GKE.md) for what this root owns.
+
+The one asymmetry versus `flexprice-pool`: this pool carries `shared-stores/fleet-postgres`, which
+**FlexPrice also runs against**. So a teardown is a gateway *and* billing outage, not a gateway
+outage, and it is not in the substrate power workflow's inputs for that reason (§1's ordering is the
+other half of the same argument). What the scripts hold to:
+
+- nothing is cleared until every bound PV in `shared-stores` and `litellm` proves `Retain` — the
+  zonal pd-ssd disk is the backup, and a `Delete` policy here would take two stacks' data;
+- `--destroy-pvc` additionally requires a `pg_dumpall` taken in the same run (and `--yes`), because
+  a Retain PD left orphaned is billing history nobody can reach;
+- the restore waits on `statefulset/fleet-postgres` before `deploy/litellm`, then reports the
+  `flexprice` namespace rather than assuming it recovered.
+
+Terraform still owns the pool either way: the next `litellm_reconcile` refreshes and adopts what the
+recreate script created, and `flexprice_reconcile` re-applies on top of it (§1).

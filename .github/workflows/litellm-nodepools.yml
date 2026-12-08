@@ -1,0 +1,358 @@
+name: LiteLLM node pool (cleanup / recreate)
+
+# Runs deploy/gcp/litellm-cleanup.sh and litellm-recreate.sh on a runner, the LiteLLM twin of
+# substrate-nodepools.yml and flexprice-nodepools.yml: the teardown-and-restore of litellm-pool
+# should not depend on someone having gcloud + kubectl + jq configured on the right machine.
+# Both actions are manual-only on purpose: neither has a schedule and neither is triggered by a
+# push, because one of them deletes the pool holding the SHARED Postgres.
+#
+# What makes this one more dangerous than the other two, and what the scripts encode:
+# litellm-pool carries `shared-stores/fleet-postgres`, and that one instance holds FlexPrice's
+# billing rows, Temporal's schemas and LiteLLM's spend rows (terraform-litellm/variables.tf:
+# three clients, one server). So a teardown here is not a gateway-only outage — every FlexPrice
+# service that dials the host loses its database for the same window. cleanup therefore records
+# the coupling as data (flexprice-dependency.json, the flexprice pod phases at teardown time) and
+# --destroy-pvc is gated on a logical dump taken IN THE SAME RUN, because the orphaned Retain PD
+# that survives a claim delete is two stacks' data with one path back.
+#
+# The substrate scripts' order carries over — nothing is destroyed before the backup is proven —
+# and the Retain-PV proof is the precondition, exactly as in flexprice-cleanup.sh: this pool's
+# databases live on zonal pd-ssd PersistentDisks under the root-owned `fleet-retained`
+# StorageClass, so a node-pool delete takes the compute and leaves the data.
+#
+# There is deliberately no --release-ip here, unlike substrate-nodepools.yml: this root creates
+# no address, no Ingress and no public front (ClusterIP only; deploy/gcp/litellm-infra.test.js
+# pins it), so unlike the substrate stack nothing survives the pool as a billable nameplate.
+#
+# This workflow deliberately does NOT join the substrate-cluster-power concurrency group, and the
+# pool is deliberately absent from that workflow's inputs (node_pool.tf: a parked pool holding the
+# shared database strands FlexPrice AND the gateway; litellm-infra.test.js asserts the name never
+# appears there). It serialises instead on litellm-reconcile — the group of the Terraform job in
+# deploy.yml that OWNS this pool — because that apply is the only other writer here. Note the
+# dependency direction: deploy.yml's flexprice_reconcile NEEDS litellm_reconcile, so a restore
+# queued behind a flexprice apply is waiting on the very database this pool carries.
+# cancel-in-progress: false: a half-run teardown is the state this script exists to escape from.
+#
+# ── Required permissions, same deployer SA as substrate-nodepools.yml ──
+#
+#   Needed for                          Role
+#   ──────────────────────────────────  ──────────────────────────────────────────
+#   pool get/list/park/delete/create    roles/container.admin          (held)
+#   every kubectl call in the scripts    — GKE IAM-derived authorization covers it
+#   bucket read + backup write           roles/storage.admin           (held)
+#   disk/instance list                   roles/compute.viewer          (held)
+#   --with-disk-snapshot                 roles/compute.storageAdmin    **MISSING**
+#   ──
+#   compute.snapshots.create is granted nowhere in this project for this SA (same gap the other
+#   two workflows document), so a cleanup run with --with-disk-snapshot fails that step with
+#   PERMISSION_DENIED. The Retain PD is the real backup either way — do not enable the flag until
+#   the grant is made. "Report authorization" re-checks at run time and fails before anything
+#   starts. Granting is NOT automated here: an IAM write is a wider blast radius than a node-pool
+#   delete, because this runner runs the code of whatever branch is dispatched.
+#
+# dry_run defaults to true, and a live destructive run additionally needs the `confirm` input
+# typed to the exact word the run prints. A green button with no words is a rehearsal.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Which script to run
+        type: choice
+        required: true
+        default: recreate
+        options:
+          - recreate
+          - cleanup
+      dry_run:
+        description: "Print every step, change nothing"
+        type: boolean
+        required: true
+        default: true
+      confirm:
+        description: "Live runs only: type the word the run prints as REQUIRED (teardown | destroy-shared-db | restore)"
+        type: string
+        required: false
+        default: ""
+      cleanup_mode:
+        description: "cleanup: what to do with the pool after the backup"
+        type: choice
+        required: false
+        default: delete
+        options:
+          - delete
+          - park
+          - backup
+      snapshot:
+        description: "recreate: snapshot to restore from. latest = newest pools.json in the backup bucket"
+        type: string
+        required: false
+        default: latest
+      destroy_pvc:
+        description: "cleanup: also delete every PVC in shared-stores + litellm (irreversible: that PD is FlexPrice's billing rows, Temporal's schemas and the gateway's spend rows)"
+        type: boolean
+        required: false
+        default: false
+      with_disk_snapshot:
+        description: "cleanup: also snapshot each Retain PD before clearing (needs roles/compute.storageAdmin — not granted)"
+        type: boolean
+        required: false
+        default: false
+      skip_backup:
+        description: "cleanup: skip the pg_dump (the Retain-PV proof is still mandatory; only the dump is skipped)"
+        type: boolean
+        required: false
+        default: false
+
+# Serialised with the only other writer of this pool: deploy.yml's litellm_reconcile applies the
+# root that owns google_container_node_pool.litellm. NOT substrate-cluster-power — that workflow
+# must never learn this pool's name (deploy/gcp/litellm-infra.test.js asserts it), and this one
+# has nothing to do with the substrate pools.
+concurrency:
+  group: litellm-reconcile
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # Workload Identity Federation for the deployer SA
+
+jobs:
+  litellm_node_pool:
+    name: ${{ inputs.action }} ${{ inputs.dry_run && '(dry run)' || '(LIVE)' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      # Same cluster and zone as the substrate and flexprice workflows: the terraform-litellm
+      # root READS substrate-multitenant (variables.tf: cluster_name default) and its pool must
+      # sit in the zone its zonal Retain PD lives in.
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      REGION: ${{ vars.SUBSTRATE_CLUSTER_REGION || 'asia-south1' }}
+      # LL_NS, PG_NS and POOL are literals, not repo variables: they are the terraform-litellm
+      # module defaults (namespace, shared_stores_namespace, node_pool_name), the chart's placement
+      # and stores.tf read the SAME values, and a repo variable here would be a second spelling a
+      # rename forgets to update. litellm-infra.test.js pins all three against variables.tf.
+      LL_NS: 'litellm'
+      PG_NS: 'shared-stores'
+      POOL: 'litellm-pool'
+      # Read-only in both scripts: the namespace whose database this pool carries, so a restore
+      # reports whether billing recovered instead of asserting it.
+      FP_NS: 'flexprice'
+      ACTION: ${{ inputs.action }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      CONFIRM: ${{ inputs.confirm }}
+      CLEANUP_MODE: ${{ inputs.cleanup_mode }}
+      SNAPSHOT: ${{ inputs.snapshot }}
+      DESTROY_PVC: ${{ inputs.destroy_pvc && 'true' || 'false' }}
+      DISK_SNAPSHOT: ${{ inputs.with_disk_snapshot && 'true' || 'false' }}
+      SKIP_BACKUP: ${{ inputs.skip_backup && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT }}
+
+      - name: Set up kubectl
+        run: |
+          set -euo pipefail
+          # GKE 1.30+ kubeconfigs authenticate by shelling out to this plugin; without
+          # it every kubectl call dies with "gke-gcloud-auth-plugin: not found" and both
+          # scripts read the cluster as gone.
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT"
+          kubectl get nodes >/dev/null
+
+      - name: Report authorization
+        run: |
+          set -euo pipefail
+          # The SA email is the GCP_DEPLOYER_SA secret, so the runner masks it in every
+          # log; the grant command below therefore carries a placeholder, not a value.
+          SA="$(gcloud auth list --filter=status:ACTIVE --format='value(account)')"
+          echo "identity: $SA  (masked in logs: this is secrets.GCP_DEPLOYER_SA)"
+
+          # Read the live policy rather than trusting the header comment — the failure
+          # mode of a stale matrix is a teardown that aborts halfway with the backup
+          # unwritten and no undo.
+          # `bindings.members:` with a colon, not `=`: the `=` form matches nothing
+          # today and exits 0, which reads as "no roles at all" and fails a good run.
+          ROLES="$(gcloud projects get-iam-policy "$PROJECT" \
+                    --flatten='bindings[].members' \
+                    --filter="bindings.members:$SA" \
+                    --format='value(bindings.role)' | sort)"
+          if [ -z "$ROLES" ]; then
+            echo "::error::could not read $PROJECT's IAM policy for this identity — the role table below would be fiction"
+            exit 1
+          fi
+
+          MISSING=""
+          # The if-form matters: a bare `[ -z "$3" ] && MISSING=…` as the function's last
+          # statement returns non-zero on a held role and takes the whole step down.
+          need() {
+            if printf '%s\n' "$ROLES" | grep -qxF -- "$1"; then
+              echo "| $1 | $2 | yes |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $1 | $2 | **no** |" >> "$GITHUB_STEP_SUMMARY"
+              MISSING="$MISSING $1"
+            fi
+          }
+          echo '### Authorization for this run' >> "$GITHUB_STEP_SUMMARY"
+          echo '| Role | Needed for | Held |' >> "$GITHUB_STEP_SUMMARY"
+          echo '|---|---|---|' >> "$GITHUB_STEP_SUMMARY"
+          need roles/container.admin 'node-pool describe/update/delete/create + every kubectl verb (GKE authorization is IAM-derived)'
+          need roles/storage.admin   'the pools.json + pg_dump backup write, and reading --snapshot=latest'
+          need roles/compute.viewer  'disk / instance lookups in the teardown and restore reports'
+          if [ "$ACTION" = cleanup ] && [ "$DISK_SNAPSHOT" = true ]; then
+            # compute.snapshots.create lives only in compute.storageAdmin, which this
+            # project has never granted (see substrate-nodepools.yml). Fail here, not
+            # after the pool is already cleared.
+            need roles/compute.storageAdmin 'compute.snapshots.create for --with-disk-snapshot'
+          fi
+
+          # In-cluster half of the same question: the cleanup reads every PV's reclaimPolicy
+          # (its abort-if-not-Retain gate) across TWO namespaces, and the recreate waits on
+          # rollouts and execs into the pods. Say so explicitly in case the cluster ever moves
+          # off IAM-derived authorization.
+          {
+            echo ''
+            echo '| kubectl | Namespace | Allowed |'
+            echo '|---|---|---|'
+            k8s_probe() {
+              printf '| %s %s | %s | %s |\n' "$1" "$2" "$4" \
+                "$(kubectl auth can-i "$1" "$2" -n "$3" 2>/dev/null || echo no)"
+            }
+            k8s_probe get  'persistentvolume'   "$PG_NS" ''
+            k8s_probe get  'pods'               "$PG_NS" ''
+            k8s_probe exec 'pods'               "$PG_NS" '(pg_dumpall, pg_isready)'
+            k8s_probe get  'pods'               "$LL_NS" ''
+            k8s_probe exec 'pods'               "$LL_NS" '(liveliness probe, config grep)'
+            if [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ]; then
+              k8s_probe delete 'persistentvolumeclaim' "$PG_NS" '(the shared database)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$MISSING" ]; then
+            for role in $MISSING; do
+              {
+                echo ''
+                echo "This identity lacks \`$role\`."
+                echo ''
+                echo '```'
+                echo "gcloud projects add-iam-policy-binding $PROJECT \\"
+                echo '  --member="serviceAccount:<GCP_DEPLOYER_SA>" \'
+                echo "  --role=\"$role\""
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            done
+            echo "::error::missing role(s):$MISSING for this run; the grant command is in the summary"
+            exit 1
+          fi
+
+      - name: Report the neighbour this pool carries
+        run: |
+          set -euo pipefail
+          # Not a gate: an operator who has decided to take the gateway down does not need this
+          # step to argue. It exists so the run log — the thing people read afterwards — says
+          # which other stack shares this pool's database, instead of a comment in a script.
+          if kubectl get ns "$FP_NS" >/dev/null 2>&1; then
+            LIVE="$(kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep -c ' Running' | tr -d ' ')"
+            echo "namespace $FP_NS exists with ${LIVE:-0} Running pod(s): its Postgres is $PG_NS/fleet-postgres, on $POOL."
+            if [ "$ACTION" = cleanup ] && [ "${LIVE:-0}" -gt 0 ]; then
+              echo "::notice::This teardown also stops FlexPrice's database for the duration. Restore before billing traffic resumes."
+            fi
+          else
+            echo "no $FP_NS namespace in this cluster: this pool carries the gateway alone."
+          fi
+
+      - name: Check the inputs agree with each other
+        id: gate
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$1"; exit 1; }
+
+          if [ "$ACTION" = recreate ]; then
+            for flag in DESTROY_PVC DISK_SNAPSHOT SKIP_BACKUP; do
+              if [ "${!flag}" = true ]; then
+                echo "::warning::$flag is a cleanup-only input and is ignored by recreate"
+              fi
+            done
+          fi
+
+          # Same arithmetic as flexprice, with the shared-store consequence named: skip_backup
+          # does NOT unarm the teardown by itself (the Retain-PV proof still runs), but
+          # skip_backup + destroy_pvc deletes the claim that THREE consumers dial with no copy
+          # of the databases anywhere. The PD survives orphaned, which is recoverable by hand and
+          # still every invoice and every spend row being unreachable until then. Refuse.
+          if [ "$SKIP_BACKUP" = true ] && [ "$DESTROY_PVC" = true ]; then
+            die "skip_backup + destroy_pvc deletes the shared database's claim with no dump taken. The Retain PD survives but unreferenced, and it holds FlexPrice's billing rows as well as the gateway's."
+          fi
+
+          # The typed word. Strongest applicable requirement wins, so an operator who ticks
+          # destroy_pvc cannot satisfy the gate with the word for a plain pool teardown. The PVC
+          # word is destroy-shared-db rather than flexprice's destroy-pvc because the claims here
+          # belong to two stacks, and the consent should say so.
+          REQUIRED=restore
+          [ "$ACTION" = cleanup ] && REQUIRED=teardown
+          [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ] && REQUIRED=destroy-shared-db
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: no confirmation needed, nothing will change."
+          else
+            [ "$CONFIRM" = "$REQUIRED" ] \
+              || die "LIVE $ACTION requires confirm=\"$REQUIRED\" (got \"$CONFIRM\"). Flip dry_run back on to rehearse."
+          fi
+          echo "required-confirm: $REQUIRED" >> "$GITHUB_STEP_SUMMARY"
+          # Exported instead of recomputed downstream: the word an operator must type has
+          # exactly one definition, and a second copy of the mapping is how a rehearsal
+          # and a live run start disagreeing about what counts as consent.
+          echo "required=$REQUIRED" >> "$GITHUB_OUTPUT"
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          # Every conditional here is an if-block, not `[ cond ] && FLAGS+=(…)`: as the
+          # last command of the step a false test exits 1, and a real false — an
+          # unticked box — would then fail the job.
+          FLAGS=()
+          if [ "$DRY_RUN" = true ]; then FLAGS+=(--dry-run); fi
+          if [ "$ACTION" = cleanup ]; then
+            case "$CLEANUP_MODE" in
+              park)   FLAGS+=(--keep-pool) ;;
+              backup) FLAGS+=(--backup-only) ;;
+            esac
+            if [ "$DISK_SNAPSHOT" = true ]; then FLAGS+=(--with-disk-snapshot); fi
+            if [ "$SKIP_BACKUP" = true ]; then FLAGS+=(--skip-backup); fi
+            if [ "$DESTROY_PVC" = true ]; then FLAGS+=(--destroy-pvc --yes); fi
+            SCRIPT=deploy/gcp/litellm-cleanup.sh
+          else
+            # `latest` is what makes this usable after a teardown nobody planned: the
+            # restore pulls the newest pools.json from the bucket instead of asking for
+            # a gs:// URI that only existed in the terminating operator's shell history.
+            FLAGS+=(--snapshot="$SNAPSHOT")
+            SCRIPT=deploy/gcp/litellm-recreate.sh
+          fi
+          echo "::group::$SCRIPT ${FLAGS[*]}"
+          bash "$SCRIPT" "${FLAGS[@]}"
+          echo "::endgroup::"
+
+      - name: What to look at next
+        if: always()
+        env:
+          REQUIRED_WORD: ${{ steps.gate.outputs.required }}
+        run: |
+          {
+            if [ "$DRY_RUN" = true ]; then
+              echo "This was a rehearsal. Re-run with dry_run=false and confirm=\`${REQUIRED_WORD:-the word this run prints}\` to make it real."
+            elif [ "$ACTION" = cleanup ]; then
+              echo "Pool is gone; the Retain PD and both namespaces are waiting for it. Restore with this workflow (action=recreate, snapshot=latest)."
+              echo "FlexPrice was down for the same window: check its pods before trusting a billing read."
+            else
+              echo "The recreate step proved fleet-postgres Ready on its original disk, the gateway answering /health/liveliness, and the billing callback mounted."
+            fi
+            echo "Terraform still owns this pool: the next litellm_reconcile refreshes and adopts whatever this run created, then flexprice_reconcile re-applies on top of it (APPLY.md §1)."
+          } >> "$GITHUB_STEP_SUMMARY"
