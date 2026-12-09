@@ -192,9 +192,10 @@ phase:
 # 1. the object exists and names the provider this root installs a plugin for
 kubectl -n "$NAMESPACE" get volumesnapshotlocation -o jsonpath='{.items[*].spec.provider}{"\n"}'   # velero.io/gcp
 
-# 2. the server REGISTERED a VolumeSnapshotter under that name. The initContainer that copies the
-#    binary into /plugins is the whole mechanism, and a pod that never got it is still Ready.
-kubectl -n "$NAMESPACE" logs deploy/velero | grep 'kind=VolumeSnapshotter'
+# 2. the server REGISTERED a VolumeSnapshotter under that name. Ask the running server, not its
+#    stdout: the initContainer that copies the binary into /plugins is the whole mechanism, and a
+#    pod that never got it is still Ready.
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero plugin get | awk '$2 == "VolumeSnapshotter"'
 
 # 3. every config key is inside the plugin's allowlist: snapshotLocation, snapshotType, project,
 #    credentialsFile, volumeProject (velero-plugin-for-gcp volume_snapshotter.go)
@@ -206,9 +207,20 @@ plugin for a snapshot, so it surfaces in no release status, no event, and no obj
 weekly window. The definitive proof a VSL works is a `Backup` with `volumeSnapshotsAttempted >= 1`,
 which is §5, not §4.
 
-> If you paste check 2 into a `set -o pipefail` shell: `kubectl logs | grep -q` exits **141** even
-> when the line matches, because `grep -q` stops at the first match and `kubectl` dies on the
-> resulting SIGPIPE. Capture the log stream into a variable and grep a here-string, or use `grep -c`.
+**Check 2 was a `kubectl logs | grep 'kind=VolumeSnapshotter'` until it proved itself a timer.** The
+line it searched for is real — velero prints `msg="registering plugin" command=/plugins/velero-plugin-for-gcp
+kind=VolumeSnapshotter … name=velero.io/gcp` at startup — but it is printed *once*, at process start, and
+kubelet rotates the container log while `kubectl logs` returns only the newest file. velero's per-item
+backup chatter fills that file in hours. Measured on the live pod five hours after install: the oldest
+surviving line was from a 12:58 proof backup, `grep -c 'registering plugin'` was **0**, and the gate that
+grepped for it failed the run — while `/velero plugin get` still answered `velero.io/gcp VolumeSnapshotter`
+and the plane had ten snapshots to its name. A log-tail check on this Deployment is only valid for the
+first few hours of a pod's life, so the CI preflight now reads the server's plugin registry instead.
+
+> Two traps on any `kubectl logs` read from a `set -o pipefail` shell. **One:** `kubectl logs | grep -q`
+> exits **141** even when the line matches, because `grep -q` stops at the first match and `kubectl` dies
+> on the resulting SIGPIPE — capture the stream into a variable and grep a here-string, or use `grep -c`.
+> **Two:** the absence of a line means nothing, because the buffer only holds the recent tail (above).
 
 **Give `Unavailable` ten minutes before believing it.** The binding that lets the pod mint a token
 is created by the same apply that starts the pod, and GCP's IAM needs minutes to agree — the first

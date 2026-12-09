@@ -571,23 +571,30 @@ test('the preflight does not gate on a status velero never writes', () => {
   // matters — the plugin rejects an unknown key at backup time, so no object or release ever shows it.
   assert.match(job, /VSL="\$\(kubectl -n "\$VELERO_NAMESPACE" get volumesnapshotlocation -o json\)"/, 'the VSL must still be read and validated');
   assert.match(job, /\.items \| length/, 'an absent VSL must fail the preflight');
-  assert.match(job, /kind=VolumeSnapshotter\.\*name=\$PROVIDER/, 'the plugin registration line is the snapshotter existence proof');
+  assert.match(job, /\$2 == "VolumeSnapshotter"/, 'the registered VolumeSnapshotter rows are the snapshotter existence proof');
+  assert.match(job, /grep -qx "\$PROVIDER" <<<"\$SNAP_PLUGINS"/, 'the VSL provider must match a registered snapshotter name exactly');
   for (const key of ['snapshotLocation', 'snapshotType', 'project', 'credentialsFile', 'volumeProject']) {
     assert.ok(job.includes(`"${key}"`), `the GCP VSL allowlist must name ${key}`);
   }
   assert.match(job, /provider=\$PROVIDER is not the gcp plugin|names provider=\$PROVIDER/, 'a provider that is not velero.io/gcp must be caught, not silently checked against GCP keys');
 
-  // And the registration grep must not be piped: under `set -o pipefail`, `kubectl logs | grep -q`
-  // exits 141 because grep stops at the match and kubectl dies on SIGPIPE — a false negative on a
-  // line that is present, measured against this very pod (pipe -> 141, here-string -> 0).
+  // And the registry read must NOT come from the log stream. The `registering plugin` line the gate
+  // used to grep is printed once, at process start; kubelet rotates the container log and `kubectl
+  // logs` returns only the newest file, which velero's per-item backup chatter fills in hours.
+  // Measured five hours after install: grep found 0 matches while `/velero plugin get` still listed
+  // velero.io/gcp VolumeSnapshotter — a log-tail check is a timer, and it aborted the step before the
+  // proof backup it exists to take.
+  assert.doesNotMatch(job, /SNAP_PLUGINS="\$\(kubectl -n "\$VELERO_NAMESPACE" logs/, 'a log-tail grep cannot be a durable gate');
+  assert.match(job, /SNAP_PLUGINS="\$\(kubectl -n "\$VELERO_NAMESPACE" exec deploy\/velero -- \/velero plugin get/, 'ask the running server for its plugin registry');
   assert.doesNotMatch(job, /logs deploy\/velero[^\n]*\|\s*grep/, 'a piped grep -q reports SIGPIPE under pipefail');
-  assert.match(job, /SNAP_PLUGINS="\$\(kubectl -n "\$VELERO_NAMESPACE" logs deploy\/velero/, 'the log stream is captured once');
-  assert.match(job, /grep -q "kind=VolumeSnapshotter\.\*name=\$PROVIDER" <<<"\$SNAP_PLUGINS"/);
+  assert.match(job, /\[ -z "\$SNAP_PLUGINS" \]/, 'an empty plugin list must be its own error, not a pass');
 
   // The runbook wrote the sentence the gate implemented (*both must read Available*), so the
   // correction belongs in APPLY.md as well — otherwise the next operator restores the gate.
   assert.match(apply, /A VSL never reads `Available`, and that is not a fault/);
   assert.doesNotMatch(apply, /BOTH must read Available/, 'the runbook must not demand a VSL phase');
+  assert.match(apply, /until it proved itself a timer/, 'the runbook must say why check 2 left the logs');
+  assert.match(apply, /\/velero plugin get \| awk/, 'the runbook must give the durable command');
   assert.match(apply, /exits \*\*141\*\*/, 'the pipefail + grep -q trap is documented');
 });
 

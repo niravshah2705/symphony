@@ -127,6 +127,16 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   preflight, one that fails if `docs/GCP_CICD.md`'s permission literal drifts from the
   script), which is the only place this is assertible: `terraform validate` never calls the
   API, and the plan succeeded.
+- **The velero preflight's snapshotter check had an expiry date.** The gate that replaced the
+  VSL-`Available` demand grepped `kind=VolumeSnapshotter` out of `kubectl logs deploy/velero`, and it
+  passed three runs — for the first few hours. velero registers plugins once, at process start; kubelet
+  rotates the container log and `kubectl logs` returns only the newest file, which velero's per-item
+  backup chatter fills in hours. Five hours after install `grep -c 'registering plugin'` was **0** on a
+  plane whose `/velero plugin get` still listed `velero.io/gcp  VolumeSnapshotter`, so the check failed a
+  healthy backup plane and — the identical shape as the VSL-phase bug — aborted *before* the proof backup
+  it exists to take. The gate now reads the server's plugin registry over `exec`, which cannot rotate, and
+  `APPLY.md` §4 says the rule out loud: a controller-written `.status` or a server RPC is a gate, a log
+  tail is a timer.
 - **The step after the preflight aborted on a Terraform output type.** `What is still the
   operator's job` read the plane's facts with `terraform output -raw excluded_namespaces`, and that
   output is a list — `-raw` accepts primitives only, so the run finished with `Error: Unsupported
