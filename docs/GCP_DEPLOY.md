@@ -682,6 +682,12 @@ Cloud Run as `role=edge` — its own origin, cross-origin from the platform SPA,
 with the signed-in user's Firebase ID token. Terraform keeps it dark: `fleet_bff_enabled` is
 false, so every resource in the file plans to zero diff.
 
+Step 1 is part of `deploy/gcp/bootstrap.sh` (sections 6b + 7): it derives the origin from the
+project number and region, and the CORS array from `SPA_ORIGIN` + `FIREBASE_CUSTOM_DOMAIN`,
+then stages everything with `FLEET_BFF_ENABLED=false`. Two things are deliberately left off
+there: the step-2 switches (they create an L4 ILB and a private DNS zone) and `FLEET_BFF_URLS`
+(every value is an address the script cannot observe). To do step 1 by hand instead:
+
 ```bash
 # 1. Stage the inputs. None of these creates anything while FLEET_BFF_ENABLED stays false.
 gh variable set FLEET_BFF_ENABLED            --body "false"   # flip last
@@ -691,14 +697,14 @@ gh variable set FLEET_BFF_AUTH_PROJECT_ID    --body "adlc-9e72f"          # the 
 gh variable set FLEET_BFF_GOOGLE_CLIENT_ID   --body "<OAuth web client id>" # == google-one-tap-client-id
 gh variable set VPC_NETWORK                  --body "default"
 gh variable set VPC_SUBNET                   --body "substrate-subnet"
-gh variable set FLEET_BFF_URLS               --body '{"FLEET_PROVISIONER_URL":"http://provisioner.fleet.internal:8080","LITELLM_URL":"http://litellm.fleet.internal:4000","PROMETHEUS_URL":"http://prometheus.fleet.internal:9090","OTEL_EXPORTER_OTLP_ENDPOINT":"http://otel-collector.fleet.internal:4318","FLEXPRICE_API_URL":"http://flexprice-api.fleet.internal:8080"}'
+gh variable set FLEET_BFF_URLS               --body '{"FLEET_PROVISIONER_URL":"http://provisioner.fleet.internal:8080","LITELLM_URL":"http://litellm.fleet.internal:4000","PROMETHEUS_URL":"http://prometheus.fleet.internal:9090","OTEL_EXPORTER_OTLP_ENDPOINT":"http://otel-collector.fleet.internal:4318","FLEXPRICE_API_URL":"http://flexprice-api.fleet.internal"}'
 # Optional: FLEET_BFF_SERVICE_NAME (fleet-bff), FLEET_BFF_CONFIG, FLEET_BFF_SECRET_IDS,
 # FLEET_BFF_SWEEP_SCHEDULES, FLEET_BFF_SECRETS_FIRESTORE_PROJECT.
 
 # 2. The fronts the edge dials. Both roots need the same pair of switches, and the DNS facts
-#    are module defaults (zone fleet-internal, suffix fleet.internal.), so two variables turn
-#    all six fronts. A repo-variable change does not select those jobs by itself — the path
-#    filters only see terraform edits — so run them explicitly after setting the switches:
+#    are module defaults (zone fleet-internal, suffix fleet.internal.). A repo-variable change
+#    does not select those jobs by itself — the path filters only see terraform edits — so run
+#    them explicitly after setting the switches:
 #      gh workflow run deploy.yml -f gke_reconcile=true -f flexprice_reconcile=true
 gh variable set INTERNAL_FRONTS_ENABLED      --body "true"
 gh variable set INTERNAL_DNS_ENABLED         --body "true"
@@ -708,6 +714,30 @@ gh variable set INTERNAL_DNS_ENABLED         --body "true"
 gcloud secrets create fleet-database-url --project "$PROJECT_ID" \
   --data-file=- <<< "postgres://fleet_control:<pw>@10.10.0.65:5432/fleet_control"
 ```
+
+The `*.fleet.internal` URLs in step 1 are not free-form: the label is a key of the owning root's
+`internal_fronts` map (`provisioner`, `litellm`, `otel-collector`, `prometheus` in
+`terraform-substrate-gke/variables.tf`; `flexprice-api`, `flexprice-postgres` in
+`terraform-flexprice/variables.tf`), and a front **clones the live Service's port list**, so the
+port in the URL must be the port that Service publishes — `flexprice-api` publishes `80 → http`,
+which is why its URL carries no `:8080`. A front whose Service is absent makes the
+`data.kubernetes_service_v1` read fail at plan, so check the inventory before flipping step 2 on:
+
+```bash
+kubectl get svc -A | grep -E 'fleet-provisioner|litellm|opentelemetry-collector|prometheus|flexprice-api'
+```
+
+On `adlc-9e72f` that grep returns `litellm/litellm` and `flexprice/flexprice-api` only. The
+provisioner is a Cloud Run service here (`provisioner.tf:201`, gated on `provisioner_enabled`,
+which defaults false and no workflow passes it) and the telemetry stack is kube-prometheus-stack
+in `telemetry/` (`fleet-kps-prometheus`), so the `fleet-system` and `otel-system` Namespaces the
+default map names were never created — those entries describe the fleet-local kind shape.
+`deploy.yml` passes the two booleans but no `internal_fronts` override, so turning the fronts on
+as-is plans that default map and fails on the absent Services. Either deploy what the map names,
+pass `internal_fronts` the same way the booleans are passed, or point
+`FLEET_PROVISIONER_URL`/`PROMETHEUS_URL`/`OTEL_EXPORTER_OTLP_ENDPOINT` at the addresses that do
+exist (Cloud Run URIs for the former, no front for the latter two) and drop those keys from the
+map.
 
 What `fleet_bff_enabled=true` refuses to plan without, in `fleet_bff_service.tf`'s own
 preconditions:
