@@ -1,0 +1,98 @@
+# ---------------------------------------------------------------------------
+# kagent 1.0.0 on GKE — the static half of the values.
+#
+# Everything in this file is a decision about the RELEASE rather than about this
+# cluster. Anything derived from a variable — the substrate endpoints, the database
+# role names, the placement maps, the images, the credential Secret names, the auth
+# mode — is rendered by helm.tf into the second values element, because a list-valued
+# key written in both places would silently truncate the base under Helm's merge
+# (maps deep-merge, lists replace; the rule ../terraform-velero/velero.tf records and
+# `kagent-infra.test.js` re-implements).
+#
+# The provenance of each block is fleet-local's `deploy/kagent/values-base.yaml`,
+# rebuilt from that cluster's live release. What is NOT carried over is deliberate and
+# is listed in docs/KAGENT_LOCAL_TO_GKE.md §3.
+# ---------------------------------------------------------------------------
+
+controller:
+  # Mounts the rotating Substrate PodIdentity + ServiceDNS credentials into the
+  # controller pod, which is how it authenticates to api.<substrate>:443. true is what
+  # fleet-local runs, and it is viable here: this cluster has all four podcert signers
+  # published as ClusterTrustBundles with `podcert.ate.dev/canarying=live`
+  # (podidentity / postgres / servicedns / egress-mitm, read on 2026-12-09), and the
+  # chart's projected sources block on exactly those label selectors. With it false, the
+  # controller reaches the api over plain TLS and is refused at the mTLS layer — a
+  # failure that presents as an actor that never binds a sandbox, not as an install
+  # error.
+  substrateClientCertificate:
+    enabled: true
+
+  # The migration race, from fleet-local's own file at :25-39 and T-15. The chart default
+  # (~60s of startup probe budget) kills the pod mid-migration on the FIRST start against
+  # an empty schema, and the symptom — `run database migrations: core migrations: context
+  # canceled` — reads like a database bug rather than a probe that gave up. 15s x 40 = a
+  # 10-minute budget; a healthy restart still passes inside the first few probes. This
+  # matters more on GKE than on kind, where the image is already pulled: here the pod also
+  # pays a cold ghcr pull inside the same window.
+  startupProbe:
+    httpGet:
+      path: /health
+      port: http
+      scheme: HTTP
+    initialDelaySeconds: 15
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 40
+    successThreshold: 1
+
+database:
+  postgres:
+    # Stays false, which is also the chart default. fleet-local sets it TRUE because its
+    # controller authenticates to the substrate's bundled Postgres with podcert client
+    # certificates, which requires a projection at /run/postgres.podcert.ate.dev and a
+    # `--postgres-client` arg on the signer plus a pg_hba line. On the shared store the
+    # logins are ordinary password logins in the DSN, so enabling this would project
+    # certificate files nothing reads — and, worse, the projection is a hard dependency on
+    # the postgres.podcert signer for a pod that has no business needing it.
+    clientCertificate:
+      enabled: false
+
+config:
+  server:
+    # The mode itself is rendered from var.auth_mode in helm.tf. What is pinned here is
+    # the companion switch that only makes sense alongside `trusted-proxy`: opting into
+    # Kubernetes TokenReview independently of the mode. Left off, because with
+    # `insecure` there is no token to review, and the day this fleet wants real
+    # controller auth the change is var.auth_mode plus this key — not a front.
+    grpcReflection: false
+
+  push:
+    # Callback deliveries from kagent to agent pods. `allowPrivateNetworks` stays false and
+    # `allowHttp` stays false: the callback target is derived from a registration the agent
+    # supplies, and an operator who turns either on has just made the controller an
+    # SSRF primitive into the pod network. Recorded here so the absence is a decision
+    # rather than an oversight; see README.md "What this root does not do".
+    allowHttp: false
+    allowPrivateNetworks: false
+
+providers:
+  # The chart generates one default ModelConfig from this entry. It is a placeholder:
+  # every real call goes to LiteLLM through a per-tenant ModelConfig, exactly as
+  # fleet-local's file records at :1-5 and :51-54. The inline string is not a credential
+  # and var.provider_placeholder_key validates that it stays shaped like a placeholder.
+  default: openAI
+
+ui:
+  # No public base URL: this root creates no front for the UI, so share links stay
+  # relative. Setting this without a routable host produces clickable links to a name
+  # nobody outside the cluster resolves.
+  externalUrl: ""
+
+oauth2-proxy:
+  # The vendored subchart (charts/oauth2-proxy, from Chart.lock) is the thing fleet-local
+  # runs its trusted-proxy mode behind. Off here: the front that would terminate OIDC is
+  # deliberately not part of this root, and installing an IdC-broker beside a ClusterIP-only
+  # controller would be a secret-bearing component with no caller.
+  enabled: false
+
+extraObjects: []

@@ -630,6 +630,37 @@ A `000`/timeout from a namespace that is not `kagent` or `fleet-system` is the
 evidence the policy holds; a `401`/`404` from it means the policy is not doing the
 job the mode assumes it is doing.
 
+### The platform this backend talks to (`terraform-kagent`)
+
+Everything above is the **Cloud Run** half: env names, RBAC, the A2A gate. It assumes a kagent
+controller already answers in the substrate cluster's `kagent` namespace. That plane is installed by
+[`deploy/gcp/terraform-kagent`](../deploy/gcp/terraform-kagent/README.md) — chart `kagent` 1.0.0 plus
+`kagent-crds` 1.0.1, database on `shared-stores/fleet-postgres`, reconciled by the path-filtered
+`kagent_reconcile` job — and it is ordered **before** `kagent_enabled = true` anywhere:
+[`APPLY.md`](../deploy/gcp/terraform-kagent/APPLY.md) §1 is the chain. Before that root, the answer to
+"where does the controller come from on GKE" was nowhere: a plan of the whole cloud stack was green
+with the platform absent, because every consumer here holds a *hostname* or a *namespace name*, not a
+dependency. [`docs/KAGENT_LOCAL_TO_GKE.md`](KAGENT_LOCAL_TO_GKE.md) is the parity record against
+fleet-local and the list of what the cloud deliberately does differently (auth mode, no oauth2-proxy
+front, no NetworkPolicy of its own, a different worker-image repository, the shared store instead of
+substrate's bundled Postgres and its `pg_hba`/podcert edits).
+
+Two things follow for the commands earlier in this section, and they are the reason that section ends
+with a caveat rather than a checklist:
+
+- **`KAGENT_API_URL` has no value to set yet.** That root creates no front — every Service is
+  ClusterIP — and it will not until the transport is decided, because the controller's `trusted-proxy`
+  mode parses a Bearer JWT **without verifying its signature** and the GKE install ships neither the
+  oauth2-proxy front nor the `:8083` allow-policy that contains it on fleet-local
+  (`fleet-local/deploy/networkpolicy/kagent-controller.yaml:1-4`). APPLY.md §7 is that decision record,
+  and `deploy/gcp/kagent-infra.test.js` pins the prose against the policy it cites. Setting the switch
+  with an unreachable address is exactly the silent failure this section opens by describing:
+  capabilities answers `enabled: true` and every publish fails to connect.
+- **`KAGENT_PUBLISHER_NAMESPACES` is where the platform namespace enters the grant set.** This root's
+  `kagent` namespace is not a publish target until its name is in that repository variable, because
+  `kagent_rbac.tf` binds per tenant atespace. Not adding it is a correct configuration — the tenants
+  are the ones the gateway publishes for.
+
 ## Gateway Direct VPC egress (`cloud_run.tf`)
 
 Cloud Run gen2 can put a service's private traffic on a VPC without a Serverless

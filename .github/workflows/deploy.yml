@@ -26,6 +26,15 @@ name: Deploy to GCP
 #                                  applies that module — which also owns the
 #                                  SHARED Postgres that terraform-flexprice now
 #                                  points at (separate state prefix + group).
+#   • deploy/gcp/terraform-kagent/**, fleet-local/deploy/kagent/** or
+#                                  fleet-local/scripts/setup/s07-kagent.sh changed →
+#                                  the kagent-reconcile job applies that module — two
+#                                  Helm releases (kagent-crds, kagent) plus the shared
+#                                  Postgres bootstrap Job onto the SUBSTRATE cluster, in
+#                                  its own state prefix + concurrency group. It needs
+#                                  litellm_reconcile first, because that root creates
+#                                  shared-stores/fleet-postgres (APPLY.md §0.3). Like the
+#                                  two roots above it, `deploy_all` does NOT imply it.
 #   • SPA source, config, or release tooling changed → Firebase Hosting deploy.
 #   • docs / anything else → nothing runs.
 #
@@ -107,6 +116,18 @@ on:
         description: "Velero only: after apply, run one immediate Backup and prove it snapshotted a volume"
         type: boolean
         default: false
+      kagent_reconcile:
+        description: "Reconcile the kagent platform on the substrate cluster (plan + apply)"
+        type: boolean
+        default: false
+      kagent_plan_only:
+        description: "kagent only: plan without applying"
+        type: boolean
+        default: false
+      kagent_allow_destroy:
+        description: "kagent only: permit a plan that deletes resources"
+        type: boolean
+        default: false
 
 # Never run two applies against the same Terraform state at once.
 concurrency:
@@ -141,6 +162,7 @@ jobs:
       run_observability: ${{ steps.plan.outputs.run_observability }}
       run_velero: ${{ steps.plan.outputs.run_velero }}
       velero_preflight: ${{ steps.plan.outputs.velero_preflight }}
+      run_kagent: ${{ steps.plan.outputs.run_kagent }}
     steps:
       - uses: actions/checkout@v6
 
@@ -209,6 +231,14 @@ jobs:
             # deliberately NOT triggers — a prose edit must not roll a Helm release that owns
             # a Schedule, and deploy/gcp/velero-infra.test.js cross-pins the runbook names.
             velero:   ['deploy/gcp/terraform-velero/**']
+            # The kagent platform. The two fleet-local paths are here because that cluster is
+            # the parity ORACLE for this root: s07-kagent.sh is where the discovery-label re-assert
+            # and the migration-probe budget come from, and a kind-side fix to either is a change
+            # the cloud copy must be re-checked against (docs/KAGENT_LOCAL_TO_GKE.md). Unlike
+            # litellm's fleet-local glob, nothing in these paths is rendered into the release —
+            # deploy/gcp/terraform-kagent/values/ is the only values source — so a match here
+            # replans cloud rather than rolling a config it did not change.
+            kagent:   ['deploy/gcp/terraform-kagent/**', 'fleet-local/deploy/kagent/**', 'fleet-local/scripts/setup/s07-kagent.sh']
             root:     ['package.json', 'package-lock.json']
             org:      ['services/org/**']
             settings: ['services/settings/**']
@@ -254,6 +284,8 @@ jobs:
           VELERO: ${{ steps.filter.outputs.velero }}
           VELERO_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.velero_reconcile }}
           VELERO_PREFLIGHT: ${{ github.event_name == 'workflow_dispatch' && inputs.velero_backup_preflight }}
+          KAGENT: ${{ steps.filter.outputs.kagent }}
+          KAGENT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.kagent_reconcile }}
 
         run: |
           set -euo pipefail
@@ -366,6 +398,19 @@ jobs:
           run_velero=false
           if [ "$VELERO" = "true" ] || [ "$VELERO_REQUESTED" = "true" ]; then run_velero=true; fi
 
+          # kagent, on the same reasoning as the two roots above: `kagent_enabled` defaults to
+          # false, so a forced run whose repository variable does not name it would install a
+          # whole agent platform nobody asked for — and, on a fleet that HAS one, a later forced run
+          # after the variable is cleared plans a DELETE of it. `deploy/gcp/kagent-infra.test.js`
+          # pins that this gate stays out of the forced-full-deploy case, exactly as
+          # velero-infra.test.js does for run_velero and run_obs.
+          #
+          # Its own dependency instead: this root dials shared-stores/fleet-postgres, which
+          # terraform-litellm creates, so a kagent reconcile needs litellm to have run — see the
+          # job's `needs` and APPLY.md §0.3.
+          run_ka=false
+          if [ "$KAGENT" = "true" ] || [ "$KAGENT_REQUESTED" = "true" ]; then run_ka=true; fi
+
           {
             echo "services=$services"
             echo "spa=$spa"
@@ -377,9 +422,10 @@ jobs:
             echo "run_observability=$run_obs"
             echo "run_velero=$run_velero"
             echo "velero_preflight=${VELERO_PREFLIGHT:-false}"
+            echo "run_kagent=$run_ka"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs  run_velero=$run_velero"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs  run_velero=$run_velero  run_kagent=$run_ka"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -3623,5 +3669,447 @@ jobs:
           raw backup_ttl      "ttl"
           terraform output -json excluded_namespaces \
             | jq -r 'if . == null then "excluded            = n/a (velero_enabled = false)" else "excluded            = " + join(" ") end' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # 4g. kagent on the substrate cluster: two Helm releases (kagent-crds, kagent),
+  #     the namespace that carries `ate.dev/api-access=true`, and the bootstrap Job
+  #     that creates the `kagent` database on the SHARED Postgres.
+  #
+  #     Own state prefix, own concurrency group, and — like velero and
+  #     observability — NOT implied by deploy_all, because kagent_enabled defaults
+  #     to false (see the run_ka comment in the changes job).
+  #
+  #     It needs litellm_reconcile, not gke_reconcile: the object this root dials is
+  #     shared-stores/fleet-postgres, which terraform-litellm creates (APPLY.md §0.3).
+  #     substrate-gke is a prereq too — the cluster and both pools — but that one is
+  #     satisfied by the cluster-credentials step failing loudly, and chaining it here
+  #     would make a kagent edit wait on a reconcile that owns the node pools.
+  # --------------------------------------------------------------------------
+  kagent_reconcile:
+    needs: [changes, litellm_reconcile]
+    if: |
+      always() &&
+      needs.changes.outputs.run_kagent == 'true' &&
+      (needs.litellm_reconcile.result == 'success' || needs.litellm_reconcile.result == 'skipped')
+    runs-on: ubuntu-24.04
+    name: reconcile kagent platform (gke)
+    concurrency:
+      group: kagent-reconcile
+      cancel-in-progress: false
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      KA_TF_DIR: deploy/gcp/terraform-kagent
+      KA_TF_STATE_PREFIX: substrate/kagent
+      KA_TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      KA_NAMESPACE: ${{ vars.KAGENT_NAMESPACE || 'kagent' }}
+      KA_NODE_POOL: ${{ vars.KAGENT_NODE_POOL || 'substrate-system-node-pool' }}
+      # Two Secret Manager CONTAINER names, spelled here because the mirror step runs before any
+      # output exists on a greenfield run (`terraform output` on empty state prints nothing, so an
+      # output could not be the source of these). kagent-infra.test.js asserts the first equals
+      # var.credentials_secret_id's module default and the second is terraform-litellm's own
+      # fleet-postgres-password — a name that drifts here is a Job that fails minutes later.
+      KA_CREDENTIALS_SECRET: ${{ vars.KAGENT_CREDENTIALS_SECRET_ID || 'kagent-postgres-credentials' }}
+      KA_SHARED_PG_SECRET: fleet-postgres-password
+      # Flags as repository variables, not dispatch inputs — they describe per-environment
+      # state ("this fleet runs the kagent platform"), not per-run intent. An UNSET one stays
+      # out of the -var list so the module default remains authoritative, and the chart/image
+      # pins are never forwarded at all: kagent-infra.test.js asserts the module default equals
+      # what CI proves, and a variable shadowing it is the drift that test exists to refuse.
+      KAGENT_ENABLED: ${{ vars.KAGENT_ENABLED }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cluster credentials
+        run: |
+          set -euo pipefail
+          # No registry login, unlike the litellm job above: nothing here is pushed. The chart
+          # is a public OCI artifact on ghcr.io and the images (ghcr controller/ui/tools,
+          # the ghcr ateworker-gvisor, docker.io postgres:15.3) are pulled anonymously by the
+          # kubelet through the cluster's single egress IP. That shared IP is the reason
+          # kagent_image_registry exists as one knob rather than five (APPLY.md §3).
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT_ID"
+
+      - name: Terraform init
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          BUCKET="${KA_TF_STATE_BUCKET:-${PROJECT_ID}-tfstate}"
+          terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="prefix=$KA_TF_STATE_PREFIX"
+          STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=true
+          [ "$STATE_COUNT" -ge 1 ] && { GREENFIELD=false; echo "Remote state already holds $STATE_COUNT resources"; }
+          echo "$GREENFIELD" > /tmp/kagent-greenfield
+
+      - name: Validate configuration
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # The third gate — deploy/gcp/kagent-infra.test.js, which cross-pins the chart pins,
+          # the tfvars defaults, the two values sources' list keys, the placement maps, the
+          # substrate-gke/observability namespace equality and this job's own wiring — runs in
+          # the test workflow on every commit. These two are cheap to re-assert here.
+          terraform validate -no-color
+          if [ -n "$(terraform fmt -check -recursive -no-color)" ]; then
+            echo "::error::terraform fmt drifted; run 'terraform fmt -recursive' in $KA_TF_DIR."
+            terraform fmt -check -recursive -no-color || true
+            exit 1
+          fi
+
+      - name: Wait for a schedulable node
+        if: env.KAGENT_ENABLED == 'true'
+        run: |
+          set -euo pipefail
+          # This root creates NO node pool, so it cannot target one into existence. The
+          # nodeSelector on controller/ui/tools pins those pods to $KA_NODE_POOL, and
+          # substrate-cluster-power.yml parks every pool at zero nodes overnight; on a parked
+          # pool the release sits Pending and `atomic` spends its 1500s to report a Helm
+          # timeout for what is a scheduling fact. Same step, same failure, as velero's.
+          READY=0
+          for _ in $(seq 1 60); do
+            READY="$(kubectl get nodes -l "cloud.google.com/gke-nodepool=$KA_NODE_POOL" -o json | jq \
+              '[.items[] | select(.status.conditions[]? | .type == "Ready" and .status == "True")] | length')"
+            [ "$READY" -ge 1 ] && break
+            sleep 10
+          done
+          if [ "$READY" -lt 1 ]; then
+            echo "::error::Pool $KA_NODE_POOL has no Ready node after 10 minutes. Either the nightly park is active (18:30-03:00 UTC) or var.node_pool_name names a pool that does not exist. Re-run inside 03:00-18:30 UTC; do NOT add a toleration to make the control plane schedulable on the gVisor pool — that pool runs atelet and taints for a reason (README, Placement)."
+            exit 1
+          fi
+          echo "pool $KA_NODE_POOL has $READY Ready node(s)"
+
+      - name: Phase 1a — the namespace, then mirror its Secrets
+        if: env.KAGENT_ENABLED == 'true'
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # Why a targeted apply comes before the plan: the namespace is Terraform-owned, and
+          # its `ate.dev/api-access=true` label is the live rule that admits the controller to
+          # the substrate API (namespaces.tf). The Secrets are NOT — no HCL here may write a
+          # credential value into state — so they are applied with kubectl into that namespace.
+          # Both must exist before the bootstrap Job runs, and the Job must complete before the
+          # parent release renders: kagent's migration is the startup probe's deadline.
+          terraform apply -input=false -auto-approve \
+            -var=project_id="$PROJECT_ID" -var=region="$REGION" -var=zone="$ZONE" \
+            -var=cluster_name="$CLUSTER" -var=kagent_enabled=true \
+            -var=node_pool_name="$KA_NODE_POOL" \
+            -target=kubernetes_namespace_v1.kagent
+
+          DIR="$(mktemp -d)"; chmod 700 "$DIR"; trap 'rm -rf "$DIR"' EXIT
+          # jq -j, not -r: `-r` appends a newline, and a DSN with a trailing newline is rejected
+          # at parse time by the driver — fleet-local's T-15, where that shows up as a migration
+          # timeout on a pod that otherwise looks healthy.
+          for key in ownerPassword readWritePassword ownerConnectionString readWriteConnectionString; do
+            gcloud secrets versions access latest --secret="$KA_CREDENTIALS_SECRET" \
+              --project "$PROJECT_ID" 2>/dev/null \
+              | jq -j --arg k "$key" '.[$k] // empty' > "$DIR/$key" || true
+            [ -s "$DIR/$key" ] || {
+              echo "::error::$KA_CREDENTIALS_SECRET has no enabled version, or no non-empty \"$key\" key. Mint it once with APPLY.md §2 (four keys, one container); this job never creates secret material."
+              exit 1
+            }
+            chmod 600 "$DIR/$key"
+          done
+
+          # Four Kubernetes objects from TWO Secret Manager containers. The first is the
+          # container this root declares by name (secrets.tf) and mirrors whole, because the
+          # bootstrap Job needs the two bare passwords to CREATE the roles. The next two are the
+          # same file restated under the two names the chart actually reads (its only database
+          # input is a DSN, not parts). The fourth is the admin login, and its container belongs
+          # to ../terraform-litellm — this root names it and never declares it.
+          kubectl -n "$KA_NAMESPACE" create secret generic \
+            "$KA_CREDENTIALS_SECRET" \
+            --from-file="ownerPassword=$DIR/ownerPassword" \
+            --from-file="readWritePassword=$DIR/readWritePassword" \
+            --from-file="ownerConnectionString=$DIR/ownerConnectionString" \
+            --from-file="readWriteConnectionString=$DIR/readWriteConnectionString" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$KA_NAMESPACE" create secret generic kagent-postgres-owner \
+            --from-file="ownerConnectionString=$DIR/ownerConnectionString" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$KA_NAMESPACE" create secret generic kagent-postgres-readwrite \
+            --from-file="readWriteConnectionString=$DIR/readWriteConnectionString" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          if ! gcloud secrets versions access latest --secret="$KA_SHARED_PG_SECRET" \
+               --project "$PROJECT_ID" > "$DIR/postgres-password" 2>/dev/null; then
+            echo "::error::No enabled version for $KA_SHARED_PG_SECRET (terraform-litellm's container for the shared store). The bootstrap Job authenticates as the store's admin, so without it the Job fails and the release rolls back with a role-does-not-exist error several minutes later. APPLY.md §2."
+            exit 1
+          fi
+          kubectl -n "$KA_NAMESPACE" create secret generic shared-postgres-credentials \
+            --from-file="postgres-password=$DIR/postgres-password" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          echo "four Secrets applied in $KA_NAMESPACE ($(kubectl -n "$KA_NAMESPACE" get secret -o json | jq '[.items[] | select(.metadata.name | test("^(kagent-postgres|shared-postgres)"))] | length') objects, values not printed)"
+
+      - name: Phase 1b — install the CRDs and wait for the API group
+        if: env.KAGENT_ENABLED == 'true'
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # Two releases, applied apart, because the parent chart's CRs need CRDs that the CRD
+          # chart renders as TEMPLATES rather than installing first — a single apply of both in
+          # one plan is a race the helm provider does not order for you.
+          terraform apply -input=false -auto-approve \
+            -var=project_id="$PROJECT_ID" -var=region="$REGION" -var=zone="$ZONE" \
+            -var=cluster_name="$CLUSTER" -var=kagent_enabled=true \
+            -var=node_pool_name="$KA_NODE_POOL" \
+            -target=helm_release.kagent_crds
+          # ALL EIGHT, spelled from the chart's own templates. A name that does not exist in the
+          # group makes `kubectl wait` fail with "the server doesn't have a resource type" — and
+          # when that name is the LAST in the list, both releases are already installed and the
+          # job reports a red step for a green install. (An `api.kagent.org` typo here cost
+          # exactly that on the observability equivalent.)
+          kubectl -n "$KA_NAMESPACE" wait --for=condition=Established --timeout=300s \
+            crd/agents.api.kagent.dev \
+            crd/agenttemplates.api.kagent.dev \
+            crd/egresspolicies.api.kagent.dev \
+            crd/harnesses.api.kagent.dev \
+            crd/modelconfigs.api.kagent.dev \
+            crd/modelproviderconfigs.api.kagent.dev \
+            crd/remotemcpservers.api.kagent.dev \
+            crd/sandboxtemplates.api.kagent.dev
+          kubectl get crd -o name | grep 'kagent\.dev$' | sed 's|^|established: |'
+
+      - name: Phase 1c — bootstrap the database and read its verdict
+        if: env.KAGENT_ENABLED == 'true'
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # The Job is `wait = true`, so this step returns only once a pod succeeded or the
+          # backoffLimit is exhausted. What it does NOT return is whether the DSN check passed —
+          # a Job that exits 0 on `|| true` would look fine, so the last line is grepped here.
+          terraform apply -input=false -auto-approve \
+            -var=project_id="$PROJECT_ID" -var=region="$REGION" -var=zone="$ZONE" \
+            -var=cluster_name="$CLUSTER" -var=kagent_enabled=true \
+            -var=node_pool_name="$KA_NODE_POOL" \
+            -target=kubectl_manifest.db_init_job
+          # The Job's name is content-hashed (main.tf's db_init_job_name), so it cannot be
+          # spelled here — and `-o jsonpath='{.items[-1]…}'` is not a thing kubectl's jsonpath
+          # supports, so read the list with jq and fall back to the object-name grep.
+          JOB="$(kubectl -n "$KA_NAMESPACE" get job -l app.kubernetes.io/name=kagent-db-init \
+            -o json 2>/dev/null | jq -r '.items[-1].metadata.name // empty' 2>/dev/null || true)"
+          [ -n "$JOB" ] || JOB="$(kubectl -n "$KA_NAMESPACE" get job -o name | grep db-init | tail -1 | cut -d/ -f2)"
+          LOGS="$(kubectl -n "$KA_NAMESPACE" logs "job/$JOB" --tail=60 2>/dev/null || true)"
+          {
+            echo "### kagent: database bootstrap ($JOB)"
+            echo ""
+            echo '```'
+            echo "$LOGS" | tail -20
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! grep -q "both DSNs verified" <<<"$LOGS"; then
+            echo "::error::$JOB finished without printing \"both DSNs verified\". Do NOT proceed to the release: kagent's own startup probe will spend its 10-minute migration budget discovering this, and \`atomic\` will roll the whole release back to report a Helm timeout. The two causes are a DSN the driver rejects (a password needing percent-encoding, or fleet-local's podcert path copied into a password DSN — APPLY.md §2) and a grant that never landed (ALTER DEFAULT PRIVILEGES, stores.tf). Full logs: kubectl -n $KA_NAMESPACE logs job/$JOB"
+            exit 1
+          fi
+          echo "$JOB: both DSNs verified"
+
+      - name: Build the -var list
+        id: vars
+        run: |
+          set -euo pipefail
+          ARGS="-var=project_id=$PROJECT_ID -var=region=$REGION -var=zone=$ZONE -var=cluster_name=$CLUSTER"
+          [ -n "${KAGENT_ENABLED:-}" ] && ARGS="$ARGS -var=kagent_enabled=$KAGENT_ENABLED"
+          [ -n "${KA_NODE_POOL:-}" ]   && ARGS="$ARGS -var=node_pool_name=$KA_NODE_POOL"
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+          echo "terraform ${ARGS}"
+
+      - name: Plan
+        id: mode
+        working-directory: ${{ env.KA_TF_DIR }}
+        env:
+          PLAN_ONLY: ${{ inputs.kagent_plan_only }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
+          else echo "apply=true" >> "$GITHUB_OUTPUT"; MODE="plan + apply"; fi
+          echo "$MODE" > /tmp/kagent-mode
+          # shellcheck disable=SC2086
+          terraform plan -refresh=true -input=false ${{ steps.vars.outputs.args }} -out=kagent.tfplan
+          terraform show -json kagent.tfplan > kagent.json
+          {
+            echo "## Terraform plan — kagent platform (GKE)"
+            echo ""
+            echo "Mode: **$MODE** · kagent \`${KAGENT_ENABLED:-module default (false)}\` · namespace \`${KA_NAMESPACE}\` · control-plane pool \`${KA_NODE_POOL}\`"
+            echo ""
+            echo '```'
+            terraform show -no-color kagent.tfplan | head -400
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assess the plan
+        id: plan
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          ADD="$(jq '[.resource_changes[]? | select(.change.actions | index("create"))] | length' kagent.json)"
+          CHANGE="$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' kagent.json)"
+          DESTROY="$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' kagent.json)"
+          {
+            echo "add=$ADD"
+            echo "change=$CHANGE"
+            echo "destroy=$DESTROY"
+            echo "changed=$(( ADD + CHANGE + DESTROY ))"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(cat /tmp/kagent-greenfield)" = "true" ] && [ "$ADD" -eq 0 ]; then
+            echo "::warning::Remote state is empty and the plan creates nothing: kagent_enabled \`${KAGENT_ENABLED:-module default (false)}\`. This run installs no platform; $KA_TF_DIR/terraform.tfvars.example is what changes that."
+          fi
+          # A parent-release UPDATE is where kagent's risk actually sits: the rendered values carry
+          # the database role names, the substrate endpoints and the WorkerPool spec, and two of
+          # those three are what a migrated schema and a scheduled worker depend on. Name the
+          # fields rather than leaving them inside a count.
+          if [ "$CHANGE" -gt 0 ]; then
+            echo "::notice::helm_release.kagent is being updated. Read the diff for config.database (role names + schema: a renamed role means the existing grants are orphaned), config.substrate (apiEndpoint/routerUrl/actorJwtIssuer: a wrong one is Ready pods that fail every actor dispatch), and substrateWorkerPool (workerImage/sandboxClass/sandboxConfigRef: a name that does not exist leaves the pool RESOLVED=False with no error). APPLY.md §6, §8."
+          fi
+          if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/kagent-mode)" != "plan + apply" ]; then
+            echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the platform is NOT converged."
+          fi
+          if [ "$DESTROY" -gt 0 ] && [ "${KAGENT_ENABLED:-}" != "true" ]; then
+            echo "::warning::The plan deletes $DESTROY object(s) while KAGENT_ENABLED is unset. If this fleet HAS kagent, that is the cause: the flag defaults to false, so the plan is asking to take the platform down. Set the repository variable, not the allow-destroy input. And read APPLY.md §10 before you do either: the database, the Secret Manager container and substrate-gke's kagent_rbac.tf Roles all SURVIVE this root's destroy, and disabling the flag in the WRONG order — with \`kagent\` still in that root's KAGENT_PUBLISHER_NAMESPACES repository variable — leaves a Role bound to a namespace that no longer exists."
+          fi
+
+      - name: Block a destroying apply
+        if: steps.mode.outputs.apply == 'true'
+        env:
+          DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
+          ALLOW_DESTROY: ${{ inputs.kagent_allow_destroy }}
+        run: |
+          set -euo pipefail
+          if [ "$DESTROY_COUNT" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::The plan destroys $DESTROY_COUNT resource(s). Most often this is an unset KAGENT_ENABLED (the flag defaults to false, so the platform is being asked to leave) rather than an intended teardown. What an intended teardown KEEPS: the kagent database and its data (they live on shared-stores/fleet-postgres, which terraform-litellm owns under a Retain policy), the Secret Manager container, and ../terraform-substrate-gke's kagent_rbac.tf Roles. Turn that root's kagent_enabled OFF FIRST — a bind to a deleted namespace makes gke_reconcile plan a delete and fail its destroy gate (APPLY.md §10). Re-run with kagent_reconcile + kagent_allow_destroy only if it is intended."
+            exit 1
+          fi
+
+      - name: Apply
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: terraform apply -input=false -auto-approve kagent.tfplan
+
+      - name: Re-assert the discovery label and read the rollout
+        if: |
+          env.KAGENT_ENABLED == 'true' &&
+          steps.mode.outputs.apply == 'true' &&
+          steps.plan.outputs.changed != '0'
+        run: |
+          set -euo pipefail
+          # The one object this root cannot own: templates/toolserver-api.yaml renders the
+          # RemoteMCPServer with no values hook for kagent.dev/discovery=disabled, and the chart
+          # re-applies the CR on every upgrade. Without the label the controller reconciles its own
+          # MCP server forever and every Agent reports Accepted=False with Unauthorized in its
+          # events. Hence: after EVERY apply, not once (fleet-local's s07-kagent.sh re-asserts the
+          # same label for the same reason).
+          if kubectl -n "$KA_NAMESPACE" get remotemcpserver kagent-api >/dev/null 2>&1; then
+            kubectl -n "$KA_NAMESPACE" label remotemcpserver kagent-api \
+              kagent.dev/discovery=disabled --overwrite | sed 's/^/label: /'
+          else
+            echo "::warning::No RemoteMCPServer kagent-api exists in $KA_NAMESPACE. That CR is rendered by the chart's toolserver-api template, so its absence means kagent-tools_enabled is off or the release did not install it — check helm -n $KA_NAMESPACE list rather than assuming the label step succeeded."
+          fi
+          kubectl -n "$KA_NAMESPACE" rollout status deploy/kagent-controller --timeout=600s
+          kubectl -n "$KA_NAMESPACE" rollout status deploy/kagent-ui --timeout=300s
+          # Ready proves the pod started. It does not prove the controller reached the substrate
+          # API or can write its schema, and a pod that cannot dial stays Ready for minutes before
+          # the first actor dispatch fails. Both checks are log/query reads, not status reads.
+          if kubectl -n "$KA_NAMESPACE" logs deploy/kagent-controller --tail=120 2>/dev/null \
+              | grep -iqE 'forbidden|unauthorized|no such role|certificate'; then
+            echo "::warning::The controller log contains an auth/forbidden line. Check the namespace label (ate.dev/api-access=true, namespaces.tf) and the podcert projection before concluding the install is healthy; a dial failure to api.ate-system.svc:443 looks like a Ready pod whose every dispatch times out. APPLY.md §6."
+          fi
+          # RESOLVED is the condition that matters, and it is the one a `get workerpool` table hides
+          # behind an empty PHASE column. False means sandboxClass/sandboxConfigRef name a
+          # SandboxConfig that does not exist on this cluster — the cluster has exactly one,
+          # gvisor-default (APPLY.md §8).
+          kubectl -n "$KA_NAMESPACE" get workerpool -o json \
+            | jq -r '.items[] | "\(.metadata.name) replicas=\(.spec.replicas // "?") \(.status.conditions // [] | map("\(.type)=\(.status)") | join(" "))"' \
+            | sed 's/^/workerpool: /' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dump why the cluster is unhappy
+        if: failure()
+        run: |
+          set +e
+          # atomic + cleanup_on_fail removes a FAILED release, so after a rollback the evidence is
+          # in the pods, the Job and the events — not in `helm list`, which reads empty.
+          kubectl get nodes -l "cloud.google.com/gke-nodepool=$KA_NODE_POOL" -o wide
+          kubectl -n "$KA_NAMESPACE" get deploy,pod,job -o wide 2>/dev/null
+          kubectl -n "$KA_NAMESPACE" get workerpool,remotemcpserver 2>/dev/null
+          kubectl -n "$KA_NAMESPACE" describe pod -l app.kubernetes.io/part-of=kagent 2>/dev/null | tail -80
+          kubectl -n "$KA_NAMESPACE" get events --sort-by=.lastTimestamp 2>/dev/null | tail -60
+          kubectl -n "$KA_NAMESPACE" logs deploy/kagent-controller --all-containers --tail=80 2>/dev/null
+          kubectl -n "$KA_NAMESPACE" logs -l job-name --all-containers --tail=40 2>/dev/null | tail -60
+          helm -n "$KA_NAMESPACE" list 2>/dev/null
+          kubectl get crd -o name | grep 'kagent\.dev$'
+
+      - name: What is still the operator's job
+        if: |
+          env.KAGENT_ENABLED == 'true' &&
+          steps.mode.outputs.apply == 'true' &&
+          steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.KA_TF_DIR }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### kagent platform: not done by this job"
+            echo ""
+            echo "* **The RBAC seam is a DIFFERENT root.** Set \`kagent_enabled = true\` in"
+            echo "  deploy/gcp/terraform-substrate-gke — that gate is the only thing that creates"
+            echo "  the app's \`kagent-workflow-publisher\` Role. It binds per TENANT atespace"
+            echo "  (\`local.tenants\`, plus \`var.kagent_publisher_namespaces\` — which this workflow"
+            echo "  composes from SUBSTRATE_ATESPACE_BY_ORG and the repository variable"
+            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1393-1396). If the app publishes into"
+            echo "  THIS namespace, add \`$KA_NAMESPACE\` to that REPOSITORY VARIABLE — never by a"
+            echo "  hand apply in that root: the next untargeted merge then plans a delete of those"
+            echo "  Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547)."
+            echo "  Until then every \`POST /api/workflows/agents/:id/publish\` answers Forbidden"
+            echo "  with no 503 and no plan of THIS root showing anything (APPLY.md §1)."
+            echo "* **Nothing is reachable from Cloud Run.** Every Service is ClusterIP and this"
+            echo "  root fronts nothing, and an ILB would not fix that: the controller parses a"
+            echo "  Bearer JWT WITHOUT verifying its signature (fleet-local's"
+            echo "  deploy/networkpolicy/kagent-controller.yaml:1-4 says so, and that policy is what"
+            echo "  contains it on kind). An address plus \`insecure\` is an impersonation boundary."
+            echo "  chosen: APPLY.md §7 is the three options and what each one costs."
+            echo "* **The auth mode is \`insecure\`, by the operator's recorded decision** for an"
+            echo "  in-cluster-only platform. It is not a gap to be closed by adding a front, and"
+            echo "  \`trusted-proxy\` without an oauth2-proxy front is WORSE, not better (helm.tf"
+            echo "  refuses it unless auth_mode_acknowledged). Real authentication is the chart's"
+            echo "  Kubernetes TokenReview opt-in plus \`watch_namespaces\`."
+            echo "* **The controller still holds cluster-wide get/list/watch on Secrets** while"
+            echo "  \`watch_namespaces = []\`. That reaches substrate-credentials. README, \"Auth"
+            echo "  posture and residual risk\" — the internal-only decision does NOT cover this."
+            echo "* **No per-tenant ModelConfigs, Agents or Harnesses.** Those are the"
+            echo "  kagent-tenant chart the app installs into a tenant namespace, per org."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A LIST output: `-raw` refuses anything that is not a string/number/bool (velero's job
+          # learned that the hard way, mid-step), and every one of these is null when the flag is
+          # off. And the label line is not decoration — it is the literal command CI re-ran, so a
+          # human re-applying it after a `helm upgrade` outside CI copies the same text.
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          terraform output -json not_declarative \
+            | jq -r 'if . == null then "not_declarative  = n/a (kagent_enabled = false)" else .[] end' \
+            | sed 's|^|re-assert: |' | tee -a "$GITHUB_STEP_SUMMARY"
+          { terraform output -raw controller_authority; echo; } \
+            | sed 's|^|controller (in-cluster) = |' | tee -a "$GITHUB_STEP_SUMMARY"
+          { terraform output -raw kagent_namespace; echo; } \
+            | sed 's|^|namespace = |' | tee -a "$GITHUB_STEP_SUMMARY"
+          terraform output -json verify_commands \
+            | jq -r 'if . == null then empty else .[] end' | sed 's|^|verify: |' \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

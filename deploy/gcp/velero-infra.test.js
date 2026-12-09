@@ -474,7 +474,7 @@ test('the plan-only input can stop an apply, in every root that offers it', () =
   // plan-only. The first velero run was dispatched with velero_plan_only=true (the step env shows
   // PLAN_ONLY: true, and the shell branch took "plan only") and applied 11 resources anyway. The
   // gate has to read a step output, which arrives as a genuine string.
-  for (const root of ['flexprice', 'litellm', 'observability', 'velero']) {
+  for (const root of ['flexprice', 'litellm', 'observability', 'velero', 'kagent']) {
     assert.doesNotMatch(
       deploy,
       new RegExp(`if:[^\\n]*inputs\\.${root}_plan_only\\s*(!=|==)\\s*'true'`),
@@ -483,7 +483,7 @@ test('the plan-only input can stop an apply, in every root that offers it', () =
   }
   // And the output it reads must exist. Without an `id:` on the step that writes it, the
   // `apply=` line is silently discarded and every downstream gate sees an empty string.
-  for (const job of ['flexprice_reconcile', 'litellm_reconcile', 'observability_reconcile', 'velero_reconcile']) {
+  for (const job of ['flexprice_reconcile', 'litellm_reconcile', 'observability_reconcile', 'velero_reconcile', 'kagent_reconcile']) {
     const start = deploy.indexOf(`\n  ${job}:`);
     assert.ok(start > deploy.indexOf('\njobs:'), `${job} is not a job in deploy.yml`);
     const next = /\n {2}[a-z_]+:/.exec(deploy.slice(start + 1));
