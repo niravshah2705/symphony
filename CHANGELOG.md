@@ -136,8 +136,9 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   item inside the tarball names the live disk rather than the snapshot, so there is
   no in-cluster handle on the disks a backup produced. The description JSON is the
   only join that exists on both sides, and CI, APPLY.md §5 and the invariant test all
-  now read it that way. The lesson generalises the same way the `name~` one did: a
-  reclaim assertion needs a locator, not a plausible field name.
+  now read it that way. `deploy/gcp/velero-infra.test.js` is 22 tests, the new ones
+  pinning that join and each of §6's four traps. The lesson generalises the same way
+  the `name~` one did: a reclaim assertion needs a locator, not a plausible field name.
 - **The Velero proof backup could not be taken from CI once the plane
   converged.** Both `Preflight the plane` and `What is still the operator's
   job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful
