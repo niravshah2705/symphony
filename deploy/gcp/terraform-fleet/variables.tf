@@ -174,15 +174,23 @@ variable "langfuse_public_key" {
 variable "flexprice_environment_id" {
   type = string
   # The kind ConfigMap carries a placeholder that fleet-local/scripts/
-  # seed-flexprice.sh patches per database. On GKE the real value is the one CI
-  # already mirrors into litellm-fleet-secrets and the platform root passes as
-  # var.flexprice_environment_id.
+  # seed-flexprice.sh patches per database. On GKE the real value is the CI
+  # variable FLEXPRICE_ENVIRONMENT_ID that the platform root threads
+  # (.github/workflows/deploy.yml:671). NOT the litellm-fleet-secrets blob: it
+  # holds the all-zeros placeholder, so reading it there yields a shape that
+  # validates and bills into nothing.
   description = "FlexPrice environment UUID this stack bills into."
   default     = ""
 
   validation {
-    condition     = var.flexprice_environment_id == "" || can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.flexprice_environment_id))
-    error_message = "flexprice_environment_id must be empty or a UUID."
+    condition = (
+      var.flexprice_environment_id == ""
+      || (
+        can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.flexprice_environment_id))
+        && lower(var.flexprice_environment_id) != "00000000-0000-0000-0000-000000000000"
+      )
+    )
+    error_message = "flexprice_environment_id must be empty or a real UUID — the all-zeros placeholder passes the shape but names no environment."
   }
 }
 

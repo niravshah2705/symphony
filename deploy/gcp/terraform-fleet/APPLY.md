@@ -90,10 +90,26 @@ gcloud secrets versions add fleet-database-url --data-file=<(
   printf 'postgres://flexprice:%s@fleet-postgres.shared-stores.svc.cluster.local:5432/fleet_control' "$PGPW")
 ```
 
-Confirm the three shared containers hold usable current versions —
-`litellm-masterkey`, `litellm-fleet-secrets` (key `FLEXPRICE_API_KEY`),
-`langfuse-secret-key`. This root creates no container for them; one credential
-with two homes is two rotation paths and one audit gap.
+Confirm the three shared containers hold usable current versions. A container that
+exists with zero enabled versions is indistinguishable from a seeded one until the
+pod crash-loops, so count the versions rather than the names:
+
+```bash
+for s in litellm-masterkey litellm-fleet-secrets langfuse-secret-key fleet-postgres-password; do
+  printf '%-26s %s enabled\n' "$s" \
+    "$(gcloud secrets versions list "$s" --filter='state=ENABLED' --format='value(name)' | wc -l | tr -d ' ')"
+done
+```
+
+As of 2026-12-09 in `adlc-9e72f` this printed `0` for `langfuse-secret-key` (and
+for `langfuse-public-key`): the containers were created by
+`deploy/gcp/terraform`'s `extra_secret_ids` but never seeded. `config.ts` `req()`s
+`LANGFUSE_SECRET_KEY` regardless of `langfuse_host`, so **step 5 cannot complete and
+the pod will not boot until that pair is seeded from the hosted Langfuse project**.
+Nothing in this repo can mint those two values.
+
+This root creates no container for any of them; one credential with two homes is
+two rotation paths and one audit gap.
 
 ### 5. Mirror into the Kubernetes Secret
 
