@@ -189,6 +189,11 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   -webkit-mask: url('/brand/archagentix-mark.svg') center / contain no-repeat;
           mask: url('/brand/archagentix-mark.svg') center / contain no-repeat;
 }
+.brand-badge {
+  margin-inline-start: 2px; padding: 1px 6px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 9px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; vertical-align: 2px;
+}
 .mobile-nav-button { display: none; }
 
 .topbar-context {
