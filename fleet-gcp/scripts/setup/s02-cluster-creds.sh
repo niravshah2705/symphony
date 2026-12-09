@@ -32,7 +32,7 @@ fi
 say "repo variables the reconcile jobs read (gh variable set NAME --body VALUE)"
 missing=0
 for pair in \
-  "SUBSTRATE_CERT_EMAIL:ACME email, required by gke_reconcile (deploy.yml:1048-1052)" \
+  "SUBSTRATE_CERT_EMAIL:ACME email, required by gke_reconcile (deploy.yml:1113-1117)" \
   "TF_STATE_BUCKET:state bucket, defaults to <project>-tfstate when unset" \
   "GCP_REGION:Artifact Registry host region, defaults to asia-south1" \
   "SUBSTRATE_ENABLED:opt-in substrate.tf block" \

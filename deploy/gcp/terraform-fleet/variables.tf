@@ -190,7 +190,7 @@ variable "flexprice_environment_id" {
   # The kind ConfigMap carries a placeholder that fleet-local/scripts/
   # seed-flexprice.sh patches per database. On GKE the real value is the CI
   # variable FLEXPRICE_ENVIRONMENT_ID that the platform root threads
-  # (.github/workflows/deploy.yml:671). NOT the litellm-fleet-secrets blob: it
+  # (.github/workflows/deploy.yml:736). NOT the litellm-fleet-secrets blob: it
   # holds the all-zeros placeholder, so reading it there yields a shape that
   # validates and bills into nothing.
   description = "FlexPrice environment UUID this stack bills into."

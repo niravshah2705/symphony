@@ -90,6 +90,11 @@ function paintShell(view, user) {
   const refresh = el('button', { class: 'ghost', type: 'button' }, 'Refresh');
   refresh.addEventListener('click', () => renderFleet(view));
 
+  // The fleet app itself — creating an organization, projects and chat — is published at
+  // /fleet/ on this same site. This view is the management surface and has no create-org
+  // form, so the empty state below tells the operator to go there; this is the way there.
+  const openApp = el('a', { class: 'ghost', href: '/fleet/', target: '_blank', rel: 'noopener' }, 'Open Fleet app');
+
   const orgSelect = el('select', { class: 'fleet-org-select', 'aria-label': 'Organization' });
   if (orgs.length === 0) {
     orgSelect.append(el('option', { value: '' }, 'No organizations yet'));
@@ -123,7 +128,7 @@ function paintShell(view, user) {
         el('h1', {}, 'Fleet control plane'),
         el('p', { class: 'muted' }, `Managing agent infrastructure for ${user?.email || 'your account'}.`),
       ]),
-      el('div', { class: 'fleet-controls' }, [orgSelect, refresh]),
+      el('div', { class: 'fleet-controls' }, [orgSelect, refresh, openApp]),
     ]),
     tabNav,
     panel,
