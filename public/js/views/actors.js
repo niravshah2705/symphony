@@ -23,6 +23,29 @@ let pending = null; // the actor name whose verb is in flight, to disable just t
 let projectFilter = null; // this view's project choice; null follows the workspace selection
 let renderGeneration = 0;
 
+const ACTORS_REFRESH_MS = 60_000;
+let refreshTimer = null;
+let refreshInFlight = false;
+
+function actorsRouteActive() {
+  // Parsed the way app.js currentRoute() parses it; a `startsWith('#/actors/')` check
+  // would miss a query string and leave the timer running on a route that moved.
+  return window.location.hash.replace(/^#\//, '').split(/[/?]/)[0] === 'actors';
+}
+
+function stopRefresh() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
+}
+
+// Nothing in app.js tears a view down, so this view owns its own timer. Registered
+// once at import — inside renderActors it would stack a listener per render.
+window.addEventListener('hashchange', () => {
+  if (actorsRouteActive()) return;
+  renderGeneration += 1;
+  stopRefresh();
+});
+
 function canControlActors() {
   // Mirrors the gateway: /api/agent is workspace:write for POST/DELETE, so a
   // read-only member sees the board but not the buttons (views/settings.js uses
@@ -54,6 +77,9 @@ async function load(projectId, generation) {
 }
 
 export async function renderActors(view) {
+  // app.js also calls render() without a hashchange, so a timer left by the previous
+  // mount has to be dropped here rather than waited on to notice.
+  stopRefresh();
   const generation = ++renderGeneration;
   clear(view);
 
@@ -61,34 +87,108 @@ export async function renderActors(view) {
     el('h2', {}, t('actors', 'Actor runs')),
     el('p', { class: 'muted' }, t('actorsSub', 'Substrate actors in this organization')),
   ]);
+  const overview = el('section', {
+    class: 'metric-grid actors-overview',
+    'aria-label': t('actorsOverview', 'Actor status summary'),
+  });
   const controls = el('div', { class: 'actors-controls' });
   const grid = el('section', { class: 'actors-grid' });
-  view.append(header, controls, grid);
-  await paint(controls, grid, generation);
+  view.append(header, overview, controls, grid);
+  await paint(controls, grid, overview, generation);
+  startRefresh(controls, grid, overview, generation);
+}
+
+/** Repaint every 60s for as long as this mount is the one on screen. */
+function startRefresh(controls, grid, overview, generation) {
+  // A superseded mount still resolves its own paint, and its timer would cancel the
+  // live one — so a stale caller must leave the handle alone rather than clear it.
+  if (generation !== renderGeneration || !actorsRouteActive() || !controls.isConnected) return;
+  stopRefresh();
+  refreshTimer = setInterval(() => {
+    if (generation !== renderGeneration || !actorsRouteActive() || !controls.isConnected) {
+      stopRefresh();
+      return;
+    }
+    // A repaint recreates the project select and the Refresh button, so a tick that
+    // lands while the operator has one of them would close it under them. A verb in
+    // flight repaints itself when it settles.
+    if (refreshInFlight || pending || controls.contains(document.activeElement)) return;
+    refreshInFlight = true;
+    void paint(controls, grid, overview, generation).finally(() => { refreshInFlight = false; });
+  }, ACTORS_REFRESH_MS);
 }
 
 // One repaint = one status call. Every path here (entry, project filter, refresh,
 // a verb) reports the control plane's current answer, so nothing caches it: the
 // cards drive suspend/resume/delete, and a board that lags the plane by one render
 // is a board of buttons aimed at actors that are no longer there.
-async function paint(controls, grid, generation) {
+async function paint(controls, grid, overview, generation) {
   let payload;
   try {
     payload = await load(selectedProject(), generation);
   } catch (error) {
-    if (generation !== renderGeneration) return;
+    if (generation !== renderGeneration || !controls.isConnected) return;
     clear(controls);
     clear(grid);
-    controls.append(el('p', { class: 'actors-error' },
-      `Actor status is unavailable: ${error && error.message ? error.message : String(error)}`));
+    clear(overview);
+    const message = `Actor status is unavailable: ${error && error.message ? error.message : String(error)}`;
+    controls.append(el('p', { class: 'actors-error' }, message));
+    overview.append(el('p', { class: 'actors-error' }, message));
     return;
   }
-  if (generation !== renderGeneration || !payload) return;
+  if (generation !== renderGeneration || !payload || !controls.isConnected) return;
 
   const view = buildActorCards(payload, { canAct: canControlActors() });
-  const rerender = () => paint(controls, grid, generation);
+  const rerender = () => paint(controls, grid, overview, generation);
+  renderOverview(overview, view);
   renderControls(controls, payload, view, rerender);
   renderCards(grid, view, rerender);
+}
+
+/**
+ * How many of this workspace's actors need the operator, above the board.
+ *
+ * An outage hands the client an empty actor list, which is indistinguishable from an
+ * idle workspace — the server does not even call listActors when the control plane is
+ * not answering. So the tiles say unknown and carry the outage reason; a zero here
+ * would be a claim the response cannot support.
+ */
+function renderOverview(overview, view) {
+  const counts = view.actorCounts;
+  const tiles = [
+    {
+      label: t('actorsNeedsAction', 'Needs action'),
+      count: counts.attention,
+      note: t('actorsNeedsActionNote', 'Crashed, reverting, deleting or unrecognized'),
+    },
+    {
+      label: t('actorsSuspended', 'Suspended'),
+      count: counts.paused,
+      note: t('actorsSuspendedNote', 'Suspended or suspending'),
+    },
+    {
+      label: t('actorsActionOrSuspended', 'Action needed or suspended'),
+      count: counts.actionOrPaused,
+      note: view.projectFilter
+        ? t('actorsOverviewFiltered', 'Filtered by project')
+        : t('actorsOverviewOf', 'of {total} actors', { total: counts.total }),
+    },
+  ];
+  const now = new Date();
+  overview.replaceChildren(
+    ...tiles.map((tile) => el('article', { class: 'metric-card' }, [
+      el('span', { class: 'metric-label' }, tile.label),
+      el('strong', { class: 'metric-value' }, view.planeDown ? '—' : String(tile.count)),
+      view.planeDown ? null : el('span', { class: 'metric-note' }, tile.note),
+    ])),
+    el('p', { class: 'actors-overview-note' }, [
+      ...(view.planeDown
+        ? [view.buckets.attention[0]?.reason || t('actorsOverviewUnavailable', 'Actor status is unavailable'), ' · ']
+        : []),
+      `${t('actorsOverviewUpdated', 'Updated')} `,
+      el('time', { datetime: now.toISOString(), 'data-i18n-skip': 'true' }, now.toLocaleTimeString()),
+    ]),
+  );
 }
 
 function renderControls(controls, payload, view, rerender) {
@@ -197,6 +297,7 @@ async function runVerb(actor, action, rerender) {
  * narrow the next organization's board — the server answers an out-of-tenant filter
  * with an empty list, which would read as "no actors" rather than "wrong tenant". */
 export function invalidate() {
+  stopRefresh();
   renderGeneration += 1;
   pending = null;
   projectFilter = null;

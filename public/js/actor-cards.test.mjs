@@ -107,3 +107,38 @@ test('a read-only member gets the board without the verbs', () => {
     'the gateway answers workspace:write on every card verb, so a reader gets no dead buttons');
   assert.equal(readOnly.counts.running, 1, 'hiding the actions must not hide the actor');
 });
+
+test('actorCounts counts actors, not cards, when the plane is down', () => {
+  const view = buildActorCards({ configured: true, status: { connected: false }, actors: [actor('plan-a', 'CRASHED')] });
+  assert.equal(view.planeDown, true);
+  assert.equal(view.counts.attention, 2, 'the pill still reports the cards the grid renders, outage card included');
+  assert.equal(view.actorCounts.attention, 1, 'a screen asking how many runs need the operator must not count the outage');
+  assert.equal(view.actorCounts.total, 1);
+  assert.equal(view.actorCounts.actionOrPaused, 1);
+});
+
+test('actorCounts counts the actors themselves in every bucket', () => {
+  const view = buildActorCards({
+    ...online,
+    actors: [
+      actor('r1', 'RUNNING'), actor('r2', 'RESUMING'),
+      actor('p1', 'SUSPENDED'), actor('p2', 'SUSPENDING'),
+      actor('a1', 'CRASHED'), actor('a2', 'REVERTING'), actor('a3', 'DELETING'), actor('a4', 'UNSPECIFIED'),
+    ],
+  });
+  assert.deepEqual(view.actorCounts, { running: 2, paused: 2, attention: 4, actionOrPaused: 6, total: 8 });
+});
+
+test('a null or unrecognized actor still counts as one needing action', () => {
+  const view = buildActorCards({ ...online, actors: [null, { name: 'plan-x', state: 'REBOOTING' }] });
+  assert.equal(view.actorCounts.attention, 2);
+  assert.equal(view.actorCounts.total, 2);
+  assert.equal(view.actorCounts.actionOrPaused, 2);
+});
+
+test('actorCounts is zero, and never throws, on a malformed response', () => {
+  for (const payload of [undefined, {}, { actors: 'nope' }]) {
+    const view = buildActorCards(payload);
+    assert.deepEqual(view.actorCounts, { running: 0, paused: 0, attention: 0, actionOrPaused: 0, total: 0 });
+  }
+});
