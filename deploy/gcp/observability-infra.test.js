@@ -1203,6 +1203,25 @@ test('the greenfield order is containers, then secrets, then the operator, then 
   assert.ok(!/helm_release\.(kps|collector|tempo|loki|agentevals)/.test(targets.split('\n').filter((l) => l.includes('TARGETS=(')).join('\n')), 'no Helm release may be targeted in the pre-mirror step: a failure there must leave the plane absent, not half-released');
 });
 
+test('the CRD wait names the group the releases actually register', () => {
+  // The live failure this pins: helm_release.kps reported `Creation complete`, and the step died on
+  // `Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io
+  // "prometheusrules.monitoring.coreos.org" not found` — the kube-prometheus-stack API group is
+  // monitoring.coreos.COM. A ".org" cannot fail any apply, only this wait, so the job stops between
+  // the operator pass and the plan pass and leaves one release installed and four absent with
+  // nothing wrong reported about the release itself.
+  const install = obsJob.slice(obsJob.indexOf('- name: Install the operator'), obsJob.indexOf('- name: Plan'));
+  const wait = install.slice(install.indexOf('kubectl wait'));
+  const wanted = ['prometheusrules', 'servicemonitors', 'podmonitors'];
+  for (const plural of wanted) {
+    assert.ok(wait.includes(`crd/${plural}.monitoring.coreos.com`),
+      `the Established wait must name ${plural}.monitoring.coreos.com — the group alerts.tf's PrometheusRule and every monitor in values/kps/monitors.yaml already spell`);
+  }
+  assert.doesNotMatch(wait, /monitoring\.coreos\.org/, 'a .coreos.org CRD name is NotFound by construction: no such group exists');
+  assert.doesNotMatch(wait, /-n\s+"?\$?\{?OBS_NAMESPACE/, 'CRDs are cluster-scoped: a namespace flag here is a wait that reads as scoped but is not');
+  assert.ok(alertsTf.includes('monitoring.coreos.com'), 'the group this wait asserts must be the group alerts.tf creates the PrometheusRule in');
+});
+
 test('the mirror step writes into the keys secrets.tf declares, and fails loud on an empty container', () => {
   const mirror = obsJob.slice(obsJob.indexOf('- name: Mirror the Secret Manager values'), obsJob.indexOf('- name: Install the operator'));
   assert.ok(mirror.includes('GRAFANA_KEYS: admin-user=grafana-admin-user admin-password=grafana-admin-password'), 'the grafana subchart reads both keys from one Secret');
