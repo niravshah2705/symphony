@@ -12,7 +12,15 @@ import { config } from '../config.ts';
 // dialing this BFF at its own hostname). Transport is Bearer-only, so there is deliberately NO
 // Access-Control-Allow-Credentials: the caller never relies on a cookie.
 
-const ALLOW_HEADERS = 'Authorization, Content-Type, Accept, Last-Event-ID';
+// The platform page sends its workspace context on every call, exactly as it does to the
+// gateway (`X-AI-Fleet-Organization-Id` / `X-AI-Fleet-Project-Id`). A header missing from this
+// list fails the preflight, and the browser then reports "Failed to fetch" with nothing in
+// this service's log — the same silent failure shape as a CSP block. The BFF reads neither
+// header today (identity is the verified Bearer; org scoping comes from membership), so this
+// is transport parity only: if a route ever starts reading them they are untrusted input,
+// like every other client-supplied header.
+const ALLOW_HEADERS =
+  'Authorization, Content-Type, Accept, Last-Event-ID, X-AI-Fleet-Organization-Id, X-AI-Fleet-Project-Id';
 const ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
 
 function isAllowed(origin: string | undefined): boolean {
