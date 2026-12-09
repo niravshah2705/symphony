@@ -88,6 +88,32 @@ test('/team/info reads back a single team, both nesting shapes, and 404 as absen
   await assert.rejects(() => litellm.teamInfo(config(), 'proj-1'));
 });
 
+// MEASURED 2026-12-10 against the deployed proxy (chart 1.109.1, tag lts): /team/info answers the
+// WRAPPER, and the wrapper itself carries team_id. Choosing on `res.team_id` therefore selects an
+// object with no blocked and no metadata — a blocked team reads as live, and the marker merge builds
+// its metadata out of nothing.
+test('/team/info prefers the nested record when the wrapper also carries team_id', async (t) => {
+  stub(t, async () => reply(200, {
+    team_id: 'proj-1',
+    team_info: team({ blocked: true, metadata: { fleet_block_reason: 'org_wallet_zero', console_owner: 'ops' } }),
+    keys: ['hash-1'],
+    team_memberships: [],
+  }));
+  const info = await litellm.teamInfo(config(), 'proj-1');
+  assert.equal(info.blocked, true);
+  assert.equal(litellm.isOurBlock(info), true);
+  assert.equal(info.metadata.console_owner, 'ops');
+});
+
+test('the marker merge reads metadata from the wrapper record, so it cannot erase it', async (t) => {
+  const calls = stub(t, async (i) => (i === 0
+    ? reply(200, { team_id: 'proj-1', team_info: team({ metadata: { console_owner: 'ops' } }), keys: [] })
+    : reply(200, { ok: true })));
+  await litellm.writeMarker(config(), 'proj-1', true);
+  assert.deepEqual(calls[1].path, '/team/update');
+  assert.deepEqual(calls[1].body.metadata, { console_owner: 'ops', fleet_block_reason: 'org_wallet_zero' });
+});
+
 // BLOCK ORDER: marker first, then block. A crash in between leaves a marked-but-unblocked team —
 // ignored by recovery (it only lifts teams that ARE blocked) and re-blocked by the next pass. The
 // reverse order leaves a blocked team with no author, indistinguishable from an operator's manual
@@ -137,19 +163,105 @@ test('a failed block is reported, not swallowed', async (t) => {
   assert.match(err.body, /Enterprise/);
 });
 
-test('the per-key fallback maps every shape /key/list returns', async (t) => {
+// The default page size on this build is 10 and the default row is a bare hash. Inheriting either is
+// a sweep that misses the keys past the tenth, or that cannot tell its own block from a human's.
+test('the key reads ask for full objects and page through to a bound', async (t) => {
+  const calls = stub(t, async (i) => {
+    const page = Number(new URLSearchParams(calls[i].search).get('page'));
+    return reply(200, { keys: [{ token: `hash-${page}`, blocked: false, metadata: {}, team_id: 'proj-1' }], total_count: 900, current_page: page, total_pages: 9 });
+  });
+  const scan = await litellm.listKeysForTeam(config(), 'proj-1');
+  assert.equal(scan.keys.length, 5, 'a pathological team cannot hold the advisory lock past the page cap');
+  assert.equal(scan.truncated, true, 'and it must not read as a complete sweep');
+  assert.deepEqual(calls.map((c) => new URLSearchParams(c.search).get('page')), ['1', '2', '3', '4', '5']);
+  for (const c of calls) {
+    assert.match(c.search, /team_id=proj-1/);
+    assert.match(c.search, /return_full_object=true/);
+    assert.match(c.search, /size=100/);
+  }
+});
+
+test('every row shape /key/list answers with keeps its blocked and metadata halves', async (t) => {
   for (const [payload, expected] of [
-    [{ keys: ['sk-a', 'sk-b'] }, ['sk-a', 'sk-b']],
-    [{ keys: [{ token: 'hashed-a' }, { key: 'sk-b' }] }, ['hashed-a', 'sk-b']],
+    [{ keys: ['hash-a', 'hash-b'] }, [['hash-a', false], ['hash-b', false]]],
+    [{ keys: [{ token: 'hash-a', blocked: true, metadata: { fleet_block_reason: 'org_wallet_zero' }, team_id: 'proj-1' }] }, [['hash-a', true]]],
+    [{ keys: [{ key: 'hash-c' }] }, [['hash-c', false]]],
     [{ keys: {} }, []],
     [{}, []],
+    [[{ token: 'hash-d', blocked: true }], [['hash-d', true]]],
   ]) {
     stub(t, async () => reply(200, payload));
-    assert.deepEqual(await litellm.listKeysForTeam(config(), 'proj-1'), expected, JSON.stringify(payload));
+    const { keys } = await litellm.listKeysForTeam(config(), 'proj-1');
+    assert.deepEqual(keys.map((k) => [k.token, k.blocked]), expected, JSON.stringify(payload));
   }
-  const calls = stub(t, async () => reply(200, { ok: true }));
-  await litellm.blockKey(config(), 'hashed-a');
-  await litellm.unblockKey(config(), 'hashed-a');
-  assert.deepEqual(calls.map((c) => c.path), ['/key/block', '/key/unblock']);
-  assert.deepEqual(calls[0].body, { key: 'hashed-a' });
+});
+
+// The supplemental recovery index: blocked keys carrying our marker, across every team, in one read.
+// A revoked key whose block nobody authored stays invisible to the sweep and stays blocked.
+test('listMarkedKeys asks for revoked keys and keeps only the ones we authored', async (t) => {
+  const calls = stub(t, async () => reply(200, { keys: [
+    { token: 'hash-ours', blocked: true, team_id: 'proj-1', metadata: { fleet_block_reason: 'org_wallet_zero' } },
+    { token: 'hash-human', blocked: true, team_id: 'proj-2', metadata: {} },
+    { token: 'hash-fraud', blocked: true, team_id: 'proj-3', metadata: { fleet_block_reason: 'fraud' } },
+    'bare-hash-string',
+  ], total_pages: 1 }));
+  const rows = await litellm.listMarkedKeys(config());
+  assert.deepEqual(rows.map((r) => r.token), ['hash-ours']);
+  assert.equal(rows[0].team, 'proj-1', 'the team is what turns a key back into an org');
+  assert.match(calls[0].search, /status=revoked/);
+  assert.equal(calls[0].path, '/key/list');
+});
+
+test('/key/info reads both envelope shapes, and 404 is absent rather than unreadable', async (t) => {
+  stub(t, async () => reply(200, { blocked: true, metadata: { fleet_org: 'org-1' } }));
+  const row = await litellm.keyInfo(config(), 'hash-a');
+  assert.deepEqual([row.token, row.blocked, row.metadata.fleet_org], ['hash-a', true, 'org-1']);
+  stub(t, async () => reply(200, { info: { token: 'hash-a', blocked: false, metadata: {} } }));
+  assert.equal((await litellm.keyInfo(config(), 'hash-a')).blocked, false);
+  stub(t, async () => reply(404, { error: 'This key does not exist.' }));
+  assert.equal(await litellm.keyInfo(config(), 'hash-a'), undefined);
+  stub(t, async () => { throw Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }); });
+  await assert.rejects(() => litellm.keyInfo(config(), 'hash-a'));
+});
+
+// The same crash-safe ordering as the team half, one level down: a marked-but-unblocked key is inert
+// and the next sweep erases it; a blocked key with no author is indistinguishable from an operator's.
+test('blockKey marks BEFORE it blocks, and merges the metadata it read', async (t) => {
+  const calls = stub(t, async (i) => (i === 0
+    ? reply(200, { token: 'hash-a', blocked: false, metadata: { fleet_org: 'org-1', fleet_project: 'proj-1' } })
+    : reply(200, { message: 'Success' })));
+  await litellm.blockKey(config(), { token: 'hash-a', blocked: false, metadata: {} });
+  assert.deepEqual(calls.map((c) => c.path), ['/key/info', '/key/update', '/key/block']);
+  assert.deepEqual(calls[1].body, { key: 'hash-a', metadata: { fleet_org: 'org-1', fleet_project: 'proj-1', fleet_block_reason: 'org_wallet_zero' } });
+});
+
+test('unblockKey lifts the block BEFORE clearing the marker, and keeps the fields it does not own', async (t) => {
+  const calls = stub(t, async (i) => (i === 1
+    ? reply(200, { token: 'hash-a', blocked: false, metadata: { fleet_org: 'org-1', fleet_block_reason: 'org_wallet_zero' } })
+    : reply(200, { message: 'Success' })));
+  await litellm.unblockKey(config(), { token: 'hash-a', blocked: true, metadata: { fleet_block_reason: 'org_wallet_zero' } });
+  assert.deepEqual(calls.map((c) => c.path), ['/key/unblock', '/key/info', '/key/update']);
+  assert.deepEqual(calls[2].body, { key: 'hash-a', metadata: { fleet_org: 'org-1' } });
+});
+
+// /key/update REPLACES the metadata object. Merging from a read that failed would erase fleet_org /
+// fleet_project — the fields the usage guardrail resolves an org from (deploy/litellm/usage_guardrail.py:297).
+test('a marker write with an unreadable key writes nothing', async (t) => {
+  const calls = stub(t, async (i) => (i === 0 ? reply(404, { error: 'This key does not exist.' }) : reply(200, {})));
+  await assert.rejects(() => litellm.writeKeyMarker(config(), 'hash-a', true));
+  assert.deepEqual(calls.map((c) => c.path), ['/key/info'], 'no /key/update after a failed read');
+});
+
+test('keyRef is an identifier, never a credential', () => {
+  assert.equal(litellm.keyRef('sk-99328741530c3105'), 'sk-••••');
+  assert.equal(litellm.keyRef('99328741530c3105dc813d91'), '99328741');
+  assert.equal(litellm.keyRef(''), '');
+  assert.equal(litellm.keyRef(undefined), '');
+});
+
+test('a failed key block is reported, not swallowed', async (t) => {
+  stub(t, async (i) => (i < 2 ? reply(200, { token: 'hash-a', metadata: {} }) : reply(403, { error: 'Enterprise license required' })));
+  const err = await litellm.blockKey(config(), { token: 'hash-a', blocked: false, metadata: {} }).catch((e) => e);
+  assert.equal(err.status, 403);
+  assert.match(err.body, /Enterprise/);
 });

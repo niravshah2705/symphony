@@ -578,8 +578,25 @@ test('the line-numbered cites in other files still point where this root says th
   const gkeReadmeLines = lines(gkeReadme);
   assert.match(window(gkeReadmeLines, 203, 210), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:203-210 is the objection this root answers');
   const deployLines = lines(deploy);
-  assert.match(window(deployLines, 1410, 1413), /kagent_publisher_namespaces=\$KAGENT_SPACES/, 'deploy.yml:1410-1413 must stay the publisher-list composition');
-  assert.match(window(deployLines, 1464, 1477), /Block a destroying apply/, 'deploy.yml:1464-1477 must stay the gke_reconcile destroy gate');
+  // Anchor positions, not just window contents. #523 inserted 17 lines above both of these blocks,
+  // and the window assertions here were the only thing that noticed — while the two prose cites of
+  // the same ranges (terraform-kagent/outputs.tf, terraform-kagent/versions.tf) went silently stale,
+  // because nothing compared them to the file. A failure below prints the line it found and names the
+  // prose file to re-point, so the fix is mechanical instead of a hunt.
+  const anchor = (re, what) => {
+    const at = deployLines.findIndex((l) => re.test(l)) + 1;
+    assert.ok(at > 0, `deploy.yml no longer contains ${what}`);
+    return at;
+  };
+  const pubAt = anchor(/-var="kagent_publisher_namespaces=\$KAGENT_SPACES"/, 'the publisher-list composition');
+  assert.ok(pubAt >= 1410 && pubAt <= 1413, `the publisher-list composition is now deploy.yml:${pubAt}, outside 1410-1413 — update this window and the cite in terraform-kagent/outputs.tf`);
+  // Three jobs carry a step with this exact name, so search inside `gke_reconcile:` rather than
+  // taking the first match in the file — the cite is about that job's gate.
+  const jobOffset = deployLines.findIndex((l) => /^ {2}gke_reconcile:$/.test(l));
+  assert.ok(jobOffset > 0, 'deploy.yml no longer declares the gke_reconcile job');
+  const gateAt = deployLines.slice(jobOffset).findIndex((l) => /^\s*- name: Block a destroying apply\s*$/.test(l)) + 1 + jobOffset;
+  assert.ok(gateAt > jobOffset, 'the gke_reconcile job no longer has a destroy gate step');
+  assert.ok(gateAt >= 1464 && gateAt <= 1477, `the gke_reconcile destroy gate is now deploy.yml:${gateAt}, outside 1464-1477 — update this window and the cite in terraform-kagent/versions.tf`);
   const obsLines = lines(obsVariables);
   assert.match(window(obsLines, 336, 340), /variable "kagent_namespace"/, 'terraform-observability/variables.tf:336-340 must stay that variable');
 });

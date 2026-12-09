@@ -7,7 +7,7 @@ const reconcile = require('./reconcile');
 
 const LITELLM = 'litellm.fleet-system.svc.cluster.local:4000';
 const FLEXPRICE = 'flexprice-api.fleet-system.svc.cluster.local:8080';
-const WRITES = new Set(['/team/block', '/team/unblock', '/team/update']);
+const WRITES = new Set(['/team/block', '/team/unblock', '/team/update', '/key/block', '/key/unblock', '/key/update']);
 const ORG = '6f1a2b3c-4d5e-4f60-8a1b-2c3d4e5f6071';
 const OTHER = '7a2b3c4d-5e6f-4a0b-9c1d-2e3f4a5b6c7d';
 
@@ -49,17 +49,22 @@ function harness(t, opts = {}) {
   });
   const teams = new Map();
   for (const row of opts.teams || []) teams.set(row.team_id, { team_id: row.team_id, blocked: false, metadata: {}, ...row });
+  // Key rows, as /key/list hands them over: hash as `token`, plus the two fields the sweep decides
+  // on. `team` is the team_id, and it is what the marked-key index needs to attribute a key.
+  const keys = (opts.keys || []).map((k) => ({
+    team: k.team, token: k.token, blocked: k.blocked === true, metadata: { ...(k.metadata || {}) },
+  }));
   const wallets = opts.wallets || new Map();
   const calls = [];
   const original = globalThis.fetch;
-  const dead = (pathname) => (opts.dead || []).some((p) => pathname === p || pathname.startsWith(p));
+  const dead = (u) => (opts.dead || []).some((p) => u.pathname === p || u.pathname.startsWith(p) || `${u.pathname}${u.search}`.startsWith(p));
 
   globalThis.fetch = async (url, o = {}) => {
     const u = new URL(String(url));
     const body = o.body ? JSON.parse(o.body) : undefined;
-    calls.push({ host: u.host, path: u.pathname, body, method: o.method });
+    calls.push({ host: u.host, path: u.pathname, search: u.search, body, method: o.method });
     const reply = (status, obj) => ({ ok: status < 300, status, async text() { return JSON.stringify(obj); } });
-    if (dead(u.pathname)) throw Object.assign(new Error(`connect ECONNREFUSED ${u.host}`), { code: 'ECONNREFUSED' });
+    if (dead(u)) throw Object.assign(new Error(`connect ECONNREFUSED ${u.host}`), { code: 'ECONNREFUSED' });
     if (u.host === LITELLM) {
       const q = new URLSearchParams(u.search);
       if (u.pathname === '/team/list') return reply(200, [...teams.values()]);
@@ -77,6 +82,41 @@ function harness(t, opts = {}) {
         const team = teams.get(body.team_id);
         if (!team) return reply(404, { error: 'team not found' });
         team.metadata = body.metadata;
+        return reply(200, { message: 'Success' });
+      }
+      if (u.pathname === '/key/list') {
+        const teamId = q.get('team_id');
+        let rows = keys.filter((k) => (teamId ? k.team === teamId : true));
+        // status=revoked is how this build spells blocked; no filter is every live key, blocked or not.
+        if (q.get('status') === 'revoked') rows = rows.filter((k) => k.blocked);
+        const size = Number(q.get('size')) || 10;
+        const page = Number(q.get('page')) || 1;
+        const full = q.get('return_full_object') === 'true';
+        const view = rows.slice((page - 1) * size, page * size).map((k) => (full
+          ? { token: k.token, team_id: k.team, blocked: k.blocked, metadata: { ...k.metadata } }
+          // A build ignoring the param answers bare hash strings, which is the shape that must not
+          // be mistaken for "nothing is blocked".
+          : k.token));
+        return reply(200, { keys: view, total_count: rows.length, current_page: page, total_pages: Math.max(1, Math.ceil(rows.length / size)) });
+      }
+      if (u.pathname === '/key/info') {
+        const k = keys.find((x) => x.token === q.get('key'));
+        return k
+          ? reply(200, { info: { token: k.token, team_id: k.team, blocked: k.blocked, metadata: { ...k.metadata } } })
+          : reply(404, { error: 'This key does not exist.' });
+      }
+      if (u.pathname === '/key/block' || u.pathname === '/key/unblock') {
+        const k = keys.find((x) => x.token === body.key);
+        if (!k) return reply(404, { error: 'This key does not exist.' });
+        k.blocked = u.pathname === '/key/block';
+        return reply(200, { message: 'Success' });
+      }
+      if (u.pathname === '/key/update') {
+        // Measured shape: metadata is required and REPLACES the stored object wholesale.
+        const k = keys.find((x) => x.token === body.key);
+        if (!k) return reply(404, { error: 'This key does not exist.' });
+        if (!body.metadata || typeof body.metadata !== 'object') return reply(422, { detail: 'metadata required' });
+        k.metadata = body.metadata;
         return reply(200, { message: 'Success' });
       }
       return reply(404, { error: 'unhandled' });
@@ -112,7 +152,8 @@ function harness(t, opts = {}) {
   const run = () => reconcile.runPass(config, { pool });
   const writes = () => calls.filter((c) => WRITES.has(c.path));
   const state = () => Object.fromEntries([...teams.entries()].map(([id, x]) => [id, { blocked: x.blocked, marker: x.metadata.fleet_block_reason }]));
-  return { config, teams, calls, pool, run, writes, state };
+  const keyState = () => Object.fromEntries(keys.map((k) => [k.token, { blocked: k.blocked, marker: k.metadata.fleet_block_reason }]));
+  return { config, teams, keys, calls, pool, run, writes, state, keyState };
 }
 
 const MARKED = { fleet_block_reason: 'org_wallet_zero' };
@@ -167,8 +208,206 @@ test('a zero wallet blocks every project team of the org, marked as ours', async
     [`${ORG}-p1`]: { blocked: true, marker: 'org_wallet_zero' },
     [`${ORG}-p2`]: { blocked: true, marker: 'org_wallet_zero' },
   });
-  // One pass per project, no key enumeration — /team/block covers keys minted after it.
-  assert.equal(w.calls.filter((c) => c.path === '/key/block').length, 0);
+  // One /team/block per project: the team row is what refuses a call at auth time (gate E), and the
+  // key sweep below it is what the requirement asks for. They are counted separately on purpose.
+  assert.equal(report.keys_seen, 0);
+});
+
+// --- the per-key sweep: "block all active project keys" ------------------------------------------
+
+// The requirement's own words. A team-level block alone leaves nine key rows that read as healthy
+// in the console, and the one key this pass used to touch was whichever the wallet mentioned first.
+test('every live key of a stopped team is blocked and marked, and a human block is left alone', async (t) => {
+  const w = harness(t, {
+    wallets: new Map([[ORG, { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1` }],
+    keys: [
+      { team: `${ORG}-p1`, token: 'hash-a' },
+      { team: `${ORG}-p1`, token: 'hash-b', metadata: { fleet_org: ORG, fleet_project: `${ORG}-p1` } },
+      { team: `${ORG}-p1`, token: 'hash-c', blocked: true },
+    ],
+  });
+  const report = await w.run();
+  assert.equal(report.blocked, 1);
+  assert.equal(report.keys_seen, 3);
+  assert.equal(report.keys_blocked, 2);
+  assert.equal(report.keys_skipped_foreign, 1);
+  assert.deepEqual(w.keyState(), {
+    'hash-a': { blocked: true, marker: 'org_wallet_zero' },
+    'hash-b': { blocked: true, marker: 'org_wallet_zero' },
+    'hash-c': { blocked: true, marker: undefined },
+  });
+  // The mint-time metadata survives: /key/update replaces the object wholesale, so a sweep that
+  // wrote only its own key would erase fleet_org and break the usage guardrail's org resolution.
+  assert.equal(w.keys.find((k) => k.token === 'hash-b').metadata.fleet_project, `${ORG}-p1`);
+  const paths = w.calls.filter((c) => c.host === LITELLM).map((c) => c.path);
+  assert.ok(paths.indexOf('/key/update') < paths.indexOf('/key/block'), 'marker first, then block — the same ordering that makes a team block reversible');
+});
+
+// The branch that used to return early: the team was already down, so the pass declared no_change and
+// never looked at the keys. A key minted after that block is the case the requirement names.
+test('an already-blocked team is still swept, because its keys may not be', async (t) => {
+  const w = harness(t, {
+    wallets: new Map([[ORG, { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1`, blocked: true, metadata: MARKED }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-new' }],
+  });
+  const report = await w.run();
+  assert.equal(report.no_change, 1, 'the team needed nothing');
+  assert.equal(report.keys_blocked, 1, 'the key did');
+  assert.equal(w.keyState()['hash-new'].blocked, true);
+});
+
+test('a recharge lifts the keys this service authored and only those', async (t) => {
+  const w = harness(t, {
+    wallets: new Map([[ORG, { balance: '400' }]]),
+    teams: [{ team_id: `${ORG}-p1`, blocked: true, metadata: MARKED }],
+    keys: [
+      { team: `${ORG}-p1`, token: 'hash-ours', blocked: true, metadata: MARKED },
+      { team: `${ORG}-p1`, token: 'hash-human', blocked: true },
+      { team: `${ORG}-p1`, token: 'hash-live' },
+    ],
+  });
+  const report = await w.run();
+  assert.equal(report.unblocked, 1);
+  assert.equal(report.keys_unblocked, 1);
+  assert.equal(report.keys_skipped_foreign, 1);
+  assert.equal(report.keys_no_change, 1);
+  assert.deepEqual(w.keyState(), {
+    'hash-ours': { blocked: false, marker: undefined },
+    'hash-human': { blocked: true, marker: undefined },
+    'hash-live': { blocked: false, marker: undefined },
+  });
+  const paths = w.calls.filter((c) => c.host === LITELLM).map((c) => c.path);
+  assert.ok(paths.lastIndexOf('/key/unblock') < paths.lastIndexOf('/team/unblock'),
+    'keys first: the team marker is the index that made them findable, and clearing it before the sweep would strand them');
+});
+
+// The vendor rule at the finer granularity: an unattributed block is nobody's to lift, and the key
+// keeps its block through a recharge exactly as a fraud-flagged team does.
+test('a key blocked by hand survives both the recharge and the team unblock', async (t) => {
+  const w = harness(t, {
+    wallets: new Map([[ORG, { balance: '900' }]]),
+    teams: [{ team_id: `${ORG}-p1`, blocked: true, metadata: MARKED }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-human', blocked: true, metadata: { fleet_block_reason: 'abuse' } }],
+  });
+  const report = await w.run();
+  assert.equal(report.keys_skipped_foreign, 1);
+  assert.equal(w.keyState()['hash-human'].blocked, true);
+  assert.equal(w.keyState()['hash-human'].marker, 'abuse');
+});
+
+// Both halves of the fail-open rule, applied to a single /key/list rather than to the whole upstream.
+test('an unreadable key list blocks the team and writes no keys', async (t) => {
+  const w = harness(t, {
+    dead: ['/key/list?team_id'],
+    wallets: new Map([[ORG, { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1` }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-a' }],
+  });
+  const report = await w.run();
+  assert.equal(w.state()[`${ORG}-p1`].blocked, true, 'the wallet was readable, and the team block is the guarantee');
+  assert.equal(report.keys_blocked, 0);
+  assert.deepEqual(w.calls.filter((c) => c.path.startsWith('/key/') && c.path !== '/key/list').map((c) => c.path), []);
+  assert.ok(report.errors.some((e) => e.event === 'key_scan_failed'), 'an incomplete sweep is not a clean tick');
+});
+
+test('an unreadable key list authorizes no team unblock, because the marker is the only index', async (t) => {
+  const w = harness(t, {
+    dead: ['/key/list?team_id'],
+    wallets: new Map([[ORG, { balance: '500' }]]),
+    teams: [{ team_id: `${ORG}-p1`, blocked: true, metadata: MARKED }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-ours', blocked: true, metadata: MARKED }],
+  });
+  const report = await w.run();
+  assert.equal(report.unblocked, 0);
+  assert.equal(w.state()[`${ORG}-p1`].blocked, true, 'lifting the team here would leave the key blocked under a marker nobody carries');
+  assert.equal(w.keyState()['hash-ours'].blocked, true);
+});
+
+// The reason the supplemental index exists: a human cleaned the team row, and the only trace of our
+// block is on the key itself. Without listMarkedKeys the marker-driven candidate list cannot see it.
+test('a marked key whose team row was cleaned by hand is still found and lifted', async (t) => {
+  const w = harness(t, {
+    detect: 'alerts',
+    alerts: [],
+    wallets: new Map([[ORG, { balance: '700' }]]),
+    teams: [{ team_id: `${ORG}-p1`, blocked: false, metadata: {} }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-orphan', blocked: true, metadata: MARKED }],
+  });
+  const report = await w.run();
+  assert.equal(report.orgs, 1, 'the blocked-key index made this org a candidate with no alert row and no team marker');
+  assert.equal(report.keys_unblocked, 1);
+  assert.equal(w.keyState()['hash-orphan'].blocked, false);
+  assert.equal(w.state()[`${ORG}-p1`].blocked, false);
+  assert.deepEqual(w.calls.filter((c) => c.path === '/team/unblock'), [], 'the team row needed nothing, and saying so is not a reason to write it');
+});
+
+test('shadow counts the key sweep in both directions and writes nothing', async (t) => {
+  const w = harness(t, {
+    mode: 'shadow',
+    orgs: new Map([[ORG, 'active'], [OTHER, 'active']]),
+    wallets: new Map([[ORG, { balance: '0' }], [OTHER, { balance: '500' }]]),
+    teams: [{ team_id: `${ORG}-p1` }, { team_id: `${OTHER}-p1`, blocked: true, metadata: MARKED }],
+    projects: new Map([[ORG, [`${ORG}-p1`]], [OTHER, [`${OTHER}-p1`]]]),
+    keys: [
+      { team: `${ORG}-p1`, token: 'hash-live' },
+      { team: `${OTHER}-p1`, token: 'hash-ours', blocked: true, metadata: MARKED },
+    ],
+  });
+  const report = await w.run();
+  assert.equal(report.keys_would_block, 1);
+  assert.equal(report.keys_would_unblock, 1);
+  assert.equal(report.keys_blocked, 0);
+  assert.equal(report.keys_unblocked, 0);
+  assert.deepEqual(w.writes(), []);
+  assert.deepEqual(w.keyState(), {
+    'hash-live': { blocked: false, marker: undefined },
+    'hash-ours': { blocked: true, marker: 'org_wallet_zero' },
+  });
+});
+
+// The default page size on this build is 10, and the default row shape is a bare hash. A sweep that
+// inherits either silently misses every key past the tenth and cannot tell its own blocks from a
+// human's — two ways to fail while reporting a clean tick.
+test('the sweep asks for full objects and a page size, never the defaults', async (t) => {
+  const w = harness(t, {
+    wallets: new Map([[ORG, { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1` }],
+    keys: [{ team: `${ORG}-p1`, token: 'hash-a' }],
+  });
+  await w.run();
+  const lists = w.calls.filter((c) => c.path === '/key/list');
+  assert.ok(lists.length >= 2, 'one team-scoped read and one cross-team index read');
+  for (const list of lists) {
+    assert.match(list.search, /return_full_object=true/);
+    assert.match(list.search, /size=100/);
+  }
+  assert.match(lists.find((c) => !c.search.includes('team_id')).search, /status=revoked/);
+});
+
+// "Do not expose the virtual key in logs or client-facing responses", asserted against the two
+// channels this service actually writes to rather than against the code that reads well.
+test('no credential reaches a log line or the report', async (t) => {
+  const raw = 'sk-1234567890abcdef-SECRET';
+  const writes = [];
+  const original = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+  t.after(() => { process.stdout.write = original; });
+  // The write that fails is /key/block, so the failure path is the one that names the key — and the
+  // row's own identifier is a raw sk- value rather than a hash, which is how a future caller mistake
+  // would look. Neither channel may repeat it.
+  const w = harness(t, {
+    dead: ['/key/block'],
+    wallets: new Map([[ORG, { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1` }],
+    keys: [{ team: `${ORG}-p1`, token: raw }],
+  });
+  const report = await w.run();
+  assert.ok(writes.length > 0, 'the tick logged its decisions');
+  assert.ok(report.errors.some((e) => e.event === 'key_block_failed'), 'the sweep failure is recorded, not swallowed');
+  assert.equal(writes.join('').includes(raw), false, 'a raw key appeared in the log stream');
+  assert.equal(JSON.stringify(report).includes(raw), false, 'a raw key appeared in the report /admin/tick returns');
 });
 
 test('an overdrawn wallet blocks too, and is a distinct state in the log', async (t) => {
@@ -335,7 +574,27 @@ test('an org row that does not exist is unknown, not inactive', async (t) => {
   assert.deepEqual(w.writes(), []);
 });
 
-// A team the proxy does not know is an onboarding gap, not a wallet verdict — and an unattributable
+// MEASURED 2026-12-10 on kind: two customers whose external_id was a bare name (`verify-wallet-tmp`,
+// from an experiment) made every tick report org_failed with Postgres 22P02 — `orgs.id = $1` on a
+// uuid column ERRORS on a non-uuid instead of returning no rows. The route pins this shape for a
+// caller-supplied id; an alert-derived one needs the same pin, and it must read as unknown rather
+// than as a failure.
+test('an alert org id that is not a uuid is unknown, and never reaches the uuid column', async (t) => {
+  const w = harness(t, {
+    detect: 'alerts',
+    alerts: [{ customer: 'cust_vendor_spelling' }],
+    customers: new Map([['cust_vendor_spelling', 'litellm-org:6174fbea-89cb-4c94-bf82-c9081cff54d7']]),
+    wallets: new Map([['litellm-org:6174fbea-89cb-4c94-bf82-c9081cff54d7', { balance: '0' }]]),
+    teams: [{ team_id: `${ORG}-p1` }],
+  });
+  const report = await w.run();
+  assert.equal(report.failed, 0);
+  assert.equal(report.skipped_unknown, 1);
+  assert.deepEqual(w.writes(), []);
+  assert.equal(w.pool.calls.filter((c) => /FROM orgs/.test(String(c.sql))).length, 0);
+});
+
+
 // block (our marker, no projects row) stays exactly where it is.
 test('a project with no LiteLLM team is skipped rather than created', async (t) => {
   const w = harness(t, {
@@ -420,7 +679,8 @@ test('a tick reports one line with the counts that distinguish it from a pass th
   const w = harness(t, { wallets: new Map([[ORG, { balance: '0' }]]), teams: [{ team_id: `${ORG}-p1` }] });
   const report = await reconcile.runTick(w.config, { pool: w.pool });
   assert.equal(report.action, 'applied');
-  for (const key of ['mode', 'detect', 'orgs', 'teams', 'blocked', 'unblocked', 'skipped_unknown', 'skipped_foreign', 'skipped_inactive', 'failed', 'durationMs']) {
+  for (const key of ['mode', 'detect', 'orgs', 'teams', 'blocked', 'unblocked', 'skipped_unknown', 'skipped_foreign', 'skipped_inactive', 'failed', 'durationMs',
+    'keys_seen', 'keys_blocked', 'keys_unblocked', 'keys_would_block', 'keys_would_unblock', 'keys_no_change', 'keys_skipped_foreign']) {
     assert.equal(key in report, true, key);
   }
 });

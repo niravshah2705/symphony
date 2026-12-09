@@ -72,6 +72,10 @@ async function gateA(config, teamId) {
 // D — does /team/info answer, and does its row carry BOTH fields the reconcile reads? The whole
 // stateless design rests on this one read: `blocked` is the current state and `metadata` is the
 // attribution. If either is absent from the response, there is no index to recover from.
+// MEASURED 2026-12-10: this route answers the WRAPPER `{team_id, team_info, keys, team_memberships}`,
+// and `team_id` appears at BOTH levels while the state fields appear only inside `team_info`. A
+// normalizer that picks on `res.team_id` therefore reads a blocked team as live — which is what this
+// gate exists to catch, and it caught it: gate D failed on the shape `teamInfo` originally chose.
 async function gateD(config, teamId) {
   if (!teamId) return note('D team/info shape', SKIP, 'needs --team');
   const info = await litellm.teamInfo(config, teamId);
@@ -98,9 +102,10 @@ async function gateD2(config, teamId) {
 }
 
 // E — is a key minted AFTER the block also covered? /team/block sets a boolean the auth path reads
-// per request (auth_checks.py:1478-1480), which is the difference between one call per project and a
-// standing sweep over every key. If a fresh key works while its team is blocked, the reconcile needs
-// the per-key fallback in src/litellm.js:111-124 and this service is a different shape.
+// per request. MEASURED 2026-12-10 on chart 1.109.1/lts: YES — a key minted under a blocked team was
+// refused with `Team=<id> is blocked`, so the team row is the guarantee and the per-key sweep in
+// src/litellm.js is the audit trail the requirement asks for, not the thing that stops the spend.
+// Re-run this on any proxy upgrade: the answer is what decides whether a missed key sweep can hurt.
 async function gateE(config, teamId) {
   if (!teamId || !flag('chat')) return note('E post-block mint covered', SKIP, 'needs --team --chat');
   const key = await mintKey(config, teamId);
@@ -159,20 +164,22 @@ async function gateC(config, teamId) {
   note('C unblock restores (HARD STOP)', ladder ? PASS : FAIL, `open=${!before.refused} blocked=${blocked.refused} restored=${!after.refused} (${after.detail})`);
 }
 
-// G — does /key/block accept the hash that /key/list returns? This build lists keys as hashes
-// (fleet-local/docs/TROUBLESHOOTING.md:718-724, item 27(a)), and the raw sk- values exist only at
-// mint time, so a per-key fallback can only be built out of hashes. Upstream says it accepts either
-// (key_management_endpoints.py:8838); this checks it.
+// G — does /key/block accept the hash that /key/list returns? MEASURED 2026-12-10: YES, and the
+// refusal lands inside a second (gate F observed 355ms). /key/list answers bare hash strings unless
+// return_full_object=true, and the raw sk- values exist only at mint time, so the sweep is built out
+// of hashes — which is also why src/litellm.js:keyRef exists: an identifier is safe to log and the
+// credential is not.
 async function gateG(config, teamId) {
   if (!teamId) return note('G key/block accepts hash', SKIP, 'needs --team');
-  const keys = await litellm.listKeysForTeam(config, teamId);
+  const { keys } = await litellm.listKeysForTeam(config, teamId);
   if (!keys.length) return note('G key/block accepts hash', MANUAL, 'no keys on the probe team; mint one with --chat');
+  const hash = keys[0].token;
   try {
-    await dial(config, '/key/block', { body: { key: keys[0] } });
-    await dial(config, '/key/unblock', { body: { key: keys[0] } }).catch(() => {});
-    note('G key/block accepts hash', PASS, `blocked and released ${keys[0].slice(0, 6)}… (hash, not a secret value)`);
+    await dial(config, '/key/block', { body: { key: hash } });
+    await dial(config, '/key/unblock', { body: { key: hash } }).catch(() => {});
+    note('G key/block accepts hash', PASS, `blocked and released ${litellm.keyRef(hash)}… (hash, not a secret value)`);
   } catch (err) {
-    note('G key/block accepts hash', isMissing(err) ? FAIL : MANUAL, `${err.path || '?'} -> ${err.status || err.code || err.name}: the fallback must then carry raw keys, which never leave mint time`);
+    note('G key/block accepts hash', isMissing(err) ? FAIL : MANUAL, `${err.path || '?'} -> ${err.status || err.code || err.name}: the sweep must then carry raw keys, which never leave mint time`);
   }
 }
 

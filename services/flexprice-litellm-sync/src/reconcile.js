@@ -16,7 +16,8 @@ const { describeError, isMissing } = require('./http');
 // THE RULE EVERY BRANCH OBEYS: an unreadable answer authorizes no write, in either direction.
 // That is why flexprice.verdict keeps `unknown` distinct from `exhausted` and why http.js orders
 // unreachable before missing — a vendor blip must not block a solvent org, and must not unblock a
-// broke one.
+// broke one. The same rule governs the per-key sweep below at the level of a single /key/list: the
+// team block is issued on the wallet's answer, and a key list that cannot be read writes no keys.
 //
 // The one deliberate asymmetry (fail-OPEN on transport, fail-SAFE on lifecycle): a read failure
 // does nothing, while a non-active org KEEPS its block even if its wallet shows credit. Blocking a
@@ -36,6 +37,16 @@ function newReport(config) {
     would_block: 0,
     would_unblock: 0,
     no_change: 0,
+    // The key sweep, one level below the team counters. Separate on purpose: a team-level
+    // `blocked: 1` is one /team/block call, and whoever reconciles these lines against LiteLLM's own
+    // audit rows must be able to tell that apart from nine key writes.
+    keys_seen: 0,
+    keys_blocked: 0,
+    keys_unblocked: 0,
+    keys_would_block: 0,
+    keys_would_unblock: 0,
+    keys_no_change: 0,
+    keys_skipped_foreign: 0,
     skipped_unknown: 0,
     skipped_foreign: 0,
     skipped_inactive: 0,
@@ -76,16 +87,102 @@ async function teamState(config, index, teamId) {
 // no third input to consult, because there is no stored intent — which is the point of a stateless
 // reconcile, and why the table has no "what was I planning to do" branch.
 //
-//   blocked by someone else  -> never touched, in either direction. This is the vendor guide's
-//                               "do not unblock keys that were blocked for another reason", and it
-//                               holds BEFORE the wallet is consulted, so a fraud block survives a
-//                               recharge.
-//   stop  (exhausted/negative) -> block if not already blocked.
-//   go    (available)          -> unblock if blocked OR merely marked (the residue case, which is
-//                                 a false attribution rather than an inert one — see litellm.hasMarker).
+//   blocked by someone else  -> never touched, in either direction — and neither are its keys.
+//                               This is the vendor guide's "do not unblock keys that were blocked
+//                               for another reason", and it holds BEFORE the wallet is consulted, so
+//                               a fraud block survives a recharge.
+//   stop  (exhausted/negative) -> block the team, then block every key of it that is live and not
+//                               somebody else's. The sweep runs even when the team was already
+//                               blocked: a key minted after that block is covered by the team row at
+//                               auth time, but it is not yet blocked under its own name, which is
+//                               what the requirement asks for.
+//   go    (available)          -> lift our keys first, then the team (see sweepKeys for why that
+//                               order is the one that cannot strand a key).
 //   unknown                    -> handled by the caller, which returns before reaching here.
 
-async function decideTeam(config, report, teamId, team, stop) {
+// --- the key sweep of one team -----------------------------------------------------------------
+//
+// Attribution per key, marker before block, block before unblock — the same discipline as the team
+// half, for the same reasons. `block` is the direction, not the action: true means "these keys
+// should be down", false means "the ones WE put down should come up".
+//
+// Returns false when the list could not be read. The two callers treat that differently, and the
+// difference is the point: at the block step the team row is already the guarantee (gate E), so a
+// failed read costs the sweep and nothing else; at the recovery step the team marker is the only
+// thing that made these keys findable, so clearing it on top of a failed read would strand the keys
+// under nobody's name.
+async function sweepKeys(config, report, teamId, block) {
+  let scan;
+  try {
+    scan = await litellm.listKeysForTeam(config, teamId);
+  } catch (err) {
+    fail(report, { team: teamId }, 'key_scan_failed', err);
+    return false;
+  }
+  if (scan.truncated) {
+    // "Block all active project keys" was not met, and a silent cap is how a sweep starts lying
+    // about that. Recorded as a failure so the tick is not readable as complete work.
+    fail(report, { team: teamId }, 'key_scan_truncated', new Error('key list page cap reached'));
+  }
+  report.keys_seen += scan.keys.length;
+  for (const key of scan.keys) {
+    // Never key.token itself: this ref is written into a log line and into report.errors, which
+    // /admin/tick hands back to whoever calls it.
+    const ref = litellm.keyRef(key.token);
+    const ours = litellm.hasMarker(key);
+    // The vendor rule, one level down, checked before the direction splits: a blocked key nobody
+    // authored is neither lifted on a recharge nor re-stamped with our marker on a stop.
+    if (key.blocked && !ours) {
+      report.keys_skipped_foreign += 1;
+      log.warn({ event: 'key_skipped_foreign', team: teamId, key: ref });
+      continue;
+    }
+    if (block) {
+      // Ours and already down. A LIVE key is the target here, marked or not: "all active project
+      // keys" is the requirement, and the marked-but-unblocked row is crash residue from the
+      // marker-first ordering, which this same branch now completes.
+      if (key.blocked) {
+        report.keys_no_change += 1;
+        continue;
+      }
+      if (report.mode === 'shadow') {
+        report.keys_would_block += 1;
+        log.info({ event: 'key_would_block', team: teamId, key: ref, marked_only: ours });
+        continue;
+      }
+      try {
+        await litellm.blockKey(config, key);
+        report.keys_blocked += 1;
+        log.info({ event: 'key_blocked', team: teamId, key: ref });
+      } catch (err) {
+        fail(report, { team: teamId, key: ref }, 'key_block_failed', err);
+      }
+      continue;
+    }
+    if (!key.blocked && !ours) {
+      report.keys_no_change += 1;
+      continue;
+    }
+    if (report.mode === 'shadow') {
+      report.keys_would_unblock += 1;
+      log.info({ event: 'key_would_unblock', team: teamId, key: ref, marked_only: !key.blocked });
+      continue;
+    }
+    try {
+      await litellm.unblockKey(config, key);
+      report.keys_unblocked += 1;
+      log.info({ event: 'key_unblocked', team: teamId, key: ref, marked_only: !key.blocked });
+    } catch (err) {
+      // The team unblock still runs after a failed key write, which leaves this key blocked under a
+      // marker that the team row no longer carries. That is a strand, not a leak — and listMarkedKeys
+      // is what finds it on the next tick, which is why the supplemental index exists.
+      fail(report, { team: teamId, key: ref }, 'key_unblock_failed', err);
+    }
+  }
+  return true;
+}
+
+async function decideTeam(config, report, teamId, team, stop, keyTeams = new Set()) {
   const blocked = litellm.isBlocked(team);
   const ours = litellm.isOurBlock(team);
   if (blocked && !ours) {
@@ -94,25 +191,39 @@ async function decideTeam(config, report, teamId, team, stop) {
     return;
   }
   if (stop) {
-    if (blocked) {
+    if (!blocked) {
+      if (report.mode === 'shadow') {
+        report.would_block += 1;
+        log.info({ event: 'would_block', team: teamId });
+      } else {
+        try {
+          await litellm.blockTeam(config, teamId);
+          report.blocked += 1;
+          log.info({ event: 'blocked', team: teamId });
+        } catch (err) {
+          // The team write is the guarantee; without it a per-key block would be a fleet of holes.
+          // Stop here and let the next tick retry rather than sweeping against a team that refused.
+          fail(report, { team: teamId }, 'block_failed', err);
+          return;
+        }
+      }
+    } else {
       report.no_change += 1;
-      return;
     }
-    if (report.mode === 'shadow') {
-      report.would_block += 1;
-      log.info({ event: 'would_block', team: teamId });
-      return;
-    }
-    try {
-      await litellm.blockTeam(config, teamId);
-      report.blocked += 1;
-      log.info({ event: 'blocked', team: teamId });
-    } catch (err) {
-      fail(report, { team: teamId }, 'block_failed', err);
-    }
+    await sweepKeys(config, report, teamId, true);
     return;
   }
-  if (!blocked && !litellm.hasMarker(team)) {
+  // A team that is neither blocked nor marked looks untouched, and for the team itself it is. The one
+  // thing that can still be ours underneath is a key this service blocked, left by a partial failure
+  // or by a human who lifted the team row — which is exactly what keyTeams (src/litellm.js:listMarkedKeys)
+  // is able to say, and the only reason this branch consults it.
+  const untouched = !blocked && !litellm.hasMarker(team);
+  if (untouched && !keyTeams.has(teamId)) {
+    report.no_change += 1;
+    return;
+  }
+  if (!(await sweepKeys(config, report, teamId, false))) return;
+  if (untouched) {
     report.no_change += 1;
     return;
   }
@@ -132,7 +243,16 @@ async function decideTeam(config, report, teamId, team, stop) {
 
 // Reconcile ONE org, both directions. Returns the outcome name so the caller can count orgs rather
 // than guess from counters.
-async function applyOrg(config, orgId, index, report, pool) {
+async function applyOrg(config, orgId, index, report, pool, keyTeams = new Set()) {
+  // An alert-derived org id has not passed the route's shape check, and `orgs.id = $1` with a
+  // non-uuid is a Postgres 22P02, not an empty result: MEASURED 2026-12-10, two customers whose
+  // external_id was a bare name turned every tick into org_failed. A spelling that is not a fleet
+  // org uuid is therefore an unknown org, which is what the route already says.
+  if (!db.isOrgUuid(orgId)) {
+    report.skipped_unknown += 1;
+    log.warn({ event: 'skipped_unknown', org: String(orgId).slice(0, 40), why: 'not_an_org_uuid' });
+    return 'unknown';
+  }
   const status = await db.orgStatus(pool, orgId);
   if (!status) {
     report.skipped_unknown += 1;
@@ -170,7 +290,7 @@ async function applyOrg(config, orgId, index, report, pool) {
       log.warn({ event: 'skipped_unknown', org: orgId, team: teamId, why: 'no_team' });
       continue;
     }
-    await decideTeam(config, report, teamId, team, stop);
+    await decideTeam(config, report, teamId, team, stop, keyTeams);
   }
   return stop ? 'stop' : 'go';
 }
@@ -220,14 +340,33 @@ async function detectOrgIds(config, report, pool) {
   return [...orgIds].slice(0, config.maxOrgsPerTick);
 }
 
-// Orgs owning a team this service blocked — the recovery half of the candidate list, answered
-// without a state table by asking LiteLLM whose metadata carries our marker.
+// The teams with a key this service blocked, read from LiteLLM rather than from a table it does not
+// have. One paged call, and its failure costs only the extra safety net: the team-marker index below
+// still runs, so a /key/list that cannot be reached must not fail the pass — a missing net is a
+// skipped recovery, which is the direction that cannot hurt a paying org.
+async function markedKeyTeams(config) {
+  const teams = new Set();
+  try {
+    for (const key of await litellm.listMarkedKeys(config)) if (key.team) teams.add(key.team);
+  } catch (err) {
+    log.warn({ event: 'key_index_failed', err });
+  }
+  return teams;
+}
+
+// Orgs owning a block this service authored — the recovery half of the candidate list, answered
+// without a state table by asking LiteLLM whose metadata carries our marker. Two sources, unioned:
+// the team rows (the primary index, and the one that also finds marked-but-unblocked residue) and
+// the blocked keys carrying our marker, which is the only way to find a key whose team row has since
+// been cleaned by someone else.
 async function recoverOrgIds(config, index, report, pool) {
+  const keyTeams = await markedKeyTeams(config);
   const ours = [...index.entries()].filter(([, team]) => litellm.isOurBlock(team)).map(([teamId]) => teamId);
-  if (!ours.length) return [];
-  const orgByTeam = await db.orgIdsForTeams(pool, ours);
+  const teamIds = [...new Set([...ours, ...keyTeams])];
+  if (!teamIds.length) return { orgIds: [], keyTeams };
+  const orgByTeam = await db.orgIdsForTeams(pool, teamIds);
   const orgIds = new Set();
-  for (const teamId of ours) {
+  for (const teamId of teamIds) {
     const orgId = orgByTeam.get(teamId);
     if (orgId) orgIds.add(orgId);
     else {
@@ -237,7 +376,7 @@ async function recoverOrgIds(config, index, report, pool) {
       log.warn({ event: 'skipped_unknown', team: teamId, why: 'no_org_for_team' });
     }
   }
-  return [...orgIds];
+  return { orgIds: [...orgIds], keyTeams };
 }
 
 // --- the pass --------------------------------------------------------------------------------
@@ -265,12 +404,14 @@ async function runPass(config, deps = {}) {
   report.teams_seen = index.size;
 
   let candidates;
+  let keyTeams = new Set();
   try {
     const [detected, recovering] = await Promise.all([
       detectOrgIds(config, report, pool),
       recoverOrgIds(config, index, report, pool),
     ]);
-    candidates = [...new Set([...detected, ...recovering])];
+    candidates = [...new Set([...detected, ...recovering.orgIds])];
+    keyTeams = recovering.keyTeams;
   } catch (err) {
     log.error({ event: 'tick_failed', stage: 'candidates', err });
     return { ...report, action: 'failed', reason: 'flexprice_unreachable', error: describeError(err) };
@@ -279,7 +420,7 @@ async function runPass(config, deps = {}) {
 
   for (const orgId of candidates) {
     try {
-      await applyOrg(config, orgId, index, report, pool);
+      await applyOrg(config, orgId, index, report, pool, keyTeams);
     } catch (err) {
       fail(report, { org: orgId }, 'org_failed', err);
     }
@@ -299,7 +440,7 @@ async function syncOrg(config, orgId, deps = {}) {
     return { ...report, org: orgId, action: 'skipped', reason: 'mode_off' };
   }
   const index = await buildIndex(config);
-  const outcome = await applyOrg(config, orgId, index, report, pool);
+  const outcome = await applyOrg(config, orgId, index, report, pool, await markedKeyTeams(config));
   report.org = orgId;
   report.outcome = outcome;
   report.action = config.mode === 'shadow' ? 'shadow' : 'applied';
@@ -336,6 +477,8 @@ module.exports = {
   syncOrg,
   applyOrg,
   decideTeam,
+  sweepKeys,
+  markedKeyTeams,
   detectOrgIds,
   recoverOrgIds,
 };

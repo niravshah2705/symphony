@@ -304,6 +304,17 @@ test('the platform SPA CSP covers every origin it loads, including the injected 
   assert.ok(directives['script-src'].includes("'unsafe-inline'"));
   assert.ok(directives['connect-src'].length, 'the gateway origin must be reachable');
 
+  // The Fleet control-plane view fetches `window.__FLEET_BFF__`, a hostname injected at
+  // publish time from the FLEET_INGRESS_HOSTNAME repo var, so the CSP cannot enumerate it
+  // and a static header has to carry the first-party wildcard. Without it the browser
+  // refuses before the request leaves the tab: "Refused to connect because it violates
+  // the document's Content Security Policy", which the view renders as the generic
+  // "could not be reached" panel — and nothing reaches Envoy, so no server log shows it.
+  assert.ok(
+    hostAllowed('fleet.archagentix.com', directives['connect-src']),
+    'connect-src must allow the fleet control-plane front, or the Fleet tab is unreachable'
+  );
+
   // Calls capture the microphone and the screen. A Permissions-Policy copied from
   // the marketing target would silently break public/js/views/calls.js.
   const firebase = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
