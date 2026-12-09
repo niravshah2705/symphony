@@ -2835,6 +2835,41 @@ jobs:
           fi
           echo "node pool $POOL has $READY Ready node(s)"
 
+      - name: Mint the install-time Langfuse credentials
+        if: env.STACK_ENABLED == 'true' && env.LANGFUSE_ENABLED == 'true'
+        run: |
+          set -euo pipefail
+          # Four of the eight keys in `langfuse-stores` belong to this install and to nothing
+          # else: the bcrypt salt, the field encryption key, the NextAuth secret and the bootstrap
+          # admin password. They are OWNERLESS — no external system issues them, and nothing
+          # outside this cluster ever presents them — so this step may create them. That is the
+          # whole test, and it is why the mirrors below still refuse to mint: a LiteLLM master key
+          # or a ClickHouse password generated here would be a permanently invalid credential that
+          # reads as a healthy deployment.
+          #
+          # Create-only, forever. Langfuse derives stored payloads with the salt and encrypts with
+          # the encryption key on first boot, so a second mint would not rotate anything — it would
+          # make the existing data unreadable while every probe still passed. Hence: read first,
+          # and only an ABSENT container gets a version. Shapes match fleet-local's installer
+          # (fleet-local/scripts/20-langfuse.sh:17-20) so kind and GKE hold the same formats.
+          mint_if_absent() { # <container> <generator argv…>
+            local name="$1"; shift
+            if gcloud secrets versions access latest --secret="$name" --project "$PROJECT_ID" >/dev/null 2>&1; then
+              echo "  $name: kept (a version exists; re-minting would orphan stored payloads)"
+              return
+            fi
+            # `$(…)` strips the generator's trailing newline, so the stored value is the secret
+            # and nothing else. The value goes straight from the pipe into the API.
+            printf '%s' "$("$@")" | gcloud secrets versions add "$name" --data-file=/dev/stdin \
+              --project "$PROJECT_ID" >/dev/null
+            echo "  $name: minted version 1 (read with: gcloud secrets versions access latest --secret=$name --project $PROJECT_ID)"
+          }
+          echo "Minting the ownerless four, absent-only:"
+          mint_if_absent langfuse-salt openssl rand -base64 32
+          mint_if_absent langfuse-encryption-key openssl rand -hex 32
+          mint_if_absent langfuse-nextauth-secret openssl rand -base64 32
+          mint_if_absent langfuse-admin-password openssl rand -base64 24
+
       - name: Mirror the Secret Manager values into the cluster
         env:
           # Key -> container, exactly the pairing this root emits as

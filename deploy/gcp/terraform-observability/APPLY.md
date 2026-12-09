@@ -388,6 +388,7 @@ authoritative:
 | `OBSERVABILITY_LANGFUSE_ENABLED` | `var.langfuse_enabled` | §11; also which steps of that section run |
 | `OBSERVABILITY_LANGFUSE_NAMESPACE` / `OBSERVABILITY_LANGFUSE_SECRET_NAME` | `var.langfuse_namespace` / `var.langfuse_stores_secret_name` | defaults `langfuse` / `langfuse-stores`, and the Secret name must equal what `values/langfuse/base.yaml` references |
 | `OBSERVABILITY_LANGFUSE_CONSOLE_URL` | `var.langfuse_console_url` | only when an operator fronted the console; unset keeps the port-forward shape (§11) |
+| `OBSERVABILITY_LANGFUSE_ADMIN_EMAIL` | `var.langfuse_admin_email` | required with the flag on: it is `LANGFUSE_INIT_USER_EMAIL`, the only account headless provisioning creates, and `langfuse.tf` refuses a plan without it (§11) |
 
 The job above is the only CI writer of the *plane*. The pool itself has a second, manual runbook —
 `.github/workflows/observability-nodepools.yml`, the telemetry twin of
@@ -443,8 +444,10 @@ repository variable that §5 tells you to read off `terraform output -raw otel_o
 
 ## 11. Langfuse, if you self-host it
 
-`var.langfuse_enabled = false` is the default, and this fleet runs with it false: the agents' traces go
-to the hosted project through the sidecar's `/langfuse` route. Turning it on puts a second Langfuse on
+`var.langfuse_enabled = false` is the module default. The code cannot know whether a given fleet turns
+it on: that is repository variable `OBSERVABILITY_LANGFUSE_ENABLED`, and `terraform.tfvars` is not
+committed here (the variable table in §10 is what a deployed stack is assembled from). Turning the flag
+on puts a second Langfuse on
 the platform — in-cluster, on the same pool as the rest of the plane, in its own namespace — and it is
 worth being explicit about which consumer that serves, because it does not serve all of them. The
 README's "two conveyances, one vocabulary" applies here: the OTLP sink and the Analytics reads are two
@@ -459,13 +462,20 @@ creates its own schema inside them on first boot (Prisma migrations plus `autoMi
 unreachable host is not a slow install — it is `helm_release.langfuse` spending its 15-minute atomic
 window and rolling back, leaving a bucket and a GSA behind.
 
-**Three prerequisites before the flag does anything.** Two are things the plan cannot see, because
-Terraform declares names:
+**Three prerequisites before the flag does anything.** One is automated and two are not:
 
 1. the four containers this root owns (`langfuse-salt`, `langfuse-encryption-key`,
-   `langfuse-nextauth-secret`, `langfuse-admin-password`) exist but arrive empty — seed them the way §2
-   seeds the Grafana pair. They are install-time values: Langfuse reads the salt and encryption key on
-   the first boot and a rotated salt invalidates what was already stored.
+   `langfuse-nextauth-secret`, `langfuse-admin-password`) arrive empty, because Terraform declares
+   names and never a value. The reconcile job mints them for you — the `Mint the install-time Langfuse
+   credentials` step runs between the container pass and the mirror, **absent-only**: a container that
+   already has a version is kept, because Langfuse encrypts stored payloads with the salt and the
+   encryption key on first boot and a re-mint would make that data unreadable while every probe still
+   passed. These four are the plane's only mintable credentials precisely because nothing outside this
+   cluster ever presents them; every other key in the fleet is issued elsewhere and stays a mirror.
+   Read the admin password back for the first login with
+   `gcloud secrets versions access latest --secret=langfuse-admin-password --project <project>`.
+   Applying by hand, mint the same shapes `fleet-local/scripts/20-langfuse.sh:17-20` uses and seed them
+   the way §2 seeds the Grafana pair (`openssl rand -base64 32` / `-hex 32` / `-base64 32` / `-base64 24`).
 2. the four mirrors must have an enabled version in the *other* root's container:
    `fleet-postgres-password`, `flexprice-clickhouse-password`, and both halves of the project pair
    (`langfuse-public-key`, `langfuse-secret-key`). The mirror step fails naming the container, which is
