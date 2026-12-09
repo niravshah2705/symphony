@@ -43,8 +43,16 @@ locals {
   langfuse_fqdn            = "${local.langfuse_web_service}.${var.langfuse_namespace}.svc.cluster.local"
   langfuse_url             = "http://${local.langfuse_fqdn}:${local.langfuse_web_port}"
   langfuse_gsa_account_id  = "langfuse-sa"
-  langfuse_bucket          = var.langfuse_gcs_bucket != "" ? var.langfuse_gcs_bucket : "${var.project_id}-langfuse"
-  langfuse_gcs_location    = var.langfuse_gcs_location != "" ? var.langfuse_gcs_location : var.region
+  # Guarded, because a `locals` block is evaluated whether or not the install exists: the flag's
+  # own resource is `count = var.langfuse_enabled ? 1 : 0`, and with the flag off an unguarded
+  # `[0]` anywhere in this block is `Invalid index: google_service_account.langfuse is empty tuple`
+  # at PLAN time — a fleet that never turned the feature on cannot deploy the plane. outputs.tf
+  # gets away with the same index because it guards inside one conditional expression, which IS
+  # short-circuited; a reference crossing two nodes is not. Empty is legal here: this string is
+  # substituted into a values file nothing renders when the flag is off.
+  langfuse_gsa_email    = var.langfuse_enabled ? google_service_account.langfuse[0].email : ""
+  langfuse_bucket       = var.langfuse_gcs_bucket != "" ? var.langfuse_gcs_bucket : "${var.project_id}-langfuse"
+  langfuse_gcs_location = var.langfuse_gcs_location != "" ? var.langfuse_gcs_location : var.region
 
   # The @@TOKEN@@ substitution for values/langfuse/base.yaml, in the root's one legal shape: an
   # explicit nested replace() chain (kps.tf:27 states why — Terraform's native syntax has no lambda
@@ -83,7 +91,7 @@ locals {
             ),
             "@@NEXTAUTH_URL@@", var.langfuse_console_url
           ),
-          "@@GSA_EMAIL@@", google_service_account.langfuse[0].email
+          "@@GSA_EMAIL@@", local.langfuse_gsa_email
         ),
         "@@SA_NAME@@", local.langfuse_service_account
       ),
