@@ -75,6 +75,32 @@ def callback_chain(text):
     return None
 
 
+def top_level_block(text, key):
+    """The indented body of a top-level `key:` list, or None when the file has no such key.
+
+    Enough of a YAML reader for this one job: the tests below compare list MEMBERSHIP between
+    the two values files, and PyYAML is not in this toolchain.
+    """
+    body, inside = [], False
+    for line in text.splitlines():
+        if re.match(r"^" + key + r":\s*(#.*)?$", line):
+            inside = True
+            continue
+        if inside:
+            if line.strip() and not line.startswith((" ", "\t")):
+                break
+            body.append(line)
+    return body if inside else None
+
+
+def list_items(lines):
+    """Every entry a Helm list-merge would keep: `- name: X`, `- X`, and each mountPath."""
+    text = "\n".join(lines)
+    return (set(re.findall(r"^\s*-\s+name:\s*(\S+)", text, re.M))
+            | set(re.findall(r"^\s*-\s+(\S+)\s*$", text, re.M))
+            | set(re.findall(r"mountPath:\s*(\S+)", text)))
+
+
 class TestFlagParity(unittest.TestCase):
     def test_both_values_files_declare_the_same_flags_with_the_same_values(self):
         base, patch = env_flags(read(BASE)), env_flags(read(PATCH))
@@ -153,6 +179,44 @@ class TestFlagParity(unittest.TestCase):
         script = read(os.path.join(HERE, "..", "..", "scripts", "30-litellm.sh"))
         self.assertIn("create secret generic litellm-usage-gate", script)
         self.assertIn("--from-literal=token=", script)
+
+
+    def test_the_patch_repeats_every_list_the_base_declares(self):
+        # envVars and proxy_config are MAPS, so Helm merges them and the patch only has to add
+        # keys. volumes / volumeMounts / environmentSecrets are LISTS, so a merge REPLACES them:
+        # under `--reuse-values -f values-patch.yaml` the release keeps only what the PATCH names,
+        # and values-base is never read. The wallet gate shipped into exactly this trap — its
+        # bearer flag was in the patch, its volume was not — and it was silent: the Deployment
+        # reported USAGE_GUARDRAIL_API_TOKEN_FILE, nothing was mounted at that path, the hook
+        # sent no bearer, every gate read answered 401, and fail_mode=open let the call through.
+        base, patch = read(BASE), read(PATCH)
+        for key in ("volumes", "volumeMounts", "environmentSecrets"):
+            self.assertIsNotNone(top_level_block(base, key),
+                                 f"{key} is not a top-level list in values-base.yaml")
+            block = top_level_block(patch, key)
+            self.assertIsNotNone(
+                block,
+                f"{key} is declared in values-base.yaml only, so an upgrade through the patch "
+                f"drops the release's whole {key} list back to whatever the chart defaults to")
+            missing = list_items(top_level_block(base, key)) - list_items(block)
+            self.assertEqual(
+                sorted(missing), [],
+                f"{key}: {sorted(missing)} exist in the base but not the patch, so --reuse-values "
+                f"removes them from the running release")
+
+
+    def test_the_bearer_mint_strips_nothing_and_adds_nothing(self):
+        # The other half of the 401 this chain can hide. `openssl rand -hex 32 | base64` encodes
+        # openssl's own trailing newline (`tr -d '\n'` afterwards only unwraps base64's line
+        # folding), so the Secret holds 65 bytes while the guardrail presents the stripped 64 it
+        # reads from its file. Both installer branches must produce the same shape.
+        script = read(os.path.join(HERE, "..", "..", "scripts", "50-bff-spa.sh"))
+        mints = [ln.strip() for ln in script.splitlines()
+                 if "FLEET_USAGE_GATE_TOKEN" in ln and "base64" in ln and "jsonpath" not in ln]
+        self.assertTrue(mints, "scripts/50-bff-spa.sh no longer mints the gate bearer")
+        for line in mints:
+            self.assertIn("printf '%s'", line,
+                          f"this mint stores a trailing newline: {line}")
 
 
 class TestHarnessVocabulary(unittest.TestCase):

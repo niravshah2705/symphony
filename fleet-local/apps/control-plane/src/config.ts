@@ -114,7 +114,12 @@ export const config = {
   // FLEET_PROVISIONER_TOKEN, which opened the kubectl/helm exec route the retired fleet edge
   // delegated to; the reason survives the caller — the guardrail pod is one model-generated
   // code can reach, so this token must never gain cluster-admin verbs.
-  usageGateToken: opt('FLEET_USAGE_GATE_TOKEN', ''),
+  // `.trim()` because this value crosses a Secret and every path that writes one can add a
+  // trailing newline: `openssl rand -hex 32 | base64` encodes openssl's own, and the guardrail
+  // strips the file it reads (`open(...).read().strip()`). A 65-byte expectation against a
+  // 64-byte presentation is a 401 on every read, which fail_mode=open renders as a healthy
+  // fleet with no gate at all.
+  usageGateToken: opt('FLEET_USAGE_GATE_TOKEN', '').trim(),
 
   // fleet_control lives on the shared flexprice postgres (db created in P0).
   databaseUrl: req('FLEET_DATABASE_URL'),
