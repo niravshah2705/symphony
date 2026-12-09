@@ -684,9 +684,9 @@ false, so every resource in the file plans to zero diff.
 
 Step 1 is part of `deploy/gcp/bootstrap.sh` (sections 6b + 7): it derives the origin from the
 project number and region, and the CORS array from `SPA_ORIGIN` + `FIREBASE_CUSTOM_DOMAIN`,
-then stages everything with `FLEET_BFF_ENABLED=false`. Two things are deliberately left off
-there: the step-2 switches (they create an L4 ILB and a private DNS zone) and `FLEET_BFF_URLS`
-(every value is an address the script cannot observe). To do step 1 by hand instead:
+then stages everything with `FLEET_BFF_ENABLED=false`, including step 2 written as false. What it
+does not write is `FLEET_BFF_URLS`: every value there is an address the script cannot observe.
+To do step 1 by hand instead:
 
 ```bash
 # 1. Stage the inputs. None of these creates anything while FLEET_BFF_ENABLED stays false.
@@ -702,12 +702,15 @@ gh variable set FLEET_BFF_URLS               --body '{"FLEET_PROVISIONER_URL":"h
 # FLEET_BFF_SWEEP_SCHEDULES, FLEET_BFF_SECRETS_FIRESTORE_PROJECT.
 
 # 2. The fronts the edge dials. Both roots need the same pair of switches, and the DNS facts
-#    are module defaults (zone fleet-internal, suffix fleet.internal.). A repo-variable change
-#    does not select those jobs by itself — the path filters only see terraform edits — so run
-#    them explicitly after setting the switches:
+#    are module defaults (zone fleet-internal, suffix fleet.internal.). bootstrap.sh stages
+#    both as false — same as the roots' own defaults, so the switch is visible in the repo
+#    instead of absent from it. Flip them here, not earlier: each front is an L4 internal
+#    load balancer plus a reserved VIP, and the DNS half is a private zone on the VPC.
+#    A repo-variable change does not select those jobs by itself — the path filters only see
+#    terraform edits — so run them explicitly after setting the switches:
 #      gh workflow run deploy.yml -f gke_reconcile=true -f flexprice_reconcile=true
-gh variable set INTERNAL_FRONTS_ENABLED      --body "true"
-gh variable set INTERNAL_DNS_ENABLED         --body "true"
+gh variable set INTERNAL_FRONTS_ENABLED      --body "false"   # flip to true with the inventory below checked
+gh variable set INTERNAL_DNS_ENABLED         --body "false"   # flip to true together with the fronts
 
 # 3. The DSN. Terraform creates the secret ids from fleet_bff_secret_ids but never a version,
 #    and the pre-apply gate refuses to roll an edge that mounts an empty one.

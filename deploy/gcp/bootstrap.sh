@@ -42,8 +42,8 @@
 #   derived from the service name, project number and region) / FLEET_BFF_ALLOWED_ORIGINS
 #   (JSON array; derived from SPA_ORIGIN + FIREBASE_CUSTOM_DOMAIN) / FLEET_BFF_URLS /
 #   FLEET_BFF_AUTH_PROJECT_ID / FLEET_BFF_GOOGLE_CLIENT_ID / VPC_NETWORK (default) /
-#   VPC_SUBNET (substrate-subnet) / INTERNAL_FRONTS_ENABLED / INTERNAL_DNS_ENABLED —
-#   all for the hosted fleet edge, which stays dark (FLEET_BFF_ENABLED=false); see
+#   VPC_SUBNET (substrate-subnet) / INTERNAL_FRONTS_ENABLED (false) / INTERNAL_DNS_ENABLED
+#   (false) — all for the hosted fleet edge, which stays dark (FLEET_BFF_ENABLED=false); see
 #   "Hosted fleet edge" in docs/GCP_DEPLOY.md.
 set -euo pipefail
 
@@ -266,6 +266,11 @@ FLEET_BFF_ALLOWED_ORIGINS="${FLEET_BFF_ALLOWED_ORIGINS:-[${edge_origins}]}"
 FLEET_BFF_AUTH_PROJECT_ID="${FLEET_BFF_AUTH_PROJECT_ID:-$PROJECT_ID}"
 VPC_NETWORK="${VPC_NETWORK:-default}"
 VPC_SUBNET="${VPC_SUBNET:-substrate-subnet}"
+# Staged false and left false: each front is an L4 internal load balancer plus a reserved VIP,
+# and the DNS switch is a private zone on the VPC. Both match the roots' own defaults, so
+# writing them makes the switch visible in the repo instead of absent from it.
+INTERNAL_FRONTS_ENABLED="${INTERNAL_FRONTS_ENABLED:-false}"
+INTERNAL_DNS_ENABLED="${INTERNAL_DNS_ENABLED:-false}"
 
 # --- 7. GitHub repo secrets + variables -------------------------------------
 if command -v gh >/dev/null 2>&1; then
@@ -307,10 +312,8 @@ if command -v gh >/dev/null 2>&1; then
   gh variable set VPC_NETWORK                 --repo "$REPO" --body "$VPC_NETWORK"
   gh variable set VPC_SUBNET                  --repo "$REPO" --body "$VPC_SUBNET"
   [ -n "${FLEET_BFF_GOOGLE_CLIENT_ID:-}" ] && gh variable set FLEET_BFF_GOOGLE_CLIENT_ID --repo "$REPO" --body "$FLEET_BFF_GOOGLE_CLIENT_ID" || true
-  # The internal fronts and the fleet.internal zone create resources (an L4 ILB each and
-  # a private DNS zone), so they are forwarded only when the operator names them.
-  [ -n "${INTERNAL_FRONTS_ENABLED:-}" ] && gh variable set INTERNAL_FRONTS_ENABLED --repo "$REPO" --body "$INTERNAL_FRONTS_ENABLED" || true
-  [ -n "${INTERNAL_DNS_ENABLED:-}" ]    && gh variable set INTERNAL_DNS_ENABLED    --repo "$REPO" --body "$INTERNAL_DNS_ENABLED" || true
+  gh variable set INTERNAL_FRONTS_ENABLED     --repo "$REPO" --body "$INTERNAL_FRONTS_ENABLED"
+  gh variable set INTERNAL_DNS_ENABLED        --repo "$REPO" --body "$INTERNAL_DNS_ENABLED"
   echo "  edge origin: $FLEET_BFF_PUBLIC_ORIGIN (enable with gh variable set FLEET_BFF_ENABLED --repo $REPO --body true)"
   echo "  set (FIREBASE_API_KEY is NOT needed — Terraform derives it from the web app)"
 else
@@ -325,6 +328,7 @@ else
   echo "        FLEET_BFF_ALLOWED_ORIGINS=$FLEET_BFF_ALLOWED_ORIGINS FLEET_BFF_AUTH_PROJECT_ID=$FLEET_BFF_AUTH_PROJECT_ID"
   [ -n "${FLEET_BFF_URLS:-}" ] && echo "        FLEET_BFF_URLS=$FLEET_BFF_URLS"
   echo "        VPC_NETWORK=$VPC_NETWORK VPC_SUBNET=$VPC_SUBNET"
+  echo "        INTERNAL_FRONTS_ENABLED=$INTERNAL_FRONTS_ENABLED INTERNAL_DNS_ENABLED=$INTERNAL_DNS_ENABLED"
 fi
 
 # --- 8. Import seeded secrets into TF state (so first `git push` applies clean)
@@ -377,7 +381,8 @@ THREE manual steps remain:
 Then deploy: push to main. For the FIRST run, trigger it with all images built:
   gh workflow run deploy.yml -f deploy_all=true --repo ${REPO}
 
-The hosted fleet edge is staged but DARK (variable FLEET_BFF_ENABLED=false, origin
+The hosted fleet edge is staged but DARK (FLEET_BFF_ENABLED=false, plus
+INTERNAL_FRONTS_ENABLED=false / INTERNAL_DNS_ENABLED=false, origin
 ${FLEET_BFF_PUBLIC_ORIGIN}); enabling it is an operator decision with its own
 preconditions — see "Hosted fleet edge" in docs/GCP_DEPLOY.md.
 ────────────────────────────────────────────────────────────────────────────
