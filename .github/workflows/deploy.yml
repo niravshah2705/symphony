@@ -2614,10 +2614,14 @@ jobs:
           # "failed to discover API for this object".
           # shellcheck disable=SC2086
           terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} -target=helm_release.kps
-          kubectl -n "$OBS_NAMESPACE" wait --for=condition=Established --timeout=300s \
-            crd/prometheusrules.monitoring.coreos.org \
-            crd/servicemonitors.monitoring.coreos.org \
-            crd/podmonitors.monitoring.coreos.org
+          # The API group is monitoring.coreos.COM — the same string alerts.tf's PrometheusRule
+          # carries as apiVersion. A ".org" here is the worst kind of typo: the release is healthy,
+          # the CRDs are Established, and the wait fails with NotFound, so the job dies before Plan
+          # and leaves one of the five releases installed with nothing wrong reported about it.
+          kubectl wait --for=condition=Established --timeout=300s \
+            crd/prometheusrules.monitoring.coreos.com \
+            crd/servicemonitors.monitoring.coreos.com \
+            crd/podmonitors.monitoring.coreos.com
 
       - name: Plan
         working-directory: ${{ env.OBS_TF_DIR }}

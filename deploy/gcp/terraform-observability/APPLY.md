@@ -303,6 +303,7 @@ Fleet / Actor sessions panel 4 shows the same age in the UI, with the thresholds
 | `up` has no series for a job you created a monitor for | the monitor's labels do not equal `var.monitor_selector_labels` | `values/kps/base.yaml`'s selector block |
 | Grafana panels say "no data" while the store is healthy | the datasource URL was built from a release name that is not `fullnameOverride`, or a token survived substitution | `main.tf`'s `kps_release_name` comment, `dashboards.tf` |
 | `Error: failed to discover API for this object` on the PrometheusRule | the operator's CRDs are not registered yet — §4's two-phase apply | `alerts.tf` |
+| `helm_release.kps` reported `Creation complete` and the job still died at the CRD wait with `customresourcedefinitions… "…monitoring.coreos.org" not found` | the wait names the wrong API group: the stack's group is `monitoring.coreos.com`, so the object is NotFound no matter how healthy the release is, and the run stops between the operator pass and the plan pass | `Install the operator and wait for its CRDs` in `.github/workflows/deploy.yml` |
 | The judge is scored nothing and logs nothing | `grpcApi` is disabled on purpose and `OPENAI_BASE_URL` is empty (the image's default is api.openai.com, which the plane's egress does not allow) | `agentevals.tf`, `var.agentevals_model_base_url` |
 | Ingress has no address | the L7 addon: `gke.tf`'s `addons_config` does not disable it, so `gce-internal` should exist — `kubectl get ingressclass` decides, and its absence means the object syncs nothing | `agentevals.tf` |
 
