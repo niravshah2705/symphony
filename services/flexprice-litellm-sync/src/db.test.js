@@ -150,3 +150,12 @@ test('an unlock failure is passed to release() so the connection is destroyed', 
   await assert.rejects(() => db.withLock(pool, 725, async () => 'value'), /connection reset/);
   assert.equal(pool.calls.find((c) => c.sql === 'RELEASE').err, 'connection reset');
 });
+
+// The shape exists because a uuid column answers a non-uuid with error 22P02, not with no rows.
+test('isOrgUuid accepts only what the uuid column will accept', () => {
+  assert.equal(db.isOrgUuid('6174fbea-89cb-4c94-bf82-c9081cff54d7'), true);
+  assert.equal(db.isOrgUuid('6174FBEA-89CB-4C94-BF82-C9081CFF54D7'), true);
+  for (const bad of ['verify-wallet-tmp', 'litellm-org:6174fbea-89cb-4c94-bf82-c9081cff54d7', '', null, undefined, '6174fbea-89cb-4c94-bf82-c9081cff54d7; drop table orgs']) {
+    assert.equal(db.isOrgUuid(bad), false, JSON.stringify(bad));
+  }
+});

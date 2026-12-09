@@ -33,8 +33,10 @@ function tokenAccepted(config, header) {
 
 // The org id doubles as the Flexprice external customer id, since customerId() is the identity
 // function. Pinning the shape rejects a `litellm-org:<uuid>` spelling outright rather than
-// forwarding it into a lookup that 404s and reports forever as "balance unknown".
-const ORG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// forwarding it into a lookup that 404s and reports forever as "balance unknown". The same
+// predicate guards the alert-derived ids inside the reconcile (src/db.js:ORG_ID), because there a
+// non-uuid does not 404 — it errors the query.
+const ORG_ID = db.ORG_ID;
 
 function createApp(options = {}) {
   const config = options.config || loadConfig();
@@ -110,11 +112,16 @@ function createApp(options = {}) {
         const v = await flexprice.verdict(config, orgId);
         return { org: orgId, state: v.state, balance: v.balance, why: v.why };
       }));
+      // A block now has two levels, so the operator's question has two answers. Counted, never
+      // listed: a key identifier has no business in a response body, and the marker is what makes
+      // each of these rows attributable to this service. `null` is "could not ask", not "none".
+      const markedKeys = await litellm.listMarkedKeys(config).catch(() => null);
       return res.json({
         mode: config.mode,
         detect: config.detect,
         blocked_teams: teams,
         wallets: verdicts,
+        blocked_keys: markedKeys === null ? null : markedKeys.length,
         // Teams blocked by someone else: this service neither counts nor touches them, and saying
         // so in the payload is what lets an operator tell "sync is working" from "nothing is mine".
         foreign_blocked: rows.filter((t) => litellm.isBlocked(t) && !litellm.isOurBlock(t)).length,

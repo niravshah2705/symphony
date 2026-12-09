@@ -4,6 +4,59 @@ All notable changes to Software Factory (tech-symphony). Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project is not yet
 tagged by semver, so entries are grouped by the date they landed on `main`.
 
+## 2026-12-10
+
+### Added
+
+- **Per-project-key blocking in the wallet-block worker**
+  `services/flexprice-litellm-sync`: a stop now blocks **every active key of every project team**
+  of the org, not only the team row, and lifts the ones it authored on a recharge. The team block was
+  already the thing that refuses a call (`/team/block` is read per request, and the measured gate E
+  confirms a key minted *after* the block is refused too), so this is the requirement's own wording —
+  "block all active project keys" — plus the console-level truth that a blocked org's key rows read
+  as blocked. Attribution moved down with it: the same `fleet_block_reason=org_wallet_zero` marker
+  now rides each key's metadata, so a key a human blocked for fraud survives a recharge exactly as a
+  fraud-flagged team does, and `key_skipped_foreign` is what says so. Four measured facts about this
+  LiteLLM build shaped the reads, each one a way to fail while reporting success: `/key/list`
+  defaults to `size=10` (an un-paged sweep of an eleven-key project blocks ten and says nothing), it
+  answers bare hash strings unless `return_full_object=true` (no `blocked`, no `metadata`, so no
+  attribution), `/key/block` + `/key/unblock` accept the **hash** (refusal lands in ~355 ms, so no
+  cache holds a block open), and `/key/update`'s `metadata` replaces the stored object wholesale —
+  hence `writeKeyMarker` merges against a `/key/info` read, the same discipline as the team half, or
+  it would erase the `fleet_org`/`fleet_project` pair the usage guardrail resolves an org from.
+  Recovery needed a second index too: `/key/list?status=revoked` is a cross-team read of blocked keys
+  carrying our marker, which is the only way to find a key whose *team* row has since been cleaned by
+  hand — otherwise the team marker is the sole index, and a human editing that row strands the keys
+  underneath it forever. Ordering, both directions, mirrors `blockTeam`: marker then block, unblock
+  then clear. A failed `/key/list` costs the sweep and nothing else in the block direction (the team
+  row is the guarantee), and authorizes **no** write in the recovery direction, because clearing the
+  marker on top of an unreadable list is how a block loses its author. The tick report carries a
+  separate `keys_*` counter family beside the team ones, `/admin/state` counts `blocked_keys`, and no
+  key identifier reaches either channel except as an eight-character hash prefix — `keyRef` returns
+  `sk-••••` rather than a credential, so the rule "the virtual key appears in no log and no
+  client-facing response" survives a future caller mistake. 22 new unit tests (131 in the service,
+  515 across `services/flexprice-litellm-sync` + `deploy/gcp`), probe gates D/E/F/G recorded as
+  measured in `fleet-local/docs/TROUBLESHOOTING.md`, and the per-key fallback that `litellm.js`
+  carried unwired behind "used only if gate E says so" is now the wired path.
+- **Two defects the live run found that no unit test could** (`services/flexprice-litellm-sync`,
+  same change). `litellm.teamInfo` selected the response on `res.team_id`, but this build answers
+  `/team/info` with the WRAPPER `{team_id, team_info, keys, team_memberships}` — `team_id` is on both
+  levels while `blocked` and `metadata` are only on the nested record, so every read-back reported a
+  blocked team as live (`blocked: undefined`) and `writeMarker` built its merge from an empty metadata
+  object, which on `/team/update` would have overwritten whatever the team's metadata held. Now the
+  record that carries state wins, with the flat shape still accepted. Second: `orgs.id = $1` on a
+  uuid column **errors** (`22P02`) rather than returning no rows, so a Flexprice customer whose
+  `external_id` is not an org uuid — the spelling LiteLLM's own org guide models,
+  `litellm-org:<uuid>` — turned every tick into `org_failed`, live on kind with two leftover
+  experiment customers. `applyOrg` checks `db.isOrgUuid` before any query and reports
+  `skipped_unknown / not_an_org_uuid`, matching the pin `POST /admin/sync/:org` has applied to
+  caller-supplied ids since #504. Verified end to end on the deployed proxies: debit to −11.01 →
+  `blocked: 1, keys_blocked: 8/8 seen`; a second tick with the team already blocked →
+  `keys_no_change: 8` (the mint-after-block branch); top-up to 98.99 → `unblocked: 1, keys_unblocked: 8`
+  with `fleet_org`/`fleet_project`/`fleet_harness` intact on every key row and `/admin/state` back to
+  `blocked_keys: 0`.
+
+
 ## 2026-12-09
 
 ### Added

@@ -1956,8 +1956,9 @@ gated on `{{- if not .Values.env }}` while both deployments set `.Values.env`, `
 splitting free/enterprise oddly: `tags` 403s while `metadata` does not). The enforcement layer that
 replaces that path is `services/flexprice-litellm-sync`: a **stateless reconcile** that blocks each
 of a broke org's project teams with `POST /team/block` (team_id = project_id, verbatim — the same uuid
-`onboarding/steps/project.ts` minted) and lifts them on a live positive balance. If the pod is not
-installed, or `FLSYNC_MODE` is `shadow`/`off`, then by design nothing is written.
+`onboarding/steps/project.ts` minted), blocks every active key of that project with `POST /key/block`,
+and lifts both on a live positive balance. If the pod is not installed, or `FLSYNC_MODE` is
+`shadow`/`off`, then by design nothing is written.
 
 **Read the tick before changing anything.** The service persists nothing, so its stdout is the audit
 record — one JSON line per event:
@@ -1974,7 +1975,11 @@ curl -sX POST localhost:4060/admin/tick -H "authorization: Bearer $TOKEN" | jq
 `skipped_unknown` / `flexprice_unreachable` / `litellm_unreachable` reason means the pass wrote
 nothing **because it could not read** — that is the intended fail-open, not a bug: a failed read must
 never move a block in either direction. `skipped_foreign` means the team was blocked by a human and
-this service will not lift it. `skipped_inactive` means the org row is not `active`.
+this service will not lift it; `key_skipped_foreign` is the same rule one level down, on a key row.
+`skipped_inactive` means the org row is not `active`. The team counters and the `keys_*` counters are
+separate because they are separate writes: `blocked: 1, keys_blocked: 9` is one team call and nine key
+calls, and `key_scan_failed` / `key_scan_truncated` / `key_index_failed` say which half of the sweep
+did not run.
 
 **Install it (opt-in, shadow by default, never escalated by the script):**
 
@@ -1990,13 +1995,13 @@ the unit tests do not answer it: they pin the code's behaviour against fakes, no
 
 | Gate | Question | What a NO changes | Live status |
 |---|---|---|---|
-| A | Are `/team/block` + `/team/unblock` callable on this build, or T-04's Enterprise 403? | Per-key `/key/block` becomes the mechanism (`listKeysForTeam`, already written and deliberately unwired) | ✔ YES 2026-12-09 — both answered 200; `blocked` flipped `f→t→f` on the team row, no 403 |
+| A | Are `/team/block` + `/team/unblock` callable on this build, or T-04's Enterprise 403? | Per-key `/key/block` is the other level, and the sweep below issues both | ✔ YES 2026-12-09 — both answered 200; `blocked` flipped `f→t→f` on the team row, no 403 |
 | **C** | Does `/team/unblock` restore a key that `/team/block` stopped? | **HARD STOP — do not enforce.** Nothing else in fleet-local can lift a block, so a one-way block is an outage this service caused and cannot undo | ✔ YES 2026-12-09 — the same key: 401 `Team=… is blocked` while blocked, 200 completion after the recovery tick lifted it |
-| D | Does `/team/info` report `blocked` **and** `metadata`? | No read-back → recovery has no index → block-only, unblock becomes an operator call | ◻ unprobed |
-| **D2** | Does the `fleet_block_reason` marker survive write → read → delete? | **Attribution is lost → ship block-only.** An unattributable auto-lift is the one thing this service must never do | ✔ YES 2026-12-09 — `"org_wallet_zero"` readable while blocked, absent after the unblock |
-| E | Is a key minted **after** the block also refused? | Add the per-key sweep to the reconcile | ◻ unprobed |
-| F | Seconds from block to refusal (does the key cache hold it open)? | That number is the real enforcement lag; raise the cadence, and say so to the customer | ◻ unprobed |
-| G | Does `/key/block` accept a `/key/list` **hash**? | The per-key fallback would need plaintext keys, which never leave mint time | ◻ unprobed |
+| D | Does `/team/info` report `blocked` **and** `metadata`? | No read-back → recovery has no index → block-only, unblock becomes an operator call | ✔ YES 2026-12-10 — both fields readable on a team and on a key (`/key/info` answers the same pair), which is what `writeMarker`/`writeKeyMarker` merge against. **Read the shape though:** this route answers the WRAPPER `{team_id, team_info, keys, team_memberships}`, and `blocked`/`metadata` live on the nested record while `team_id` is ALSO on the wrapper — selecting on `res.team_id` yields an object where `blocked` is `undefined`, so a blocked team reads as live and the marker merge rebuilds metadata out of nothing. `teamInfo` prefers the record that carries state (src/litellm.js, tested against both shapes) |
+| **D2** | Does the `fleet_block_reason` marker survive write → read → delete? | **Attribution is lost → ship block-only.** An unattributable auto-lift is the one thing this service must never do | ✔ YES 2026-12-09 — `"org_wallet_zero"` readable while blocked, absent after the unblock. Same on the key level 2026-12-10: `/key/update` → `/key/list?return_full_object=true` round-trips it |
+| E | Is a key minted **after** the block also refused? | The team row alone would be the guarantee; the per-key sweep is then belt-and-braces | ✔ YES 2026-12-10 — minting under a blocked team succeeded (200) and the first call with that fresh key was refused `Team=… is blocked`, so the team check is what enforces |
+| F | Seconds from block to refusal (does the key cache hold it open)? | That number is the real enforcement lag; raise the cadence, and say so to the customer | ✔ ~0.4 s 2026-12-10 — first call after `/key/block` refused at +355 ms, and after `/team/block` on the next attempt. No key-cache hold worth a cadence change |
+| G | Does `/key/block` accept a `/key/list` **hash**? | The sweep would need plaintext keys, which never leave mint time | ✔ YES 2026-12-10 — `/key/block` and `/key/unblock` both answered 200 taking the `token` hash from `/key/list`, and the key row's `blocked` flipped with it |
 | H | Does `POST /v1/alerts/search` answer on this Flexprice build? | `FLSYNC_DETECT=scan` (O(orgs) reads per tick, still correct) | ✔ YES 2026-12-09 — `alerts` mode found the pre-existing in-alarm orgs (once the egress rule below was fixed; it timed out before that) |
 | I | Does crossing zero actually create an `in_alarm` row? | `FLSYNC_DETECT=scan` — alerts only narrow candidates either way, so this never blocks wrongly | ✔ YES 2026-12-09 — a DEBIT to −25 landed an `alert_logs` row (`wallet/in_alarm`) ~100 s later, with **zero rows in `alert_settings`** and `wallets.alert_state` still `ok` |
 | J | Is an alert row resolvable cust → `external_id` → org uuid? | Alerts cannot be attributed, so `DETECT=alerts` silently blocks nobody | ✔ YES 2026-12-09 — the in-alarm wallet resolved to org `6174fbea…` (chal) and its team was the one blocked |
@@ -2022,16 +2027,73 @@ lines to read before concluding the service is healthy:
   alert row → block ≈ one tick (`FLSYNC_TICK_SECONDS`, 300 s by default, or zero via
   `POST /admin/tick`). Plan on ~7 minutes worst case, and say that number to a customer before
   enforcing.
-- One caveat the gates above do not cover: the block is a **team** block. Keys are untouched
-  (`blocked` stayed `f` on all 9 of the org's rows) and the refusal comes from LiteLLM's own
-  team check. So gates E (a key minted after the block) and G (`/key/block` by hash) are the ones
-  that decide whether `listKeysForTeam` should be wired, and both are still unprobed.
+- The block now has **two levels**: the team row (which is what actually refuses a call — gate E) and
+  every project key under it, blocked and marked individually. A tick whose wallet says stop reports
+  `blocked` per team plus `keys_blocked` per key, and an operator reading only `blocked` would miss
+  that the org's nine key rows are the ones the console shows as down.
 
-**The trap that is not in the code:** the attribution marker lives in **LiteLLM's** team row, so an
-operator who edits a team in the LiteLLM UI can erase `metadata.fleet_block_reason` — and the service
-then treats a block it made as somebody else's and will never lift it. The recovery is explicit, not
-silent: re-write the marker (`litellm.writeMarker`) or `/team/unblock` by hand, and check
-`/admin/state`, whose `foreign_blocked` list is exactly the set this service now refuses to touch.
+**The key-level sweep, and the four API facts it rests on** (all measured on `1.109.1`/`lts`,
+2026-12-10, and all four are the kind that fail by reporting success):
+
+- `/key/list` **defaults to `size=10`** and paginates (`total_pages`), so an un-paged read of an
+  eleven-key project silently sweeps ten of them. `src/litellm.js` asks for `size=100` and follows
+  `page` to a cap of 5; past the cap the sweep records `key_scan_truncated` rather than pretending
+  the project was covered.
+- `/key/list` answers **bare hash strings** unless `return_full_object=true`. A string row has no
+  `blocked` and no `metadata`, which is the difference between "this key is ours to lift" and a
+  guess — so the sweep always asks for the object, and a row that still arrives as a string is read
+  as *not blocked* (a redundant write at the block step, a skip at the recovery step: neither can
+  lift a block nobody authored).
+- `/key/block` and `/key/unblock` take the **hash**, and `/key/update` takes the hash as `key` with
+  `metadata` that **replaces the stored object wholesale** — hence `writeKeyMarker` reads `/key/info`
+  and merges, exactly like the team half. Writing only our own key would erase `fleet_org` /
+  `fleet_project`, which `deploy/litellm/usage_guardrail.py:297` resolves the org from.
+- `/key/list?status=revoked` is a cross-team read of every **blocked** key, and it is the supplemental
+  recovery index (`listMarkedKeys`): a human who lifts the team block — or whose console write replaces
+  the team metadata — erases the only trace of the keys this service blocked, and without this index
+  they stay down forever with nobody's name on them. `/admin/state` reports that level as
+  `blocked_keys`, counted, never listed.
+
+One more shape worth knowing before scripting against it by hand: `/key/delete` on this build takes
+`{keys: [<hash>, …]}`, not `{key: …}` — a single-key body answers 422 `At least one of 'keys' or
+'key_aliases' must be provided`, which reads like a permissions problem and is not one. Same class of
+gotcha on the other upstream: the wallet credit route is `POST /v1/wallets/{id}/top-up` — **hyphenated**,
+with `credits_to_add` and `transaction_reason: FREE_CREDIT_GRANT` (`packages/shared-core/src/billing/
+flexprice-client.js:94-105`) — and `…/topup`, `…/credit`, `…/adjust`, `/v1/wallets/transactions` all
+answer Go's bare `404 page not found`. The debit half IS `POST /v1/wallets/{id}/debit`, and it is the
+only route that pushes a balance below zero, which is what makes it the way to drive this gate.
+
+**MEASURED — the sweep round trip (`enforce` on kind, 2026-12-10, live proxy + live Flexprice).**
+chal's org `6174fbea…`, one project `fa77b10b…`, eight keys, wallet 48.99 → `verdict: available`:
+
+- `debit 60` → balance −11.01 → `verdict: negative`. ~100 s later the `in_alarm` row appeared
+  (gate I's number held), and the tick reported `blocked: 1` **with `keys_seen: 8, keys_blocked: 8`**;
+  the log carried eight `key_blocked` lines whose `key` field is an 8-char hash prefix — the redaction
+  rule held on the live path, not only in the unit suite.
+- A second tick while the wallet was still negative reported `no_change: 1` and `keys_no_change: 8`:
+  the team was already blocked and the sweep still ran over it. That is the branch a key minted after
+  the block needs, and it is why an already-blocked team does not early-return.
+- `top-up 110` → balance 98.99 → the recovery tick reported `unblocked: 1, keys_unblocked: 8`, and the
+  rows came back `blocked=false`, marker absent, with `fleet_harness` / `fleet_org` / `fleet_project`
+  **still on every key** — the merge in `writeKeyMarker` survived a full write→read→clear cycle.
+  `/admin/state` after it: `blocked_teams: [], blocked_keys: 0, foreign_blocked: 0`.
+- **What the live run caught that 129 unit tests did not:** two customers whose `external_id` was a bare
+  name (leftovers from earlier experiments) made every tick report `failed: 2` with Postgres
+  `22P02 invalid input syntax for type uuid`. A uuid column ERRORS on a non-uuid rather than returning
+  no rows, so an org spelled the way LiteLLM's own vendor guide spells one (`litellm-org:<uuid>`) would
+  have failed the pass forever. `applyOrg` now checks `db.isOrgUuid` before any query and reports
+  `skipped_unknown / not_an_org_uuid`; the same tick then reported `failed: 0, skipped_unknown: 3`.
+  The route had pinned this shape for a caller-supplied id since #504 — the alert-derived path is the
+  one that was unguarded, which is why it only shows up against a real Flexprice with real junk rows.
+
+**The trap that is not in the code:** the attribution marker lives in **LiteLLM's** team row — and now
+in its key rows too — so an operator who edits a team or a key in the LiteLLM UI can erase
+`metadata.fleet_block_reason`, and the service then treats a block it made as somebody else's and will
+never lift it. The recovery is explicit, not silent: re-write the marker (`litellm.writeMarker` for a
+team, `litellm.writeKeyMarker` for a key) or unblock by hand, and check `/admin/state`, whose
+`foreign_blocked` count is exactly the set this service now refuses to touch. A key whose *team* lost
+its marker is the one case `blocked_keys` still finds; a key that lost its **own** marker is
+indistinguishable from a fraud block, and that is the intended behavior.
 
 **The same trap, one hop earlier:** both of this service's upstreams are in-cluster names, and a
 wrong one fails *invisibly*. A `LITELLM_URL` that does not resolve, or a `FLEXPRICE_API_URL` pointed
