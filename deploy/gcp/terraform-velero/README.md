@@ -237,6 +237,15 @@ even when the line matches, because `grep -q` stops at the match and `kubectl` d
 check was therefore a permanent false negative on the one signal it had left, which is why the log
 stream is now captured and matched off a here-string.
 
+**…and a third, three seconds later.** Once that gate passed, the next command failed the run:
+`/velero backup create … --label "fleet.dev/backup=preflight"`. velero has no `--label` flag — only
+`--labels mapStringString` — so it printed `An error occurred: unknown flag: --label` and `set -e`
+aborted the step, which is why that run left **no Backup and no snapshot behind** (verified: `kubectl
+-n velero get backup` empty, `gcloud compute snapshots list` 0 items). The create line had never
+executed in CI: every earlier run died at the BSL single-read and then at the VSL phase, so a wrong
+flag sat downstream of a gate that could not pass. That is the general shape of this root's bug list —
+an unreachable check hides everything after it, and only running the step finds it.
+
 ## Turning it on
 
 [`APPLY.md`](./APPLY.md) is the runbook: §0 the CMEK/`cloudkms.admin` prerequisite, §1 the
