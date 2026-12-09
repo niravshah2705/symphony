@@ -323,3 +323,148 @@ test('an unconfigured cluster reports rather than half-applying', async () => {
     assert.equal(result.code, 'kagent_not_configured');
   });
 });
+
+// ------------------------------------------------------------------ CR preview
+
+test('the CR preview returns bodies, and writes nothing', () => {
+  const { client, calls } = fakeCluster();
+  const prefix = materialize.projectPrefix(PROJECT);
+  const report = materialize.crPreview({ graph: lane(), projectId: PROJECT, organizationId: ORG, client });
+
+  assert.equal(calls.length, 0, 'a preview that applies anything is a materialize with extra steps');
+  assert.equal(report.ok, true, JSON.stringify(report.issues));
+  assert.equal(report.namespace, 'tenant-t0123456789ab');
+  assert.equal(report.apiVersion, 'api.kagent.dev/v1alpha3');
+
+  // The bodies are the whole point: preflight answers the same question in names.
+  const agent = report.agents.find((row) => row.node === 'code');
+  assert.deepEqual(agent.documents.map((doc) => doc.kind), ['Agent']);
+  assert.match(agent.documents[0].yaml, new RegExp(`^# Agent: ${prefix}-full-lifecycle-code\\n`));
+  assert.match(agent.documents[0].yaml, /^kind: Agent$/m);
+  assert.match(agent.documents[0].yaml, /^\s+harnessRef:$/m);
+  assert.equal(report.runtime.every((doc) => typeof doc.yaml === 'string' && doc.yaml.startsWith(`# ${doc.kind}: ${doc.name}`)), true);
+  assert.equal(JSON.stringify(report).includes('sk-'), false, 'no credential material reaches a previewed body');
+});
+
+test('a gate, approval or environment node previews no Harness and no ModelConfig', () => {
+  // renderWorkflowCrs pre-filters to kind==='agent' && backend!=='substrate'.
+  // renderRuntimeCrss does not, so a preview that reached for it would fabricate
+  // a Harness/ModelConfig pair for every non-agent node on the canvas.
+  const graph = {
+    id: 'mixed', name: 'Mixed',
+    nodes: [
+      { id: 's', kind: 'start', name: 'Start', x: 0, y: 0 },
+      { id: 'g', kind: 'gate', name: 'Gate', x: 0, y: 0 },
+      { id: 'a', kind: 'approval', name: 'Approve', x: 0, y: 0 },
+      { id: 'e', kind: 'environment', name: 'Env', x: 0, y: 0 },
+      { id: 'n', kind: 'agent', backend: 'kagent', refId: 'coding', name: 'Coding', harness: 'codex', systemPrompt: 'Ship it.', x: 0, y: 0 },
+      { id: 'sub', kind: 'agent', backend: 'substrate', refId: 'coding', name: 'Substrate', x: 0, y: 0 },
+    ],
+    edges: [],
+  };
+  const report = materialize.crPreview({ graph, projectId: PROJECT, organizationId: ORG });
+  assert.equal(report.ok, true, JSON.stringify(report.issues));
+  assert.deepEqual(report.agents.map((row) => row.node), ['n'], 'only the kagent-backed agent node renders an Agent');
+  assert.deepEqual(report.runtime.map((doc) => doc.kind), ['Harness', 'ModelConfig'], 'exactly one pair, for the one node that has one');
+  assert.deepEqual(report.harnessEngines, [{ harness: 'codex', engine: 'codex', mapped: true }]);
+  assert.ok(report.issues.some((row) => row.code === 'noKagentNodes') === false, 'there IS a kagent node, so the empty-lane note must not appear');
+});
+
+test('drift uses the fingerprint the write skips on', () => {
+  const graph = { id: 'drift-lane', name: 'Drift', nodes: [{ id: 'code', kind: 'agent', backend: 'kagent', refId: 'coding', name: 'Coding', harness: 'claude-code', systemPrompt: 'Ship it.' }], edges: [] };
+  const prefix = materialize.projectPrefix(PROJECT);
+  const name = `${prefix}-drift-lane-code`;
+  const fresh = materialize.crPreview({ graph, projectId: PROJECT, organizationId: ORG });
+  assert.deepEqual(fresh.drift, [{ node: 'code', name, state: 'new' }], 'a project that never materialized has nothing to compare');
+
+  const binding = { crs: [{ kind: 'agent', name, hash: fresh.agents[0].fingerprint }] };
+  const settled = materialize.crPreview({ graph, projectId: PROJECT, organizationId: ORG, binding });
+  assert.deepEqual(settled.drift, [{ node: 'code', name, state: 'unchanged' }]);
+
+  // A move is designer state and reaches no CR, so it must not read as drift.
+  // A rename does reach one: nodeSystemPrompt interpolates the node name into the
+  // stage sentence, so renaming a node rewrites the Agent's system prompt.
+  const moved = materialize.crPreview({ graph: { ...graph, nodes: [{ ...graph.nodes[0], x: 900, y: 400 }] }, projectId: PROJECT, organizationId: ORG, binding });
+  assert.deepEqual(moved.drift, [{ node: 'code', name, state: 'unchanged' }], 'a move is not a CR change');
+
+  const renamed = materialize.crPreview({ graph: { ...graph, nodes: [{ ...graph.nodes[0], name: 'Renamed' }] }, projectId: PROJECT, organizationId: ORG, binding });
+  assert.deepEqual(renamed.drift, [{ node: 'code', name, state: 'changed' }], 'the node name is interpolated into the composed prompt, so a rename rewrites the Agent');
+
+  const mutated = materialize.crPreview({ graph: { ...graph, nodes: [{ ...graph.nodes[0], harness: 'codex' }] }, projectId: PROJECT, organizationId: ORG, binding });
+  assert.deepEqual(mutated.drift, [{ node: 'code', name, state: 'changed' }]);
+
+  const uncompared = materialize.crPreview({ graph, projectId: PROJECT, organizationId: ORG, compareDrift: false });
+  assert.deepEqual(uncompared.drift, []);
+  assert.ok(uncompared.issues.some((row) => row.code === 'driftNotCompared'));
+});
+
+test('a template whose declared intent the renderer does not honour is said out loud', () => {
+  const { harnessTemplate } = require('../agent/harness-templates.js');
+  const template = harnessTemplate('codex-sarvam');
+  const report = materialize.crPreview({
+    graph: { id: template.id, name: template.label, nodes: [template.node] },
+    projectId: PROJECT,
+    organizationId: ORG,
+    compareDrift: false,
+    intent: { id: template.id, harness: template.harness, modelConfig: template.modelConfig, egress: template.egress, materializable: template.materializable },
+  });
+
+  // The bodies are what renderWorkflowCrs really produces — the preview does not
+  // paper over the gap by rendering the declaration instead.
+  const modelConfig = report.runtime.find((doc) => doc.kind === 'ModelConfig');
+  assert.match(modelConfig.yaml, /^\s+model: 'sarvam-105b'$/m);
+  assert.equal(/apiFormat/.test(modelConfig.yaml), false, 'the renderer emits no apiFormat, and the preview must not pretend it does');
+
+  const codes = report.issues.filter((row) => row.level === 'error').map((row) => row.code);
+  assert.deepEqual(codes.sort(), ['apiFormatNotRendered', 'egressPolicyNotRendered', 'modelSecretMismatch']);
+  const apiFormat = report.issues.find((row) => row.code === 'apiFormatNotRendered');
+  assert.equal(apiFormat.declared, 'responses');
+  assert.equal(apiFormat.rendered, '');
+  assert.match(apiFormat.message, /CRD default "chatCompletions" applies instead/);
+  assert.match(apiFormat.message, /codex harness requires "responses"/);
+  assert.equal(report.ok, false, 'a template that renders a ModelConfig codex rejects is not a clean preview');
+});
+
+test('a template with no CR previews as no documents, not as a fabricated Agent', () => {
+  const { harnessTemplate } = require('../agent/harness-templates.js');
+  for (const id of ['openspec', 'github-actions', 'otel']) {
+    const template = harnessTemplate(id);
+    const report = materialize.crPreview({
+      graph: { id: template.id, name: template.label, nodes: [template.node] },
+      projectId: PROJECT,
+      organizationId: ORG,
+      compareDrift: false,
+      intent: { id: template.id, harness: template.harness, modelConfig: template.modelConfig, egress: template.egress, materializable: template.materializable },
+    });
+    assert.equal(report.ok, true, `${id}: ${JSON.stringify(report.issues)}`);
+    assert.deepEqual(report.runtime, [], `${id} must render no runtime object`);
+    assert.deepEqual(report.agents, [], `${id} must render no Agent`);
+    assert.ok(report.issues.some((row) => row.code === 'noKagentCr'), `${id} must say it has no kagent CR`);
+    assert.equal(report.issues.some((row) => row.code === 'noKagentNodes'), false, `${id}: the specific note replaces the generic one`);
+  }
+});
+
+test('a multi-line composed prompt survives the YAML body instead of being reflowed', () => {
+  // composeKagentSystemPrompt joins its parts with a blank line, so a node with a
+  // promptAppend carries newlines into the CR. A folded scalar would show the
+  // operator a different prompt than the one that gets applied.
+  const oci = `ghcr.io/x/y@sha256:${'a'.repeat(64)}`;
+  const graph = {
+    id: 'prompt-lane', name: 'Prompt',
+    nodes: [{
+      id: 'code', kind: 'agent', backend: 'kagent', refId: 'coding', name: 'Coding', harness: 'claude-code',
+      systemPrompt: 'Base instruction.',
+      kagentSpec: { skills: [{ name: 'review', source: { oci }, promptAppend: 'First appended line.\nSecond appended line.' }] },
+    }],
+    edges: [],
+  };
+  const report = materialize.crPreview({ graph, projectId: PROJECT, organizationId: ORG });
+  const yaml = report.agents[0].documents[0].yaml;
+  assert.match(yaml, /systemPrompt: \|-/, 'a multi-line value must be a literal block, not a folded one');
+  assert.match(yaml, /^\s+Base instruction\./m);
+  assert.match(yaml, /^\s+First appended line\.$/m);
+  assert.match(yaml, /^\s+Second appended line\.$/m);
+  assert.match(yaml, /^\s*$/m, 'the blank line composeKagentSystemPrompt joins its parts with must survive');
+  assert.equal(/First appended line\. Second appended line\./.test(yaml), false, 'the lines must not be joined into one sentence');
+});
+

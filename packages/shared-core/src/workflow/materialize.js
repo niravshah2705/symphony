@@ -30,6 +30,7 @@ const crypto = require('node:crypto');
 
 const { CONFIG } = require('../config.js');
 const { createKagentClient, dnsLabel } = require('../agent/kagent.js');
+const { renderDocument } = require('../agent/registry/agent-crset.js');
 const substrate = require('../agent/substrate.js');
 const wfStore = require('./store.js');
 
@@ -108,10 +109,11 @@ function nodeCrNames({ prefix, graphId = '', node }) {
 }
 
 /**
- * What a node would have to change for its CRs to change. Edges, positions, and node
- * names are deliberately absent: they are designer state, and none of them reaches the
- * cluster, so a rename must not re-apply (and a reviewer must not read a re-apply as a
- * behavior change).
+ * What a node would have to change for its CRs to change. Edges and positions are
+ * deliberately absent: they are designer state and none of them reaches the
+ * cluster. The node NAME is absent from this hash too, but it is not free —
+ * `nodeSystemPrompt` interpolates it into the stage sentence, so a rename still
+ * moves the fingerprint through the composed prompt it hashes.
  */
 function nodeFingerprint(node, profile, systemPrompt) {
   const spec = node.kagentSpec || (profile && profile.kagent) || {};
@@ -149,6 +151,25 @@ function harnessEngineInfo(node) {
  * instead of failing; a caller that needs a pinned workload image passes it on the node. */
 function harnessEngine(node) {
   return harnessEngineInfo(node).engine;
+}
+
+/** One row per distinct harness the graph would render a Harness for. */
+function harnessEngineRows(graph) {
+  const rows = (graph && Array.isArray(graph.nodes) ? graph.nodes : [])
+    .filter((node) => node && node.kind === 'agent' && node.backend !== 'substrate')
+    .map((node) => harnessEngineInfo(node));
+  return [...new Map(rows.map((row) => [row.harness, row])).values()];
+}
+
+/**
+ * The unmapped engines, said once in one place. preflight and the CR preview both
+ * report it, and two copies of the sentence would drift into saying different
+ * things about the same Harness.
+ */
+function reportUnmappedEngines(rows, add) {
+  for (const row of rows.filter((item) => !item.mapped)) {
+    add('warning', 'harnessEngineUnmapped', `Harness "${row.harness}" has no ${HARNESS_ENGINE_KEYS.join('|')} engine key, so its Harness renders on "${row.engine}"; the platform mounts it as a byo workload with a pinned image (docs/RUNTIME_IMAGES.md).`, { harness: row.harness });
+  }
 }
 
 /**
@@ -512,12 +533,8 @@ function preflightWorkflow({ graph, projectId, organizationId = null, namespace 
     if (known('modelConfigs')) row.exists = capabilities.modelConfigs.includes(row.name);
   }
 
-  const harnesses = (graph && Array.isArray(graph.nodes) ? graph.nodes : [])
-    .filter((node) => node && node.kind === 'agent' && node.backend !== 'substrate')
-    .map((node) => harnessEngineInfo(node));
-  for (const row of harnesses.filter((item) => !item.mapped)) {
-    add('warning', 'harnessEngineUnmapped', `Harness "${row.harness}" has no ${HARNESS_ENGINE_KEYS.join('|')} engine key, so its Harness renders on "${row.engine}"; the platform mounts it as a byo workload with a pinned image (docs/RUNTIME_IMAGES.md).`, { harness: row.harness });
-  }
+  const harnesses = harnessEngineRows(graph);
+  reportUnmappedEngines(harnesses, add);
 
   const api = (clusterRead && capabilities.api) || null;
   if (api && api.ok === false) {
@@ -556,12 +573,156 @@ function preflightWorkflow({ graph, projectId, organizationId = null, namespace 
     prefix: rendered.prefix,
     crds: { group: (api && api.group) || 'api.kagent.dev', expected: API_VERSION.split('/')[1], served: (api && api.served) || [], storage: (api && api.storage) || '', read: clusterRead },
     cluster: { read: clusterRead, namespace: (clusterRead && capabilities.namespace) || '', problems: (clusterRead && capabilities.problems) || [] },
-    harnessEngines: [...new Map(harnesses.map((row) => [row.harness, row])).values()],
+    harnessEngines: harnesses,
     workerPool: pool,
     references,
     promptLengths,
     runtime: (rendered.runtime || []).map((doc) => ({ kind: doc.kind, name: doc.metadata.name })),
     wouldWrite: crs,
+  };
+}
+
+// ------------------------------------------------------------------ CR preview
+
+/**
+ * Where a pre-stored template's declared intent does not reach the body the
+ * renderer produced.
+ *
+ * `renderRuntimeCrss` builds its ModelConfig from the node plus a fixed default
+ * and reads nothing else, so a template's own provider, apiFormat, baseUrl and
+ * Secret are never consulted — and it emits no EgressPolicy object at all, so the
+ * names an Agent carries in `egressPolicyRefs` are created by nothing on this
+ * path. A pre-stored template is a promise about what an operator gets, and this
+ * is where the preview says whether the promise holds rather than letting the
+ * divergence pass for a match.
+ */
+function reportIntentDivergence(intent, rendered, add) {
+  const id = intent.id;
+  if (intent.materializable === false) {
+    add('info', 'noKagentCr', `Template "${id}" renders no kagent CR: ${intent.harness} composes a backend:substrate node, which renderWorkflowCrs filters out, so there is no Harness, ModelConfig or Agent to write.`);
+    return;
+  }
+  const declared = intent.modelConfig;
+  if (!declared) return;
+  const doc = (rendered.runtime || []).find((row) => row.kind === 'ModelConfig');
+  if (!doc) {
+    add('error', 'modelConfigNotRendered', `Template "${id}" declares a ModelConfig but this renderer produced none.`);
+    return;
+  }
+  const spec = doc.spec || {};
+  const block = spec.openAI || spec.anthropic || {};
+  const name = doc.metadata.name;
+  const diverge = (code, level, key, renderedValue, shown, why) => add(level, code,
+    `Template "${id}" declares modelConfig.${key} ${JSON.stringify(declared[key])} but the rendered ModelConfig "${name}" carries ${shown}${why ? ` — ${why}` : ''}.`,
+    { name, field: `modelConfig.${key}`, declared: declared[key], rendered: renderedValue });
+
+  if (declared.provider !== spec.provider) diverge('modelProviderMismatch', 'error', 'provider', spec.provider, JSON.stringify(spec.provider), 'a ModelConfig for a different provider is a different object');
+  if (declared.model !== spec.model) diverge('modelMismatch', 'error', 'model', spec.model, JSON.stringify(spec.model));
+  if (declared.baseUrl !== (block.baseUrl || '')) diverge('modelBaseUrlMismatch', 'error', 'baseUrl', block.baseUrl || '', JSON.stringify(block.baseUrl || ''), 'the rendered block points at a different upstream');
+  if (declared.apiKeySecret !== spec.apiKeySecret) diverge('modelSecretMismatch', 'error', 'apiKeySecret', spec.apiKeySecret, JSON.stringify(spec.apiKeySecret), 'the rendered reference may name a Secret this namespace does not have');
+  if (declared.apiKeySecretKey !== spec.apiKeySecretKey) diverge('modelSecretMismatch', 'error', 'apiKeySecretKey', spec.apiKeySecretKey, JSON.stringify(spec.apiKeySecretKey), 'the rendered reference may name a Secret key this namespace does not have');
+  if (declared.stream !== spec.stream) diverge('modelStreamMismatch', 'warning', 'stream', spec.stream, JSON.stringify(spec.stream));
+  // apiFormat has no rendered counterpart at all, so the CRD default is what
+  // applies — and the codex harness rejects that.
+  const apiFormat = block.apiFormat || '';
+  if (declared.apiFormat && declared.apiFormat !== apiFormat) {
+    diverge('apiFormatNotRendered', 'error', 'apiFormat', apiFormat, apiFormat ? JSON.stringify(apiFormat) : 'no apiFormat',
+      `the CRD default "chatCompletions" applies instead${intent.harness === 'codex' ? ', and the codex harness requires "responses"' : ''}`);
+  }
+  for (const policy of Array.isArray(intent.egress) ? intent.egress : []) {
+    add('error', 'egressPolicyNotRendered', `Template "${id}" declares EgressPolicy "${policy.name}" (${(policy.destinations || []).length} destination(s)) but this renderer emits no EgressPolicy object, so the Agent's egressPolicyRefs name something nothing on this path creates.`, { name: policy.name });
+  }
+}
+
+/**
+ * The documents `materialize` would write, as YAML bodies, plus the two things a
+ * name-only preflight cannot say: whether each node has changed since the last
+ * write, and where a pre-stored template's declared intent does not reach the
+ * body the renderer produced.
+ *
+ * Side-effect free in the way preflightWorkflow is — it renders and compares, and
+ * never calls `apply` nor touches the project binding — so a caller may run it on
+ * a lane it has no permission to materialize.
+ *
+ * @param {object} [binding] the project's workflow binding, compared against each
+ *   node's fingerprint. Omitted (with `compareDrift: false`) when there is no real
+ *   graph to compare, which is the template preview's case.
+ * @param {object} [intent] a template's declared `{id, harness, modelConfig,
+ *   egress, materializable}`; absent for a saved graph, whose nodes are the intent.
+ */
+function crPreview({ graph, projectId, organizationId = null, namespace = null, client = null, workerPool, snapshotLocation, modelConfig = {}, binding = null, compareDrift = true, intent = null } = {}) {
+  const issues = [];
+  const add = (level, code, message, extra = {}) => issues.push({ level, code, message, ...extra });
+
+  const rendered = renderWorkflowCrs({
+    graph,
+    projectId,
+    organizationId,
+    namespace,
+    client: client || undefined,
+    ...(workerPool ? { workerPool } : {}),
+    ...(snapshotLocation ? { snapshotLocation } : {}),
+    modelConfig,
+  });
+  if (!rendered.ok) {
+    for (const message of rendered.errors || []) add('error', 'renderFailed', message);
+  }
+
+  const body = (doc) => ({
+    kind: doc.kind,
+    name: doc.metadata.name,
+    namespace: doc.metadata.namespace,
+    yaml: `${renderDocument(doc)}\n`,
+  });
+
+  const agents = (rendered.agents || []).map((item) => ({
+    node: item.node,
+    profile: item.profile,
+    names: item.names,
+    fingerprint: item.fingerprint,
+    documents: (item.documents || []).map(body),
+    warnings: item.warnings || [],
+  }));
+  for (const item of rendered.agents || []) {
+    for (const message of item.warnings || []) add('warning', 'renderWarning', message, { node: item.node });
+  }
+
+  const drift = [];
+  if (compareDrift) {
+    // The same rule materializeWorkflowCrs uses to decide a skip, so the preview
+    // cannot call a node unchanged that the write would re-apply.
+    const previous = new Map(((binding && binding.crs) || []).filter((row) => row && row.name).map((row) => [row.name, row]));
+    for (const item of rendered.agents || []) {
+      const prior = previous.get(item.names.agent);
+      drift.push({
+        node: item.node,
+        name: item.names.agent,
+        state: !prior ? 'new' : prior.hash === item.fingerprint ? 'unchanged' : 'changed',
+      });
+    }
+  } else {
+    add('info', 'driftNotCompared', 'No project binding was compared, so this preview cannot say whether these objects are new or changed.');
+  }
+
+  const harnessEngines = harnessEngineRows(graph);
+  reportUnmappedEngines(harnessEngines, add);
+  if (intent) reportIntentDivergence(intent, rendered, add);
+  if (!(rendered.agents || []).length && !(intent && intent.materializable === false)) {
+    add('info', 'noKagentNodes', 'No agent node in this graph runs on kagent, so materialize would write nothing.');
+  }
+
+  return {
+    ok: !issues.some((issue) => issue.level === 'error'),
+    generatedAt: new Date().toISOString(),
+    graphId: (graph && graph.id) || '',
+    apiVersion: API_VERSION,
+    namespace: rendered.namespace,
+    prefix: rendered.prefix,
+    runtime: (rendered.runtime || []).map(body),
+    agents,
+    harnessEngines,
+    drift,
+    issues,
   };
 }
 
@@ -580,6 +741,7 @@ module.exports = {
   renderWorkflowCrs,
   renderRuntimeCrss,
   preflightWorkflow,
+  crPreview,
   ensureTenantRuntime,
   materializeWorkflowCrs,
 };

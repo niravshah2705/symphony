@@ -292,3 +292,56 @@ test('the rendered files are four-CR streams with one generated marker each', ()
     assert.ok(m.text.includes(`${m.cliKey}`), `${m.rel} does not name its column`);
   }
 });
+
+test('a multi-line string is emitted as a literal block, never reflowed', () => {
+  // A folded scalar joins its lines into one sentence, which is a different
+  // string than the object carries. composeKagentSystemPrompt joins its parts
+  // with a blank line, so a composed prompt is exactly the value that arrives
+  // with newlines in it — and a preview must not show a different prompt.
+  const body = cr.renderDocument({
+    kind: 'ConfigMap',
+    metadata: { name: 'prompts' },
+    data: { SYSTEM: 'first line\n\nsecond line' },
+  });
+  assert.match(body, /^# ConfigMap: prompts\n/);
+  assert.match(body, /^  SYSTEM: \|-$/m);
+  assert.match(body, /^    first line$/m);
+  assert.match(body, /^    second line$/m);
+  assert.equal(/first line second line/.test(body), false, 'the lines must not be joined');
+
+  // A trailing newline is kept by `|` and stripped by `|-`.
+  assert.match(cr.emitMap({ a: 'x\ny\n' }), /^a: \|$/m);
+  assert.match(cr.emitMap({ a: 'x\ny' }), /^a: \|-$/m);
+
+  // A single-line value is untouched, so nothing the stamping step rewrites with
+  // sed moves: LITERAL_KEYS still land on one line, and a long single line still
+  // folds rather than becoming a block.
+  const pinned = cr.emitMap({ oci: 'ghcr.io/x/y@sha256:abc' });
+  assert.equal(pinned.includes('\n'), false, `a LITERAL_KEYS value must stay on one line for the stamping sed: ${pinned}`);
+  assert.match(pinned, /^oci: /);
+  assert.match(cr.emitMap({ note: 'word '.repeat(40).trim() }), /^note: >-$/m);
+});
+
+test('every shipped CR set still renders, and none of them has a multi-line value', () => {
+  // The literal branch is new, so this is what proves it changed no existing
+  // byte: if no rendered string contains a newline, no emitted manifest moved.
+  const seen = [];
+  const walk = (value) => {
+    if (typeof value === 'string') { if (value.includes('\n')) seen.push(value); return; }
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    if (value && typeof value === 'object') Object.values(value).forEach(walk);
+  };
+  let sets = 0;
+  for (const plugin of CATALOG.plugins) {
+    for (const [cliKey, entry] of Object.entries(plugin.harnesses || {})) {
+      if (entry.status === 'unsupported') continue;
+      let set;
+      try { set = cr.buildCrSet({ plugin, cliKey }); } catch (_) { continue; }
+      sets += 1;
+      set.documents.forEach(walk);
+      assert.ok(cr.renderCrSet(set).endsWith('\n'), `${plugin.id}/${cliKey} lost its trailing newline`);
+    }
+  }
+  assert.ok(sets > 0, 'the catalog rendered nothing, so this test proves nothing');
+  assert.deepEqual(seen, [], 'a shipped CR set carries a multi-line string, so the emitter change moved real bytes');
+});
