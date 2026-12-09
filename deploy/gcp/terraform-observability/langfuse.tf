@@ -517,8 +517,11 @@ resource "helm_release" "langfuse" {
     precondition {
       # The client must not outrun the server: a clickhouse-client from a newer
       # release against a 24.9 server is a protocol error inside an init Job,
-      # which reads as a database problem rather than a tag mismatch.
-      condition     = can(regex("^24\\.9", var.langfuse_clickhouse_init_image))
+      # which reads as a database problem rather than a tag mismatch. Anchored on
+      # the COLON, not the string start: the value is an image reference
+      # (`clickhouse/clickhouse-server:24.9-alpine`), so `^24\.9` matches nothing and
+      # the guard would fail its own default.
+      condition     = can(regex(":24\\.9(-|$)", var.langfuse_clickhouse_init_image))
       error_message = "langfuse_clickhouse_init_image must stay at the 24.9 line the flexprice ClickHouse server runs, so the db-init client speaks the same protocol as the server it is talking to."
     }
 

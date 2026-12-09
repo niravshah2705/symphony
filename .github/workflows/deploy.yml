@@ -2688,6 +2688,11 @@ jobs:
       # dial: that is this root's langfuse_url output, which ../terraform feeds to LITELLM_LANGFUSE_HOST.
       # Two names for the same-looking thing is how an operator hunts a missing trace in the wrong place.
       LANGFUSE_CONSOLE_URL: ${{ vars.OBSERVABILITY_LANGFUSE_CONSOLE_URL }}
+      # The one account headless provisioning creates (var.langfuse_admin_email). Required with the
+      # flag on — langfuse.tf's precondition refuses the plan without it, because an empty value
+      # installs a console nobody can log into. So this variable, not the flag, is the last thing
+      # enabling the install actually needs.
+      LANGFUSE_ADMIN_EMAIL: ${{ vars.OBSERVABILITY_LANGFUSE_ADMIN_EMAIL }}
       CLOUD_TRACE_ENABLED: ${{ vars.OBSERVABILITY_CLOUD_TRACE_ENABLED }}
       FRONT_ENABLED: ${{ vars.TELEMETRY_FRONT_ENABLED }}
       VPC_EGRESS_ENABLED: ${{ vars.TELEMETRY_VPC_EGRESS_ENABLED }}
@@ -2773,6 +2778,7 @@ jobs:
           # The console origin only when an operator fronted it; the module default is the
           # port-forward shape (http://localhost:3000) that matches a ClusterIP-only install.
           [ -n "${LANGFUSE_CONSOLE_URL:-}" ] && ARGS="$ARGS -var=langfuse_console_url=$LANGFUSE_CONSOLE_URL"
+          [ -n "${LANGFUSE_ADMIN_EMAIL:-}" ] && ARGS="$ARGS -var=langfuse_admin_email=$LANGFUSE_ADMIN_EMAIL"
           [ -n "${CLOUD_TRACE_ENABLED:-}" ]  && ARGS="$ARGS -var=cloud_trace_enabled=$CLOUD_TRACE_ENABLED"
           [ -n "${FRONT_ENABLED:-}" ]        && ARGS="$ARGS -var=telemetry_front_enabled=$FRONT_ENABLED"
           [ -n "${VPC_EGRESS_ENABLED:-}" ]   && ARGS="$ARGS -var=telemetry_vpc_egress_enabled=$VPC_EGRESS_ENABLED"

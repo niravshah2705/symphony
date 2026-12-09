@@ -244,3 +244,26 @@ test('the parity doc is a record, not a prediction', () => {
   assert.match(applyMd, /terraform state rm 'google_secret_manager_secret\.litellm\["litellm-langfuse-keys"\]'/,
     'the removal is a destroy CI refuses, so the runbook has to name state rm');
 });
+
+test('no langfuse precondition fails its own default', () => {
+  // A guard that its own shipped value violates is worse than no guard: the plan dies on the
+  // first enable attempt, and the operator reads the error as a wrong input rather than as a bug
+  // in the assertion. This caught `^24\.9` meeting `clickhouse/clickhouse-server:24.9-alpine` —
+  // anchored at the string start, so it refused the default it was written to protect.
+  const lf = read('deploy', 'gcp', 'terraform-observability', 'langfuse.tf');
+  const vars = read('deploy', 'gcp', 'terraform-observability', 'variables.tf');
+  const def = (name) => {
+    const m = new RegExp(`variable "${name}"[^{]*\\{[^}]*default\\s*=\\s*"([^"]+)"`, 's').exec(vars);
+    return m ? m[1] : null;
+  };
+  const image = def('langfuse_clickhouse_init_image');
+  assert.ok(image, 'langfuse_clickhouse_init_image must carry a default, or the guard has nothing to run against');
+  const guard = /condition\s*=\s*can\(regex\("([^"]+)", var\.langfuse_clickhouse_init_image\)\)/.exec(lf);
+  assert.ok(guard, 'the db-init client version is no longer guarded at all');
+  assert.ok(new RegExp(guard[1].replace(/\\\\/g, '\\')).test(image),
+    `the ${guard[1]} guard rejects its own default ${image}: enabling the instance cannot plan`);
+  // The other two pins, as the pair they are: the app image stops at v3 because the shared
+  // ClickHouse is 24.9, and the init client is that same 24.9 line.
+  assert.doesNotMatch(def('langfuse_image_tag'), /^4\./, 'langfuse v4 needs ClickHouse >= 25.12, which the shared server is not');
+  assert.ok(/24\.9/.test(image), 'the init client must be the line the flexprice server runs');
+});

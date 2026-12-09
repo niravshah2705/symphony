@@ -1360,6 +1360,11 @@ test('the job builds one -var list, and every name in it is a declared variable'
   }
   // Values with a module default stay module-owned: the ${VAR:+…} shape, never `${VAR:-false}`.
   assert.ok(!/:-false\}/.test(build), 'a workflow-side copy of a module default: an unset variable would start asserting false instead of inheriting it');
+  // One forwarded name is not optional-with-a-default: langfuse.tf's precondition refuses the plan
+  // with an empty admin email, so a fleet that turns the instance on without this variable gets a red
+  // job rather than a console nobody can log into — but only if the name is forwarded at all.
+  assert.ok(build.includes('-var=langfuse_admin_email=$LANGFUSE_ADMIN_EMAIL'),
+    'OBSERVABILITY_LANGFUSE_ADMIN_EMAIL must reach var.langfuse_admin_email, or enabling the instance is unachievable from CI');
   assert.ok(build.includes('echo "args=$ARGS" >> "$GITHUB_OUTPUT"'), 'the plan and the targeting step must consume one list or they can plan two different stacks');
 });
 

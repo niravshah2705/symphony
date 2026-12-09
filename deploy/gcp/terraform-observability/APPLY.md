@@ -459,7 +459,8 @@ creates its own schema inside them on first boot (Prisma migrations plus `autoMi
 unreachable host is not a slow install — it is `helm_release.langfuse` spending its 15-minute atomic
 window and rolling back, leaving a bucket and a GSA behind.
 
-**Two prerequisites the plan cannot see.** Terraform declares names, so:
+**Three prerequisites before the flag does anything.** Two are things the plan cannot see, because
+Terraform declares names:
 
 1. the four containers this root owns (`langfuse-salt`, `langfuse-encryption-key`,
    `langfuse-nextauth-secret`, `langfuse-admin-password`) exist but arrive empty — seed them the way §2
@@ -471,13 +472,20 @@ window and rolling back, leaving a bucket and a GSA behind.
    the honest outcome: Terraform cannot see this gap because a container it only names may simply be
    empty.
 
+The third is an input the plan *does* refuse: `var.langfuse_admin_email` (repo variable
+`OBSERVABILITY_LANGFUSE_ADMIN_EMAIL`). It is `LANGFUSE_INIT_USER_EMAIL`, the only account the headless
+provisioning creates, and its default is empty, so `langfuse_enabled = true` without it is a plan that
+dies on the precondition rather than an install with a login nobody can use. Pair it with the password
+already seeded in `langfuse-admin-password` and the console is reachable through §11's port-forward.
+
 **Plan expectations.** With `langfuse_enabled = true` you should see: one bucket
 (`<project_id>-langfuse`, `force_destroy = false`), one GSA plus its Workload Identity binding and
 `roles/storage.objectUser` on that bucket, one namespace, two `kubectl_manifest` db-init Jobs
 (`langfuse-db-init-pg-<hash>`, `langfuse-db-init-ch-<hash>`), and one `helm_release.langfuse`. Nothing else
-creates a database. `terraform plan` also refuses three shapes it can be talked into otherwise —
-a `langfuse_stores_secret_name` that is empty, a ClickHouse/Postgres host that is not set, and
-`langfuse_redis_database = 0`, which is flexprice's own namespace on a shared server.
+creates a database. `terraform plan` also refuses the shapes it can be talked into otherwise —
+a `langfuse_stores_secret_name` that is empty, a ClickHouse/Postgres host that is not set,
+`langfuse_redis_database = 0` (flexprice's own namespace on a shared server), an admin email that is
+empty, and an app image or db-init client off the v3 / ClickHouse 24.9 line the shared server is.
 
 **Apply and verify.** The CI job targets `kubernetes_namespace_v1.langfuse` in its first pass for the
 same reason it targets the other two namespaces, then mirrors the eight keys and waits on the release.
