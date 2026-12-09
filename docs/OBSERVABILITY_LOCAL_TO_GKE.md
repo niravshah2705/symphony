@@ -182,6 +182,11 @@ the `fleet-agentic`-style rule set. Rejected or corrected:
   `TimeoutSettings` and the operations-go `collector.Config` and declares only
   `sending_queue`, so the field is unknown and the collector exits before binding a port.
   Retrying still happens, inside the Google client libraries; it is simply not a key here.
+- `<fullnameOverride>-prometheus` as a **StatefulSet** name — that string is the Prometheus CR
+  and its Service, while the operator's object is `prometheus-<cr-name>`, i.e.
+  `prometheus-fleet-kps-prometheus` (the same rule that gives `alertmanager-fleet-kps-alertmanager`).
+  A verify step that asks for the short name reports `NotFound` on a plane whose every pod is
+  Running, which is the worst kind of red: it looks like the release broke.
 - The `kubectl get secret … | kubectl create secret` judge-key copy — a provider key
   through a terminal, and a second home for a credential that already has one.
 - The blog's node target labels (`prometheus.dev/<pool>` for scraping) — this plane

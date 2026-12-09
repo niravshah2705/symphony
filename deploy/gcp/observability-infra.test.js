@@ -1327,7 +1327,10 @@ test('the mirror step writes into the keys secrets.tf declares, and fails loud o
 test('the job verifies the plane rather than reporting a green apply', () => {
   const verify = obsJob.slice(obsJob.indexOf('- name: Verify the plane answers'));
   assert.ok(verify.includes('deploy/fleet-kps-operator'), 'the operator Deployment is <fullnameOverride>-operator, and the fullnameOverride is fleet-kps');
-  assert.ok(verify.includes('statefulset/fleet-kps-prometheus'));
+  assert.ok(verify.includes('statefulset/prometheus-fleet-kps-prometheus'),
+    'the StatefulSet the operator builds is prometheus-<cr-name>, not <fullnameOverride>-prometheus: that name belongs to the Prometheus CR and its Service, so asking for it is a NotFound on a healthy plane');
+  assert.ok(!verify.includes('statefulset/fleet-kps-prometheus'),
+    'statefulset/fleet-kps-prometheus is the name that made a green plane fail the verify step');
   assert.ok(verify.includes('deploy/otel-collector'));
   assert.ok(/wait alertmanager\/fleet-kps-alertmanager/.test(verify) && /--for=condition=Available/.test(verify),
     'Alertmanager must be asked about its own CR condition: helm waits on the CR, the operator builds the StatefulSet afterwards, so a refused config is a green apply with no pager');
