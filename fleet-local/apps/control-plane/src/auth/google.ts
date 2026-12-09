@@ -1,7 +1,9 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { config } from '../config.ts';
 
-// Google publishes rotating signing keys here; jose caches the JWKS in-process.
+// Google publishes rotating signing keys here; jose caches the JWKS in-process. This set
+// covers raw Google ID tokens only — a Firebase ID token is signed by the Secure Token
+// Service keys, which auth/firebase.ts fetches from its own endpoint.
 const JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
@@ -9,11 +11,6 @@ function remoteJwks(): ReturnType<typeof createRemoteJWKSet> {
   jwks ??= createRemoteJWKSet(new URL(JWKS_URL));
   return jwks;
 }
-
-// Firebase ID tokens are signed by the SAME Google Secure Token Service keys as a raw Google
-// ID token, so the platform's Bearer verifies against this one cached JWKS — no firebase-admin,
-// no second key source. Exported for auth/firebase.ts.
-export { remoteJwks };
 
 export interface GoogleIdentity {
   sub: string;
