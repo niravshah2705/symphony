@@ -172,17 +172,29 @@ locals {
   langfuse_pg_init_image_ref = var.langfuse_postgres_init_image
   langfuse_pg_init_hash      = substr(sha256("${local.langfuse_pg_init_image_ref}\n${join("\n", local.langfuse_pg_init_script)}"), 0, 8)
 
-  # ClickHouse has no initdb equivalent: `CREATE DATABASE` is the whole job, and
-  # the server's `default` user already has it (Langfuse connects as that user —
-  # see values/langfuse/base.yaml's `clickhouse.auth`).
+  # ClickHouse has no initdb equivalent: `CREATE DATABASE` is the whole job, and the shared server's
+  # `flexprice` user holds ALL ON *.* WITH GRANT OPTION (variables.tf's langfuse_clickhouse_user), so
+  # it may create this install's database. The wait is BOUNDED and the last attempt prints its error,
+  # because `SELECT 1` couples two different failures: a server still starting, and a credential the
+  # server will never accept. An unbounded loop turns the second into a Job that sits Running for
+  # hours with `waiting for clickhouse` scrolling past, while `wait = true` holds the apply and the
+  # operator has no evidence the database was ever reachable — which it was. 30 × 2s is generous for a
+  # pod restart and short enough that a wrong user is a failed Job in the same apply.
   langfuse_ch_init_script = [
     "set -e",
-    "until clickhouse-client --host \"$CH_HOST\" --port \"$CH_PORT\" --user \"$CH_USER\" --password \"$CH_PASSWORD\" --query \"SELECT 1\" >/dev/null 2>&1; do",
-    "  echo \"waiting for clickhouse at $CH_HOST:$CH_PORT\"",
+    "ch() { clickhouse-client --host \"$CH_HOST\" --port \"$CH_PORT\" --user \"$CH_USER\" --password \"$CH_PASSWORD\" --query \"$1\"; }",
+    "tries=0",
+    "until ch \"SELECT 1\" >/dev/null 2>&1; do",
+    "  tries=$((tries + 1))",
+    "  if [ \"$tries\" -ge 30 ]; then",
+    "    echo \"clickhouse at $CH_HOST:$CH_PORT never accepted user $CH_USER; the server's own error follows\" >&2",
+    "    ch \"SELECT 1\" || true",
+    "    exit 1",
+    "  fi",
+    "  echo \"waiting for clickhouse at $CH_HOST:$CH_PORT ($tries/30)\"",
     "  sleep 2",
     "done",
-    "clickhouse-client --host \"$CH_HOST\" --port \"$CH_PORT\" --user \"$CH_USER\" --password \"$CH_PASSWORD\" \\",
-    "  --query \"CREATE DATABASE IF NOT EXISTS ${var.langfuse_clickhouse_database}\"",
+    "ch \"CREATE DATABASE IF NOT EXISTS ${var.langfuse_clickhouse_database}\"",
     "echo \"langfuse clickhouse db-init complete\"",
   ]
 
@@ -301,7 +313,9 @@ resource "google_storage_bucket_iam_member" "langfuse_blob" {
 # ---------------------------------------------------------------------------
 # The two databases. Neither shared store has a `langfuse` schema, and neither root that owns one will
 # create it: `fleet-postgres` boots with `POSTGRES_DB=flexprice` and the `flexprice` role, and
-# ClickHouse's only user is the chart's `default` one. Langfuse migrates on first boot, so it needs a
+# ClickHouse's only real user is the shared release's `flexprice` (there is no `default` password on
+# the server, so a password sent for `default` is refused as bad auth). Langfuse migrates on first
+# boot, so it needs a
 # database that exists and a user that can CREATE in it — two Jobs, run before the release
 # (`create_before_destroy`, names hashed from their own manifest so a credential change replaces a Job
 # instead of skipping a no-op one). Both run in the `langfuse` namespace and read `langfuse-stores`,

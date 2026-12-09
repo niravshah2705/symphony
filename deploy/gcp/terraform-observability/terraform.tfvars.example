@@ -192,7 +192,7 @@ langfuse_redis_database      = 2           # 0/1 are flexprice's own; langfuse.t
 langfuse_clickhouse_host     = "flexprice-clickhouse.flexprice.svc.cluster.local"
 langfuse_clickhouse_http_port  = 8123      # the URL the app and Grafana read
 langfuse_clickhouse_native_port = 9000     # the client the init Job uses
-langfuse_clickhouse_user       = "default" # the cluster's only user: flexprice runs without a CH password
+langfuse_clickhouse_user       = "flexprice" # the server's only user with a password; `default` refuses one
 langfuse_clickhouse_database   = "langfuse"
 
 # The two db-init Jobs' images. 24.9-alpine specifically: the Job must speak the SERVER's version, and
