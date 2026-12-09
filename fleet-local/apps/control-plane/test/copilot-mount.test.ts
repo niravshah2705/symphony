@@ -36,6 +36,27 @@ test('the copilot URLs the SPA builds are mounted and auth-gated', async () => {
   await app.close();
 });
 
+// Preflight belongs to src/http/cors.ts. This mount must not answer OPTIONS at all: it
+// registers no CORS layer of its own (the runtime is built with `cors: false`), and a route
+// that answers OPTIONS here shadows the wildcard — a preflight carries no Authorization, so
+// requireAuth would refuse it and every cross-origin chat turn would fail in the browser with
+// nothing to read in this log. With no CORS layer registered there is no route to match, which
+// is what the 404 below asserts.
+test('the mount does not answer OPTIONS', async () => {
+  const app = Fastify();
+  await app.register(cookie);
+  await app.register(copilotKitMount);
+  await app.ready();
+
+  const res = await app.inject({
+    method: 'OPTIONS',
+    url: '/api/copilotkit/orgs/org-1/projects/proj-1/info',
+    headers: { origin: 'https://platform.archagentix.com', 'access-control-request-method': 'GET' },
+  });
+  assert.equal(res.statusCode, 404, 'preflight is the CORS layer’s, so nothing here may match it');
+  await app.close();
+});
+
 // The buffer-everything content-type parser is scoped to the mount: a body
 // type Fastify would normally reject with 415 (CopilotKit sends multipart for
 // transcription) must reach the auth gate instead, so a signed-out caller

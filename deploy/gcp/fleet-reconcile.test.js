@@ -209,6 +209,14 @@ test('readiness is asserted after the mirror, and the front is verified from out
   assert.match(job, /healthz/);
   assert.match(job, /\[ "\$CODE" = "204" \]/);
   assert.match(job, /\[ "\$UNAUTH" = "401" \]/);
+  // The chat preflight, which needs its own assertion because the CopilotKit mount registers a
+  // route of its own: find-my-way prefers it over the CORS wildcard, so a mount that answers
+  // OPTIONS sends a preflight (no Authorization) into requireAuth and gets a 401 — a browser
+  // "Failed to fetch" on every chat turn with nothing in the BFF log. x-fleet-model is the same
+  // failure from the other side, since the mount READS that header.
+  assert.match(job, /api\/copilotkit\/orgs\/probe\/projects\/probe\/agent\/fleet\/run/);
+  assert.match(job, /\[ "\$CK" = "204" \]/);
+  assert.match(job, /access-control-allow-headers:\.\*x-fleet-model/);
 });
 
 test('the required inputs are repository variables the root already documents', () => {

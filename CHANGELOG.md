@@ -8,6 +8,17 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The CopilotKit mount answered its own CORS preflight, so every cross-origin chat turn was refused.**
+  `src/copilot/mount.ts` registered `OPTIONS` on its route behind `preHandler: requireAuth`, and
+  find-my-way prefers a concrete route over `src/http/cors.ts`'s wildcard — so a preflight, which
+  carries no `Authorization`, reached the auth gate and got a 401. The browser reports that as
+  "Failed to fetch" on every chat turn, and the only trace is a 401 on an `OPTIONS` nobody asked
+  for. The mount no longer registers OPTIONS (its runtime is built with `cors: false`, so it never
+  dispatched one), and `ALLOW_HEADERS` now grants `X-Fleet-Model` — the header that same mount
+  reads on every proxied request, which until now failed the preflight the same silent way.
+  `test/cors.test.ts` holds the regression case (it registers both layers and fails if the
+  preflight under `/api/copilotkit/**` stops answering 204), and `fleet_reconcile` now asserts the
+  same preflight from outside the cluster so the next regression fails CI instead of a browser.
 - **The kagent root's line-numbered `deploy.yml` cites pointed at the wrong lines, and CI caught it.**
   Collapsing `gke_reconcile`'s three triplicated bounds blocks into one `read_bounds` function grew
   `.github/workflows/deploy.yml` by 17 lines from line 1212 down, so every hardcoded cite below that
