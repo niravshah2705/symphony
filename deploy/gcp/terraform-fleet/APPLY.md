@@ -68,7 +68,11 @@ pair, image reference, no env collision) or the Issuer's `cert_email`.
 
 A first apply leaves the pod in `Pending`: `fleet-system/fleet-bff-env` does
 not exist yet (steps 4–6). The Service, ConfigMap, namespace, RBAC, front and
-db-init Job all apply and reconcile normally around it.
+db-init Job all apply and reconcile normally around it, and the apply itself
+finishes — that is `wait_for_rollout = false` on the Deployment, not a provider
+default. Turning it back to `true` does not make the Secret appear earlier; it
+makes a first apply fail after ten minutes and strand the Deployment in state
+with a null identity, which every later plan then refuses to read.
 
 ### 3. Verify the database
 
@@ -102,12 +106,14 @@ for s in litellm-masterkey litellm-fleet-secrets langfuse-secret-key fleet-postg
 done
 ```
 
-As of 2026-12-09 in `adlc-9e72f` this printed `0` for `langfuse-secret-key` (and
-for `langfuse-public-key`): the containers were created by
-`deploy/gcp/terraform`'s `extra_secret_ids` but never seeded. `config.ts` `req()`s
-`LANGFUSE_SECRET_KEY` regardless of `langfuse_host`, so **step 5 cannot complete and
-the pod will not boot until that pair is seeded from the hosted Langfuse project**.
-Nothing in this repo can mint those two values.
+This was true until 2026-12-09 and is not now: `langfuse-secret-key` and
+`langfuse-public-key` were created empty by `deploy/gcp/terraform`'s `extra_secret_ids`
+and stayed at zero versions, so step 5 could not complete and the pod could not boot on
+`config.ts`'s `req('LANGFUSE_SECRET_KEY')`. `terraform-observability`'s self-hosted
+install mints the pair (`langfuse.tf`, minted by CI's `observability_reconcile`), and on
+`adlc-9e72f` both containers now report 1 enabled version — which is why the run below is
+a count to confirm rather than a gate to clear. If it ever prints `0` again, the Langfuse
+release was torn down and the pair has no other mint path in this repo.
 
 This root creates no container for any of them; one credential with two homes is
 two rotation paths and one audit gap.

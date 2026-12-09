@@ -158,6 +158,32 @@ test('the tfvars example is a path that actually resolves', () => {
   assert.doesNotMatch(tfvarsExample, /pkg\.dev\/ai-fleet\/ai-fleet/, 'the registry repo name is not a project id');
 });
 
+// Measured on the first apply of this root (2026-12-09): the composed reference was
+// `${var.image_repository}:${var.image_tag}`, i.e. `.../ai-fleet:<sha>`. `ai-fleet` is
+// the Artifact Registry REPOSITORY and the image is the PACKAGE under it
+// (`.../ai-fleet/fleet-bff`), so the Deployment booted a pod whose only symptom was
+// ErrImagePull — a repository path is a well-formed string that names no object, and
+// nothing in the plan can tell. Hence image_name, and hence BOTH branches of the
+// ternary carrying the package: an `@digest` reference has the same missing segment.
+test('the image reference composes repository + package, in both the digest and tag forms', () => {
+  const composed = (workloadTf.match(/\$\{var\.image_repository\}\/\$\{var\.image_name\}/g) || []).length;
+  assert.equal(composed, 2, 'digest and tag branches each name the package');
+  assert.doesNotMatch(codeOnly(workloadTf), /\$\{var\.image_repository\}(:|@)/,
+    'a repository followed by a tag or digest is not an image path');
+  assert.equal(tfDefault('image_name'), 'fleet-bff');
+  assert.match(tfvarsExample, /image_name\s*=\s*"fleet-bff"/, 'the example must show the segment that completes the path');
+});
+
+// The mounted Secret is mirrored out-of-band (APPLY.md steps 4-5), so waiting for the
+// rollout is waiting on an operator. The provider default did exactly that on the first
+// apply: ten minutes, then `Error: Waiting for rollout to finish: 1 replicas wanted; 0
+// replicas Ready`, and the Deployment landed in state with a null identity that made
+// every later plan fail on "Unexpected Identity Change" until the object was deleted and
+// re-created. The flag is the fix; step 6 is where readiness is actually checked.
+test('the Deployment creates without waiting for a Secret this root does not hold', () => {
+  assert.match(workloadTf, /wait_for_rollout\s*=\s*false/);
+});
+
 // config.ts's FLEXPRICE_ENVIRONMENT_ID reaches the kind ConfigMap as the all-zeros
 // placeholder, and the placeholder is a well-formed UUID: the old shape-only
 // validation accepted it, so the stack booted, passed every precondition, and
