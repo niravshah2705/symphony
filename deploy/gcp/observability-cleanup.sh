@@ -18,6 +18,15 @@
 #     depends on this pool's data the way FlexPrice depends on shared-stores, so there is no
 #     neighbour step — but every producer in the fleet is pointed at a collector that is about to stop
 #     resolving, and the OTLP exporters drop rather than block. The run says so in step 5.
+#   * EXCEPT `langfuse`, added 2026-12 (langfuse.tf), and it is the exception in the SAFE direction:
+#     the release's pods are scheduled on this pool, none of its data is. Its stores are
+#     fleet-postgres (shared-stores), flexprice-clickhouse + flexprice-redis (flexprice) and a GCS
+#     bucket for blobs. So the step-1 Retain gate cannot protect it — there is no PV to protect — and
+#     a teardown here must not be read as "the trace history is safe". Step 2 records the dependency
+#     in langfuse.json, the same role flexprice-dependency.json plays there, and the bucket is NEVER
+#     deleted by this script: langfuse.tf sets force_destroy = false for the identical reason, so the
+#     two halves of a "delete the plane" decision stay separate. Deleting those stores is
+#     flexprice-cleanup.sh's and litellm-cleanup.sh's job, in that order, not this one's.
 #   * This root owns a reserved address. `observability-otlp-ilb` (front.tf) is the private front the
 #     Cloud Run services push through, and unlike substrate-ip it is INTERNAL: a parked internal
 #     address is not billed the way an external one is, so releasing it buys nothing on a cost
@@ -30,15 +39,18 @@
 #                       SIZING SHAPE the pool had (static node_count vs autoscaling). The tags and
 #                       the shape are the two fields the siblings do not capture and this pool cannot
 #                       be restored without: see step 2.
-#   pv-inventory.json   every PVC in telemetry + agentevals -> PV -> PD + reclaimPolicy
-#   pvc.yaml            the workloads and claims of both namespaces
+#   pv-inventory.json   every PVC in telemetry + agentevals + langfuse -> PV -> PD + reclaimPolicy
+#   pvc.yaml            the workloads and claims of all three namespaces
 #   monitors.yaml       the ServiceMonitors / PodMonitors / PrometheusRules / AlertmanagerConfigs /
 #                       Probes, plus each namespace's pod phases: the evidence that the plane was
 #                       metering at teardown time, which is otherwise only visible afterwards as a
 #                       panel saying "no data" (APPLY.md §6)
 #   front.json          the bound ILB address, the reserved address and ITS LABELS, the firewall
 #                       rule and its target_tags, the NetworkPolicy
-#   secrets.json        Secret NAMES and data KEYS only, both namespaces. No value.
+#   langfuse.json       the blob bucket (location, retention rule, object count), the two db-init
+#                       Jobs, the GSA binding, and the three in-cluster store addresses the install
+#                       dials — the proof of what this namespace depends on OUTSIDE this pool
+#   secrets.json        Secret NAMES and data KEYS only, all three namespaces. No value.
 #   manifest.json       index: what was taken, from where, how to put it back
 #
 # Usage:
@@ -62,6 +74,21 @@ REGION="${REGION:-asia-south1}"
 # Pending. deploy/gcp/observability-infra.test.js pins all four against variables.tf / main.tf.
 OBS_NS="${OBS_NS:-telemetry}"
 AV_NS="${AV_NS:-agentevals}"
+# var.langfuse_namespace (namespaces.tf). Third, not merged into $OBS_NS, because langfuse.tf keeps
+# it separate for the same reason the root keeps `agentevals` separate: retiring the trace store must
+# not be able to take a plane with it, and a cleanup that scans one namespace for both would silently
+# skip whichever one the operator renamed.
+LF_NS="${LF_NS:-langfuse}"
+# langfuse.tf's local.langfuse_bucket default, `${project_id}-langfuse`. Overridden in step 2 from
+# the live Deployment's LANGFUSE_S3_EVENT_UPLOAD_BUCKET when the operator passed var.langfuse_gcs_bucket
+# instead, because reading it back is the difference between recording the bucket that holds the
+# blobs and recording a name that has no objects in it.
+LF_BUCKET="${LF_BUCKET:-${PROJECT}-langfuse}"
+# Every namespace-scoped step below iterates this ONE list. Loops that spelled the two namespaces out
+# inline are how a third one gets skipped on the day it is added, and here the cost of that is a
+# Secret inventory and a workload dump missing for precisely the namespace whose credentials are
+# mirrored from somewhere else.
+ALL_NS="$OBS_NS $AV_NS $LF_NS"
 POOL="${POOL:-observability-node-pool}"
 # main.tf's local.observability_node_tag, written into node_config.tags by node_pool.tf and targeted
 # by front.tf's firewall. ONE value, both halves of the grant — the same single-source rule the root
@@ -113,6 +140,7 @@ publish() { [ -s "$1" ] && FILES+=("$(basename "$1")"); return 0; }
 
 say "Preconditions"
 kubectl get ns "$OBS_NS" >/dev/null 2>&1 || kubectl get ns "$AV_NS" >/dev/null 2>&1 \
+  || kubectl get ns "$LF_NS" >/dev/null 2>&1 \
   || gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1 \
   || die "cannot reach $CLUSTER in $ZONE"
 note "context: $(kubectl config current-context)"
@@ -134,13 +162,13 @@ if [ "$DRY_RUN" != 1 ] && [ -n "$POOL_LIVE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-say "1. Prove the data survives the pool (Retain volumes, both namespaces)"
+say "1. Prove the data survives the pool (Retain volumes, all three namespaces)"
 # The one gate that matters, and here it matters more than it does for the other three roots: their
 # databases have a dump behind the Retain PD, this plane's stores do not. A Delete-policy PV under
 # this pool is the fleet's entire trace and metric history, and there is no second copy anywhere.
-PV_SOURCE_NS="$OBS_NS $AV_NS"
+PV_SOURCE_NS="$ALL_NS"
 if [ "$DRY_RUN" = 1 ]; then
-  note "would list every PVC in $OBS_NS and $AV_NS and assert each bound PV is Retain"
+  note "would list every PVC in $OBS_NS, $AV_NS and $LF_NS and assert each bound PV is Retain"
   printf '[]\n' > "$WORK/pv-inventory.json"
 else
   printf '[]\n' > "$WORK/pvc.items.json"
@@ -200,7 +228,14 @@ else
   # emptyDir sizeLimit, because the dashboards are ConfigMaps from dashboards.tf and the datasources
   # are rendered by kps.tf. Recorded so nobody later "restores the Grafana PVC" from this inventory.
   note "grafana: no PVC by design (dashboards come from dashboards.tf as ConfigMaps)"
-  [ "$N_PV" -ge 1 ] || note "WARNING: no bound PVCs found in $OBS_NS or $AV_NS — either the plane is already down or a namespace moved"
+  # Langfuse has no volume either, and here the absence is NOT the warning it looks like: langfuse.tf
+  # renders every store sub-chart as `deploy: false` and points the release at fleet-postgres
+  # (shared-stores), flexprice-clickhouse + flexprice-redis (flexprice) and a GCS bucket for blobs —
+  # all off this pool. An empty `kubectl -n $LF_NS get pvc` is the intended shape. The consequence the
+  # operator must not miss is that the Retain gate above does not cover any of that data, so
+  # langfuse.json in step 2 is what records it, and its recovery path is the OTHER roots' backups.
+  note "langfuse: no PVC by design — its trace payloads live in shared-stores/flexprice and one GCS bucket (see langfuse.json)"
+  [ "$N_PV" -ge 1 ] || note "WARNING: no bound PVCs found in $OBS_NS, $AV_NS or $LF_NS — either the plane is already down or a namespace moved"
 fi
 
 # ---------------------------------------------------------------------------
@@ -249,21 +284,25 @@ if [ "$DRY_RUN" = 1 ]; then
   printf '# dry run\n' > "$WORK/pvc.yaml"
   printf '# dry run\n' > "$WORK/monitors.yaml"
 else
-  kubectl -n "$OBS_NS" get statefulset,deployment,daemonset,persistentvolumeclaim,service -o yaml > "$WORK/pvc.$OBS_NS.yaml" 2>/dev/null || true
-  kubectl -n "$AV_NS" get statefulset,deployment,persistentvolumeclaim,service -o yaml > "$WORK/pvc.$AV_NS.yaml" 2>/dev/null || true
-  { [ -s "$WORK/pvc.$OBS_NS.yaml" ] && cat "$WORK/pvc.$OBS_NS.yaml"; \
-    [ -s "$WORK/pvc.$AV_NS.yaml" ] && echo '---' && cat "$WORK/pvc.$AV_NS.yaml"; } > "$WORK/pvc.yaml"
-  note "pvc.yaml: $(wc -c <"$WORK/pvc.yaml" 2>/dev/null | tr -d ' ') bytes across $OBS_NS + $AV_NS"
+  : > "$WORK/pvc.yaml"
+  for ns in $ALL_NS; do
+    kubectl -n "$ns" get statefulset,deployment,daemonset,persistentvolumeclaim,service -o yaml > "$WORK/pvc.$ns.yaml" 2>/dev/null || true
+    if [ -s "$WORK/pvc.$ns.yaml" ]; then
+      [ -s "$WORK/pvc.yaml" ] && echo '---' >> "$WORK/pvc.yaml"
+      cat "$WORK/pvc.$ns.yaml" >> "$WORK/pvc.yaml"
+    fi
+  done
+  note "pvc.yaml: $(wc -c <"$WORK/pvc.yaml" 2>/dev/null | tr -d ' ') bytes across $ALL_NS"
   # The monitor inventory is the flexprice-dependency.json of this root: it does not restore
   # anything (terraform owns every one of these objects), it records that the plane WAS reading
   # producers. A teardown taken against a namespace with zero ServiceMonitors is a teardown of an
   # install that metered nothing, and the afterwards is indistinguishable from a broken restore.
-  for ns in $OBS_NS $AV_NS; do
+  for ns in $ALL_NS; do
     kubectl -n "$ns" get servicemonitors,podmonitors,probes,prometheusrules,alertmanagerconfigs -o yaml >> "$WORK/monitors.$ns.yaml" 2>/dev/null || true
   done
   cat "$WORK"/monitors.*.yaml > "$WORK/monitors.yaml" 2>/dev/null || true
   { echo "# pod phases at teardown, per namespace"; \
-    for ns in $OBS_NS $AV_NS; do
+    for ns in $ALL_NS; do
       kubectl -n "$ns" get pods --no-headers 2>/dev/null | awk -v n="$ns" '{print n" "$1" "$3}'
     done; } >> "$WORK/monitors.yaml"
   note "monitors.yaml: $(kubectl -n "$OBS_NS" get servicemonitors,podmonitors,probes -o name 2>/dev/null | wc -l | tr -d ' ') scrape objects in $OBS_NS, $(kubectl -n "$OBS_NS" get prometheusrules,alertmanagerconfigs -o name 2>/dev/null | wc -l | tr -d ' ') rule/receiver objects"
@@ -303,10 +342,93 @@ else
 fi
 publish "$WORK/front.json"
 
+# The Langfuse dependency record. This is the one install on the pool whose data is NOT on the pool,
+# so step 1's Retain gate says nothing about it, and the failure a restore hits here is the quiet kind:
+# pods re-seat onto this pool, dial a Postgres or a ClickHouse that a DIFFERENT root's cleanup already
+# took away, and the only symptom is a connection timeout in a rollout that eventually times out.
+# Recording the addresses the running spec actually names (not the defaults this script could guess)
+# is what makes that a diff instead of a mystery.
+if [ "$DRY_RUN" = 1 ]; then
+  printf '{}\n' > "$WORK/langfuse.json"
+  note "would record the blob bucket, the db-init Jobs, the Workload Identity pair, and the store addresses the release dials"
+elif kubectl get ns "$LF_NS" >/dev/null 2>&1; then
+  # Read the bucket off the live Deployment rather than off LF_BUCKET's default: an operator who set
+  # var.langfuse_gcs_bucket has a bucket this script would otherwise describe as absent.
+  LIVE_BUCKET="$(kubectl -n "$LF_NS" get deploy -o json 2>/dev/null \
+    | jq -r '([.items[].spec.template.spec.containers[].env[]? | select(.name | test("^LANGFUSE_S3_.*_BUCKET$")) | .value] | .[0]) // empty')"
+  [ -n "$LIVE_BUCKET" ] && LF_BUCKET="$LIVE_BUCKET"
+
+  # A missing bucket and an unreadable bucket need different sentences in the log: the first says the
+  # install never wrote blobs, the second says this run cannot see them. Silently recording "absent" for
+  # a 403 is how a permissions gap gets filed as a data-loss incident afterwards.
+  BUCKET_RC=0
+  BUCKET_JSON="$(gcloud storage buckets describe "gs://${LF_BUCKET}" --project "$PROJECT" \
+    --format='json(name,location,storageClass,uniformBucketLevelAccess,versioning,lifecycle,labels,timeCreated)' 2>"$WORK/lfbucket.err")" || BUCKET_RC=$?
+  [ -n "${BUCKET_JSON:-}" ] || BUCKET_JSON='null'
+  BUCKET_STATE="present"
+  if [ "$BUCKET_RC" != 0 ]; then
+    if grep -qiE '403|PERMISSION_DENIED' "$WORK/lfbucket.err" 2>/dev/null; then
+      BUCKET_STATE="unreadable: this identity lacks storage.buckets.get on gs://${LF_BUCKET}"
+    else
+      BUCKET_STATE="absent: no bucket named ${LF_BUCKET} in ${PROJECT}"
+    fi
+    note "  $BUCKET_STATE"
+  fi
+  BLOB_SUMMARY="$(gcloud storage du -s "gs://${LF_BUCKET}" 2>/dev/null | tail -1 || true)"
+
+  # Every in-cluster service the release resolves by FQDN, harvested from the whole workload spec
+  # (Deployments AND the two db-init Jobs, whose env carries the Postgres and ClickHouse hosts the
+  # charts do not put on the web pod). Anchoring the pattern to `^...$` would miss them: they arrive
+  # inside a connection string.
+  STORE_HOSTS="$(kubectl -n "$LF_NS" get deploy,job -o json 2>/dev/null \
+    | jq -r '[.. | strings | capture("(?<h>[a-z0-9-]+\\.[a-z0-9-]+\\.svc\\.cluster\\.local)").h] | unique | .[]' 2>/dev/null || true)"
+  DEPS='[]'
+  for h in $STORE_HOSTS; do
+    svc="${h%%.*}"; rest="${h#*.}"; ns="${rest%%.svc*}"
+    ALIVE=false
+    kubectl -n "$ns" get svc "$svc" >/dev/null 2>&1 && ALIVE=true
+    DEPS=$(printf '%s' "$DEPS" | jq -c --arg h "$h" --arg ns "$ns" --arg svc "$svc" --argjson a "$ALIVE" \
+      '. + [{host: $h, service: $svc, namespace: $ns, existsNow: $a}]')
+  done
+
+  jq -n --arg bucket "$LF_BUCKET" \
+     --arg bucketRead "$BUCKET_STATE" \
+     --argjson body "$BUCKET_JSON" \
+     --arg blobs "${BLOB_SUMMARY:-not measured}" \
+     --argjson deps "$DEPS" \
+     --argjson jobs "$(kubectl -n "$LF_NS" get job -o json 2>/dev/null \
+        | jq -c '[.items[] | {name: .metadata.name, succeeded: (.status.succeeded // 0), failed: (.status.failed // 0)}]' 2>/dev/null || printf '[]')" \
+     --argjson sas "$(kubectl -n "$LF_NS" get sa -o json 2>/dev/null \
+        | jq -c '[.items[] | {name: .metadata.name, gcp: (.metadata.annotations["iam.gke.io/gcp-service-account"] // "unannotated")}]' 2>/dev/null || printf '[]')" \
+     '{bucket: $bucket,
+       bucketRead: $bucketRead,
+       bucketConfig: $body,
+       blobSummary: $blobs,
+       storeDependencies: $deps,
+       dbInitJobs: $jobs,
+       serviceAccounts: $sas,
+       namespace: "'"$LF_NS"'",
+       note: "data lives OUTSIDE this pool: the store dependencies above and the bucket. The bucket is recorded and never deleted here (langfuse.tf sets force_destroy=false); the stores are ../terraform-litellm and ../terraform-flexprice objects, so their backup is litellm-cleanup.sh / flexprice-cleanup.sh"}' \
+     > "$WORK/langfuse.json"
+  publish "$WORK/langfuse.json"
+  printf '%s\n' "$DEPS" | jq -r '.[] | "    store: \(.host) -> \(if .existsNow then "present" else "ABSENT at teardown" end)"'
+  [ "$(printf '%s' "$DEPS" | jq '[.[] | select(.existsNow | not)] | length')" = "0" ] \
+    || note "WARNING: a store the release dials is already gone — the plane's pods will come back against a store that is not there"
+  if [ "$BUCKET_STATE" = "present" ]; then
+    note "bucket gs://${LF_BUCKET} ($BLOB_SUMMARY): recorded, and not this script's to delete"
+  fi
+else
+  printf 'null\n' > "$WORK/langfuse.json"
+  note "no $LF_NS namespace: the install is dark (var.langfuse_enabled = false) or lives under another name"
+fi
+
 # Names and keys only — the inventory a restore needs, with nothing to steal. The values stay in
-# Secret Manager (secrets.tf owns the containers; APPLY.md §2 is the seeding contract).
-run "inventory secrets (names and keys only, both namespaces)" bash -c \
-  "for ns in '$OBS_NS' '$AV_NS'; do kubectl -n \"\$ns\" get secret -o json | jq -c --arg ns \"\$ns\" \
+# Secret Manager (secrets.tf owns the containers; APPLY.md §2 is the seeding contract). This matters
+# most for `langfuse-stores`, the one Secret in these namespaces whose keys are a MIRROR of containers
+# owned by other roots: its name and key list is the contract the CI mirror step must re-fill, and a
+# value copied into this bucket would be a second home for a credential that has exactly one.
+run "inventory secrets (names and keys only, all namespaces)" bash -c \
+  "for ns in $ALL_NS; do kubectl -n \"\$ns\" get secret -o json | jq -c --arg ns \"\$ns\" \
      '[.items[] | {ns: \$ns, name: .metadata.name, type, keys: ((.data // {}) | keys)}]'; \
    done | jq -s 'add // [] | sort_by(.ns, .name)' > '$WORK/secrets.json'"
 [ -s "$WORK/secrets.json" ] && note "$(jq -r 'length' "$WORK/secrets.json") secrets inventoried, no values" || printf '[]\n' > "$WORK/secrets.json"
@@ -326,10 +448,12 @@ fi
 jq -n --arg stamp "$STAMP" --arg project "$PROJECT" --arg cluster "$CLUSTER" --arg zone "$ZONE" \
    --arg region "$REGION" --arg prefix "$PREFIX" --arg bucket "$BACKUP_BUCKET_URL" \
    --arg mode "$MODE" --arg pool "$POOL" --arg ns "$OBS_NS" --arg avns "$AV_NS" --arg tag "$TAG" \
+   --arg lfns "$LF_NS" --arg lfbucket "$LF_BUCKET" \
    --arg addr "$ADDRESS" --arg fw "$FIREWALL" \
    --argjson files "$(printf '%s\n' "${FILES[@]:-}" | jq -R . | jq -s 'map(select(. != ""))')" \
    --argjson volumes "$(cat "$WORK/pv-inventory.json" 2>/dev/null || echo '[]')" \
    --argjson front "$(cat "$WORK/front.json" 2>/dev/null || echo '{}')" \
+   --argjson langfuse "$(cat "$WORK/langfuse.json" 2>/dev/null || echo 'null')" \
    '{capturedAt: $stamp, project: $project, cluster: $cluster, zone: $zone, region: $region,
      backupUri: ($bucket + "/" + $prefix + "/"), files: $files, mode: $mode,
      pool: $pool, namespace: $ns, agentevalsNamespace: $avns, networkTag: $tag,
@@ -337,9 +461,13 @@ jq -n --arg stamp "$STAMP" --arg project "$PROJECT" --arg cluster "$CLUSTER" --a
      front: {ilbServiceBoundIp: ($front.ilbServiceBoundIp // "none"), reservedAddress: $addr, firewall: $fw},
      volumes: $volumes,
      grafanaPersistence: "none by design (values/kps/base.yaml persistence.enabled=false); dashboards are ConfigMaps from dashboards.tf",
-     secretsPolicy: "names and keys only; the Secret containers of this plane are owned by secrets.tf and never copied here",
+     langfuseNamespace: $lfns,
+     langfuse: $langfuse,
+     langfuseBlobBucket: (if $langfuse == null then $lfbucket else ($langfuse.bucket // $lfbucket) end),
+     langfuseRecovery: "not this plane: the pods are scheduled on this pool, but the data lives in shared-stores Postgres, flexprice ClickHouse/Redis and one GCS bucket that this script never deletes",
+     secretsPolicy: "names and keys only; the containers of this plane are owned by secrets.tf, and langfuse-stores is a MIRROR of containers owned elsewhere, so a restore re-seeds it from Secret Manager rather than from this backup",
      restore: "observability-recreate.sh reads pools.json from this prefix; the five releases reattach their Retain PVs on their own",
-     doNotDelete: "the Retain PDs in volumes[] are the entire metric/trace/log history of the fleet since retention began — --destroy-pvc deletes the only copy that exists"}' \
+     doNotDelete: "the Retain PDs in volumes[] are the entire metric/trace/log history of the fleet since retention began — --destroy-pvc deletes the only copy that exists. The Langfuse blob bucket in langfuseBlobBucket is the other copy of nothing: it is the only copy of the raw event uploads, and no flag here removes it"}' \
    > "$WORK/manifest.json"
 publish "$WORK/manifest.json"
 
@@ -435,10 +563,15 @@ else
     fi
   fi
   if [ "$DESTROY_PVC" = 1 ]; then
-    run "delete all PVCs in $OBS_NS and $AV_NS" bash -c \
-      "kubectl -n '$OBS_NS' delete pvc --all --wait=false --force >/dev/null; \
-       kubectl -n '$AV_NS' delete pvc --all --wait=false --force >/dev/null" \
-      && after "claims deleted — the Retain PDs survive as orphaned Released PVs until a human deletes the disks"
+    # Looped over ALL_NS so a namespace added later cannot be half-handled: claims deleted in two
+    # namespaces and left in the third is the state where a recreate comes back with a store that
+    # silently reattaches to an old volume. In $LF_NS this is a no-op by design — the release has no
+    # claims (langfuse.json) — and `delete pvc --all` on an empty namespace is the honest way to say so.
+    for ns in $ALL_NS; do
+      run "delete all PVCs in $ns" kubectl -n "$ns" delete pvc --all --wait=false --force >/dev/null \
+        && after "claims deleted in $ns — the Retain PDs survive as orphaned Released PVs until a human deletes the disks"
+    done
+    note "the Langfuse blob bucket was NOT touched: --destroy-pvc clears claims, and gs://${LF_BUCKET} holds the raw event uploads with no claim to delete"
   fi
   if [ "$RELEASE_IP" = 1 ]; then
     # Name AND label, not a name regex. substrate-cleanup.sh deletes the first match of
@@ -476,6 +609,7 @@ printf '  instances: %s\n' "$(gcloud compute instances list --project "$PROJECT"
 printf '  disks:     %s\n' "$(gcloud compute disks list --project "$PROJECT" --filter="zone=$ZONE" --format='value(name,sizeGb,type)' 2>/dev/null | tr '\n' ' ')"
 printf '  address:   %s\n' "$(gcloud compute addresses list --project "$PROJECT" --filter="name=$ADDRESS" --format='value(name,address,status)' 2>/dev/null | tr '\n' ' ')"
 printf '  firewall:  %s\n' "$(gcloud compute firewall-rules list --project "$PROJECT" --filter="name=$FIREWALL" --format='value(name,disabled)' 2>/dev/null | tr '\n' ' ')"
+printf '  lf bucket: %s\n' "$(gcloud storage buckets describe "gs://${LF_BUCKET}" --project "$PROJECT" --format='value(name.location)' 2>/dev/null || printf 'absent or not this project')"
 printf '  backup:    %s/%s/\n' "$BACKUP_BUCKET_URL" "$PREFIX"
 if [ "$MODE" != park ]; then
   note "the Retain PDs were kept on purpose: they are the only copy of the plane's history. ~\$3/month per 100Gi pd-ssd."
@@ -485,5 +619,11 @@ if [ "$MODE" != park ]; then
   note "Producers are dark for this window: every OTEL_EXPORTER_OTLP_ENDPOINT naming"
   note "  otel-collector.${OBS_NS}.svc.cluster.local:4317 gets a dropped push, not a blocked one —"
   note "  an OTLP exporter with nowhere to send does not hold the pipeline open, so the gap is silent."
+  if kubectl get ns "$LF_NS" >/dev/null 2>&1; then
+    note "Same window, one more dark address: langfuse-web in $LF_NS is scheduled on this pool, so the"
+    note "  proxy's /langfuse OTLP sink and Analytics' REST reads both stop resolving. The blobs and rows"
+    note "  survive (langfuse.json) — the pods do not, and they come back only after $LF_NS holds the"
+    note "  re-mirrored langfuse-stores Secret, which CI writes from Secret Manager, not this backup."
+  fi
   note "Check the front after the restore: kubectl -n $OBS_NS get svc otel-collector-ilb -o jsonpath='{.status.loadBalancer.ingress[0].ip}'"
 fi

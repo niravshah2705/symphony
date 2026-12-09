@@ -103,7 +103,7 @@ resource "kubernetes_config_map_v1" "fleet_bff_config" {
 
     precondition {
       condition     = trimspace(var.langfuse_host) != "" && trimspace(var.langfuse_public_key) != ""
-      error_message = "langfuse_host and langfuse_public_key are required when fleet_enabled: GKE installs no Langfuse, so config.ts's ClusterDNS default resolves to nothing and the kind public key (pk-lf-fleet-local) is not this platform's. LANGFUSE_SECRET_KEY is req() regardless, so a stack that leaves these empty has a credential it cannot use."
+      error_message = "langfuse_host and langfuse_public_key are required when fleet_enabled: config.ts's ClusterDNS default resolves to nothing unless terraform-observability's release is installed, and the kind public key (pk-lf-fleet-local) is not this platform's. LANGFUSE_SECRET_KEY is req() regardless, so a stack that leaves these empty has a credential it cannot use."
     }
 
     precondition {

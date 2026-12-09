@@ -126,10 +126,14 @@ variable "internal_fronts" {
     # Admin API: per-tenant virtual keys, teams, budgets. Not covered by the agentgateway
     # front, which sits in front of the LLM data path only.
     litellm = { namespace = "litellm", service = "litellm", host = 17 }
-    # Langfuse is deliberately absent. GKE installs no Langfuse — it is a client of the
-    # hosted service (docs/LANGFUSE_LOCAL_TO_GKE.md), so Analytics dials its public HTTPS
-    # URL and there is no in-cluster Service to front. A front here would point at the
-    # fleet-local kind cluster's `langfuse-web` Service, which does not exist on GKE.
+    # Langfuse is deliberately absent, and stays so even with the self-hosted option
+    # turned on. `deploy/gcp/terraform-observability/langfuse.tf` may install one, in the
+    # `langfuse` namespace on the observability pool; this root fronts what a Cloud Run
+    # consumer cannot reach in-cluster, and the Langfuse release is reached by in-cluster
+    # workloads that need no front (docs/LANGFUSE_LOCAL_TO_GKE.md §5 records the
+    # ClusterIP-only posture `langfuse-cloud.test.js` enforces). A front here would point
+    # at `langfuse-web` while the release is dark, which is the fleet-local kind Service
+    # wearing a GKE name.
     # OTLP metrics push, and the PromQL the cost reconciler runs.
     otel-collector = { namespace = "otel-system", service = "opentelemetry-collector", host = 19 }
     prometheus     = { namespace = "otel-system", service = "prometheus", host = 20 }

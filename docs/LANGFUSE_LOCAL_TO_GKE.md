@@ -5,26 +5,30 @@
 ([`LITELLM_LOCAL_TO_GKE.md`](./LITELLM_LOCAL_TO_GKE.md)) documents each end with the same
 sentence: *the same artifacts, the same configuration, a different conveyance*. Langfuse does
 not get that sentence, and faking it would be the actual bug. **Local self-hosts Langfuse v3
-inside the kind cluster; GKE is a client of Langfuse Cloud.** Nothing in `deploy/gcp` installs
-Langfuse, and the reason is not that nobody got to it:
+inside the kind cluster; GKE's default is a client of Langfuse Cloud**, and
+`deploy/gcp/terraform-observability/langfuse.tf` can self-host the same chart there when an operator
+asks for it (`langfuse_enabled`, off by default). So the divergence this document exists to describe is
+now a *default* rather than an absolute, and what still makes it a divergence is why the default is the
+hosted service:
 
 * the pair the trace sink authenticates with already has a home in the cloud design — the
   egress sidecar's `/langfuse` route (`packages/shared-core/src/egress.js`), which exists so no
   agent container ever holds a credential (`CLAUDE.md`'s egress section);
 * a self-hosted Langfuse needs **four stores** (Postgres, ClickHouse, Redis, S3) plus a web and a
   worker Deployment. Locally it borrows all four from the FlexPrice stack and from RustFS
-  (§1). On GKE that would be a sixth workload family whose only consumer is a debug surface,
-  installed into a cluster whose billing and inference paths are already converging on
-  `shared-stores/fleet-postgres`;
+  (§1). GKE's install borrows them the same way rather than adding a store family of its own
+  (§5) — but it still adds two Deployments and a bucket for a write-mostly debug surface, so it is
+  a flag and not a default;
 * the trace path is a **write-mostly debug surface**. Its retention, upgrades and blob store are
   somebody else's problem on Langfuse Cloud, which is the right trade for a stack whose operator
   count is one.
 
 What this document therefore pins is the **convergence that is real**: the same key pair, the
 same OTLP sink, the same `environment`/`service.name` dimensions, and the same "ClusterIP, never
-exposed" posture on the one place a Langfuse host is ever configured in-cluster (the LiteLLM
-callback). Plus the record of what a future install must reuse, so it is a decision and not a
-rediscovery (§5).
+exposed" posture on both places a Langfuse host is configured in-cluster (the LiteLLM callback and the
+observability release). §5 is the constraint list the cloud install was written against — still in the
+imperative, because it is still the rules — and §6 records the two things a release could not reuse:
+the schema-init Jobs and the blob credential.
 
 The standing constraint from both prior tasks still applies: fleet-local/kind remains the
 development path, byte-identical. **No file under `fleet-local/` changes for this work** — the
@@ -62,7 +66,9 @@ Three shapes worth naming, because the cloud design inherits two of them and dro
 
 ## 2. What runs on GKE instead
 
-No workload. The trace path is configuration on three existing things:
+By default, no workload: `langfuse_enabled` is `false` in
+`deploy/gcp/terraform-observability/variables.tf`, so the trace path is configuration on three
+existing things:
 
 * **The egress sidecar** (`services/proxy`) owns the `/langfuse` route
   (`packages/shared-core/src/egress.js`, `EGRESS_ROUTES.langfuse`): `auth: 'basic-pair'`,
@@ -78,6 +84,15 @@ No workload. The trace path is configuration on three existing things:
   (`:119-120`) — a tenant must not be able to repoint the platform's trace sink. `packages/shared/src/egress-secret-parity.test.js`
   pins the pair's presence in all four secret maps, and `packages/shared/src/egress.test.js:146-151`
   pins the route's identity.
+* **The optional fourth thing: a self-hosted release.** `deploy/gcp/terraform-observability/langfuse.tf`
+  installs chart 2.2.0 / image 3.224.1 in the `langfuse` namespace on the observability pool, with every
+  sub-chart `deploy: false` — it reuses `shared-stores/fleet-postgres`, the flexprice root's
+  `flexprice-clickhouse` and `flexprice-redis`, and a GCS bucket it creates itself. The credentials reach
+  it as the `langfuse-stores` Kubernetes Secret that CI mirrors (four containers this root owns, four it
+  copies by name from other roots), and the address is in-cluster only: `langfuse_url` /
+  `langfuse_public_base_url` are outputs an operator feeds to `var.langfuse_base_url`, not a front.
+  §5 is the constraint list that release was written against.
+
 * **The agent runtime** writes spans: `configureLangfuse`
   (`packages/shared/src/agent/langfuse.js`) builds a `LangfuseSpanProcessor` against
   `CONFIG.LANGFUSE.url` (which is the proxied `/langfuse` base) with the sentinel as both keys,
@@ -104,16 +119,16 @@ token before a plan, so an operator sets them the same way as the rest of the st
 
 | Area | Local (kind) | GKE | Status |
 |---|---|---|---|
-| Langfuse server | self-hosted v3 (chart 2.2.0 / image 3.224.1), web + worker, `svc/langfuse-web:3000` | **none — Langfuse Cloud** (`https://cloud.langfuse.com`, or `var.langfuse_base_url`) | **deliberate divergence**: the thesis of this document |
+| Langfuse server | self-hosted v3 (chart 2.2.0 / image 3.224.1), web + worker, `svc/langfuse-web:3000` | the **same chart and image** when `langfuse_enabled = true`; otherwise Langfuse Cloud (`https://cloud.langfuse.com`, or `var.langfuse_base_url`) | **parity, opt-in**: the install exists and is pinned to local's pair by `langfuse-cloud.test.js`; the default stays hosted |
 | Trace ingest path | OTel collector → `otlphttp/langfuse` (`deploy/flexprice/kind/otel-collector-configmap.yaml:89`) and agent SDK → `svc/langfuse-web` | agent SDK → sidecar `/langfuse` route → cloud | equivalent function, different hop count |
-| Key pair custody | `langfuse/langfuse-stores` Secret (`20-langfuse.sh`), keys minted into `otel-system/langfuse-otlp-keys` + `litellm/litellm-langfuse-keys` | Secret Manager `langfuse-public-key` / `langfuse-secret-key` → settings `MANAGED_ENV` → sidecar | equivalent custody principle, different store |
+| Key pair custody | `langfuse/langfuse-stores` Secret (`20-langfuse.sh`), keys minted into `otel-system/langfuse-otlp-keys` + `litellm/litellm-langfuse-keys` | Secret Manager `langfuse-public-key` / `langfuse-secret-key` → settings `MANAGED_ENV` → sidecar; a self-hosted release gets the SAME pair mirrored into `langfuse/langfuse-stores` | equivalent custody principle, different store: the local installer mints, the cloud root copies by container name |
 | **One home for the pair** | one Secret, three readers | **one pair of containers, two readers** (the sidecar, and LiteLLM's mirror) — `terraform-litellm` no longer creates `litellm-langfuse-keys` as a *container* | **fixed here**: it was two containers, which is the `CLAUDE.md` "a credential has one home" violation |
 | LiteLLM callback host | in-cluster `langfuse-web` FQDN, from `30-litellm.sh:68` | `var.langfuse_host`, **required when `langfuse_enabled`**, no fallback | **fixed here**: the old in-cluster default resolved a Service no `deploy/gcp` root creates |
 | Callback Secret keys | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | the two keys only — host comes through `envVars` | one source per value (the local double-write is a `--reuse-values` artifact) |
 | Trace dimensions | `LANGFUSE_INIT_*` mints org/project `fleet-local`; one service name | `var.langfuse_environment` + **`var.langfuse_service_name`** (new) + optional `var.langfuse_project_id` | **closed gap**: on GKE `LANGFUSE_SERVICE_NAME` had no setter, so every workload landed under the code default |
-| ClickHouse / Redis / Postgres / S3 for Langfuse | borrowed from FlexPrice + RustFS, all `deploy: false` | n/a (no install). Constraints recorded in §5 for anyone who changes that | n/a |
-| UI access | `port-forwards.sh:13` → `localhost:3000` | the hosted console; `traceUrlFor()` links a trace from the SPA (`packages/shared/src/agent/langfuse.js:360`) | equivalent function, different host |
-| Exposure | `ingress.enabled: false`, asserted absent by `verify-e2e.sh:37-38` | no object to expose; the LiteLLM root's own ClusterIP-only rule is pinned by `litellm-infra.test.js` | **same posture by construction** |
+| ClickHouse / Redis / Postgres / S3 for Langfuse | borrowed from FlexPrice + RustFS, all `deploy: false` | borrowed from the same two roots — `shared-stores/fleet-postgres`, `flexprice-clickhouse`, `flexprice-redis` db 2 — with GCS in place of RustFS, all `deploy: false` | **parity**: the local `deploy: false` shape is what §5 recorded, and the release copies it |
+| UI access | `port-forwards.sh:13` → `localhost:3000` | the hosted console, or `kubectl -n langfuse port-forward svc/langfuse-web 3000:3000` for the in-cluster install; `traceUrlFor()` links a trace from the SPA (`packages/shared/src/agent/langfuse.js:360`) | equivalent function, and the same access mechanism as local once self-hosted |
+| Exposure | `ingress.enabled: false`, asserted absent by `verify-e2e.sh:37-38` | no Ingress/Gateway/HTTPRoute/Certificate naming langfuse, asserted by `langfuse-cloud.test.js` for the whole root; the LiteLLM root's own ClusterIP-only rule is pinned by `litellm-infra.test.js` | **same posture by construction** |
 | Org/project model | single org, single project (`fleet-local`) | one managed project holds every tenant; org/project are trace tags (`deploy/gcp/terraform/variables.tf:803-811`) | deliberate: multi-tenancy is metadata, not separate projects |
 | LangSmith | retired everywhere | retired everywhere | unchanged: nothing writes LangSmith traces (`CLAUDE.md`) |
 
@@ -121,9 +136,11 @@ token before a plan, so an operator sets them the same way as the rest of the st
 
 `deploy/gcp/langfuse-cloud.test.js` (runs in `node --test deploy/gcp/`):
 
-* **the SaaS thesis is structural**: no `deploy/gcp/**` Terraform may declare a Langfuse
-  workload, release, store or front — the day someone installs one, this document's §3 needs
-  rewriting in the same commit rather than two quarters later.
+* **one install, and only in the root that owns the trace plane**: `deploy/gcp/**` Terraform may
+  declare a Langfuse release in `terraform-observability/langfuse.tf` and nowhere else — another
+  root would mean two chart versions and two `langfuse-web` Services for one `var.langfuse_base_url`.
+  `langfuse-web` as a *dialed* address stays forbidden outside the owning root, and no front of any
+  kind is allowed for it.
 * **no in-cluster guess**: `langfuse-web` appears nowhere in `deploy/gcp` *code*,
   `helm.tf` renders `LANGFUSE_HOST` from `var.langfuse_host` only, and the
   `helm_release.litellm` precondition is what turns "enabled with no host" into a plan error
@@ -148,9 +165,15 @@ presence in all four secret maps (`packages/shared/src/egress-secret-parity.test
 sidecar→metric binding for `cred_unavailable` (`deploy/gcp/observability-config.test.js:46-61`,
 which is what makes a missing Langfuse pair alertable within 300s rather than merely silent).
 
-## 5. If a stack ever self-hosts Langfuse on GKE
+## 5. Self-hosting Langfuse on GKE
 
-The recorded decisions, so the next person starts from constraints instead of a blank root:
+These were written as constraints before any cloud install existed, and
+`deploy/gcp/terraform-observability/langfuse.tf` is now the thing that satisfies them. They stay in
+the imperative because they are still the rules: a change to the release that breaks one of them is
+the mistake this section was written to prevent, and `langfuse-cloud.test.js` + the root's own
+preconditions hold three of the five. What the release had to *add* beyond this list is a
+`langfuse` GCS bucket with `force_destroy = false`, Workload Identity `roles/storage.objectUser`
+instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
 
 * **Reuse the stores; add none.** Postgres = `shared-stores/fleet-postgres` (owned by
   `terraform-litellm`, one password container — a third Postgres is the mistake
@@ -159,9 +182,12 @@ The recorded decisions, so the next person starts from constraints instead of a 
   `values/base.yaml` already uses for `postgres.external.enabled: true`. Locally this is exactly
   what `values.yaml`'s four `deploy: false` blocks do.
 * **Blob store = GCS, not a sixth RustFS.** The chart's `s3` section is S3-compatible, so
-  `storage.aws` + the four `LANGFUSE_*_BUCKET` variables against a GCS bucket in
-  `../terraform`, rather than importing the fleet-local RustFS install (`ate-system`,
-  `kagent-rustfs-credentials`) into a third root.
+  `storage.aws` + the four `LANGFUSE_*_BUCKET` variables against a GCS bucket, rather than importing
+  the fleet-local RustFS install (`ate-system`, `kagent-rustfs-credentials`) into a third root. The
+  installed shape is the chart's native `storageProvider: gcs` with the bucket owned by
+  `langfuse.tf` itself: the pod's Workload Identity is the blob credential, so no
+  `langfuse-s3-access-key` container exists — an HMAC pair would be a second, longer-lived path to the
+  same objects, and the only reason kind needs one is that there is no ADC in a kind node.
 * **ClickHouse version gates the Langfuse version.** Both stacks pin
   `clickhouse/clickhouse-server:24.9-alpine` (`deploy/gcp/terraform-flexprice/values/base.yaml`),
   and Langfuse v4 requires ≥ 25.12 — the same wall `fleet-local/deploy/langfuse/values.yaml:2-3`
@@ -171,8 +197,10 @@ The recorded decisions, so the next person starts from constraints instead of a 
   `litellm-infra.test.js:382-397` already enforces for the gateway, for the same reason: a second
   publicly reachable surface is a second billing/credential surface nobody is watching.
 * **One home for the pair, unchanged.** A self-hosted instance consumes the same
-  `langfuse-public-key` / `langfuse-secret-key` containers; `var.langfuse_base_url` (root stack)
-  and `var.langfuse_host` (LiteLLM root) are the two addresses that move together.
+  `langfuse-public-key` / `langfuse-secret-key` containers — as *mirrors*, keys of the
+  `langfuse-stores` Secret, never containers this root creates and never a value in Terraform state.
+  `var.langfuse_base_url` (root stack) and `var.langfuse_host` (LiteLLM root) are the two addresses
+  that move together.
 
 ## 6. Known gaps this document does not close
 
@@ -193,5 +221,23 @@ The recorded decisions, so the next person starts from constraints instead of a 
   work while traces are simply absent. That is the default, and the agent-side OTLP sink is
   unaffected — these are two different Langfuse consumers, and conflating them is how an operator
   ends up hunting for a missing trace in the wrong place.
-* **The hosted project's retention, users and alerting are outside this repo.** Nothing here
-  manages a Langfuse org, and `LANGFUSE_INIT_*` headless provisioning is a fleet-local idea only.
+* **The hosted project's retention, users and alerting are outside this repo.** With the flag off —
+  today's state — nothing here manages a Langfuse org. `LANGFUSE_INIT_*` headless provisioning is
+  fleet-local's mechanism, and `langfuse.tf` carries the same block, so a self-hosted install comes up
+  with org `fleet` / project `fleet` / one admin address from `var.langfuse_admin_email`; the hosted
+  project's retention, users and alerts stay vendor-managed either way.
+* **The shared databases have no Langfuse schema until first boot.** Neither `../terraform-litellm` nor
+  `../terraform-flexprice` creates a `langfuse` database or role: `fleet-postgres` boots with
+  `POSTGRES_DB=flexprice` and the `flexprice` role, and ClickHouse's only user is the `default` one the
+  bitnaml chart makes. So the release would migrate into a database that does not exist, and a
+  `langfuse` user that cannot `CREATE`. `langfuse.tf` closes this with two `kubectl_manifest` Jobs —
+  `CREATE DATABASE IF NOT EXISTS` and `GRANT`/`CREATE USER` as the store's own admin, read from the same
+  mirrored Secret — because Helm has no hook ordering that puts them before the release's migration
+  container. They are `create_before_destroy` and named by the content hash of their manifest, so changing
+  the credentials or the namespace replaces a Job instead of skipping a no-op one: a Job whose spec changed
+  but whose name did not never runs again, and the release silently migrates into nothing.
+* **A self-hosted install is not reachable from Cloud Run.** `langfuse_url` is a ClusterIP address, so
+  the fleet edge on Cloud Run still dials the hosted `LANGFUSE_HOST`; only an in-cluster consumer
+  (`deploy/gcp/terraform-fleet`, the LiteLLM/observability workloads) can use the in-cluster value.
+  Phase 3 of the fleet-BFF move — deleting the Cloud Run edge — is what closes this, and until then
+  turning the flag on self-hosts the agents' traces and leaves the edge's on the hosted project.

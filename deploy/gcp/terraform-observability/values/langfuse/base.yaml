@@ -1,0 +1,233 @@
+# Langfuse v3, self-hosted on GKE — the cloud counterpart of
+# fleet-local/deploy/langfuse/values.yaml. Same chart (2.2.0), same image pin
+# (@@IMAGE_TAG@@), same posture: every store external, every credential a
+# secretKeyRef, no ingress.
+#
+# The shape is constrained by docs/LANGFUSE_LOCAL_TO_GKE.md §5, which recorded the
+# reuse rules before this install existed. Those constraints are load-bearing here
+# in the order an operator is most likely to relax them:
+#
+#   * deploy: false on all four sub-charts. A bundled Postgres/Valkey/SeaweedFS
+#     would be a second server for a signal the cluster already stores, and —
+#     because the bundled ones have no `fleet-retained` StorageClass — one whose
+#     data dies with the node pool.
+#   * the image tag stops at @@IMAGE_TAG@@ (v3) because Langfuse v4 requires
+#     ClickHouse >= 25.12 and the flexprice release runs 24.9
+#     (deploy/gcp/terraform-flexprice/values/base.yaml). A v4 install is a
+#     ClickHouse upgrade in the root that owns it, done first.
+#   * no ingress, pinned by deploy/gcp/langfuse-cloud.test.js: a publicly
+#     reachable trace store is a second credential surface, and the trace store
+#     holds prompt/response payloads from every tenant.
+#
+# Nothing in this file is a credential: the keys below are secretKeyRef names
+# into Secret/@@SECRET_NAME@@, which CI mirrors from Secret Manager
+# (secrets.tf). The values land in Terraform state nowhere.
+
+langfuse:
+  image:
+    # docker.langfuse.com is the chart's own default repository for BOTH the web
+    # and the worker container, and langfuse.image.tag is what they fall back to,
+    # so one tag here pins the pair. Setting web.image.tag / worker.image.tag
+    # separately is how the two halves of one release drift.
+    tag: "@@IMAGE_TAG@@"
+    pullPolicy: IfNotPresent
+
+  replicas: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      memory: 2Gi
+
+  features:
+    # Off: this instance reports to Langfuse's own telemetry endpoint, and the
+    # pool is egress-restricted. fleet-local sets the same.
+    telemetryEnabled: false
+    # On: accounts are provisioned by the LANGFUSE_INIT_* block below, so an
+    # open signup on a cluster-internal trace store would be an invitation to read
+    # other tenants' prompts. fleet-local sets the same (values.yaml:20).
+    signUpDisabled: true
+    experimentalFeaturesEnabled: false
+
+  # Headless provisioning: one org, one project, one admin user, minted by the
+  # app at first boot from these values rather than by a UI signup. This is the
+  # mechanism fleet-local uses (values.yaml:37-68) and the reason the install
+  # needs no post-helm manual step to become usable.
+  #
+  # Both halves of the project key pair arrive the same way: keys of the mirrored Secret. Neither is
+  # spelled into this file, and neither is a Terraform substitution — a value that reached here would
+  # have to have passed through state, which is the rule this root keeps for every credential. The
+  # public half is an identifier rather than a secret, but it is HALF of a pair, and the pair must
+  # equal what the sidecar, LiteLLM and the BFF read out of the existing `langfuse-public-key`
+  # container. Mirroring both is what stops an operator copying two strings and getting one right.
+  additionalEnv:
+    - name: LANGFUSE_INIT_ORG_ID
+      value: "@@ORG_ID@@"
+    - name: LANGFUSE_INIT_ORG_NAME
+      value: "@@ORG_NAME@@"
+    - name: LANGFUSE_INIT_PROJECT_ID
+      value: "@@PROJECT_ID@@"
+    - name: LANGFUSE_INIT_PROJECT_NAME
+      value: "@@PROJECT_NAME@@"
+    - name: LANGFUSE_INIT_PROJECT_PUBLIC_KEY
+      valueFrom:
+        secretKeyRef:
+          name: @@SECRET_NAME@@
+          key: langfuse-public-key
+    - name: LANGFUSE_INIT_PROJECT_SECRET_KEY
+      valueFrom:
+        secretKeyRef:
+          name: @@SECRET_NAME@@
+          key: langfuse-secret-key
+    - name: LANGFUSE_INIT_USER_EMAIL
+      value: "@@ADMIN_EMAIL@@"
+    - name: LANGFUSE_INIT_USER_NAME
+      value: "@@ADMIN_NAME@@"
+    - name: LANGFUSE_INIT_USER_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: @@SECRET_NAME@@
+          key: langfuse-admin-password
+    # The web container runs Next.js + prisma + the MCP registration at boot, and
+    # V8 sizes its heap from the cgroup limit — at 2Gi that default is ~512MB and
+    # the first install OOM-crash-loops before the init above finishes. fleet-local
+    # hit exactly this (values.yaml:40-44) and carries the same ceiling.
+    - name: NODE_OPTIONS
+      value: "--max-old-space-size=1536"
+
+  # Both are consumed by the chart's helpers to build DATABASE_URL / the app's own
+  # signing material; each is a single key in the mirrored Secret.
+  salt:
+    secretKeyRef:
+      name: @@SECRET_NAME@@
+      key: salt
+  encryptionKey:
+    secretKeyRef:
+      name: @@SECRET_NAME@@
+      key: encryption-key
+
+  nextauth:
+    # The console is ClusterIP-only and reached by port-forward, so the canonical
+    # URL IS the forwarded origin — the same choice fleet-local makes, and the
+    # reason NextAuth's redirect target cannot be the in-cluster Service name (a
+    # browser cannot resolve it). Var.langfuse_console_url lets an operator who
+    # later fronts this change it without touching the chart.
+    url: "@@NEXTAUTH_URL@@"
+    secret:
+      secretKeyRef:
+        name: @@SECRET_NAME@@
+        key: nextauth-secret
+
+  # One Kubernetes ServiceAccount for the web and worker Deployments (the chart
+  # creates a single one for all langfuse deployments), annotated with the Google
+  # service account langfuse.tf creates. That pairing is the whole blob-store
+  # credential: `s3.storageProvider: gcs` with `s3.gcs.credentials` unset makes the
+  # Google SDK fall back to the pod's environment, so Workload Identity supplies it
+  # and no service-account JSON, HMAC key, or Secret Manager read exists for this
+  # pod to hold.
+  serviceAccount:
+    create: true
+    name: @@SA_NAME@@
+    annotations:
+      iam.gke.io/gcp-service-account: "@@GSA_EMAIL@@"
+
+  ingress:
+    enabled: false
+
+  # Placement arrives through langfuse.tf's yamlencode (local.observability_pool),
+  # not a placeholder: the taint and the node-pool label are one fact this root
+  # already computes for the other four releases, and duplicating it here would be
+  # a second home that drifts on the day the pool is renamed.
+
+postgresql:
+  deploy: false
+  # The shared Postgres — the same server LiteLLM, FlexPrice and the fleet
+  # control plane use, owned by ../terraform-litellm. `langfuse` is a database
+  # on it, created by the db-init Job in langfuse.tf (prisma migrates a database
+  # it assumes exists; it cannot create it).
+  host: @@PG_HOST@@
+  port: @@PG_PORT@@
+  auth:
+    # The `flexprice` superuser role, exactly as terraform-fleet's DSN connects.
+    # A dedicated `langfuse` role would be a second password with a second
+    # rotation path against a server whose password already has one home, for no
+    # isolation this shared-instance posture actually has anywhere else.
+    username: @@PG_USER@@
+    database: @@PG_DB@@
+    existingSecret: @@SECRET_NAME@@
+    secretKeys:
+      userPasswordKey: postgres-password
+  migration:
+    autoMigrate: true
+
+redis:
+  deploy: false
+  # The flexprice release's Redis, no ACL (kind's copy is likewise unauthenticated).
+  # The chart's default `auth.username: "default"` sends an ACL user that this server
+  # does not know, so both halves are nulled to keep them out of the connection
+  # string — the same reason fleet-local writes `username: null`.
+  host: @@REDIS_HOST@@
+  port: @@REDIS_PORT@@
+  tls:
+    enabled: false
+  auth:
+    username: null
+    password: null
+    existingSecret: ""
+    existingSecretPasswordKey: ""
+    # db 2, inherited from fleet-local: flexprice's own keys live in db 0, so a
+    # shared server still gets a namespace of its own per consumer.
+    database: @@REDIS_DB@@
+  cluster:
+    enabled: false
+  sentinel:
+    enabled: false
+
+clickhouse:
+  deploy: false
+  # The flexprice release's ClickHouse, which is the reason this install stops at
+  # v3: 24.9-alpine, below the 25.12 v4 needs.
+  host: @@CH_HOST@@
+  httpPort: @@CH_HTTP_PORT@@
+  nativePort: @@CH_NATIVE_PORT@@
+  database: @@CH_DB@@
+  # Off: with deploy: false nothing here needs the clickhouse-operator CRDs, and
+  # with crdCheck on, `helm template`/GitOps diffs against a cluster that cannot
+  # answer the CRD discovery call refuse to render at all.
+  crdCheck: false
+  auth:
+    # The server's `default` user — the same credential the flexprice app uses,
+    # mirrored into @@SECRET_NAME@@ from its existing Secret Manager container.
+    # A dedicated langfuse CH user is what fleet-local does (20-langfuse.sh:47-50),
+    # and it costs a second password whose rotation path nobody owns on cloud.
+    username: @@CH_USER@@
+    existingSecret: @@SECRET_NAME@@
+    existingSecretKey: clickhouse-password
+  migration:
+    autoMigrate: true
+    ssl: false
+  cluster:
+    enabled: false
+  keeper:
+    enabled: false
+
+s3:
+  deploy: false
+  # Native GCS rather than the S3-compatibility endpoint: the interop URL wants an
+  # HMAC key (a credential with an expiry nobody watches, in a fifth Secret), while
+  # `gcs` + Workload Identity needs no credential at all. This is the mechanism
+  # behind docs/LANGFUSE_LOCAL_TO_GKE.md §5's "Blob store = GCS, not a sixth RustFS";
+  # the decision it records — no in-cluster object store here — is unchanged.
+  storageProvider: gcs
+  bucket: @@BUCKET@@
+  region: "@@GCS_REGION@@"
+  forcePathStyle: false
+  gcs:
+    # Empty is the point: the chart leaves the SDK to ADC, and the pod's ADC comes
+    # from the Workload Identity binding above.
+    credentials:
+      value: ""
+      secretKeyRef:
+        name: ""
+        key: ""

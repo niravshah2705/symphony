@@ -53,6 +53,43 @@ resource "kubernetes_namespace_v1" "telemetry" {
   depends_on = [google_container_node_pool.observability]
 }
 
+# `langfuse` is the third, for the same reason as `agentevals` and one more: the
+# judge and the trace store are both CONSUMERS of the plane, so retiring either one
+# must not be able to take a trace store or a PVC with it. And unlike those two, this
+# namespace holds a credential-bearing Secret (`langfuse-stores`) plus a cluster
+# whose pods can read every tenant's prompt payloads, which is a materially different
+# blast radius from a Prometheus config reload — hence its own labels, its own owner
+# annotation, and the cleanup script's own case.
+resource "kubernetes_namespace_v1" "langfuse" {
+  count = var.langfuse_enabled ? 1 : 0
+
+  metadata {
+    name = var.langfuse_namespace
+
+    labels = merge(local.common_labels, {
+      component = "langfuse"
+      # `baseline` enforced, `restricted` audited and warned — the same posture as
+      # the other two namespaces in this root, and for the same reason: a pod
+      # refused by admission reports a rollout that timed out, and `atomic` then
+      # rolls the release back to a revision nobody asked for.
+      "pod-security.kubernetes.io/enforce"       = "baseline"
+      "pod-security.kubernetes.io/audit"         = "restricted"
+      "pod-security.kubernetes.io/warn"          = "restricted"
+      "pod-security.kubernetes.io/warn-version"  = "latest"
+      "pod-security.kubernetes.io/audit-version" = "latest"
+    })
+
+    annotations = {
+      "ai-fleet.internal/owner" = "deploy/gcp/terraform-observability"
+    }
+  }
+
+  # The pool first: the taint is NO_SCHEDULE, so a namespace that admits a pod
+  # before the pool exists is a Pending pod and a 900s rollback rather than an
+  # ordering error.
+  depends_on = [google_container_node_pool.observability]
+}
+
 resource "kubernetes_namespace_v1" "agentevals" {
   count = var.agentevals_enabled ? 1 : 0
 

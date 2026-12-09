@@ -136,3 +136,66 @@ vpc_subnet  = "" # the subnet the ILB is allocated inside
 cloud_run_egress_cidr = ""
 # Existing address to reuse instead of allocating observability-otlp-ilb.
 telemetry_ilb_ip = ""
+
+# --- Langfuse (self-hosted trace UI; docs/LANGFUSE_LOCAL_TO_GKE.md §5) ---------
+# Off by default, like every other component here. It schedules on the observability pool but lives in
+# its own namespace, and it installs NO database: every store below is an address this root reuses from
+# ../terraform-litellm (shared-stores) and ../terraform-flexprice (flexprice). Turning it on without
+# those two running is a chart that installs cleanly and migrates forever.
+langfuse_enabled = false
+
+langfuse_namespace           = "langfuse"
+# Pinned as a PAIR, and langfuse.tf refuses the pair out of order: chart 2.x defaults to appVersion 4.x,
+# Langfuse v4 needs ClickHouse >= 25.12, and this fleet runs 24.9.
+langfuse_chart_version       = "2.2.0"
+langfuse_image_tag           = "3.224.1"
+# k8s Secret NAME. CI mirrors eight keys into it — four containers this root owns, four copied from
+# containers owned by other roots (secrets.tf). Values never appear in state.
+langfuse_stores_secret_name  = "langfuse-stores"
+# Only the NAME of the container holding the project key pair's public half is an input here: CI mirrors
+# its value into that Secret beside the secret half, so the install consumes the pair the sidecar,
+# LiteLLM and the BFF already read instead of minting one at first boot. ../terraform creates the
+# container; seeding it is APPLY.md §2, and Terraform never reads a value out of it.
+langfuse_public_key_secret_id = "langfuse-public-key"
+
+# Headless provisioning: the org/project/admin exist on first boot, so no human clicks through a
+# signup screen on an install that has no front.
+langfuse_init_org_id         = "fleet"
+langfuse_init_org_name       = "AI Fleet"
+langfuse_init_project_id     = "fleet"
+langfuse_init_project_name   = "AI Fleet"
+# The only non-defaulted field an operator MUST set with langfuse_enabled = true: Langfuse invites the
+# admin by address, and an empty one leaves an instance nobody can log into.
+langfuse_admin_email         = ""
+langfuse_admin_name          = "Fleet Admin"
+# NextAuth's own origin. Left at the loopback value because there is no Ingress/Gateway for this
+# release (langfuse-cloud.test.js forbids one) — set it only if you front it yourself, and then keep it
+# byte-equal to the URL the browser is actually served.
+langfuse_console_url         = "http://localhost:3000"
+
+# Blob store. Empty means "<project_id>-langfuse", created by this root with force_destroy = false, so
+# neither an apply nor a teardown can delete a year of trace blobs by accident.
+langfuse_gcs_bucket          = ""
+langfuse_gcs_location        = "" # empty falls back to var.region
+# Backstop for the case where the deployment is retired and the bucket is not.
+langfuse_blob_max_age_days   = 90
+
+# The reused stores. Every host is a ClusterIP Service in another namespace; the credentials come from
+# the mirrored Secret, never from here.
+langfuse_postgres_host       = "fleet-postgres.shared-stores.svc.cluster.local"
+langfuse_postgres_port       = 5432
+langfuse_postgres_user       = "flexprice" # the role fleet-postgres was booted with (initdb database is `flexprice`)
+langfuse_postgres_database   = "langfuse"  # created by kubectl_manifest.langfuse_pg_init, not by anyone else
+langfuse_redis_host          = "flexprice-redis.flexprice.svc.cluster.local"
+langfuse_redis_port          = 6379
+langfuse_redis_database      = 2           # 0/1 are flexprice's own; langfuse.tf refuses 0
+langfuse_clickhouse_host     = "flexprice-clickhouse.flexprice.svc.cluster.local"
+langfuse_clickhouse_http_port  = 8123      # the URL the app and Grafana read
+langfuse_clickhouse_native_port = 9000     # the client the init Job uses
+langfuse_clickhouse_user       = "default" # the cluster's only user: flexprice runs without a CH password
+langfuse_clickhouse_database   = "langfuse"
+
+# The two db-init Jobs' images. 24.9-alpine specifically: the Job must speak the SERVER's version, and
+# a newer client against an older ClickHouse is a migration that fails halfway.
+langfuse_postgres_init_image   = "postgres:15.3"
+langfuse_clickhouse_init_image = "clickhouse/clickhouse-server:24.9-alpine"

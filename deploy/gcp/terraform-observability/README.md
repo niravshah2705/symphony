@@ -3,7 +3,8 @@
 This root installs the agentic-observability stack on the substrate cluster: an
 OpenTelemetry collector, kube-prometheus-stack (Prometheus + Grafana +
 Alertmanager), Tempo, Loki, the scrape objects that make the fleet's own series
-exist, four dashboards, two alert-rule files, and an optional agentevals judge.
+exist, four dashboards, two alert-rule files, an optional agentevals judge, and an optional
+self-hosted Langfuse.
 
 It exists because, until it did, **GKE had nowhere to put a span**. The cloud
 story was Cloud Run stdout → Log Router → log-based metrics plus a GCS bucket
@@ -34,11 +35,12 @@ state of each.
 | `tempo` | `tempo` 1.24.4 | trace store, single-binary, RWO PVC |
 | `loki` | `loki` 7.7.0 | log store, single-binary, `replicas: 1`, RWO PVC |
 | `agentevals` | `agentevals` 0.15.1 | optional judge, in its own namespace, `storage.backend = memory` |
+| `langfuse` | `langfuse` 2.2.0, app image pinned `3.224.1` | optional trace UI, in its own namespace: every sub-chart `deploy: false`, so Postgres/Redis/ClickHouse are the other roots' Services and the blob store is GCS |
 
 Plus, outside Helm: a dedicated node pool (`observability-node-pool`, tainted, sized by
 `node_count = var.node_min_count` unless `var.node_autoscaling_enabled` says the cluster runs an
 autoscaler — an `autoscaling` block on a cluster whose autoscaler is off reserves nothing, so the
-static shape is the default), two namespaces with a PodSecurity posture, the ILB front for Cloud Run
+static shape is the default), three namespaces with a PodSecurity posture, the ILB front for Cloud Run
 producers, the collector's NetworkPolicy, the Workload Identity pair for Cloud Trace export, and the
 Secret Manager containers CI mirrors values into.
 
@@ -181,7 +183,7 @@ survives substitution.
 | `variables.tf` | every input, each with the consequence of changing it |
 | `apis.tf` | the Cloud Trace API, and why nothing else is enabled here |
 | `node_pool.tf` | the dedicated pool, its taint, and the tag the firewall targets |
-| `namespaces.tf` | `telemetry` + `agentevals`, PodSecurity posture, the owner annotation |
+| `namespaces.tf` | `telemetry` + `agentevals` + `langfuse`, PodSecurity posture, the owner annotation |
 | `kps.tf` | the kube-prometheus-stack release: base values, monitor values, selectors, storage, the dark Alertmanager route |
 | `values/kps/base.yaml` | operator + Prometheus + Grafana + Alertmanager config, the sidecar label contract |
 | `values/kps/monitors.yaml` | the ServiceMonitors and PodMonitors, in the release that reads them |
@@ -190,6 +192,8 @@ survives substitution.
 | `values/otel-collector/{strip-content,cloud-trace,agentevals}.yaml` | the three gated config overlays |
 | `tempo.tf` / `loki.tf` | the two trace/log stores, both single-binary on retained PVCs |
 | `agentevals.tf` | the judge release, its ingress, and the kagent UI ingress |
+| `langfuse.tf` | the Langfuse release: bucket + GSA pair, the two db-init Jobs, the reused-store values chain |
+| `values/langfuse/base.yaml` | every store external, every credential a `secretKeyRef`, no ingress |
 | `front.tf` | the ILB address + Service, the firewall rule, the collector NetworkPolicy |
 | `rbac.tf` | the argument for why this root writes no RBAC of its own |
 | `iam.tf` | the collector GSA, the Workload Identity pair, the Cloud Trace role |

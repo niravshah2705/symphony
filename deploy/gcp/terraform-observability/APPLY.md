@@ -385,6 +385,9 @@ authoritative:
 | `OBSERVABILITY_CLOUD_RUN_EGRESS_CIDR` | `var.cloud_run_egress_cidr` | the subnet's PRIMARY range, §5 |
 | `OBSERVABILITY_NAMESPACE` / `OBSERVABILITY_AGENTEVALS_NAMESPACE` | `var.namespace` / `var.agentevals_namespace` | defaults `telemetry` / `agentevals` |
 | `OBSERVABILITY_GRAFANA_SECRET_NAME` / `OBSERVABILITY_AGENTEVALS_SECRET_NAME` | the k8s Secret the mirror step writes | must equal `var.grafana_admin_secret_name` / `var.agentevals_judge_secret_name` |
+| `OBSERVABILITY_LANGFUSE_ENABLED` | `var.langfuse_enabled` | §11; also which steps of that section run |
+| `OBSERVABILITY_LANGFUSE_NAMESPACE` / `OBSERVABILITY_LANGFUSE_SECRET_NAME` | `var.langfuse_namespace` / `var.langfuse_stores_secret_name` | defaults `langfuse` / `langfuse-stores`, and the Secret name must equal what `values/langfuse/base.yaml` references |
+| `OBSERVABILITY_LANGFUSE_CONSOLE_URL` | `var.langfuse_console_url` | only when an operator fronted the console; unset keeps the port-forward shape (§11) |
 
 The job above is the only CI writer of the *plane*. The pool itself has a second, manual runbook —
 `.github/workflows/observability-nodepools.yml`, the telemetry twin of
@@ -438,3 +441,87 @@ you. The two roots apply in parallel in this workflow, so the front address cros
 repository variable that §5 tells you to read off `terraform output -raw otel_otlp_front_metrics_endpoint`
 — not as a job-to-job hand-off that would serialize the whole fleet deploy behind a Helm wait.
 
+## 11. Langfuse, if you self-host it
+
+`var.langfuse_enabled = false` is the default, and this fleet runs with it false: the agents' traces go
+to the hosted project through the sidecar's `/langfuse` route. Turning it on puts a second Langfuse on
+the platform — in-cluster, on the same pool as the rest of the plane, in its own namespace — and it is
+worth being explicit about which consumer that serves, because it does not serve all of them. The
+README's "two conveyances, one vocabulary" applies here: the OTLP sink and the Analytics reads are two
+clients of one base URL, and `CLAUDE.md` adds that a self-hosted install changes which host both dial,
+not how they dial it.
+
+**Order, because the install reuses stores it does not own.** `../terraform-litellm` and
+`../terraform-flexprice` must be applied first: `shared-stores/fleet-postgres` and
+`flexprice/flexprice-{clickhouse,redis}` are the three databases this release dials, and the mirrored
+password containers (`fleet-postgres-password`, `flexprice-clickhouse-password`) are theirs. Langfuse
+creates its own schema inside them on first boot (Prisma migrations plus `autoMigrate`), so an
+unreachable host is not a slow install — it is `helm_release.langfuse` spending its 15-minute atomic
+window and rolling back, leaving a bucket and a GSA behind.
+
+**Three prerequisites before the flag does anything.** Two are things the plan cannot see, because
+Terraform declares names:
+
+1. the four containers this root owns (`langfuse-salt`, `langfuse-encryption-key`,
+   `langfuse-nextauth-secret`, `langfuse-admin-password`) exist but arrive empty — seed them the way §2
+   seeds the Grafana pair. They are install-time values: Langfuse reads the salt and encryption key on
+   the first boot and a rotated salt invalidates what was already stored.
+2. the four mirrors must have an enabled version in the *other* root's container:
+   `fleet-postgres-password`, `flexprice-clickhouse-password`, and both halves of the project pair
+   (`langfuse-public-key`, `langfuse-secret-key`). The mirror step fails naming the container, which is
+   the honest outcome: Terraform cannot see this gap because a container it only names may simply be
+   empty.
+
+The third is an input the plan *does* refuse: `var.langfuse_admin_email` (repo variable
+`OBSERVABILITY_LANGFUSE_ADMIN_EMAIL`). It is `LANGFUSE_INIT_USER_EMAIL`, the only account the headless
+provisioning creates, and its default is empty, so `langfuse_enabled = true` without it is a plan that
+dies on the precondition rather than an install with a login nobody can use. Pair it with the password
+already seeded in `langfuse-admin-password` and the console is reachable through §11's port-forward.
+
+**Plan expectations.** With `langfuse_enabled = true` you should see: one bucket
+(`<project_id>-langfuse`, `force_destroy = false`), one GSA plus its Workload Identity binding and
+`roles/storage.objectUser` on that bucket, one namespace, two `kubectl_manifest` db-init Jobs
+(`langfuse-db-init-pg-<hash>`, `langfuse-db-init-ch-<hash>`), and one `helm_release.langfuse`. Nothing else
+creates a database. `terraform plan` also refuses the shapes it can be talked into otherwise —
+a `langfuse_stores_secret_name` that is empty, a ClickHouse/Postgres host that is not set,
+`langfuse_redis_database = 0` (flexprice's own namespace on a shared server), an admin email that is
+empty, and an app image or db-init client off the v3 / ClickHouse 24.9 line the shared server is.
+
+**Apply and verify.** The CI job targets `kubernetes_namespace_v1.langfuse` in its first pass for the
+same reason it targets the other two namespaces, then mirrors the eight keys and waits on the release.
+By hand:
+
+```bash
+terraform apply -var="project_id=<project>" -var="stack_enabled=true" -var="langfuse_enabled=true"
+kubectl -n langfuse get jobs                    # both Complete before the pods get far
+kubectl -n langfuse rollout status deploy/langfuse-web
+kubectl -n langfuse port-forward svc/langfuse-web 3000:3000
+curl -s localhost:13000/api/public/health       # or the release's own probe, as §6 does
+```
+
+`/api/public/health` answers `OK` from the web pod only, and it will answer it while the OTLP ingest
+path is still broken — a public key that does not match the mirrored secret half produces refused
+ingestions, not an unhealthy pod. Read the collector's `langfuse` exporter errors for that, and the
+worker's logs for the migration that did not finish.
+
+**There is no front, by design.** `langfuse-cloud.test.js` refuses an `Ingress`, `Gateway`, `HTTPRoute`
+or `Certificate` naming langfuse anywhere in `deploy/gcp`, and `langfuse.tf` creates no address of its
+own. The console is reached by `kubectl port-forward`, the same posture as the local install. Consequences
+to accept before turning the flag on:
+
+- only in-cluster workloads can use it. The fleet edge on Cloud Run cannot dial a ClusterIP, so it keeps
+  the hosted `LANGFUSE_HOST` until the Cloud Run half of the BFF is gone (see the fleet-BFF plan).
+- an in-cluster consumer needs `var.langfuse_base_url` in `../terraform` set from
+  `terraform output -raw langfuse_public_base_url`, and `var.langfuse_host` in `../terraform-litellm`
+  moves with it. Those two addresses are one decision; §5 of the parity doc says so, and a run that
+  repoints one is a deployment whose spans and analytics read different Langfuses.
+- with the hosted project still receiving some traffic, traces split across two stores. Nothing merges
+  them: pick the consumers you repoint deliberately, and say which in the commit.
+
+**Teardown.** `../observability-cleanup.sh` treats the third namespace like the other two and writes
+`langfuse.json` into the manifest: the bucket's live name and size, whether the mirrored keys were
+readable, which Service the store hosts currently resolve to, and the two Job names. The bucket is
+**never** deleted by that script and never by Terraform either — `force_destroy = false` means a destroy
+with objects in it errors rather than quietly erasing a year of trace payloads, which is the point: the
+data is prompt/response content from every tenant. §8's kept list therefore includes a bucket, and
+`recreate` checks the eight keys came back.

@@ -156,18 +156,21 @@ variable "allowed_origins" {
 
 variable "langfuse_host" {
   type = string
-  # GKE installs no Langfuse — it is a client of the hosted service, while
-  # fleet-local self-hosts v3 in kind. So config.ts's ClusterDNS default
-  # (langfuse-web.langfuse.svc.cluster.local:3000) resolves to nothing here.
+  # Required rather than defaulted, because the two shapes this fleet can run are
+  # two different addresses: the hosted service's HTTPS origin, or the in-cluster
+  # release `deploy/gcp/terraform-observability` installs (`langfuse_public_base_url`
+  # from that root, which resolves for this workload because it runs on the same
+  # cluster). config.ts's ClusterDNS default resolves to nothing unless that install
+  # exists, and a trace sink that resolves to nothing is silent.
   # LANGFUSE_SECRET_KEY is req() regardless, which is why an empty host is
   # refused rather than inherited.
-  description = "Public HTTPS base URL of the hosted Langfuse this stack traces to."
+  description = "Base URL of the Langfuse this stack traces to: the hosted HTTPS origin, or terraform-observability's in-cluster address when langfuse_enabled is on there."
   default     = ""
 }
 
 variable "langfuse_public_key" {
   type        = string
-  description = "Public key of the hosted Langfuse project. The kind default (pk-lf-fleet-local) is wrong for a hosted stack."
+  description = "Public key of the Langfuse project this stack writes to — the `langfuse-public-key` container's value, whether the project is hosted or the self-hosted release. The kind default (pk-lf-fleet-local) belongs to neither."
   default     = ""
 }
 

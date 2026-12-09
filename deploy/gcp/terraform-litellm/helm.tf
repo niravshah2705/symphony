@@ -152,7 +152,7 @@ resource "helm_release" "litellm" {
   lifecycle {
     precondition {
       condition     = !var.langfuse_enabled || trimspace(var.langfuse_host) != ""
-      error_message = "langfuse_host must be set when langfuse_enabled is true: this root installs no Langfuse, so there is no in-cluster address to fall back to. Point it at a Langfuse that resolves from the pod (a hosted deployment, or a self-installed one outside this repo). Leaving it off is also valid — the proxy then bills and proxies without traces."
+      error_message = "langfuse_host must be set when langfuse_enabled is true: this root installs no Langfuse, so there is no in-cluster address to fall back to. Point it at a Langfuse that resolves from the pod: a hosted deployment, or the release ../terraform-observability installs when its langfuse_enabled is on (that root's langfuse_public_base_url output). Leaving it off is also valid — the proxy then bills and proxies without traces."
     }
   }
 }

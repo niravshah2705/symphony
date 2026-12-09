@@ -86,6 +86,41 @@ output "agentevals_otlp_endpoint" {
   value       = var.agentevals_enabled ? local.agentevals_otlp : ""
 }
 
+# --- the Langfuse install ---------------------------------------------------
+
+# The address is in-cluster and ClusterIP-only on purpose (docs/LANGFUSE_LOCAL_TO_GKE.md §5):
+# there is no ingress in this root, so this string is what a `kubectl port-forward` targets and
+# what ../terraform's langfuse_base_url input mirrors — NOT something a browser is sent. A public
+# front would put a second auth surface in front of an app whose own login is NextAuth.
+output "langfuse_url" {
+  description = "In-cluster URL of the Langfuse web service. Reach the UI with `kubectl -n <langfuse_namespace> port-forward svc/langfuse-web 3000:3000`. Empty when langfuse_enabled is off."
+  value       = var.langfuse_enabled ? local.langfuse_url : ""
+}
+
+output "langfuse_namespace" {
+  description = "The namespace the release lives in, separate from `telemetry` so retiring the trace store cannot take the plane with it (namespaces.tf)."
+  value       = var.langfuse_enabled ? var.langfuse_namespace : ""
+}
+
+# The OTLP sink and the Analytics REST reads are two consumers of the SAME host (CLAUDE.md:
+# conflating them is how an operator hunts a missing trace in the wrong place). Both are emitted
+# because they are spelled differently: one is a base URL for the proxied /langfuse route, the
+# other the bare host the Basic-auth client dials.
+output "langfuse_public_base_url" {
+  description = "The value ../terraform's langfuse_base_url input should carry for a GKE-hosted install: the in-cluster web address, which is what the egress proxy's /langfuse route and Analytics' REST reads both point at. Empty when the install is dark (the consumer root then falls back to its own hosted default)."
+  value       = var.langfuse_enabled ? local.langfuse_url : ""
+}
+
+output "langfuse_gcs_bucket" {
+  description = "The bucket the chart's native `storageProvider: gcs` writes events and media exports to. Not a sixth RustFS (docs/LANGFUSE_LOCAL_TO_GKE.md §5); the blob credential is Workload Identity, so there is no key to read off this plan."
+  value       = var.langfuse_enabled ? google_storage_bucket.langfuse[0].name : ""
+}
+
+output "langfuse_service_account_email" {
+  description = "The GSA the Langfuse pods assume, and the only identity holding roles/storage.objectUser on the bucket. Grant extra roles here, not on the node."
+  value       = var.langfuse_enabled ? google_service_account.langfuse[0].email : ""
+}
+
 # --- the identities and labels another step consumes ------------------------
 
 output "collector_service_account_email" {
@@ -117,3 +152,14 @@ output "observability_secret_ids" {
   description = "Map of \"<kubernetes Secret name>.<key>\" to the Secret Manager id holding that key's value."
   value       = local.observability_secret_ids
 }
+
+# The `langfuse-stores` mirror set, owned and shared together — a DIFFERENT map from
+# `observability_secret_ids`, which only lists the containers this root creates. Four of these
+# eight keys live in containers owned by other roots (../terraform-litellm, ../terraform-flexprice,
+# and the root stack's project key pair), and the CI mirror step needs all eight to render one Secret. Values are never emitted: an output is
+# readable by anyone with state access, same as a password.
+output "langfuse_stores_secret_keys" {
+  description = "Map of Kubernetes Secret key to the Secret Manager id the mirror step reads for that key, across `var.langfuse_stores_secret_name`. Empty when langfuse_enabled is off."
+  value       = var.langfuse_enabled ? { for key, sm_id in local.langfuse_k8s_secret_ids : key => sm_id } : {}
+}
+
