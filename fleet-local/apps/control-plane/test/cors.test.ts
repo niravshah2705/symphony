@@ -48,6 +48,11 @@ test('preflight answers 204 with the method/header grants for a matched origin',
   assert.match(String(res.headers['access-control-allow-methods']), /POST/);
   assert.match(String(res.headers['access-control-allow-headers']), /Authorization/);
   assert.match(String(res.headers['access-control-allow-headers']), /Last-Event-ID/);
+  // The platform page's workspace context rides every cross-origin call, as it does to the
+  // gateway. A custom header missing here fails the preflight and the browser reports
+  // "Failed to fetch" with nothing logged on this side.
+  assert.match(String(res.headers['access-control-allow-headers']), /X-AI-Fleet-Organization-Id/i);
+  assert.match(String(res.headers['access-control-allow-headers']), /X-AI-Fleet-Project-Id/i);
 });
 
 test('/healthz stays reachable cross-origin and unauthenticated', async () => {
