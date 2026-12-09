@@ -136,6 +136,14 @@ jobs:
       # substrate-control-plane.yml hardcodes the same WORKER_NS. A repo variable
       # here would be a fourth spelling of one name.
       POOL_NS: 'substrate-workers'
+      # The recreate pins the WorkerPool's ate worker image. SUBSTRATE_VERSION is the
+      # fleet's ONE version answer (substrate-control-plane.yml:75); without it here a
+      # restore rewrites spec.workerImage to the script's v1.0.0 fallback while the
+      # control-plane pods run whatever version that installer deployed. The snapshot
+      # still wins when it carries a workerPool record: this is what the restore falls
+      # back on when it does not.
+      SUBSTRATE_IMAGE_REPO: ${{ vars.SUBSTRATE_IMAGE_REPO || 'ghcr.io/agent-substrate/substrate' }}
+      SUBSTRATE_VERSION: ${{ vars.SUBSTRATE_VERSION }}
       ACTION: ${{ inputs.action }}
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
       CONFIRM: ${{ inputs.confirm }}

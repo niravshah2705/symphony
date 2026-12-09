@@ -13,7 +13,9 @@
 #   1. --snapshot=latest           the newest pools.json in the backup bucket
 #   2. --snapshot=<path|gs://uri>  a specific substrate-cleanup.sh snapshot
 #   3. .substrate-state/pools.json  the local mirror of the last cleanup
-#   4. the DEFAULTS below, which mirror deploy/gcp/terraform-substrate-gke/
+#   4. the DEFAULTS below, which mirror deploy/gcp/terraform-substrate-gke/;
+#      the worker image tag inside (4) comes from SUBSTRATE_VERSION, so a restore
+#      cannot pin a WorkerPool behind the release the installer just moved to
 # If (4) is used the script says so, because the module is then the only place the
 # numbers are right — keep the two in sync or stop using this script.
 #
@@ -116,7 +118,22 @@ PRIMARY_MAX_DEFAULT=8
 
 WORKER_POOL_NAME_DEFAULT=planner-pool
 WORKER_REPLICAS_DEFAULT=2
-WORKER_IMAGE_TAG_DEFAULT=ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0
+# The worker image rides the Substrate release, so it is composed the same way
+# substrate-control-plane.yml composes the one the installer writes:
+# ${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_VERSION}. A literal tag baked
+# here was a second, frozen answer to "which version is this cluster on": an operator
+# who moved SUBSTRATE_VERSION to v1.0.1 and then restored the pools from defaults got a
+# v1.0.1 control plane supervising a v1.0.0 WorkerPool, and nothing printed the
+# mismatch. The fallback is what a run with no version input means, and the report says
+# which of the two it used rather than letting a default read as a choice.
+SUBSTRATE_VERSION="${SUBSTRATE_VERSION:-}"
+SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
+VERSION_SOURCE="SUBSTRATE_VERSION"
+if [ -z "$SUBSTRATE_VERSION" ]; then
+  SUBSTRATE_VERSION=v1.0.0
+  VERSION_SOURCE="no SUBSTRATE_VERSION was passed, so the fallback below"
+fi
+WORKER_IMAGE_TAG_DEFAULT="${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_VERSION}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 have kubectl || { echo "kubectl is required (gcloud components install kubectl)"; exit 2; }
@@ -200,6 +217,10 @@ printf '  worker  %s: %s %sGB %s %s min %s/max %s taint %s\n' \
 printf '  system  %s: %s %sGB %s %s min %s/max %s\n' \
   "$SYSTEM_NAME" "$SYSTEM_MACHINE" "$SYSTEM_DISK_GB" "$SYSTEM_DISK_TYPE" "$SYSTEM_IMAGE" "$SYSTEM_MIN" "$SYSTEM_MAX"
 printf '  WorkerPool %s/%s replicas=%s image=%s\n' "$POOL_NS" "$WP_NAME" "$WP_REPLICAS" "$WP_IMAGE"
+# The version half of that image is the one an operator can get wrong twice: print
+# where it came from, so a restore that used the fallback is visible in the same line
+# as the snapshot values.
+printf '  worker image version: %s (%s)\n' "$SUBSTRATE_VERSION" "$VERSION_SOURCE"
 
 say "Cluster credentials"
 if ! kubectl get ns >/dev/null 2>&1; then
@@ -257,8 +278,19 @@ if [ "$WITH_PRIMARY" = 1 ]; then
   create_pool "$PRIMARY_NAME" "$PRIMARY_MACHINE" "$PRIMARY_DISK_TYPE" "$PRIMARY_DISK_GB" "$PRIMARY_IMAGE" \
     "$PRIMARY_MIN" "$PRIMARY_MAX" --quiet
 else
-  printf '  tenant pool %s skipped (it hosts no substrate component; --with-primary to add it,\n' "$PRIMARY_NAME"
-  printf '    and a terraform apply re-creates it anyway because the module still owns it)\n'
+  # Reported, not asserted. This branch used to print "a terraform apply re-creates it
+  # anyway because the module still owns it" — a claim about the state file, made while
+  # the script had the cluster right there. What an operator needs is whether the pool
+  # is present, because the difference decides whether the next gke_reconcile plans a
+  # create (three pools, ten minutes) or nothing at all.
+  if pool_exists "$PRIMARY_NAME"; then
+    printf '  tenant pool %s exists — left as is (no substrate component is pinned to it;\n' "$PRIMARY_NAME"
+    printf '    the platform add-ons are on %s and actors on %s)\n' "$SYSTEM_NAME" "$WORKER_NAME"
+  else
+    printf '  tenant pool %s is ABSENT. terraform-substrate-gke still declares it\n' "$PRIMARY_NAME"
+    printf '    (primary_nodes, min %s/max %s), so the next gke_reconcile re-creates it; run this\n' "$PRIMARY_MIN" "$PRIMARY_MAX"
+    printf '    script again with --with-primary to do it now instead of waiting for a deploy.\n'
+  fi
 fi
 
 say "2. Waiting for Ready nodes"

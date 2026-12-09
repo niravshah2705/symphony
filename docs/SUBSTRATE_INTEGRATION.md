@@ -554,6 +554,79 @@ kubectl -n substrate-workers get pods -l ate.dev/worker-pool=planner-pool -o wid
 kubectl -n ate-system get pods -l app=atelet -o wide    # one per worker node, or the taint is wrong
 ```
 
+#### Parking and restoring: the one place a pool's bounds are read
+
+Three pools, and their numbers are written down four times:
+`terraform-substrate-gke/variables.tf` (the module), `substrate-recreate.sh` (the restore's
+fallback when no snapshot answers), `substrate-cluster-power.yml` (the start half of the
+stop/start cycle), and `deploy/gcp/substrate-pool-bounds.test.js`, which asserts all three
+agree. Nothing else pins them, so the test is the pin.
+
+| pool | module | restore default | power start | measured 2026-12-09 |
+|---|---|---|---|---|
+| `substrate-node-pool` (tenant) | 2 / 8 | 2 / 8 | 2 / 8 | **0 nodes**, 0 pods, MIG `targetSize` 0 |
+| `substrate-system-node-pool` (add-ons) | 1 / 3 | 1 / 3 | 1 / 3 | running, 46 pods |
+| `substrate-worker-pool` (actors) | 1 / 4 | 1 / 4 | 1 / 4 | running, 12 pods |
+
+State, config and the NodePool API agreed on every bound when this was measured; the drift
+was not in the numbers but in the code that reads them back.
+
+**GKE's JSON omits a zero-valued scalar.** A pool parked with `--min-nodes 0 --max-nodes 0`
+(autoscaling still on) answers:
+
+```json
+{"autoscaling": {"enabled": true, "locationPolicy": "BALANCED"}}
+```
+
+— neither `minNodeCount` nor `maxNodeCount`. That single fact is why three consumers had to
+change, and why the rule is "an omitted bound under an enabled autoscaler **is zero**":
+
+- `deploy.yml`'s `gke_reconcile` bounds step read `.autoscaling.minNodeCount //
+  .initialNodeCount // 0` (and `// 1` on the ceiling). `initialNodeCount` is the size a pool
+  was *created* at, the one number a parked pool must not be read back as: both the system
+  and worker pools report `initialNodeCount 1`, so a stop followed by a reconcile planned the
+  add-on node straight back — the thing that step's own comment says it exists to prevent.
+  The tenant pool has no `initialNodeCount` at all (it was created autoscaled), so its
+  ceiling fell through to `1`: a parked tenant pool came home capped at one node instead of
+  eight, quietly, until the next morning's start run. The step now reads the bounds or
+  announces a pool with no autoscaler; `substrate-pool-bounds.test.js` runs the step against
+  a `gcloud` fixture rather than matching its text, because the old chain reads correct.
+- `substrate-cleanup.sh` recorded `.autoscaling.minNodeCount` straight, so a parked pool
+  landed in `pools.json` as `null`, which the restore reads as "the snapshot did not say"
+  and replaces with its default: **a stop, a cleanup and a restore un-parked the pool**. It
+  now writes `0` under an enabled autoscaler and keeps `null` for a pool that genuinely has
+  no bounds.
+- `substrate-recreate.sh` needs no rule of its own — it takes whatever the snapshot says —
+  but it now takes the *WorkerPool* too. `pools.json` carried `pools.{worker,primary,system}`
+  only, while the restore read `.workerPool.name`, `.workerPool.replicas` and
+  `.workerPool.workerImage`: three reads with no writer, so every restore reproduced the
+  baked `planner-pool` / `2` / pinned image instead of the pool that was running. The
+  cleanup captures the CR while the object still exists, and the test assembles the real
+  document from the cleanup's own jq and walks all 28 read paths.
+
+**The worker image version is the same version question as the control plane.** The restore
+pinned `ateworker-gvisor:v1.0.0` literally, so an operator who set `SUBSTRATE_VERSION` to
+`v1.0.1` and then restored the pools got a `v1.0.1` control plane supervising a `v1.0.0` ate
+worker, with nothing printing the mismatch. `WORKER_IMAGE_TAG_DEFAULT` is now composed from
+`${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_VERSION}` the way
+`substrate-control-plane.yml` composes the installer's image, `substrate-nodepools.yml`
+passes both variables into the job, and the report prints which source the tag came from. A
+snapshot that carries a `workerPool` record still wins: the composition is the fallback.
+
+**The tenant pool is reported, not asserted.** Nothing runs on
+`substrate-node-pool` (0 pods; the platform add-ons are on the system pool, actors on the
+worker pool), but the module still declares `primary_nodes`, so an absent pool is drift the
+next `gke_reconcile` plans as a create. The `--with-primary`-absent branch used to print that
+a terraform apply would re-create it — a claim about the state file, made while the script had
+the cluster right there. It now probes `gcloud container node-pools describe` and says which
+of the two is true, including the bounds the apply would use. *Why the live pool sits at
+`min 2` with zero nodes* is an operator-side question this row does not answer: the fleet's
+power schedules are gated on `SUBSTRATE_CLUSTER_AUTOSTOP` and every one of them was `skipped`
+at measurement time, so nothing in CI parked it.
+
+`substrate-nodepools.yml` (manual dispatch, `action=cleanup|recreate`) is the CI path for the
+same two scripts; `substrate-cluster-power.yml` §9 is the daily park/start cycle.
+
 ### 5.4 Rotating the control-plane bearer
 
 §5.3 makes a pool exist; this makes a *caller* exist. `api` in `ate-system` admits exactly
