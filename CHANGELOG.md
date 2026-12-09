@@ -198,6 +198,33 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   every location, so `kms_key_name` is unset and `get_kms()` falls back to
   `InMemoryKms`, whose `encrypt()` is base64 with a prefix. Both belong to `settings`,
   not to this root; §2 now records them because the backup's value depends on them.
+- **The substrate control-plane workflow can now be told which data plane it installs,
+  and reports which one is running.** Audit row (c) of the GKE-versus-kind parity review:
+  measured on the two live clusters, `atenet-router` and `atenet-egress` each run **two**
+  containers on GKE (`atenet:v1.0.0` + `envoy-dataplane:v1.0.0`) and **one** on
+  fleet-local (`cr.agentgateway.dev/agentgateway:v1.7.0`, digest-pinned by the release's
+  own manifests) — because fleet-local installs the substrate chart, whose default *is*
+  the agentgateway dataplane, while `substrate-control-plane.yml` never passed
+  `--atenet-dataplane` and so took upstream's `envoy`. That is not cosmetic: the
+  agentgateway egress is where the actor's bootstrap `Authorization` header gets injected
+  (fleet-local T-08), so a bootstrap stall on GKE was being chased against a dataplane the
+  reference cluster never runs. `.github/workflows/substrate-control-plane.yml` now reads
+  `SUBSTRATE_ATENET_DATAPLANE`, rejects any value that is neither `envoy` nor
+  `agentgateway` in the settings step (not in YAML, so there is one fallback to keep
+  aligned), passes the flag to `ate-setup` even at its default — the printed command is
+  what an operator re-runs by hand — and stops requiring the `envoy-dataplane` image of a
+  tag that never resolves it under agentgateway. Two preflight rows make the skew visible
+  instead of asserted away: one reads the **live** container images out of the two
+  atenet Deployments and fails on a split or on a cluster that no longer matches the
+  request (only an install that re-deploys atenet moves the dataplane), and one compares
+  the pinned revision against fleet-local's own `--version` in
+  `fleet-local/scripts/setup/s06-substrate.sh`, which is a fact in this checkout rather
+  than a guess. Both registries publish `v1.0.0` **and** `v1.0.1` for every release
+  component, so the remaining half of parity is `gh variable set SUBSTRATE_VERSION --body
+  v1.0.1` — an operator action, deliberately not taken here. Neither graph parses YAML, so
+  `deploy/gcp/substrate-workflow-config.test.js` gained five rows holding the variable,
+  the image list, both new checks, and the §5.2 procedure together;
+  `docs/SUBSTRATE_INTEGRATION.md` carries the measured table and the cutover steps.
 
 ### Fixed
 

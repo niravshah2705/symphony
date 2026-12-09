@@ -29,6 +29,8 @@ const namespaces = read(GKE_DIR, 'namespaces.tf');
 const front = read(GKE_DIR, 'substrate.tf');
 const gkeOutputs = read(GKE_DIR, 'outputs.tf');
 const tfvars = read(GKE_DIR, 'terraform.tfvars.example');
+const integration = read('docs', 'SUBSTRATE_INTEGRATION.md');
+const localSubstrate = read('fleet-local', 'scripts', 'setup', 's06-substrate.sh');
 const workflows = { power, deploy, control, nodepools };
 
 // The `variable "x" { ... }` block's scalar default, as written in Terraform.
@@ -404,5 +406,97 @@ test('the client fails closed on a missing credential instead of opening a socke
   assert.match(substrateJs, /async function resolveSubstrateApiToken/);
   // Never a module-level cache: the credential rotates every six hours.
   assert.doesNotMatch(substrateJs, /let cachedToken|tokenCache/);
+});
+
+// ── the atenet data plane: which image terminates actor traffic ───────────────
+// fleet-local installs the substrate chart on its agentgateway default and GKE
+// installs upstream's `envoy`, so the same two Deployments run different images on
+// the two clusters and an actor-egress symptom reproduces on one and not the other
+// (fleet-local T-08 is an agentgateway-only failure). Neither graph indexes YAML,
+// and neither reads the upstream installer's flags, so these are the only
+// assertions holding the variable, the image list, and the docs to one story.
+
+test('the atenet data plane is a repo variable, validated once, in bash', () => {
+  const binding = envBinding(control, 'SUBSTRATE_ATENET_DATAPLANE');
+  assert.equal(binding.repoVar, 'SUBSTRATE_ATENET_DATAPLANE');
+  // No `|| 'envoy'` on the YAML side. The bash default is the single place that
+  // names the fallback, so a value of `envio` fails the case instead of reading as
+  // a deliberate choice through a GitHub-side default.
+  assert.equal(binding.fallback, undefined,
+    'the workflow defaults the dataplane in YAML, so a typo reads as an intentional envoy run');
+  assert.match(control, /dataplane="\$\{SUBSTRATE_ATENET_DATAPLANE:-envoy\}"/);
+  assert.match(control, /envoy\|agentgateway\) ;;/);
+  assert.match(control, /is neither envoy nor agentgateway/);
+  // And the flag actually reaches the installer, not just the summary table.
+  assert.match(control, /--atenet-dataplane="\$DATAPLANE"/);
+});
+
+test('envoy-dataplane is required only of a tag that resolves it', () => {
+  // ate-setup resolves every image name to a digest before it deploys, and an
+  // agentgateway install never resolves the Dockerfile-only envoy image. Keeping it
+  // in the unconditional list would fail the preflight row on a manifest set that is
+  // fine, and teach the operator to ignore that row.
+  const images = control.match(/images="([^"]+)"/)[1].split(/\s+/);
+  assert.equal(images.includes('envoy-dataplane'), false,
+    'the always-required image list names envoy-dataplane, which the agentgateway dataplane does not publish');
+  assert.match(control, /\[ "\$DATAPLANE" = envoy \] && images="\$images envoy-dataplane"/);
+  for (const name of ['ateapi', 'atenet', 'kubernetes-secrets']) {
+    assert.ok(images.includes(name), `${name} left the required image list; a missing tag fails the install minutes in`);
+  }
+});
+
+test('the preflight reads the live dataplane from the pods, not from the variable', () => {
+  // Only an install that re-deploys atenet moves the dataplane. A cluster installed
+  // on envoy keeps serving envoy however the repo variable is set, so "configured"
+  // and "running" are different facts and a run must not report the first as the
+  // second — that is how a stalled actor bootstrap gets chased in the wrong place.
+  const row = control.match(/check "live atenet dataplane" bash -c '([\s\S]*?)'\n/);
+  assert.ok(row, 'the preflight lost its live-dataplane row');
+  assert.match(row[1], /get deploy atenet-router atenet-egress/);
+  assert.match(row[1], /\*envoy-dataplane\*\) has_envoy=1/);
+  assert.match(row[1], /\*"\/agentgateway:"\*\) has_agw=1/);
+  // A split is its own failure: the router on one dataplane and the egress gateway on
+  // the other is a broken cluster, not a cluster that predates the cutover.
+  assert.match(row[1], /split dataplane/);
+  assert.match(row[1], /\[ "\$live" != "\$DATAPLANE" \]/);
+  // A greenfield cluster has no atenet pods, and reading that as an unmet prerequisite
+  // would refuse the very first install. An unreadable cluster still fails.
+  assert.match(row[1], /\*"not found"\*\) echo "no atenet deployments in ate-system yet[\s\S]*?exit 0/);
+  assert.match(row[1], /could not read the atenet deployments/);
+  // After the install, the same truth is printed from the pods.
+  assert.match(control, /DATAPLANE_LIVE="\$\(kubectl -n ate-system get deploy/);
+});
+
+test('the revision row compares against fleet-local pin, and still matches it', () => {
+  // fleet-local is the reference every actor path is developed against, and its
+  // revision is a file in this checkout — so a divergence is measurable, not assumed.
+  assert.match(control, /check "substrate revision vs fleet-local"/);
+  assert.ok(control.includes('([0-9]+\\.[0-9]+\\.[0-9]+)'),
+    'the revision preflight no longer extracts a semantic version, so the comparison silently stops running');
+  // The extraction is only honest while it matches the file it reads. If fleet-local
+  // renames its flag, local_pin goes empty and the row reports "nothing to compare"
+  // forever; re-derive it the way the shell does and fail here instead.
+  assert.ok(control.includes('fleet-local/scripts/setup/s06-substrate.sh'));
+  const pins = localSubstrate.split('\n')
+    .map((line) => (line.match(/--version ([0-9]+\.[0-9]+\.[0-9]+)/) || [])[1])
+    .filter(Boolean);
+  assert.ok(pins.length, 'fleet-local no longer pins a substrate --version — give the parity check a new source');
+  assert.equal(new Set(pins).size, 1, `fleet-local pins more than one revision (${[...new Set(pins)].join(', ')}) and head -1 picks arbitrarily`);
+  // A GitHub-side pin would be a second place to keep the same fact; the warning and
+  // the FAIL row both read the one output.
+  assert.match(control, /::warning::GKE is pinned to substrate/);
+  assert.match(control, /LOCAL_PIN: \$\{\{ steps\.cfg\.outputs\.local_pin \}\}/);
+});
+
+test('the parity procedure is documented with the variable and the commands', () => {
+  // The rewrite is an operator action: a repo variable plus an install run. A doc
+  // that explains the difference without naming the variable leaves the reader to
+  // infer which of the two substrates to change.
+  assert.match(integration, /^\| `SUBSTRATE_ATENET_DATAPLANE` \|/m);
+  assert.match(integration, /^#### Data plane and revision parity with fleet-local$/m);
+  assert.match(integration, /gh variable set SUBSTRATE_ATENET_DATAPLANE --body agentgateway/);
+  assert.match(integration, /--atenet-dataplane/);
+  // T-08 is the concrete symptom that makes the dataplane more than an image name.
+  assert.match(integration, /T-08/);
 });
 
