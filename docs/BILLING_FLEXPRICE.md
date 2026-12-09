@@ -1316,6 +1316,53 @@ secret containers.
     FlexPrice `wallet.*` event is advisory only, per §5. Nothing may move an amount off
     a webhook until a receiver exists with signature verification, an idempotency key,
     and a store of what it already applied. That is a phase of its own, not a flag.
+    - ◻ **A receiver is not merely unwritten — a destination cannot currently be
+      configured.** `flexprice/infrastructure/helm/flexprice/values.yaml` carries
+      `webhook.tenants: {}`, and `templates/app/configmap.yaml` renders the `webhook:`
+      block **without `tenants`**. That ConfigMap is itself gated on
+      `{{- if not .Values.env }}`, and both deployments set `.Values.env`, so it never
+      renders at all: config comes from the image's baked `config.yaml` plus explicit
+      `FLEXPRICE_*` env vars, and no `FLEXPRICE_WEBHOOK*` key exists anywhere in the
+      repo. `GET /v1/webhooks` 404s (`docs/FLEXPRICE_FINDINGS.md`), so there is no CRUD
+      path either. Building the enforcement service before this is settled buys a
+      receiver nothing can reach.
+    - ◻ **The signature half of the requirement above cannot be met at this pin.**
+      The non-Svix transport is a plain POST carrying static configured headers and no
+      HMAC, and `svixConfig.enabled` is `false` — so "signature verification" has no
+      implementation to write. Any receiver would have to authenticate on a shared
+      secret in the destination's static headers plus a NetworkPolicy, and must not
+      claim HMAC in its docs.
+    - ◻ **`wallet.alert` is not an event name this build emits.** The confirmed names
+      are `wallet.transaction.created`, `wallet.credit_balance.dropped|recovered`,
+      `wallet.ongoing_balance.dropped` and `feature.wallet_balance.alert`; whether a
+      wallet crossing zero emits anything was never probed, and
+      `walletAlertPushEnabled` is `false`. The spend alert the upstream integration
+      notes actually name is `subscription.spend.threshold_reached`
+      (`SpendAlertEvent`, `internal/webhook/dto/alert.go`), driven by `alert_settings`
+      on the plan — an *invoice-spend* threshold, not a wallet balance, so it fires on
+      the period's accrued cost rather than on the number this gate blocks.
+    - ◻ **Both enforcement shapes already exist as upstream examples, and the pull half is now
+      built.** `flexprice/docs/litellm/enforce-receiver.py` (webhook → `/key/update` /
+      `/key/block`) and `flexprice/docs/litellm/sync-budgets.sh` (cron pull-sync →
+      `/key/update`) are the push and pull halves of the same design. The pull half is the one
+      that survives the destination blocker above — enforcement lag equals the run interval, no
+      receiver, no signature, no always-on service.
+      **Two claims this bullet made were wrong, corrected here rather than quietly kept.**
+      (a) *"this fleet has no workload that holds `LITELLM_MASTER_KEY`"* — it does: the fleet-local
+      control plane reads it (`fleet-local/apps/control-plane/src/config.ts:187`, via
+      `Secret/fleet-bff-env`) and already spends it on `/key/delete`, `/key/update` and
+      `/team/delete`, and the proxy's own `Secret/litellm-masterkey` is the chart's copy of the
+      same value. The credential was never the blocker. A second consumer of that one Secret adds
+      no new key home and no second rotation path — the standing rule is about *agent* containers,
+      and no agent or actor environment receives it. (b) *"A `max_budget` writer would be a second
+      author"* — true of `sync-budgets.sh`'s `/key/update`, and the reason this design does not use
+      it: `/team/block` flips its own `blocked` boolean and leaves `max_budget` untouched, so
+      `defaultProjectBudgetCredits` remains the sole author of budgets and "what do we restore on
+      recharge" is a question with no answer to invent. What a pre-call check inside the routed
+      call buys, and no scheduled reconcile can, is the fast path: a refusal before the provider is
+      dialed. `fleet-local/deploy/litellm/topic_guardrail.py` is the in-proxy seam such a check
+      would ride — building that gate is a separate decision from this one, and item 12 is where
+      the two would have to be reconciled.
 11. **The recharge invoice is built and has two open dependencies** (§4 "Shape A as built").
     Neither is a code decision, and both are why the document is written but not yet *proven*:
     - ◻ **The supplier block is unset on any deployment that has not set it.** Terraform now
@@ -1340,3 +1387,39 @@ secret containers.
     - **Zoho is out of scope for this change.** No sync, no new push: the earlier push to
       FlexPrice plus this invoice is the record. The GST lines' rupees remain a disclosure for
       whoever reads the document, never a figure FlexPrice computed (§4, and item 4 above).
+12. **Enforcement: do we write the block onto LiteLLM, and when?** The mechanism is now built as
+    its own service — `services/flexprice-litellm-sync` (in-cluster install:
+    `fleet-local/scripts/60-flexprice-litellm-sync.sh`; hosted: the `flexprice_sync_*` variables in
+    `deploy/gcp/terraform/flexprice_sync_service.tf`). It is a reconcile, not a webhook: each pass
+    asks Flexprice which orgs are out of money, asks LiteLLM which teams *it* blocked, and moves
+    `/team/block` / `/team/unblock` on the project teams (team_id = project_id, verbatim). What is
+    left to decide is only the mode, and the mode is a business statement about cutting a paying
+    customer off.
+
+    **Why it holds no state of its own** — no table, no column, no mirrored id — is the design, not
+    an omission. Every fact is read from the system that already owns it: the balance from
+    Flexprice's `real_time_credit_balance`, org→projects from the control plane's existing
+    `projects` rows, org lifecycle from `orgs.status`, and *"is this blocked, and did we block it"*
+    from LiteLLM's own team row (`blocked` + a `metadata.fleet_block_reason` marker). That is what
+    makes an event-less system recoverable: LiteLLM's team list **is** the index of what the service
+    did, so a recharge needs no observer and a crashed pass needs no repair. A shadow table would
+    have been a third copy of a fact that can go stale in exactly one way that matters — saying
+    "we blocked this" after a human unblocked it.
+
+    Three consequences the operator has to live with, all of them why this item is open:
+    - ◻ **`metadata` becomes load-bearing state in a system this repo does not own.** An operator
+      editing a team in the LiteLLM UI can erase the marker, and then a future block looks
+      foreign (never lifted) or a foreign block looks ours. `GET /admin/state` surfaces
+      `blocked_teams` vs `foreign_blocked` for exactly this reason; it is a reconciliation tool,
+      not a guarantee.
+    - ◻ **There is no self-service recharge on fleet-local** (verified: no recharge route, no UI,
+      no `billing_status` column, no balance poller). A blocked org exits only when a human credits
+      Flexprice and a later pass reads positive — so `enforce` should ship alongside a top-up path,
+      not ahead of one.
+    - ◻ **Two independent answers to "may this org spend" would exist** the moment the pre-call
+      check of item 10 is built: this service, and a refusal inside the routed call, with no shared
+      code between them. They must therefore share one vocabulary — the four wallet states, the same
+      authoritative number, and the same "a failed read writes nothing" rule — so that they can
+      disagree about *timing* (a pre-call check is instant, the block is one tick away) but never
+      about *meaning*. Keeping that true is the maintenance contract; the day one of them starts
+      caching a verdict rather than reading the balance, it stops holding.

@@ -41,6 +41,47 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; §5 and §6
   have both since been observed on the live plane (see *Changed*), and §6 rewrote
   itself against what it found.
+- **Flexprice → LiteLLM enforcement service**
+  `services/flexprice-litellm-sync/`: a dedicated, **stateless** workload that
+  blocks every LiteLLM virtual key of an organisation whose Flexprice wallet is
+  at zero, and restores them on recharge. It reconciles rather than reacts
+  because the push design is unreachable here: Flexprice's `wallet.alert` needs a
+  public HTTPS destination, fleet-local has none, and the deployed LiteLLM has
+  `webhook.tenants: {}` with `svixConfig.enabled: false` (`flexprice_sync_tick`
+  is a Scheduler-driven pull, not a receiver — T-27).
+  **`/team/block` per project team** (`team_id` = `project_id`), not `/key/block`
+  per key: LiteLLM enforces the team flag at auth (`auth_checks.py:1478`) so one
+  write covers the project's whole key set, and it flips its own `blocked`
+  boolean instead of writing `max_budget`, leaving the budget writer
+  (`sync-budgets.sh`) as the single author of spend limits. Blocks carry the
+  attribution marker `metadata.fleet_block_reason = org_wallet_zero` and
+  **recovery reverses only marked teams**, so a manual suspension, a fraud block
+  or an expired subscription is never lifted by a wallet going positive; the
+  marker is written before the block and cleared after the unblock so a crash
+  mid-pass leaves no false attribution. **Zero new tables or columns** — the
+  wallet reads are Flexprice's (`real_time_credit_balance`), the team list is
+  LiteLLM's own, and a shadow table would have been a third copy of a fact that
+  goes stale in the one way that matters. Reads fail **open** (transport), the
+  lifecycle fails **safe** (an org that can't be confirmed active keeps its
+  block); a pass that cannot read writes nothing.
+  Three deployment shapes, one default in each direction: `shadow` in
+  fleet-local's ConfigMap, `shadow` in Terraform, `off` below both in
+  `src/config.js`, and `enforce` is refused at plan time unless
+  `flexprice_sync_probe_verified = true` — a human statement that gate C of
+  `probe.js` (block → refused → unblock → restored) passed against *this*
+  deployment. **No gate has been run against a real cluster yet**; every row in
+  the T-27 table is `◻ unprobed`, so this change ships the mechanism dark. GKE is
+  a Cloud Run **Job** only (`deploy/gcp/terraform/flexprice_sync_service.tf`) —
+  a companion Service would be a second holder of `LITELLM_MASTER_KEY` behind a
+  network edge for three operator routes, and `FLSYNC_ADMIN_TOKEN` is
+  deliberately unmounted with nothing listening; its secret ids point at the
+  fleet BFF's existing entries so rotation stays one edit (accessor grants, no
+  containers created). CI reaches it through a new `resolve_optional_job`
+  resolver, because `resolve_optional` describes a live *Service* and there is no
+  Service here. Pinned by `deploy/gcp/flexprice-sync-env.test.js` (13 tests over
+  the Terraform ↔ `src/config.js` ↔ manifest ↔ workflow env contract, since a
+  misspelled name in this service degrades to an inert pass rather than an
+  error) and 109 unit tests in the service.
 
 - **Pre-call wallet gate at the LiteLLM edge**: `fleet-local/deploy/litellm/
   usage_guardrail.py` is the enforcement half of "an org that has run out of credit stops

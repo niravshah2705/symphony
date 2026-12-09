@@ -1,0 +1,38 @@
+# Non-secret configuration for the Flexprice -> LiteLLM block sync. The four upstream
+# addresses are the same in-cluster DNS names the BFF uses (scripts/50-bff-spa.sh reads the
+# credentials for them out of the Secrets that already hold them; nothing is minted here).
+# Credentials live in Secret/flexprice-litellm-sync-env.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flexprice-litellm-sync-config
+  namespace: fleet-system
+data:
+  FLSYNC_PORT: "4060"
+  # shadow is the shipped default and the only mode that is safe before probe.js has been run
+  # against THIS cluster. gate C (/team/unblock actually restores a blocked key) is the hard
+  # stop: a block that cannot be lifted is an outage, and no reconcile frequency undoes it.
+  #   off     -> no tick, no writes; /healthz and the admin routes still answer
+  #   shadow  -> every decision is logged as would_block / would_unblock, nothing is written
+  #   enforce -> /team/block + /team/unblock are actually called
+  # A value outside these three resolves to off rather than throwing, so a typo in this file
+  # neither crashloops the pod nor escalates authority.
+  FLSYNC_MODE: "shadow"
+  # alerts  = candidates from Flexprice's wallet-balance alerts (one call), the intended mode.
+  # scan    = read every active org's wallet each tick (O(orgs) reads). Switch to scan if
+  # probe.js gate H (does /v1/alerts/search answer on this build) or gate I (does crossing zero
+  # actually create an in_alarm row) fails — the recovery half is unchanged either way, because
+  # it is driven by LiteLLM's own marked teams, not by this list.
+  FLSYNC_DETECT: "alerts"
+  FLSYNC_TICK_SECONDS: "300"
+  FLSYNC_TIMEOUT_MS: "10000"
+  FLSYNC_MAX_ORGS: "200"
+  # The wallet this service is allowed to read. Onboarding only ever creates INR / PRE_PAID, so
+  # this normally selects the org's single wallet; the filter exists so a future second currency
+  # is not silently read as this org's credit.
+  FLSYNC_WALLET_CURRENCY: "INR"
+  LITELLM_URL: "http://litellm.litellm.svc.cluster.local:4000"
+  FLEXPRICE_API_URL: "http://flexprice-api.flexprice.svc.cluster.local"
+  # Same environment as the BFF (fleet-bff-config); Flexprice treats the uuid as a tenant scope
+  # and an absent header resolves differently, so this value must match, not merely be present.
+  FLEXPRICE_ENVIRONMENT_ID: "00000000-0000-0000-0000-000000000000"

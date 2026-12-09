@@ -1943,6 +1943,95 @@ SETUP-ENVIRONMENT.md.
 `test_litellm_values.py::TestUpgradeGuard` pins that both upgrade callers clear the job **before**
 their `helm upgrade` line and that neither waits only 180 s on a boot that measures longer.
 
+## T-27 An org's Flexprice wallet is at zero and LiteLLM still accepts every key
+
+**Symptom:** `real_time_credit_balance` is `0` (or negative) and the org has kept spending, yet
+`curl` against the proxy with a key from that org still returns a completion, and
+`GET /team/info?team_id=<project>` says `"blocked": false`.
+
+**Cause: nothing in this stack has ever written a block onto LiteLLM.** Flexprice's own
+`wallet.alert` path cannot be wired — `webhook.tenants: {}`, the ConfigMap that would render it is
+gated on `{{- if not .Values.env }}` while both deployments set `.Values.env`, `GET /v1/webhooks`
+404s, and `svixConfig.enabled: false` means there is no signature to verify (T-04 is the same build
+splitting free/enterprise oddly: `tags` 403s while `metadata` does not). The enforcement layer that
+replaces that path is `services/flexprice-litellm-sync`: a **stateless reconcile** that blocks each
+of a broke org's project teams with `POST /team/block` (team_id = project_id, verbatim — the same uuid
+`onboarding/steps/project.ts` minted) and lifts them on a live positive balance. If the pod is not
+installed, or `FLSYNC_MODE` is `shadow`/`off`, then by design nothing is written.
+
+**Read the tick before changing anything.** The service persists nothing, so its stdout is the audit
+record — one JSON line per event:
+
+```bash
+kubectl -n fleet-system logs deploy/flexprice-litellm-sync --tail=40 | jq -c 'select(.event=="tick")'
+kubectl -n fleet-system port-forward svc/flexprice-litellm-sync 4060:4060 &
+TOKEN=$(kubectl -n fleet-system get secret flexprice-litellm-sync-env -o jsonpath='{.data.FLSYNC_ADMIN_TOKEN}' | base64 -d)
+curl -s localhost:4060/admin/state -H "authorization: Bearer $TOKEN" | jq
+curl -sX POST localhost:4060/admin/tick -H "authorization: Bearer $TOKEN" | jq
+```
+
+`would_block` with `blocked: 0` means shadow (it is telling you what enforce would do). A
+`skipped_unknown` / `flexprice_unreachable` / `litellm_unreachable` reason means the pass wrote
+nothing **because it could not read** — that is the intended fail-open, not a bug: a failed read must
+never move a block in either direction. `skipped_foreign` means the team was blocked by a human and
+this service will not lift it. `skipped_inactive` means the org row is not `active`.
+
+**Install it (opt-in, shadow by default, never escalated by the script):**
+
+```bash
+bash scripts/60-flexprice-litellm-sync.sh     # builds fleet-flsync:local, assembles the Secret from
+                                              # the sources that already own each value, applies
+```
+
+**Probe before enforce — `services/flexprice-litellm-sync/probe.js`.** Every claim about this LiteLLM
+build (`1.109.1`, image tag `lts`, **no digest pin** — so a re-apply can silently run different bytes
+than the ones that were probed) is a hypothesis until that script runs against the deployed proxy, and
+the unit tests do not answer it: they pin the code's behaviour against fakes, not the proxy's.
+
+| Gate | Question | What a NO changes | Live status |
+|---|---|---|---|
+| A | Are `/team/block` + `/team/unblock` callable on this build, or T-04's Enterprise 403? | Per-key `/key/block` becomes the mechanism (`listKeysForTeam`, already written and deliberately unwired) | ◻ unprobed |
+| **C** | Does `/team/unblock` restore a key that `/team/block` stopped? | **HARD STOP — do not enforce.** Nothing else in fleet-local can lift a block, so a one-way block is an outage this service caused and cannot undo | ◻ unprobed |
+| D | Does `/team/info` report `blocked` **and** `metadata`? | No read-back → recovery has no index → block-only, unblock becomes an operator call | ◻ unprobed |
+| **D2** | Does the `fleet_block_reason` marker survive write → read → delete? | **Attribution is lost → ship block-only.** An unattributable auto-lift is the one thing this service must never do | ◻ unprobed |
+| E | Is a key minted **after** the block also refused? | Add the per-key sweep to the reconcile | ◻ unprobed |
+| F | Seconds from block to refusal (does the key cache hold it open)? | That number is the real enforcement lag; raise the cadence, and say so to the customer | ◻ unprobed |
+| G | Does `/key/block` accept a `/key/list` **hash**? | The per-key fallback would need plaintext keys, which never leave mint time | ◻ unprobed |
+| H | Does `POST /v1/alerts/search` answer on this Flexprice build? | `FLSYNC_DETECT=scan` (O(orgs) reads per tick, still correct) | ◻ unprobed |
+| I | Does crossing zero actually create an `in_alarm` row? | `FLSYNC_DETECT=scan` — alerts only narrow candidates either way, so this never blocks wrongly | ◻ unprobed |
+| J | Is an alert row resolvable cust → `external_id` → org uuid? | Alerts cannot be attributed, so `DETECT=alerts` silently blocks nobody | ◻ unprobed |
+
+Read-only gates (D, H, I, J) run with no flags; the write gates need `--new-team` (a throwaway team,
+deleted at the end) and the enforcement gates need `--chat` plus `PROBE_MODEL`. Exit code is non-zero
+on any FAIL, and a run where C reports SKIP prints the hard stop rather than looking like a pass.
+
+**The trap that is not in the code:** the attribution marker lives in **LiteLLM's** team row, so an
+operator who edits a team in the LiteLLM UI can erase `metadata.fleet_block_reason` — and the service
+then treats a block it made as somebody else's and will never lift it. The recovery is explicit, not
+silent: re-write the marker (`litellm.writeMarker`) or `/team/unblock` by hand, and check
+`/admin/state`, whose `foreign_blocked` list is exactly the set this service now refuses to touch.
+
+**The same trap, one hop earlier:** both of this service's upstreams are in-cluster names, and a
+wrong one fails *invisibly*. A `LITELLM_URL` that does not resolve, or a `FLEXPRICE_API_URL` pointed
+at a Service that exists but is not the API, makes every pass report `litellm_unreachable` /
+`skipped_unknown` and write nothing — a green Job and an org that keeps spending, because the failure
+direction here is deliberately open. So read the boot line and `GET /admin/state` before concluding a
+wallet is funded. On fleet-local the two names are `litellm.litellm.svc.cluster.local:4000` and
+`flexprice-api.flexprice.svc.cluster.local` (the API Service listens on **80**, not the 8080 a local
+`docker compose` Flexprice uses), and on a hosted stack both are internal fronts a Cloud Run task can
+only reach through `vpc_access` — which is why `flexprice_sync_service.tf` refuses a plan with empty
+`vpc_network` / `vpc_subnet` rather than letting that silence through, and why
+`flexprice_sync_litellm_url` has no default.
+
+**Scripts / files:** `services/flexprice-litellm-sync/probe.js` (the pre-flight that decides the
+shape) · `scripts/60-flexprice-litellm-sync.sh` ·
+`deploy/flexprice-litellm-sync/{deployment,configmap,secret.example}.yaml` ·
+`deploy/networkpolicy/flexprice-litellm-sync.yaml` (egress-only: litellm 4000, flexprice 80,
+postgres 5432, DNS) · `../deploy/gcp/Dockerfile.flexprice-litellm-sync` ·
+tests: `services/flexprice-litellm-sync/src/{reconcile,litellm,flexprice,db,app,log,config,http}.test.js`
+(the reconcile matrix is the safety pin: foreign blocks survive, any read failure writes nothing, and
+`MODE=off` dials nothing).
+
 ---
 
 ```bash

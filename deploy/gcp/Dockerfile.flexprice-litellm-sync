@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+#
+# The Flexprice -> LiteLLM block sync (INTERNAL service; no public edge).
+# Build from the monorepo root so the workspace layout matches npm start:
+#   docker build -f deploy/gcp/Dockerfile.flexprice-litellm-sync -t fleet-flsync:local .
+#
+# No workspace dependency is copied: the service deliberately implements its own Flexprice and
+# LiteLLM clients (it must not import shared-core's billing gate, whose vocabulary it merely mirrors)
+# and talks to the common database with pg directly. That leaves two runtime packages here and no
+# LLM SDK, which is the point of a dedicated key-handling service rather than another control-plane
+# route.
+ARG NODE_IMAGE=node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32
+
+FROM ${NODE_IMAGE} AS builder
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+COPY services/flexprice-litellm-sync/package.json ./services/flexprice-litellm-sync/package.json
+RUN npm ci --omit=dev --workspace @software-factory/flexprice-litellm-sync \
+ && npm cache clean --force
+COPY services/flexprice-litellm-sync/ ./services/flexprice-litellm-sync/
+
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=builder --chown=node:node /app /app
+USER node
+EXPOSE 4060
+# `serve` is the long-running form; a Cron Job overrides the argument with `tick` so one pass can
+# run as a Job and exit non-zero when the pass failed.
+CMD ["node", "services/flexprice-litellm-sync/src/index.js", "serve"]

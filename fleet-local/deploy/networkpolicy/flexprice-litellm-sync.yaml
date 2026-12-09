@@ -1,0 +1,56 @@
+# EGRESS containment for the pod that holds LITELLM_MASTER_KEY. This is additive: fleet-system
+# has no default-deny (the netpols in this cluster are ate-system/kagent/tenant-pool scoped), so
+# this policy can only narrow what the sync pod reaches — it cannot affect anything else.
+#
+# Egress only, deliberately. The pod is timer-driven and nobody dials it, so there is nothing to
+# admit; and declaring policyTypes: [Ingress] with no ingress rules would drop the kubelet probes
+# on a CNI that paths them through pod netfilter, which turns a hardening knob into a NotReady pod.
+#
+# Why namespaces + ports instead of podSelectors: the Flexprice DB is reached through
+# Service/flexprice-postgresql, an ALIAS whose backing pod carries no app.kubernetes.io/name label
+# (only fleet.local/alias-of=flexprice-postgres plus statefulset labels). A podSelector guessed from
+# the chart drops the one connection the reconcile needs, and the symptom is indistinguishable from
+# a dead upstream — a `skipped_unknown` tick, not a policy error. Both target namespaces hold
+# platform services only, so the widened scope costs nothing an attacker could reach from here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flexprice-litellm-sync-egress
+  namespace: fleet-system
+spec:
+  podSelector:
+    matchLabels:
+      app: flexprice-litellm-sync
+  policyTypes:
+    - Egress
+  egress:
+    # DNS, or every name below resolves to a timeout before it resolves to an IP.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # LiteLLM admin endpoints: /team/list, /team/info, /team/block, /team/unblock, /team/update.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: litellm
+      ports:
+        - protocol: TCP
+          port: 4000
+    # Flexprice API (:80) for wallet balance + alert search, and the shared Postgres (:5432) for
+    # the orgs/projects read. One policy because one namespace; the service never reaches for
+    # anything else — there is no LLM call and no internet egress in this process.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: flexprice
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 5432

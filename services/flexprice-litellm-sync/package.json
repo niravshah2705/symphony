@@ -1,0 +1,20 @@
+{
+  "name": "@software-factory/flexprice-litellm-sync",
+  "version": "1.0.0",
+  "description": "Blocks a Flexprice-exhausted organisation's LiteLLM teams and unblocks them when the wallet recovers.",
+  "private": true,
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env src/index.js serve",
+    "dev": "node --watch --env-file-if-exists=../../.env src/index.js serve",
+    "tick": "node --env-file-if-exists=../../.env src/index.js tick",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "pg": "^8.23.1"
+  }
+}

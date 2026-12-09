@@ -218,7 +218,7 @@ test('kagent-controller is not fronted, in either the inventory or the prose', (
   }
 });
 
-test('every fronted workload sits in a Namespace no NetworkPolicy selects', () => {
+test('every fronted workload sits in a Namespace no Ingress policy selects', () => {
   // The general form of the kagent case, which is what makes an ILB front of a policy-guarded
   // Service fail silently rather than loudly: every admission entry in these files is a
   // podSelector/namespaceSelector, and an LB-forwarded packet's source is a node or a Direct VPC
@@ -228,6 +228,12 @@ test('every fronted workload sits in a Namespace no NetworkPolicy selects', () =
   // right fix: an ADDITIVE allow-policy in the target's namespace (the postgres-kagent.yaml
   // precedent, whose own comment says a chart-owned policy would be reverted by the next
   // upgrade), not an edit to the existing one and not a widened ipBlock over the whole VPC.
+  //
+  // Ingress-relevant, not merely present. The failure above is about packets the LB delivers INTO
+  // a pod, so a policy whose only type is Egress cannot cause it: flexprice-litellm-sync.yaml is
+  // an egress ceiling over fleet-system, the namespace three fronts live in, and counting it here
+  // would claim a timer-driven pod's outbound rules can silence an L4 front. A block that omits
+  // policyTypes is judged by whether it carries ingress: rules, which is what Kubernetes infers.
   const policyFiles = [
     ...fs.readdirSync(path.join(ROOT, 'fleet-local', 'deploy', 'networkpolicy')).map((f) => ['fleet-local', 'deploy', 'networkpolicy', f]),
     ['deploy', 'kagent', 'networkpolicy-kagent-controller-a2a.yaml'],
@@ -240,7 +246,10 @@ test('every fronted workload sits in a Namespace no NetworkPolicy selects', () =
     if (!/^kind: NetworkPolicy$/m.test(text)) continue;
     for (const block of text.split(/^---$/m)) {
       const ns = /^\s*namespace:\s*([a-z0-9-]+)/m.exec(block);
-      if (ns && /podSelector/.test(block)) guarded.add(ns[1]);
+      if (!ns || !/podSelector/.test(block)) continue;
+      const types = /policyTypes:\s*\n((?:[ \t]*-[ \t]*\w+[ \t]*\n)+)/.exec(block);
+      const guardsIngress = types ? /\bIngress\b/.test(types[1]) : /^[ \t]+ingress:/m.test(block);
+      if (guardsIngress) guarded.add(ns[1]);
     }
   }
   assert.ok(guarded.size >= 2, `expected the repo's NetworkPolicy inventory to be found, saw ${[...guarded]}`);
