@@ -42,6 +42,36 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   have both since been observed on the live plane (see *Changed*), and §6 rewrote
   itself against what it found.
 
+- **Pre-call wallet gate at the LiteLLM edge**: `fleet-local/deploy/litellm/
+  usage_guardrail.py` is the enforcement half of "an org that has run out of credit stops
+  spending at the gateway rather than at invoice-finalize". It runs as
+  `async_pre_call_hook` **second** in the callback chain — after `topic_guardrail`, so a
+  topic-blocked call never pays for a wallet round trip, and before `flexprice_callback`, so
+  a usage-blocked call stamps the same unbilled marker and is metered as nothing. The read is
+  `GET <fleet-bff>/internal/usage-gate/<orgId>`, answered by the new
+  `usageGateRoutes` plugin in `fleet-local/apps/control-plane/src/routes/internal.ts`, which
+  resolves the org's FlexPrice customer, filters its INR prepaid wallet, and returns one of
+  `available | exhausted | negative | unknown` — the four states
+  `packages/shared-core/src/billing/gate.js` already speaks, never a fifth. It is read-only by
+  construction: nothing on that path can debit a wallet. Bounded hard because it sits on the
+  hot path of every model call (400 ms, one in-flight read per org, 5 s cache, 30 s staleness),
+  and it fails **open** on a transport error while `exhausted`/`negative` always block, so a
+  FlexPrice blip cannot halt the fleet and a confirmed-empty wallet is never negotiable.
+  **Its own bearer, as a file**: `FLEET_USAGE_GATE_TOKEN` guards the route and
+  `Secret/litellm-usage-gate` supplies it at `/var/run/fleet/usage-gate/token`, mounted
+  `optional` — deliberately not `FLEET_PROVISIONER_TOKEN`, which also opens
+  `/internal/cluster/exec` (kubectl, helm), and deliberately not an env var, because that pod
+  runs model-generated code. `servesUsageGate` is a new role predicate rather than a reuse of
+  `servesClusterApi`: the gate must answer on the role **both stacks actually deploy**
+  (`all`), and the two capabilities have different owners — `role=all` still refuses
+  cluster-exec. `USAGE_GUARDRAIL_ENABLED` ships `false` in `MODE: shadow` on both paths, with
+  `scripts/50-bff-spa.sh` minting the token and `scripts/30-litellm.sh` copying it; the GKE
+  bearer has no owner yet, which §6 of
+  [`LITELLM_LOCAL_TO_GKE.md`](docs/LITELLM_LOCAL_TO_GKE.md) records with the exact path.
+  163 Python tests (`test_usage_guardrail.py` and the drift gate), 10 gate tests in
+  `usage-gate.test.ts`, the role matrix, and `node --test deploy/gcp/litellm-infra.test.js`.
+
+
 ### Changed
 
 - **The backup plane is live and its backup is proven.** `VELERO_ENABLED=true`

@@ -61,6 +61,22 @@ if [ "$CALLBACKS_ONLY" = 1 ]; then
   exit 0
 fi
 
+# The wallet gate's bearer, copied across the namespace boundary so the proxy reads a file
+# and never an env var: a token in a container's env is printable by whatever the agent runs
+# in it, and this pod is the one every model call crosses. Cross-namespace Secret refs do not
+# resolve, so it is a copy and not a reference — and the copy is why the mount is declared
+# `optional` in values-base.yaml: step 3 legitimately runs before step 5 has minted anything,
+# and an unresolvable secret name must not put the proxy in ContainerCreating.
+if UGT=$(kubectl -n fleet-system get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' 2>/dev/null | base64 -d) && [ -n "$UGT" ]; then
+  kubectl -n "$NS" create secret generic litellm-usage-gate \
+    --from-literal=token="$UGT" --dry-run=client -o yaml | kubectl apply -f -
+  # The value is never printed. A pod that started before this Secret existed needs no restart:
+  # kubelet reconciles an `optional` secret volume, so the file appears on the next sync.
+  echo "litellm-usage-gate: token synced from fleet-system/fleet-bff-env"
+else
+  echo "litellm-usage-gate: no FLEET_USAGE_GATE_TOKEN in fleet-system/fleet-bff-env yet — the gate stays dark (reads answer 401, state degrades to unknown) until scripts/50-bff-spa.sh has run"
+fi
+
 LFSK=$(kubectl -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
 kubectl -n "$NS" create secret generic litellm-langfuse-keys \
   --from-literal=LANGFUSE_PUBLIC_KEY=pk-lf-fleet-local \

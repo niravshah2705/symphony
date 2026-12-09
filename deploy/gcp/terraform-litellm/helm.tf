@@ -24,11 +24,13 @@ locals {
   # proxy pricing from nothing while every health check stays green.
   litellm_callback_chain = var.langfuse_enabled ? [
     "topic_guardrail.topic_guard",
+    "usage_guardrail.usage_guard",
     "flexprice_callback.flexprice_logger",
     "fleet_metadata.fleet_hook",
     "langfuse",
     ] : [
     "topic_guardrail.topic_guard",
+    "usage_guardrail.usage_guard",
     "flexprice_callback.flexprice_logger",
     "fleet_metadata.fleet_hook",
   ]

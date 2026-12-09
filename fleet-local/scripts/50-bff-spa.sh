@@ -22,8 +22,18 @@ if kubectl -n "$NS" get secret fleet-bff-env >/dev/null 2>&1; then
   if [ -z "$(kubectl -n "$NS" get secret fleet-bff-env -o jsonpath='{.data.FLEXPRICE_API_KEY}' | base64 -d)" ]; then
     kubectl -n "$NS" patch secret fleet-bff-env --type merge -p "{\"data\":{\"FLEXPRICE_API_KEY\":\"$(kubectl -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.FLEXPRICE_API_KEY}')\"}}" >/dev/null
     echo "secret fleet-bff-env: empty FLEXPRICE_API_KEY refilled from litellm-fleet-secrets"
+  fi
+  # One bearer, two readers, minted here because this Deployment is the one that SERVES
+  # /internal/usage-gate: kind runs fleet-bff in role=all, and the LiteLLM proxy's
+  # USAGE_GUARDRAIL_API_URL dials it (deploy/litellm/values-base.yaml). Keeping the existing
+  # value matters for the same reason as FLEET_PROVISIONER_TOKEN in step 55 — rotating it
+  # strands the proxy at 401, and the failure is quiet: the gate reports `unknown` and, in
+  # shadow mode with fail_mode=open, every call passes.
+  if [ -z "$(kubectl -n "$NS" get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' | base64 -d 2>/dev/null)" ]; then
+    kubectl -n "$NS" patch secret fleet-bff-env --type merge -p "{\"data\":{\"FLEET_USAGE_GATE_TOKEN\":\"$(openssl rand -hex 32 | base64 | tr -d '\n')\"}}" >/dev/null
+    echo "secret fleet-bff-env: FLEET_USAGE_GATE_TOKEN minted"
   else
-    echo "secret fleet-bff-env exists — keeping existing values"
+    echo "secret fleet-bff-env: FLEET_USAGE_GATE_TOKEN exists — keeping it"
   fi
 else
   PGPW=$(kubectl -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
@@ -35,12 +45,14 @@ else
   [ -n "$FPKEY" ] || { echo "litellm-fleet-secrets/FLEXPRICE_API_KEY missing or empty — run setup steps 3+8 first" >&2; exit 1; }
   LFSK=$(kubectl -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
   SESS=$(openssl rand -hex 32)
+  UGT=$(openssl rand -hex 32)
   kubectl -n "$NS" create secret generic fleet-bff-env \
     --from-literal=FLEET_DATABASE_URL="postgres://flexprice:${PGPW}@flexprice-postgresql.flexprice.svc.cluster.local:5432/fleet_control" \
     --from-literal=FLEET_SESSION_SECRET="$SESS" \
     --from-literal=LITELLM_MASTER_KEY="$LLKEY" \
     --from-literal=FLEXPRICE_API_KEY="$FPKEY" \
     --from-literal=LANGFUSE_SECRET_KEY="$LFSK" \
+    --from-literal=FLEET_USAGE_GATE_TOKEN="$UGT" \
     --dry-run=client -o yaml | kubectl apply -f -
   echo "created secret fleet-bff-env"
 fi

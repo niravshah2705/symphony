@@ -32,6 +32,7 @@ fleet_identity.py=deploy/litellm/fleet_identity.py
 credit_rates.py=deploy/litellm/credit_rates.py
 topic_guardrail.py=deploy/litellm/topic_guardrail.py
 topic-policy.json=deploy/litellm/topic-policy.json
+usage_guardrail.py=deploy/litellm/usage_guardrail.py
 credit-rates.yaml=../deploy/billing/credit-rates.yaml
 SPEC
 }

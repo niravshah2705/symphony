@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
-import { holdsClusterAccess, parseRole, parseSweepMode, runsTimers, servesBrowser, servesClusterApi, type FleetRole } from '../src/roles.ts';
+import { holdsClusterAccess, parseRole, parseSweepMode, runsTimers, servesBrowser, servesClusterApi, servesUsageGate, type FleetRole } from '../src/roles.ts';
 import { config } from '../src/config.ts';
 import { helmUninstall, kubectl, waitForGone } from '../src/clients/k8s.ts';
 import { internalRoutes } from '../src/routes/internal.ts';
@@ -66,14 +66,15 @@ test('parseRole accepts the three deployment shapes and refuses anything else', 
 });
 
 test('the role matrix gives each capability exactly one owner', () => {
-  const matrix: Record<FleetRole, { browser: boolean; clusterApi: boolean; clusterAccess: boolean; timers: boolean }> = {
-    all: { browser: true, clusterApi: false, clusterAccess: true, timers: true },
-    edge: { browser: true, clusterApi: false, clusterAccess: false, timers: true },
-    cluster: { browser: false, clusterApi: true, clusterAccess: true, timers: false },
+  const matrix: Record<FleetRole, { browser: boolean; clusterApi: boolean; usageGate: boolean; clusterAccess: boolean; timers: boolean }> = {
+    all: { browser: true, clusterApi: false, usageGate: true, clusterAccess: true, timers: true },
+    edge: { browser: true, clusterApi: false, usageGate: false, clusterAccess: false, timers: true },
+    cluster: { browser: false, clusterApi: true, usageGate: true, clusterAccess: true, timers: false },
   };
   for (const [role, expected] of Object.entries(matrix) as [FleetRole, (typeof matrix)[FleetRole]][]) {
     assert.equal(servesBrowser(role), expected.browser, `${role} browser`);
     assert.equal(servesClusterApi(role), expected.clusterApi, `${role} cluster api`);
+    assert.equal(servesUsageGate(role), expected.usageGate, `${role} usage gate`);
     assert.equal(holdsClusterAccess(role), expected.clusterAccess, `${role} cluster access`);
     assert.equal(runsTimers(role), expected.timers, `${role} timers`);
   }
@@ -82,6 +83,11 @@ test('the role matrix gives each capability exactly one owner', () => {
   // sweeper double-writes billing events).
   assert.equal(servesClusterApi('all'), false, 'an unsplit process must not mount cluster-exec');
   assert.equal(runsTimers('cluster'), false, 'the provisioner must not bill tenants');
+  // And the claim the LiteLLM proxy's USAGE_GUARDRAIL_API_URL rests on: the gate is served by
+  // the role every stack runs (kind's fleet-bff and terraform-fleet's in-cluster control plane
+  // are both `all`), which is why the URL names that Deployment rather than fleet-provisioner.
+  assert.equal(servesUsageGate('all'), true, 'the proxy dials the control plane that is actually deployed');
+  assert.equal(servesUsageGate('edge'), false, 'a Cloud Run edge holds no in-cluster route for a pod to dial');
 });
 
 // FLEET_SWEEP_MODE decides who ticks the sweeper: this process, or a Cloud Run Job. Both at

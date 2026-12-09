@@ -110,12 +110,28 @@ class IdentityTest(unittest.TestCase):
         self.assertIsNone(fc._to_event(slp))
         self.assertIsNotNone(fc._to_event(make_slp()))
 
+    def test_intercepted_wallet_call_is_not_billed(self):
+        # The usage guardrail blocks on its own marker. A single-marker skip here would
+        # bill every org the wallet gate turned away — the one call that must never cost.
+        slp = make_slp()
+        slp["metadata"]["fleet_usage_guardrail"] = "intercepted"
+        self.assertIsNone(fc._to_event(slp))
+
+    def test_either_marker_alone_suppresses_billing(self):
+        for marker in ("fleet_topic_guardrail", "fleet_usage_guardrail"):
+            with self.subTest(marker=marker):
+                slp = make_slp()
+                slp["metadata"][marker] = "intercepted"
+                self.assertIsNone(fc._to_event(slp))
+
     def test_only_the_intercepted_marker_suppresses_billing(self):
         # The marker is authored by the guardrail; any other value must not silence a
         # real run, or a suppressible meter becomes a caller-controllable one.
-        slp = make_slp()
-        slp["metadata"]["fleet_topic_guardrail"] = "allowed"
-        self.assertIsNotNone(fc._to_event(slp))
+        for marker in ("fleet_topic_guardrail", "fleet_usage_guardrail"):
+            with self.subTest(marker=marker):
+                slp = make_slp()
+                slp["metadata"][marker] = "allowed"
+                self.assertIsNotNone(fc._to_event(slp))
 
     def test_org_id_beats_headers_when_key_metadata_is_absent(self):
         slp = make_slp(metadata={"user_api_key_auth_metadata": {}, "user_api_key_org_id": ORG,

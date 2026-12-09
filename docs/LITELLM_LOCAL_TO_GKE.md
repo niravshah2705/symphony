@@ -39,7 +39,7 @@ Entry points, in order (the fleet-local wizard, `fleet-local/scripts/`):
 | guards | `fleet-local/deploy/litellm/callback-files.sh`, `helm-guard.sh` | one file list, two ConfigMap writers (s03 and 30); and `clear_stale_migration_job` — the chart's migration Job has a fixed name `litellm-migrations`, `envVars` reaches its pod template, and that template is immutable (`fleet-local/docs/TROUBLESHOOTING.md` T-26) |
 | BYOK | `fleet-local/scripts/fixes/t36-openrouter-byok.sh` | per-tenant keys move into LiteLLM's own credential store (`byok-<orgToken>` deployments), sealed with `LITELLM_SALT_KEY`; the management key that mints them stays out of the pod (`litellm-fleet-admin` is absent from `environmentSecrets`) |
 | mock | `fleet-local/deploy/litellm/llm-mock.yaml` + `llm-mock-server.py` | `http://llm-mock:8000/v1` behind the `mock-gpt` model entry, so the guardrail's canned reply is measurable end to end |
-| drift | `python3 -m unittest discover -s fleet-local/deploy/litellm -p 'test_*.py'` | `test_litellm_values.py` (a flag declared only in values-base never reaches a `--reuse-values` release), `test_topic_guardrail.py`, `test_flexprice_callback.py` |
+| drift | `python3 -m unittest discover -s fleet-local/deploy/litellm -p 'test_*.py'` | `test_litellm_values.py` (a flag declared only in values-base never reaches a `--reuse-values` release), `test_topic_guardrail.py`, `test_usage_guardrail.py`, `test_flexprice_callback.py` |
 
 The configuration lives in `fleet-local/deploy/litellm/values-base.yaml` (208 lines,
 no plaintext credential anywhere) plus `values-patch.yaml` (the langfuse + guardrail
@@ -68,7 +68,7 @@ normal path is the `litellm_reconcile` job in
   `postgres.external.enabled = true`, so the flexprice chart renders no Postgres of
   its own and dials this one. `terraform-litellm` must apply **first** (§5).
 * `callbacks.tf` renders `ConfigMap/litellm-callback` **from the repo's own files**
-  (the same seven that `callback-files.sh` lists, including
+  (the same eight that `callback-files.sh` lists, including
   `deploy/billing/credit-rates.yaml`), and `helm.tf` stamps
   `podAnnotations: {fleet.dev/callbacks-sha256}` — the cloud answer to the
   checksum gap that forces local's `--callbacks-only`.
@@ -91,7 +91,7 @@ normal path is the `litellm_reconcile` job in
 | Proxy image | `image.tag: lts` (moving pointer), built once upstream, `IfNotPresent` | same AR path, but CI resolves `ghcr.io/berriai/litellm:lts` to its manifest-list digest and re-publishes as `ci-<digest12>`; `var.image_tag` still defaults to `lts` so a hand plan reads like local | equivalent bytes, cloud is **immutable by construction** (local can silently move) |
 | Database | flexprice's `flexprice-postgres`, reached through the `flexprice-postgresql` ExternalName alias; `litellm` DB via `kubectl exec … createdb` | `fleet-postgres.shared-stores` (this root), `db.endpoint` + `database: litellm`, DB created by `litellm-db-init-<hash>` Job with `GRANT` | deliberate deviation: **one owner for the store two roots dial** |
 | Redis | `REDIS_HOST: flexprice-redis-master.flexprice…` (bitnami master/replica), `redis.enabled: false` | `REDIS_HOST: flexprice-redis.flexprice…` (the flexprice root's plain Service — the same alias s03 creates), `redis.enabled: false` | equivalent (same alias s03 applies, different reason it is needed) |
-| Callback chain | base: guardrail → flexprice_logger → fleet_metadata; patch appends `langfuse` (lists are **replaced** on merge) | `local.litellm_callback_chain` — two complete lists chosen by `var.langfuse_enabled`; never an overlay of a partial list | equivalent, and the local footgun is structurally impossible |
+| Callback chain | base: topic guardrail → wallet guardrail → flexprice_logger → fleet_metadata; patch appends `langfuse` (lists are **replaced** on merge) | `local.litellm_callback_chain` — two complete lists chosen by `var.langfuse_enabled`; never an overlay of a partial list | equivalent, and the local footgun is structurally impossible |
 | Callback code | `sync_litellm_callbacks` from `callback-files.sh`, written by two scripts | `callbacks.tf` `localMap` over the same paths, digest in `podAnnotations` | **equivalent, pinned by test** (cloud list == `callback_file_specs()`) |
 | Restart-on-callback-edit | `30-litellm.sh --callbacks-only` restarts by hand, because `checksum/config` covers only `configmap-litellm.yaml` | the annotation digest changes → rollout, automatically | equivalent, different trigger |
 | Secrets material | `kubectl create secret` inline from `deploy/flexprice/.env` + `openssl rand`, "create once, never overwrite a rotation" | three SM containers this root owns, plus two it only reads (the Langfuse pair, owned by `../terraform`) → CI mirror step; Terraform never holds a value | equivalent shape, different custody |
@@ -99,7 +99,7 @@ normal path is the `litellm_reconcile` job in
 | `litellm-fleet-admin` (OpenRouter management key) | exists, created empty, deliberately **not** in `environmentSecrets` | **not created at all** on cloud | safe deviation: the runtime provisioner clones every SM container, so an inference-key-minting credential must not land next to model-generated code. Per-org workspace minting is therefore a local/operator path until the settings vault carries it |
 | `llm-mock` (mock-gpt upstream) | Deployment + Service + ConfigMap from `llm-mock.yaml` | not installed; the `mock-gpt` model entry survives (the guardrail answers with `mock_response` and never dials it) | **gap, recorded** (§6) |
 | Langfuse | step 5 after substrate/RustFS exists | `var.langfuse_enabled` adds the callback + mounts `litellm-langfuse-keys` **from the root stack's two containers**, and `var.langfuse_host` is required with no default; this root **does not install Langfuse** | opt-in, and deliberately a client of the hosted service — see [`LANGFUSE_LOCAL_TO_GKE.md`](LANGFUSE_LOCAL_TO_GKE.md) and APPLY.md §5 |
-| Guardrail flags | 7 `TOPIC_GUARDRAIL_*` in base **and repeated** in patch (else `--reuse-values` drops them) | same 7, once, in `values/litellm/base.yaml`; ships `ENABLED: "false"` / `MODE: shadow` | **equivalent, pinned by test** — and the duplication requirement disappears with the two-step upgrade |
+| Guardrail flags | 7 `TOPIC_GUARDRAIL_*` + 10 `USAGE_GUARDRAIL_*` in base **and repeated** in patch (else `--reuse-values` drops them) | same 17, once, in `values/litellm/base.yaml`; both gates ship `ENABLED: "false"` / `MODE: shadow` | **equivalent, pinned by test** — and the duplication requirement disappears with the two-step upgrade. the bearer has no owner on GKE (§6) |
 | Cost margins | `cost_margin_config` (global 99.0, openrouter 104.5) + `credit_rates.py` reading `deploy/billing/credit-rates.yaml` | byte-identical block; `callbacks.tf` renders **the same file** into the ConfigMap | equivalent: one rate card, not a fourth copy |
 | `store_model_in_db` / `drop_params` / `router_settings.num_retries: 1` / `model_list` | values-base | same, including `claude-sonnet-4` → `openrouter/anthropic/claude-sonnet-4.6` and `openrouter/*` | **equivalent, pinned by test** (identical leaves outside the allowlist) |
 | Probes | `startupProbe.failureThreshold: 90` — the kind node cannot cold-boot inside the chart's 300s (T-25: `import litellm` ≈ 53s of page-cache I/O) | `30` (the chart default) | deliberate deviation: on pd-ssd a proxy needing 450s is broken, and masking that costs the restart it would have caused |
@@ -186,7 +186,7 @@ GKE, first time (details in `deploy/gcp/terraform-litellm/APPLY.md`):
    has no cloud container by design.
 7. CI's "Verify the gateway answers" is the GKE counterpart of the local rollout
    check: StatefulSet ready, db reachable (`psql -d litellm -Atc 'SELECT 1'`),
-   Deployment ready, ClusterIP non-`None`, `/callbacks` carries the seven files,
+   Deployment ready, ClusterIP non-`None`, `/callbacks` carries the eight files,
    `/health/liveliness` 200 with no key, `/v1/models` **401/403** (a 200 there is an
    open proxy, not a convenience), and `flexprice_callback.flexprice_logger` present
    in the rendered `/etc/litellm/config.yaml`.
@@ -202,7 +202,21 @@ design, which is the same failure mode FlexPrice's bulk-metering zero had.
 * **No `llm-mock` on GKE.** `mock-gpt` stays in the model list (the guardrail never
   dials it: `mock_response` short-circuits), but the canned-reply path cannot be
   measured end to end in the cloud, and `TOPIC_GUARDRAIL_MODE: enforce` should not
-  be flipped there until a mock upstream exists or the rewrite target changes.
+  be flipped there until a mock upstream exists or the rewrite target changes. The
+  same applies to `USAGE_GUARDRAIL_MODE`, which rewrites to the same model.
+* **The wallet gate has a URL on GKE and no bearer.** `USAGE_GUARDRAIL_API_URL` points at
+  `fleet-bff.fleet-system.svc.cluster.local:8080`, which `terraform-fleet/workload.tf` does
+  install (one Deployment, one Service, `FLEET_ROLE = "all"`), and `/internal/usage-gate` is
+  mounted for that role by `servesUsageGate` — so the address is real on both stacks. What is
+  missing is the credential: `scripts/50-bff-spa.sh` mints `FLEET_USAGE_GATE_TOKEN` locally and
+  `scripts/30-litellm.sh` copies it into `Secret/litellm-usage-gate`, and no terraform root or CI
+  mirror step does either on GKE. `terraform-fleet` would take it as a third entry in
+  `var.shared_secret_ids` (operator-seeded, like the three it already reads) and the litellm job's
+  mirror step (`deploy.yml`, the `litellm-fleet-secrets` block) would create
+  `litellm-usage-gate` with key `token` from the same container. Until then the read answers 401,
+  the state degrades to `unknown`, and the default fail mode is `open`, so the call proceeds —
+  visible as `"cache": "error"` in the decision record, but not enforcement. That is why the gate
+  ships `ENABLED: "false"` on both stacks.
 * **No per-org OpenRouter workspace minting on cloud.** Without
   `litellm-fleet-admin` the control plane cannot mint/revoke tenant inference keys
   from GKE; BYOK (a key the owner pasted, sealed into LiteLLM's credential store)

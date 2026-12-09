@@ -128,6 +128,57 @@ envVars:
   # If `mock_response` ever stops short-circuiting, the rewritten model still must not
   # be a paid one. mock-gpt is an explicit zero in deploy/billing/credit-rates.yaml.
   TOPIC_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
+  # --- wallet enforcement (usage_guardrail.py) -------------------------------
+  # The pre-call half of "stop an org that has run out of credit". It asks the fleet
+  # usage API for the org's FlexPrice wallet state BEFORE the request is routed and, in
+  # enforce mode, answers or refuses without a provider call — so an exhausted tenant
+  # stops spending at the gateway rather than at invoice-finalize.
+  #
+  # OFF by default, same kill-switch discipline as the topic gate: with ENABLED unset
+  # the hook returns the request unchanged and performs no I/O.
+  USAGE_GUARDRAIL_ENABLED: "false"
+  # shadow = decide and log only (`would_block`), enforce = block. Ship shadow, confirm
+  # the decision stream looks right per org, then enforce.
+  USAGE_GUARDRAIL_MODE: "shadow"
+  # The usage API: GET <base>/internal/usage-gate/<orgId>, served by the in-cluster control
+  # plane. fleet-bff is the name that resolves on BOTH shapes: kind installs Deployment/
+  # fleet-bff (scripts/50-bff-spa.sh) and terraform-fleet installs the same name and port
+  # (workload.tf), both in role `all`. The route is therefore mounted under a role predicate
+  # of its own (apps/control-plane/src/roles.ts, servesUsageGate) rather than the cluster-API
+  # one: `fleet-provisioner` would have been the honest name only on the split shape, which
+  # step 55 makes opt-in and no terraform root applies — so the URL would 404 on every stack
+  # that exists today, and a shadow-mode gate that cannot reach its API looks identical to a
+  # gate that finds every org solvent.
+  USAGE_GUARDRAIL_API_URL: "http://fleet-bff.fleet-system.svc.cluster.local:8080"
+  # A FILE, not an env var, and deliberately NOT FLEET_PROVISIONER_TOKEN — that token also
+  # opens /internal/cluster/exec, which runs kubectl and helm (routes/internal.ts), and
+  # this credential is reachable from the pod every model call in the fleet crosses. The
+  # usage gate has its own secret (FLEET_USAGE_GATE_TOKEN on the server, the same value in
+  # Secret/litellm-usage-gate on this side) and its own route. The volume below declares it
+  # `optional`, which is what makes shipping the mount safe: a cluster where nobody minted
+  # the token gets an empty directory and a 401 — the gate degrades to `unknown` — instead of
+  # a proxy stuck in ContainerCreating on an unresolvable secret.
+  USAGE_GUARDRAIL_API_TOKEN_FILE: "/var/run/fleet/usage-gate/token"
+  # The read is on the hot path of every model call, so it is bounded hard: 400ms, one
+  # in-flight read per org, and a 5s answer cache.
+  USAGE_GUARDRAIL_TIMEOUT_MS: "400"
+  USAGE_GUARDRAIL_CACHE_TTL_MS: "5000"
+  # How long a last-good answer may keep standing in for a failed read. Past it the gate
+  # degrades to `unknown` rather than acting on a wallet balance it can no longer see.
+  USAGE_GUARDRAIL_STALE_MS: "30000"
+  # open = an unreadable wallet lets the call through; closed = it blocks. open is the
+  # default and matches topic_guardrail's posture: this proxy carries every model call in
+  # the fleet, and a FlexPrice read outage that halted every agent run would cost more
+  # than the spend it prevents. `exhausted` and `negative` ALWAYS block — only `unknown`
+  # consults this flag, so closed is available for an operator who wants the strict
+  # reading without making a confirmed-empty wallet negotiable.
+  USAGE_GUARDRAIL_FAIL_MODE: "open"
+  # If `mock_response` ever stops short-circuiting, the rewritten model still must not be
+  # a paid one. mock-gpt is an explicit zero in deploy/billing/credit-rates.yaml.
+  USAGE_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
+  # What a blocked chat caller reads. An empty reply would make the block invisible, so
+  # the guardrail refuses to intercept on a blank one and records `config_error` instead.
+  USAGE_GUARDRAIL_REPLY: "This organization has no usage credit left. Add credit to continue."
 
 environmentSecrets:
   # litellm-fleet-admin is NOT listed here, and that omission is the security property: it
@@ -142,10 +193,22 @@ volumes:
   - name: callbacks
     configMap:
       name: litellm-callback
+  # The usage gate's bearer. `optional: true` is the whole reason this ships ahead of the
+  # feature: with it, a namespace that has no Secret/litellm-usage-gate mounts an empty
+  # directory instead of refusing to schedule the pod. defaultMode is 0444 because the proxy
+  # container runs as a nonroot uid and a 0600 root-owned file reads as a missing token.
+  - name: usage-gate-token
+    secret:
+      secretName: litellm-usage-gate
+      optional: true
+      defaultMode: 0444
 
 volumeMounts:
   - name: callbacks
     mountPath: /callbacks
+    readOnly: true
+  - name: usage-gate-token
+    mountPath: /var/run/fleet/usage-gate
     readOnly: true
 
 proxy_config:
@@ -180,6 +243,11 @@ proxy_config:
       # carrying synthetic tokens — the marker it stamps is what keeps that call
       # unbilled (see topic_guardrail.py + flexprice_callback._to_event).
       - topic_guardrail.topic_guard
+      # Second, so a topic-blocked call never pays for a wallet round trip: the hook
+      # returns early when `mock_response` is already set. Its own block stamps a
+      # separate marker, and _to_event skips on either, so a usage-blocked call is as
+      # unbilled as a topic-blocked one.
+      - usage_guardrail.usage_guard
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
   # One retry only. The router's default retries a failed upstream call several

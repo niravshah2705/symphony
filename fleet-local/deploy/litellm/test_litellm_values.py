@@ -23,7 +23,11 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.join(HERE, "values-base.yaml")
 PATCH = os.path.join(HERE, "values-patch.yaml")
-SOURCE = os.path.join(HERE, "topic_guardrail.py")
+# Both pre-call gates ship their own flag family from the same two values files, so the
+# drift checks below read them as one set rather than repeating a per-gate copy of each
+# assertion. A third gate joins by adding its module here and its prefix to _FLAG.
+SOURCES = (os.path.join(HERE, "topic_guardrail.py"), os.path.join(HERE, "usage_guardrail.py"))
+_FLAG = r"(?:TOPIC_GUARDRAIL|USAGE_GUARDRAIL)_[A-Z_]+"
 # The runtime vocabulary: fleet-local/packages/shared/src/index.ts owns it, and it is
 # what metadata.fleet_harness / x-fleet-harness-id actually carry on the LiteLLM leg.
 RUNTIMES = os.path.normpath(
@@ -36,13 +40,13 @@ def read(path):
 
 
 def env_flags(text):
-    """{FLAG: value} for every TOPIC_GUARDRAIL_* assignment, comments stripped."""
+    """{FLAG: value} for every guardrail assignment, comments stripped."""
     flags = {}
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
-        match = re.match(r'^(TOPIC_GUARDRAIL_[A-Z_]+):\s*"?([^"]*)"?\s*$', stripped)
+        match = re.match(r'^(' + _FLAG + r'):\s*"?([^"]*)"?\s*$', stripped)
         if match:
             flags[match.group(1)] = match.group(2).strip()
     return flags
@@ -74,7 +78,7 @@ def callback_chain(text):
 class TestFlagParity(unittest.TestCase):
     def test_both_values_files_declare_the_same_flags_with_the_same_values(self):
         base, patch = env_flags(read(BASE)), env_flags(read(PATCH))
-        self.assertTrue(base, "no TOPIC_GUARDRAIL_* flags found in values-base.yaml")
+        self.assertTrue(base, "no guardrail flags found in values-base.yaml")
         self.assertEqual(
             sorted(patch), sorted(base),
             "flag sets differ: --reuse-values means a key absent from values-patch.yaml "
@@ -84,17 +88,71 @@ class TestFlagParity(unittest.TestCase):
 
     def test_every_flag_the_code_reads_is_declared_in_both_files(self):
         declared = env_flags(read(BASE))
-        used = set(re.findall(r"TOPIC_GUARDRAIL_[A-Z_]+", read(SOURCE)))
+        used = set()
+        for source in SOURCES:
+            used |= set(re.findall(_FLAG, read(source)))
         self.assertEqual(
             sorted(used - set(declared)), [],
-            "topic_guardrail.py reads a flag no values file sets, so it runs on its "
-            "built-in default and an operator cannot turn it on")
+            "a guardrail reads a flag no values file sets, so it runs on its built-in "
+            "default and an operator cannot turn it on")
+
+    def test_the_wallet_gate_ships_inert(self):
+        # A gate that blocks calls must not do it on a fresh install: the usage API is a
+        # separate deployment, and enabling this before it exists would either halt the
+        # fleet (closed) or silently govern nothing (open). Both are worse than off.
+        for path in (BASE, PATCH):
+            with self.subTest(path=os.path.basename(path)):
+                flags = env_flags(read(path))
+                self.assertEqual(flags["USAGE_GUARDRAIL_ENABLED"], "false")
+                self.assertEqual(flags["USAGE_GUARDRAIL_MODE"], "shadow")
 
     def test_pythonpath_and_callbacks_mount_are_intact(self):
         base = read(BASE)
         self.assertIn("PYTHONPATH: /callbacks", base)
         self.assertIn("name: litellm-callback", base)
         self.assertIn("mountPath: /callbacks", base)
+
+    def test_wallet_gate_address_resolves_on_this_stack(self):
+        # The URL named `fleet-provisioner`: a Deployment this stack installs only when
+        # scripts/55-provisioner.sh is run on purpose, and that no terraform root applies at
+        # all. The proxy would dial a name with no Service behind it, the guardrail would
+        # report `unknown`, and in shadow mode a gate that cannot reach its API is
+        # indistinguishable from a fleet whose every org still has credit.
+        flags = env_flags(read(BASE))
+        url = flags["USAGE_GUARDRAIL_API_URL"]
+        self.assertEqual(url, "http://fleet-bff.fleet-system.svc.cluster.local:8080")
+        self.assertEqual(env_flags(read(PATCH))["USAGE_GUARDRAIL_API_URL"], url,
+                         "step 3 upgrades with --reuse-values -f the patch, so a URL that "
+                         "only exists in the base is a URL a re-upgrade silently reverts")
+        # The name has to be a Service the installer applies, not a claim in a comment.
+        self.assertIn("name: fleet-bff", read(os.path.join(HERE, "..", "bff", "deployment.yaml")))
+        # And the process behind it has to mount the route: fleet-bff runs FLEET_ROLE=all.
+        roles = read(os.path.join(
+            HERE, "..", "..", "apps", "control-plane", "src", "roles.ts"))
+        self.assertRegex(
+            roles,
+            r"servesUsageGate\(role: FleetRole\): boolean \{\s*return role !== 'edge';",
+            "role=all must answer /internal/usage-gate or this URL points at a 404")
+        server = read(os.path.join(
+            HERE, "..", "..", "apps", "control-plane", "src", "server.ts"))
+        self.assertRegex(server, r"servesUsageGate\(config\.role\)[\s\S]{0,400}usageGateRoutes",
+                         "the predicate has to be wired into the build or it guards nothing")
+
+    def test_wallet_gate_bearer_is_a_file_on_an_optional_volume(self):
+        # A FILE, because this pod runs code the agent wrote; optional, because a required
+        # secret the installer has not minted yet leaves the proxy in ContainerCreating —
+        # which turns a dark feature into an outage.
+        base = read(BASE)
+        token_file = env_flags(read(BASE))["USAGE_GUARDRAIL_API_TOKEN_FILE"]
+        self.assertEqual(token_file, "/var/run/fleet/usage-gate/token")
+        self.assertIn("secretName: litellm-usage-gate", base)
+        self.assertIn("optional: true", base)
+        self.assertIn("mountPath: " + os.path.dirname(token_file), base)
+        # step 3 copies the bearer from the control plane's own Secret; the value never
+        # appears in a values file or in the script's output.
+        script = read(os.path.join(HERE, "..", "..", "scripts", "30-litellm.sh"))
+        self.assertIn("create secret generic litellm-usage-gate", script)
+        self.assertIn("--from-literal=token=", script)
 
 
 class TestHarnessVocabulary(unittest.TestCase):
@@ -147,6 +205,18 @@ class TestCallbackChain(unittest.TestCase):
                 self.assertIsNotNone(chain, f"no callbacks list in {path}")
                 self.assertEqual(chain[0], "topic_guardrail.topic_guard")
 
+    def test_wallet_gate_runs_before_the_billing_callback(self):
+        # Order is load-bearing twice over. Before flexprice_logger so a call the wallet
+        # gate refuses is never metered, and after topic_guardrail so a topic-blocked
+        # call — already free — does not pay for a wallet round trip.
+        for path in (BASE, PATCH):
+            with self.subTest(path=os.path.basename(path)):
+                chain = callback_chain(read(path))
+                self.assertLess(chain.index("topic_guardrail.topic_guard"),
+                                chain.index("usage_guardrail.usage_guard"))
+                self.assertLess(chain.index("usage_guardrail.usage_guard"),
+                                chain.index("flexprice_callback.flexprice_logger"))
+
     def test_patch_is_base_plus_langfuse(self):
         self.assertEqual(callback_chain(read(PATCH)), callback_chain(read(BASE)) + ["langfuse"])
 
@@ -168,6 +238,7 @@ class TestConfigMapContents(unittest.TestCase):
         keys = self.keys()
         self.assertIn("topic_guardrail.py", keys)
         self.assertIn("topic-policy.json", keys)
+        self.assertIn("usage_guardrail.py", keys)
 
     def test_every_chained_module_has_a_configmap_key(self):
         chain = callback_chain(read(BASE)) + callback_chain(read(PATCH))
@@ -183,7 +254,7 @@ class TestConfigMapContents(unittest.TestCase):
         root = os.path.normpath(os.path.join(HERE, "..", ".."))
         text = read(self.SPECS)
         listed = re.findall(r"^[\w.\-]+=([^\s]+)", text, re.M)
-        self.assertEqual(len(listed), 7, f"expected 7 ConfigMap sources, parsed {len(listed)}")
+        self.assertEqual(len(listed), 8, f"expected 8 ConfigMap sources, parsed {len(listed)}")
         for source in listed:
             self.assertTrue(os.path.isfile(os.path.normpath(os.path.join(root, source))),
                             f"ConfigMap source does not exist: {source}")

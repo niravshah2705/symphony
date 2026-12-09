@@ -202,7 +202,8 @@ test('cloud base.yaml is the values twin of fleet-local, with a closed list of d
     local.proxy_config.litellm_settings.cost_margin_config,
     'the credit multiplier card must be the same on both stacks or a cloud call costs different credits');
   assert.deepEqual(cloud.envVars.FLEXPRICE_CREDIT_SCALE, local.envVars.FLEXPRICE_CREDIT_SCALE);
-  for (const flag of Object.keys(local.envVars).filter((k) => k.startsWith('TOPIC_GUARDRAIL_'))) {
+  for (const flag of Object.keys(local.envVars)
+    .filter((k) => k.startsWith('TOPIC_GUARDRAIL_') || k.startsWith('USAGE_GUARDRAIL_'))) {
     assert.equal(cloud.envVars[flag], local.envVars[flag], `guardrail flag ${flag} diverged`);
   }
   assert.deepEqual(cloud.proxy_config.router_settings, local.proxy_config.router_settings);
@@ -222,7 +223,54 @@ test('the model list carries mock-gpt and no cloud llm-mock exists to serve it',
   // upstream. Shadow mode is what keeps that theoretical today.
   assert.equal(cloud.envVars.TOPIC_GUARDRAIL_MODE, 'shadow',
     'enforce without an llm-mock on GKE would fail every off-topic call instead of rewriting it');
+  // Same reasoning for the wallet gate, which rewrites to the same zero-cost model.
+  assert.equal(cloud.envVars.USAGE_GUARDRAIL_FALLBACK_MODEL, 'mock-gpt',
+    'a blocked call rewritten to a paid model would bill an org that has no credit left');
+  assert.equal(cloud.envVars.USAGE_GUARDRAIL_MODE, 'shadow',
+    'enforce without an llm-mock on GKE would fail every exhausted-org call instead of answering it');
   assert.doesNotMatch(readAllTf(), /llm-mock/, 'this root must not claim to install the mock upstream');
+});
+
+// The wallet gate's two addresses: the control-plane Service it dials and the file its bearer
+// arrives in. Both were wrong in the direction that cannot be observed — the URL named
+// `fleet-provisioner`, a Deployment no root applies, so on the stack everyone runs the read
+// 404s, the guardrail reports `unknown`, and in shadow mode a gate that never answers looks
+// exactly like a gate that finds every org solvent.
+test('the usage gate dials a control plane that exists and reads its bearer from a mount', () => {
+  const url = new URL(cloud.envVars.USAGE_GUARDRAIL_API_URL);
+  assert.equal(localBase.envVars.USAGE_GUARDRAIL_API_URL, cloud.envVars.USAGE_GUARDRAIL_API_URL);
+  // The name in the URL must be a Service this repository actually installs, on both paths.
+  const [serviceName, serviceNamespace] = url.hostname.split('.');
+  assert.equal(serviceName, 'fleet-bff', 'the gate dials the control plane every stack runs');
+  assert.equal(serviceNamespace, 'fleet-system');
+  assert.equal(url.port, '8080');
+  assert.match(
+    read('deploy', 'gcp', 'terraform-fleet', 'workload.tf'),
+    new RegExp(`name\\s+=\\s+"${serviceName}"`),
+    'terraform-fleet must install the Service the values file names');
+  assert.match(read('fleet-local', 'deploy', 'bff', 'deployment.yaml'), new RegExp(`name: ${serviceName}`),
+    'fleet-local must install the same name, or the parity claim is one stack deep');
+  // Role, not just name: fleet-bff runs FLEET_ROLE=all, and /internal/usage-gate is mounted for
+  // that role by servesUsageGate. A URL that points at a process which does not serve the route
+  // fails exactly like a URL that points at nothing.
+  assert.match(read('fleet-local', 'apps', 'control-plane', 'src', 'roles.ts'),
+    /export function servesUsageGate\(role: FleetRole\): boolean \{\n\s*return role !== 'edge';/,
+    'the gate must be served by role=all, which is what both deployments run');
+  assert.match(read('fleet-local', 'apps', 'control-plane', 'src', 'server.ts'),
+    /if \(servesUsageGate\(config\.role\)\) \{[\s\S]*?usageGateRoutes/,
+    'and server.ts must actually register it');
+
+  // The bearer is a file, its own secret, and its mount is optional: an unminted token must
+  // read as "gate not configured", never as a pod that cannot schedule.
+  const tokenFile = cloud.envVars.USAGE_GUARDRAIL_API_TOKEN_FILE;
+  assert.equal(tokenFile, '/var/run/fleet/usage-gate/token');
+  const vol = cloud.volumes.find((v) => v.name === 'usage-gate-token');
+  const mount = cloud.volumeMounts.find((m) => m.mountPath === path.posix.dirname(tokenFile));
+  assert.ok(vol && mount, 'the token file needs a volume or the guardrail reads a missing path');
+  assert.equal(vol.secret.optional, true, 'optional is what lets the mount ship before the secret does');
+  assert.notEqual(vol.secret.secretName, 'litellm-fleet-admin',
+    'the gate bearer is its own secret, never the one holding the OpenRouter management key');
+  assert.equal(mount.mountPath, path.posix.dirname(tokenFile));
 });
 
 // --- The callback set ---------------------------------------------------------
@@ -231,7 +279,7 @@ test('the ConfigMap ships exactly the file list fleet-local syncs', () => {
   const specs = read('fleet-local', 'deploy', 'litellm', 'callback-files.sh')
     .match(/callback_file_specs\(\)[\s\S]*?<<'SPEC'\n([\s\S]*?)\nSPEC/)[1]
     .trim().split('\n').map((line) => line.split('='));
-  assert.ok(specs.length >= 7, 'callback_file_specs() lost entries; re-check the cloud map');
+  assert.ok(specs.length >= 8, 'callback_file_specs() lost entries; re-check the cloud map');
 
   const rendered = localMap(callbacksTf, 'litellm_callbacks');
   for (const [name, relPath] of specs) {
@@ -434,7 +482,8 @@ test('langfuse is off by default, enabling it needs a host, and nothing is guess
   const chain = helmTf.match(/litellm_callback_chain = var\.langfuse_enabled \? \[([\s\S]*?)\] : \[([\s\S]*?)\]/);
   assert.ok(chain, 'helm.tf must define the callback chain as a two-branch conditional');
   for (const branch of [chain[1], chain[2]]) {
-    for (const needed of ['topic_guardrail.topic_guard', 'flexprice_callback.flexprice_logger', 'fleet_metadata.fleet_hook']) {
+    for (const needed of ['topic_guardrail.topic_guard', 'usage_guardrail.usage_guard',
+      'flexprice_callback.flexprice_logger', 'fleet_metadata.fleet_hook']) {
       assert.ok(branch.includes(needed), `callback chain is missing ${needed}`);
     }
   }

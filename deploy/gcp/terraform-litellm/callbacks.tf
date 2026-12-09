@@ -28,6 +28,7 @@ locals {
     "credit_rates.py"       = file("${local.callback_dir}/credit_rates.py")
     "topic_guardrail.py"    = file("${local.callback_dir}/topic_guardrail.py")
     "topic-policy.json"     = file("${local.callback_dir}/topic-policy.json")
+    "usage_guardrail.py"    = file("${local.callback_dir}/usage_guardrail.py")
     "credit-rates.yaml"     = file("${path.module}/../../../deploy/billing/credit-rates.yaml")
   }
 
