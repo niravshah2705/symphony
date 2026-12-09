@@ -215,13 +215,23 @@ done
 # which would also give CI the project's firewalls, subnets and NAT.
 # setLabels matters as much as create: google_compute_address labels the address
 # in a separate call after it exists, so a role without it 403s mid-apply.
+# createInternal is NOT implied by create: Compute gates an INTERNAL address
+# (substrate-ip-internal, the front's default) behind its own permission, and the
+# first cutover apply learned this after it had already released the public one.
 gcloud iam roles create substrateStaticIpAdmin --project "$PROJECT" --quiet \
   --title "Static IP provisioner" --stage GA \
   --description "Create/update/delete and label the static addresses the Substrate and agentgateway fronts use." \
-  --permissions "compute.addresses.create,compute.addresses.delete,compute.addresses.update,compute.addresses.get,compute.addresses.list,compute.addresses.setLabels"
+  --permissions "compute.addresses.create,compute.addresses.createInternal,compute.addresses.delete,compute.addresses.update,compute.addresses.get,compute.addresses.list,compute.addresses.setLabels"
 gcloud projects add-iam-policy-binding "$PROJECT" \
   --member="serviceAccount:${DEPLOYER}" \
   --role="projects/${PROJECT}/roles/substrateStaticIpAdmin" --condition=None >/dev/null
+
+# A project bootstrapped before this role existed cannot be fixed by re-running the
+# block above: `roles create` fails on the name that is already there. Send the whole
+# list to the existing role instead, which is what deploy/gcp/bootstrap.sh does (it
+# describes the role first and updates it):
+#   gcloud iam roles update substrateStaticIpAdmin --project "$PROJECT" \
+#     --permissions "compute.addresses.create,compute.addresses.createInternal,compute.addresses.delete,compute.addresses.update,compute.addresses.get,compute.addresses.list,compute.addresses.setLabels"
 ```
 
 ## 2. Workload Identity Federation (bind the SA to this repo)
