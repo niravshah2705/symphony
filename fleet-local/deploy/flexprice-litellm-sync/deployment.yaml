@@ -55,6 +55,17 @@ spec:
             periodSeconds: 10
           securityContext:
             runAsNonRoot: true
+            # Numeric, and it has to be: `runAsNonRoot` alone makes the kubelet refuse to start the
+            # container when the image's USER is a name (`USER node` in
+            # deploy/gcp/Dockerfile.flexprice-litellm-sync:27), because validating "is not root"
+            # means resolving that name against /etc/passwd inside the image — and with
+            # `readOnlyRootFilesystem: true` there is no way to do it at admit time. The error is
+            # CreateContainerConfigError, the pod never pulls its entrypoint, and no log line is
+            # produced, so `rollout status` times out with nothing to read. uid 1000 is what the
+            # node image's `node` user is; pinning it also keeps the check honest if the base
+            # ever ships a different passwd entry.
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:

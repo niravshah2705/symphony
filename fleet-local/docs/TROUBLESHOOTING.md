@@ -1990,20 +1990,42 @@ the unit tests do not answer it: they pin the code's behaviour against fakes, no
 
 | Gate | Question | What a NO changes | Live status |
 |---|---|---|---|
-| A | Are `/team/block` + `/team/unblock` callable on this build, or T-04's Enterprise 403? | Per-key `/key/block` becomes the mechanism (`listKeysForTeam`, already written and deliberately unwired) | ◻ unprobed |
-| **C** | Does `/team/unblock` restore a key that `/team/block` stopped? | **HARD STOP — do not enforce.** Nothing else in fleet-local can lift a block, so a one-way block is an outage this service caused and cannot undo | ◻ unprobed |
+| A | Are `/team/block` + `/team/unblock` callable on this build, or T-04's Enterprise 403? | Per-key `/key/block` becomes the mechanism (`listKeysForTeam`, already written and deliberately unwired) | ✔ YES 2026-12-09 — both answered 200; `blocked` flipped `f→t→f` on the team row, no 403 |
+| **C** | Does `/team/unblock` restore a key that `/team/block` stopped? | **HARD STOP — do not enforce.** Nothing else in fleet-local can lift a block, so a one-way block is an outage this service caused and cannot undo | ✔ YES 2026-12-09 — the same key: 401 `Team=… is blocked` while blocked, 200 completion after the recovery tick lifted it |
 | D | Does `/team/info` report `blocked` **and** `metadata`? | No read-back → recovery has no index → block-only, unblock becomes an operator call | ◻ unprobed |
-| **D2** | Does the `fleet_block_reason` marker survive write → read → delete? | **Attribution is lost → ship block-only.** An unattributable auto-lift is the one thing this service must never do | ◻ unprobed |
+| **D2** | Does the `fleet_block_reason` marker survive write → read → delete? | **Attribution is lost → ship block-only.** An unattributable auto-lift is the one thing this service must never do | ✔ YES 2026-12-09 — `"org_wallet_zero"` readable while blocked, absent after the unblock |
 | E | Is a key minted **after** the block also refused? | Add the per-key sweep to the reconcile | ◻ unprobed |
 | F | Seconds from block to refusal (does the key cache hold it open)? | That number is the real enforcement lag; raise the cadence, and say so to the customer | ◻ unprobed |
 | G | Does `/key/block` accept a `/key/list` **hash**? | The per-key fallback would need plaintext keys, which never leave mint time | ◻ unprobed |
-| H | Does `POST /v1/alerts/search` answer on this Flexprice build? | `FLSYNC_DETECT=scan` (O(orgs) reads per tick, still correct) | ◻ unprobed |
-| I | Does crossing zero actually create an `in_alarm` row? | `FLSYNC_DETECT=scan` — alerts only narrow candidates either way, so this never blocks wrongly | ◻ unprobed |
-| J | Is an alert row resolvable cust → `external_id` → org uuid? | Alerts cannot be attributed, so `DETECT=alerts` silently blocks nobody | ◻ unprobed |
+| H | Does `POST /v1/alerts/search` answer on this Flexprice build? | `FLSYNC_DETECT=scan` (O(orgs) reads per tick, still correct) | ✔ YES 2026-12-09 — `alerts` mode found the pre-existing in-alarm orgs (once the egress rule below was fixed; it timed out before that) |
+| I | Does crossing zero actually create an `in_alarm` row? | `FLSYNC_DETECT=scan` — alerts only narrow candidates either way, so this never blocks wrongly | ✔ YES 2026-12-09 — a DEBIT to −25 landed an `alert_logs` row (`wallet/in_alarm`) ~100 s later, with **zero rows in `alert_settings`** and `wallets.alert_state` still `ok` |
+| J | Is an alert row resolvable cust → `external_id` → org uuid? | Alerts cannot be attributed, so `DETECT=alerts` silently blocks nobody | ✔ YES 2026-12-09 — the in-alarm wallet resolved to org `6174fbea…` (chal) and its team was the one blocked |
 
 Read-only gates (D, H, I, J) run with no flags; the write gates need `--new-team` (a throwaway team,
 deleted at the end) and the enforcement gates need `--chat` plus `PROBE_MODEL`. Exit code is non-zero
 on any FAIL, and a run where C reports SKIP prints the hard stop rather than looking like a pass.
+
+**MEASURED — end to end on kind (2026-12-09, `enforce`, live proxy + live Flexprice).** The whole
+chain works, and it works *silently* when either half of the install is wrong, so these are the two
+lines to read before concluding the service is healthy:
+
+- The pod would not start at all: `runAsNonRoot: true` against an image whose `USER node` is a name
+  is unverifiable, so kubelet answers `CreateContainerConfigError` and the entrypoint never runs —
+  no log line, only a `rollout status` timeout. Fixed by a numeric `runAsUser: 1000`.
+- Every tick timed out with `reason: flexprice_unreachable` / `AbortError` at stage `candidates`,
+  while the pod sat Ready and LiteLLM answered fine. The egress policy named `:80`, which is
+  `Service/flexprice-api`'s port, but the proxy's container listens on 8080 and kindnet matches the
+  post-DNAT destination — a **drop**, so it looks identical to an upstream outage. Fixed by naming
+  both ports.
+- **The latency budget, measured:** debit → `alert_logs` row ≈ 100 s (the EE wallet worker, with no
+  `alert_settings` row configured — so do not watch `wallets.alert_state`, it stayed `ok`), then
+  alert row → block ≈ one tick (`FLSYNC_TICK_SECONDS`, 300 s by default, or zero via
+  `POST /admin/tick`). Plan on ~7 minutes worst case, and say that number to a customer before
+  enforcing.
+- One caveat the gates above do not cover: the block is a **team** block. Keys are untouched
+  (`blocked` stayed `f` on all 9 of the org's rows) and the refusal comes from LiteLLM's own
+  team check. So gates E (a key minted after the block) and G (`/key/block` by hash) are the ones
+  that decide whether `listKeysForTeam` should be wired, and both are still unprobed.
 
 **The trap that is not in the code:** the attribution marker lives in **LiteLLM's** team row, so an
 operator who edits a team in the LiteLLM UI can erase `metadata.fleet_block_reason` — and the service

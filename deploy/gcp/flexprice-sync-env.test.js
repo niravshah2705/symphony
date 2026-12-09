@@ -171,3 +171,36 @@ test('the container is unprivileged and the secret is read from the sources that
   assert.ok(identities.length && identities.every((e) => /flexprice_sync(_scheduler)?\b/.test(e)),
     `the Job runs as an identity this file does not own: ${identities.join(', ')}`);
 });
+
+// Both of these are the shape of failure this service produces: the pod comes up Ready, the tick
+// reports a plausible reason, and nothing is blocked. Neither was caught by review of the manifests
+// because each half reads correctly on its own — it is the pair (a Service alias and its target
+// port, a hardening field and an image's named USER) that has to agree.
+
+test('runAsNonRoot is a claim the kubelet can actually verify', () => {
+  const users = [...dockerfile.matchAll(/^USER\s+(\S+)$/gm)].map((m) => m[1]);
+  assert.ok(users.length, 'the runtime stage sets no USER, so runAsNonRoot is the only thing standing between this pod and root');
+  if (users.every((u) => /^\d+$/.test(u))) return; // a numeric USER is self-verifying; nothing to pin
+  // `USER node` is a name. Validating "not root" against a name means resolving it inside the image,
+  // and with readOnlyRootFilesystem the kubelet will not: the container is refused with
+  // CreateContainerConfigError, the entrypoint never runs, so there is no log line to read and
+  // `rollout status` only times out.
+  const uid = deployYaml.match(/^\s*runAsUser:\s*(\d+)$/m);
+  assert.ok(uid, 'the manifest pins a numeric runAsUser beside runAsNonRoot, or the pod never starts');
+  assert.equal(uid[1], '1000', 'uid 1000 is the node image user every COPY --chown in the Dockerfile writes for');
+});
+
+test('the egress policy allows the port the pod is reached on, not only the one the Service names', () => {
+  const YAML = require('yaml');
+  const np = YAML.parse(read('fleet-local', 'deploy', 'networkpolicy', 'flexprice-litellm-sync.yaml'));
+  const ruleFor = (ns) => np.spec.egress.find((r) => (r.to || []).some((t) => t.namespaceSelector?.matchLabels?.['kubernetes.io/metadata.name'] === ns));
+  const ports = (r) => (r?.ports || []).map((p) => Number(p.port)).sort((a, b) => a - b);
+  // Service/flexprice-api is 80 -> targetPort 8080, and kindnet evaluates an egress match on the
+  // post-DNAT destination. Naming :80 alone drops the request, and a drop looks like an upstream
+  // outage: the tick reports flexprice_unreachable with an AbortError after the full timeout.
+  assert.deepEqual(ports(ruleFor('flexprice')), [80, 5432, 8080],
+    'the flexprice rule must carry the alias port AND the container port it resolves to');
+  // The litellm rule works today only because its Service port equals its container port. If an
+  // operator ever fronts the proxy on a different port, the same silent-drop shape applies there.
+  assert.deepEqual(ports(ruleFor('litellm')), [4000], 'the proxy admin port is the one /team/block needs');
+});
