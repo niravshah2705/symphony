@@ -188,12 +188,18 @@ resource "helm_release" "kps" {
             route = {
               receiver = "fleet-webhook"
             }
+            # TWO receivers, not one: a list in a Helm values merge replaces rather than appends,
+            # so this list is the whole receiver set once a URL is set — and base.yaml's Watchdog
+            # child route still names blackhole. Dropping it here would reproduce, in the wired
+            # shape, the dangling-name failure the dark shape hit on the cluster.
             receivers = [{
               name = "fleet-webhook"
               webhook_configs = [{
                 url           = var.alertmanager_receiver_url
                 send_resolved = true
               }]
+              }, {
+              name = "blackhole"
             }]
           }
         }
