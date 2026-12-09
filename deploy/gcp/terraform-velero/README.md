@@ -1,0 +1,141 @@
+# `terraform-velero` — weekly GKE backups with native PD snapshots
+
+This root installs [Velero](https://github.com/velero-io/velero) on the substrate
+cluster and gives it one job: a **weekly whole-cluster backup** whose volume data is
+copied by the GCP control plane, into a bucket this root owns, under an identity that
+holds nothing else.
+
+It exists because the repo had **no backup** — only preservation. The four
+`deploy/gcp/*-cleanup.sh` runbooks write a `pg_dump`, `pools.json`, `pvc.yaml` and a
+`pv-inventory.json`, then depend on the Persistent Disk surviving the node-pool
+teardown because its PV says `reclaimPolicy: Retain`. The bytes never go anywhere. Two
+holes that design cannot cover:
+
+1. `docs/SUBSTRATE_INTEGRATION.md:354` — `ate-system/data-postgres-0` is on
+   `dynamic-rwo`, which is `reclaimPolicy: **Delete**`. Deleting that PVC destroys the
+   substrate control-plane database, and `substrate-cleanup.sh:5-7` names it as "the one
+   object that cannot be rebuilt".
+2. `.github/workflows/observability-nodepools.yml:241` — "the one backup this plane
+   cannot take today" is a crash-consistent PD snapshot of the telemetry stores, because
+   `roles/compute.storageAdmin` was never granted and "there is no dump format for any of
+   them" (`:103`).
+
+A compute snapshot is independent of the PV lifecycle, so both close here. The cleanup
+scripts stay exactly as they are: they own the logical dump and the node-pool config, and
+a crash-consistent disk copy is not a replacement for either.
+
+## What is installed
+
+| Object | Name (from `main.tf`'s locals) | Role |
+|---|---|---|
+| Helm release | `velero` | chart `12.2.5` from `oci://ghcr.io/vmware-tanzu/charts`, appVersion/image tag `1.18.2` |
+| initContainer | `velero-plugin-for-gcp:v1.14.5` | the plugin — chart 12.x has no `configuration.plugins` key, an initContainer copying to `/target` is the whole mechanism |
+| Namespace | `velero` | owned here (`create_namespace = false` on the release) — and deliberately outside the backup's own scope |
+| GSA / KSA | `substrate-velero-sa` / `substrate-velero` | Workload Identity pair, never a key file (`credentials.useSecret: false`) |
+| Bucket | `${project_id}-substrate-velero` | a NEW bucket, `force_destroy = false`, one lifecycle rule as a runaway guard |
+| BSL / VSL | `gcp-default` / `gcp-default` | rendered inside the release, so a malformed one is a Helm failure and `atomic` rolls back |
+| Schedule | **`velero-weekly-full`** | the chart prefixes the release name — every runbook command uses the composed name |
+| ClusterRole(+Binding) | `substrate-velero-backup` | the replacement for the chart's default `cluster-admin` binding |
+
+## Why a `Schedule` CRD and not a GitHub Actions cron
+
+The user asked for the backup on a GitHub Actions schedule and then chose the cluster
+Schedule as the trigger, which is the right call for this cluster specifically:
+`.github/workflows/substrate-cluster-power.yml` parks **every** pool at zero nodes from
+18:30 UTC nightly and all weekend. A workflow-triggered backup would have to wake the
+cluster, authenticate, and drive a controller — while the in-cluster cron only has to fire
+in the window where a node already exists. Velero does **not** backfill a missed window,
+which is why `backup_cron` is constrained to a weekday hour in 4–16 UTC by a precondition
+in `velero.tf` rather than left to an operator's judgement.
+
+The `velero_reconcile` job in `.github/workflows/deploy.yml` is how this Terraform gets
+*applied* — path-filtered on `deploy/gcp/terraform-velero/**`, like every other root. It
+triggers no backups and adds no `schedule:` to `.github/`.
+
+## The mechanism, and the three knobs that decide what this even is
+
+`snapshotsEnabled: true` + `deployNodeAgent: false` + `features: ""`.
+
+Native PD snapshots go through the Compute API, so **no pod is involved in taking one** —
+that is what makes them survive the nightly drain. The node-agent DaemonSet would be
+evicted daily and would stream a filesystem copy that gets interrupted mid-upload;
+`main.tf` refuses `deploy_node_agent = true`. `features: ""` means the disks stay in the
+Compute API rather than moving to in-cluster `VolumeSnapshot` CRDs, which is what the
+`ttl` → `DeleteBackupRequest` → `DeleteSnapshot` reclaim chain depends on; the GCP plugin
+has handled `pd.csi.storage.gke.io` volumes natively since v1.4.0.
+
+Retention has **one** knob: `ttl`. Velero has no count-based retention, so
+`backup_retention_days` (60) is the whole policy — roughly eight weekly copies — and the
+bucket's `backup_object_expiry_days` (75) is a runaway guard that must stay strictly
+greater. `bucket.tf` and `deploy/gcp/velero-infra.test.js` both assert the inequality,
+because a bucket rule that fires first deletes backups whose `Backup` object still reads
+`Completed` and whose restore dies partway on missing blobs.
+
+## Deliberate absences
+
+* **No `google_service_account_key`,** anywhere in this root. `credentials.useSecret` is
+  `false` and `iam.tf`'s `workloadIdentityUser` binding is its pair; the test asserts both
+  halves. A JSON key in Kubernetes state is the repo's standing refusal, not this root's
+  shortcut.
+* **No retention policy / bucket lock.** Velero rewrites object metadata as a Backup moves
+  `New → InProgress → Completed`, and GCS only offers bucket-level uniform locking, so
+  immutability there means a permanently stuck Backup. An operator asking for
+  ransomware-proof backups gets this paragraph, not a half-working lock.
+* **No versioning.** Old generations would accumulate outside both the `ttl` and the
+  lifecycle rule's age calculation.
+* **No node pool.** Velero pins to the untainted `substrate-system-node-pool` with
+  `nodeSelector` and **zero tolerations**; `base.yaml` explains why a `fleet.dev/dedicated`
+  toleration would be wrong rather than merely unnecessary.
+* **No `cluster-admin`.** See `rbac.tf` for what the narrower grant does and — stated
+  plainly — does *not* buy: the pod can still read every Secret, because that is the scope
+  an operator asked for.
+* **No grant to the GitHub deployer SA.** `compute.storageAdmin` lands on the Velero GSA
+  only, so the four existing `*-nodepools.yml` headers that say "needs `roles/compute.storageAdmin`,
+  not granted" remain **true for the runner**. Their `--with-disk-snapshot` flag stays off.
+
+## Known gaps
+
+* **Nothing alerts on a missed week outside the telemetry plane**, and the telemetry pool
+  is itself a backup *subject* that is parked nightly. `base.yaml`'s `VeleroNoNewBackup`
+  fires after 8 days, which is the only machine-readable evidence a backup ever ran — treat
+  it as partial.
+* **Snapshots are crash-consistent, not application-consistent** — the same caveat
+  `litellm-cleanup.sh:201` records. PostgreSQL replays WAL and recovers cleanly; the
+  `pg_dump` remains the logically-consistent artifact.
+* **Snapshot CMEK is unreachable from Velero.** The plugin's VSL config accepts exactly
+  `snapshotLocation`, `snapshotType`, `project`, `credentialsFile`, `volumeProject`
+  (`volume_snapshotter.go:71-79`) — no encryption key. `backup_cmek_enabled` therefore
+  encrypts the **bucket** only, and ships `false` until `APPLY.md` §0's prerequisite is met.
+* **Restore is cross-zone-capable but not cross-region**: GCP PD snapshots are regional.
+
+## What has and has not been checked
+
+`terraform init/validate/fmt` pass. The values are render-checked against the pinned chart
+rather than against its README: `helm template velero /path/to/chart/velero --version 12.2.5`
+with `values/velero/base.yaml` plus a file mirroring `velero.tf`'s `yamlencode` block renders the
+exact objects the release will apply. That is the only check that can see a **misspelled values
+key**, because Helm accepts unknown keys in a map with `additionalProperties` unset: the flag
+simply stops appearing in the rendered args while the release stays deployed and every Backup
+still reads `Completed`. Three examples it rules out here — `metrics.port` does not exist (8085 is
+hardcoded as the `containerPort`, inside the same `metrics.enabled` guard as the probes, which is
+why disabling metrics is not free); `metrics.prometheusRule.spec` must be a **flat rule array**,
+since `templates/prometheusrule.yaml` supplies the `groups: [{name: …, rules: …}]` wrapper itself
+and the CR shape fails its schema with `got object, want array`; and the sync/timeout flags are
+`configuration.backupSyncPeriod` / `configuration.defaultItemOperationTimeout`, not a
+`configuration.controller` sub-map (that one IS schema-gated: `additionalProperties: false`, so it
+errors at install instead of failing quietly). The rendered Deployment, `Schedule`, BSL/VSL,
+ServiceAccount annotation, `nodeSelector` on both the Deployment and the upgrade-CRDs Job, and the
+absence of any `/credentials` mount are what `deploy/gcp/velero-infra.test.js` pins by name.
+
+**Not checked, and it is the check that matters:** no `Completed` Backup with
+`volumeSnapshotsAttempted >= 1` has been observed, because the root is `velero_enabled = false`
+and an uninstalled plane cannot be drilled. `APPLY.md` §5 and §6 are the steps that produce that
+evidence, and this file should be edited by the commit that records them.
+
+## Turning it on
+
+[`APPLY.md`](./APPLY.md) is the runbook: §0 the CMEK/`cloudkms.admin` prerequisite, §1 the
+first apply, §2 the `substrate-credentials` reconciliation you must complete before you
+trust the exclusions, §5 the first backup, §6 the restore drill that has to happen before
+this is declared live, §7 the RBAC fallback decision.
+[`terraform.tfvars.example`](./terraform.tfvars.example) is the input set.

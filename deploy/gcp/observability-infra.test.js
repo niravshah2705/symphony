@@ -1244,7 +1244,17 @@ test('enablement is a repository variable, and the module default stays off', ()
 
 // --- 9. the CI job ------------------------------------------------------------
 
-const obsJob = workflow.slice(workflow.indexOf('\n  observability_reconcile:'));
+// Bounded at the next top-level job key, not at end-of-file. The velero_reconcile job
+// was appended after this one, and an unbounded slice made the NEXT root's
+// `terraform output -raw <name>` reads fail this root's "the job only reads outputs this
+// root declares" assertion — a false positive that arrives the moment a second reconcile
+// job exists, so the boundary belongs here rather than in a comment in the other file.
+const OBS_JOB_START = workflow.indexOf('\n  observability_reconcile:');
+const OBS_JOB_NEXT = /\n {2}[a-z_]+:/.exec(workflow.slice(OBS_JOB_START + 1));
+const obsJob = workflow.slice(
+  OBS_JOB_START,
+  OBS_JOB_NEXT ? OBS_JOB_START + 1 + OBS_JOB_NEXT.index : undefined,
+);
 
 test('the plane has its own job, gated on its own paths and its own dispatch input', () => {
   assert.ok(obsJob.length > 2000, 'the observability_reconcile job is missing from deploy.yml');

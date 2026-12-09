@@ -4,6 +4,42 @@ All notable changes to Software Factory (tech-symphony). Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project is not yet
 tagged by semver, so entries are grouped by the date they landed on `main`.
 
+## 2026-12-09
+
+### Added
+
+- **Velero disaster-recovery Terraform root**
+  `deploy/gcp/terraform-velero/`: the fleet's first mechanism that can restore
+  **persistent volume data** rather than the manifests describing it. The four
+  `deploy/gcp/*-cleanup.sh` runbooks write a `pg_dump` plus a `pv-inventory.json`
+  of metadata and rely on `reclaimPolicy: Retain`; `dynamic-rwo` is
+  `reclaimPolicy: Delete`, and the telemetry StatefulSets have no dump format at
+  all, so a disk GKE deletes underneath them had no restore path. This root
+  installs Velero 1.18.2 (chart 12.2.5, `velero-plugin-for-gcp:v1.14.5`) with
+  **native Compute PD snapshots** — taken by the control plane, so they survive
+  the nightly pool parking that `substrate-cluster-power.yml` performs, which is
+  also why the node-agent DaemonSet is refused by both the values file and a
+  precondition. Backups fire from an in-cluster weekly `Schedule`
+  (`velero-weekly-full`, Fri 10:00 UTC, `ttl` 1440h, bucket lifecycle 75d),
+  **not** from a `schedule:` stanza in `.github/`: the power workflow has already
+  parked every node pool at each candidate cron hour and Velero does not backfill
+  a missed window. Whole-cluster scope including cluster-scoped objects;
+  `substrate-credentials` and the actor snapshot namespace are excluded, and
+  metrics ride the telemetry plane's `fleet.dev/telemetry` selector with three
+  `PrometheusRule` alerts. **Dark by default** — `velero_enabled` is false,
+  Workload Identity only (no key file anywhere), `rbac.tf` replaces the chart's
+  cluster-admin binding, and the bucket CMEK path ships off because
+  `roles/cloudkms.admin` is held by no deployer identity. CI reaches it through a
+  new path-filtered `velero_reconcile` job in
+  `.github/workflows/deploy.yml` — which `deploy_all` deliberately does not imply,
+  because this is the root whose apply changes what the cluster does on a timer.
+  Pinned by the new `deploy/gcp/velero-infra.test.js` (19 tests); the rendered
+  values were validated against the chart itself with `helm template`.
+  [`README.md`](deploy/gcp/terraform-velero/README.md) is the design record and
+  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; no
+  backup has been observed `Completed` yet, so §5 and §6 are steps and not
+  results.
+
 ## 2026-11-20
 
 ### Added

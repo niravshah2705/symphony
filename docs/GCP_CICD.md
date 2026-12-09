@@ -21,6 +21,7 @@ are conditional on it:
 | `deploy/gcp/terraform/**` | rebuild the shared proxy artifact and run `terraform apply` (required for first broker creation) |
 | `deploy/gcp/terraform-substrate-gke/**` | `gke_reconcile` job: plan **and apply** the multi-tenant Substrate GKE module (own state prefix, no images; any delete in the plan fails the run instead of applying) |
 | `deploy/gcp/terraform-flexprice/**`, `deploy/flexprice/**`, `scripts/flexprice-*` | `flexprice_reconcile` job: stage + push the chart, plan **and apply** the billing module (own state prefix, own concurrency group). The upstream **image build is gated separately** on `deploy/flexprice/VERSION`, the tracked `flexprice/**` chart copy and `scripts/flexprice-stage-chart.js` — or the `flexprice_build` dispatch input — so a module-only merge plans against the image already running instead of recompiling Go and minting a new content-derived tag |
+| `deploy/gcp/terraform-velero/**` | `velero_reconcile` job: plan **and apply** the disaster-recovery root (own state prefix `substrate/velero/`, own concurrency group, no images). It waits for a schedulable node on the Velero pool first, because the nightly power workflow parks it, and only exercises a real backup when the **`velero_backup_preflight`** dispatch input is set. `deploy_all` deliberately does **not** imply this job — see the paragraph below |
 | `public/**`, `firebase.json`, SPA obfuscation/deploy tooling | **Firebase Hosting** deploy of the **app** site only (`firebase deploy --only hosting:app`; no images, no Terraform) |
 | docs / anything else | nothing runs |
 
@@ -60,6 +61,20 @@ stops after the plan, and `gke_allow_destroy: true` is the explicit opt-in that
 lets a plan containing a delete through. See
 `deploy/gcp/terraform-substrate-gke/README.md` for what the job reads back from
 the live cluster and why.
+
+The backup root reconciles the same way — **`velero_reconcile: true`**, with
+`velero_plan_only: true` and `velero_allow_destroy: true` as the plan-stop and
+delete-opt-in gates, and `velero_backup_preflight: true` to additionally run one
+ad-hoc `velero backup create` and require it reach `Completed` with at least one
+volume snapshot before deleting it and checking no orphan snapshot is left.
+`FORCE_ALL`/`deploy_all` does **not** trigger it, unlike every other reconcile job:
+this is the one root whose apply changes what the cluster *does* on a timer rather
+than what is running, so a broad "redeploy everything" request must not silently
+install a weekly snapshotter. Weekly backups themselves fire from the in-cluster
+`Schedule` (`velero-weekly-full`), never from a `schedule:` stanza in `.github/` —
+`.github/workflows/substrate-cluster-power.yml` has already parked every node pool
+at a backup hour, and Velero does not backfill a missed window. See
+`deploy/gcp/terraform-velero/{README,APPLY}.md`.
 
 ## SPA obfuscation (release-time)
 
