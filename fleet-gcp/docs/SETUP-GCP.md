@@ -30,6 +30,7 @@ the whole design.
 | 9 | `setup/s09-flexprice.sh` | pinned image build, chart staging+push, Secret mirror, plan+apply | `flexprice_reconcile` |
 | 10 | `setup/s10-app-root.sh` | app root (delegates `deploy/gcp/deploy.sh`, prefix `ai-fleet/gcp`) | separate flows |
 | 11 | `setup/s11-verify.sh` | cross-root gate: shared DB host, callbacks digest, wiring outputs, re-plan checks | the two `Verify` jobs' assertions |
+| 12 | `setup/s12-telemetry-seed.sh` | seed-once the telemetry containers: grafana admin pair (one k8s Secret — never half), agentevals judge key when the flag is on | `reconcile telemetry plane (gke)` mirror step (fails closed without them; the 2026-12-08 incident) |
 
 Ordering that is load-bearing: **s04-s06 before s07-s09** (flexprice has no
 database of its own; `flexprice_reconcile` declares `needs: litellm_reconcile`
@@ -37,6 +38,10 @@ and hard-fails if `shared-stores/fleet-postgres` is missing). s10 is
 independent of 03-09. s05 exists because CI's mirror step reads Secret
 Manager *before* the apply creates the containers — the chicken-and-egg
 `APPLY.md §2-§3` documents in prose and the 2026-12-08 incident proved live.
+s12 is likewise independent of 03-11 and exists for the same reason on the
+telemetry plane: its CI mirror step reads `grafana-admin-user` +
+`grafana-admin-password` and fails closed (or, worse, ships a half pair —
+Grafana boots and refuses every login).
 
 ## Host prereqs
 

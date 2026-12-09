@@ -37,6 +37,7 @@ STEPS=(
   "9:setup/s09-flexprice.sh:build pinned image + stage chart + push + SM mirror + plan/apply + operator leftovers"
   "10:setup/s10-app-root.sh:app root via deploy/gcp/deploy.sh (prefix ai-fleet/gcp; independent of 03-09)"
   "11:setup/s11-verify.sh:cross-root gate: shared DB host agreement, callbacks digest, wiring outputs, second-plan recheck, operator trio"
+  "12:setup/s12-telemetry-seed.sh:seed the telemetry-plane containers (grafana admin pair — always together, one Secret — + the agentevals judge key when enabled; prereq of the telemetry reconcile's mirror step)"
 )
 
 FROM=1; ONLY=""
