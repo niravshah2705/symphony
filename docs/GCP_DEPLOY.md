@@ -685,7 +685,7 @@ false, so every resource in the file plans to zero diff.
 ```bash
 # 1. Stage the inputs. None of these creates anything while FLEET_BFF_ENABLED stays false.
 gh variable set FLEET_BFF_ENABLED            --body "false"   # flip last
-gh variable set FLEET_BFF_PUBLIC_ORIGIN      --body "https://fleet.archagentix.com"
+gh variable set FLEET_BFF_PUBLIC_ORIGIN      --body "https://fleet-bff-819642330335.asia-south1.run.app"  # <name>-<project-number>.<region>.run.app
 gh variable set FLEET_BFF_ALLOWED_ORIGINS    --body '["https://platform.archagentix.com","https://adlc-9e72f.web.app"]'
 gh variable set FLEET_BFF_AUTH_PROJECT_ID    --body "adlc-9e72f"          # the Firebase web project
 gh variable set FLEET_BFF_GOOGLE_CLIENT_ID   --body "<OAuth web client id>" # == google-one-tap-client-id
@@ -724,13 +724,15 @@ preconditions:
 
 Two things this file does **not** do:
 
-- **It does not map a domain.** `fleet.archagentix.com` needs a Cloud Run domain mapping, and
-  the only custom domains terraform owns here are Firebase Hosting ones (`firebase.tf`).
-  Create it once the service exists — `gcloud run domain-mappings create fleet-bff --region
-  "$REGION" --project "$PROJECT_ID"` (or add a `google_cloud_run_domain_mapping`) — then put
-  the verification record in DNS, and register `https://fleet.archagentix.com/oauth2/callback`
-  on the Google OAuth client. Until the mapping resolves, `PUBLIC_ORIGIN` mints links to a
-  hostname that does not exist; use the `*.run.app` URL instead.
+- **It does not map a domain.** The edge is addressed by its Cloud Run URL —
+  `https://<fleet_bff_service_name>-<project-number>.<region>.run.app`. That string is exactly
+  what the SPA step derives for `window.__FLEET_BFF__`, so state it again in
+  `FLEET_BFF_PUBLIC_ORIGIN` rather than inventing a second one: the browser's target and the
+  origin the BFF builds facade links against then cannot drift apart. A friendly host
+  (`fleet.archagentix.com`) would need a `google_cloud_run_domain_mapping` plus the DNS
+  verification record plus `PUBLIC_ORIGIN` and the OAuth client's origin moved together, and
+  this repo creates no Cloud Run mappings at all — the only custom domains terraform owns are
+  Firebase Hosting ones (`firebase.tf`). Treat that as its own change if you want it.
 - **It does not build the image on demand.** CI publishes `ai-fleet/fleet-bff` tagged by commit
   and passes `fleet_bff_image_tag` only when the row moved, so the first enabled deploy pulls
   whatever tag the run's SHA produced.
