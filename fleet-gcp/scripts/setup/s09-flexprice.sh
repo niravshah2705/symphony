@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # s09 — build, stage, mirror, and converge terraform-flexprice.
-# Source of truth: deploy.yml flexprice_reconcile (~1311-1767) and
-# terraform-flexprice/APPLY.md.
+# Source of truth: deploy.yml flexprice_reconcile (~1431-2011) and
+# terraform-flexprice/APPLY.md. CI builds the image only when an artifact input
+# moved (deploy/flexprice/VERSION, the tracked chart, the staging script) and
+# otherwise reuses the tag the live Deployment carries; a workstation has no such
+# signal, so this recipe builds every time it runs.
 #
 # WHY build steps belong in a runbook at all: the upstream chart is NOT
 # pullable (oci://ghcr.io/flexprice/charts answers 401 anonymously) and the

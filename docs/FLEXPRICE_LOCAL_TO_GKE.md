@@ -42,7 +42,12 @@ keys of the pre-created `flexprice-secrets` Secret.
 normal path is the `flexprice_reconcile` job in
 `.github/workflows/deploy.yml`, triggered by changes to
 `deploy/gcp/terraform-flexprice/**`, `deploy/flexprice/**` or
-`scripts/flexprice-*`):
+`scripts/flexprice-*`). The job reconciles on all of those, but it **rebuilds the
+image only when an artifact input moved** — `deploy/flexprice/VERSION`, the tracked
+chart copy, or `scripts/flexprice-stage-chart.js` — because a module edit cannot
+change a byte of the binary and a rebuild would mint a new content-derived tag,
+renaming the migration Job for a no-op. Otherwise it plans against the image the
+stack is already running (or builds if there is nothing to resolve):
 
 * Three `helm_release`s of one staged chart in namespace `flexprice`:
   `flexprice-infra` (three stores + StorageClass + SA — **no Postgres**, see the

@@ -80,7 +80,10 @@ image=sha256:4ad8d8ca6e69bcf510bc47224efdf591908522f863df20bcf27188cb105728c1
 #   is a `terraform plan` input (`var.image_digest`), is passed on the command
 #   line by the `flexprice_reconcile` job, and is NOT committed here — it is a
 #   registry string, not a source pin, and the `image=` line above stays the
-#   record of what the local stack ran.
+#   record of what the local stack ran. CI rebuilds only when a line here (or the
+#   chart below, or the staging script) moves: a reconcile of the module alone
+#   resolves the `<ref>-ci<digest12>` tag the live Deployment already carries, so
+#   the digest stays a registry fact and never a second source pin.
 patched_chart_source=flexprice/infrastructure/helm/flexprice
 patched_chart_version=1.12.1+fleet.3
 patched_chart_sha256=b2c3413444ed181bd833fe21122841de9f1fc4e62f75a6d6100f6e30cc69d527

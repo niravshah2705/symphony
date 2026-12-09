@@ -27,7 +27,7 @@ the whole design.
 | 6 | `setup/s06-litellm.sh` | image mirror, SM→k8s Secret mirror, plan+apply, §7 verify | `litellm_reconcile` |
 | 7 | `setup/s07-flexprice-bootstrap.sh` | targeted applies: APIs, 2 AR repos, namespace+pool | `flexprice_reconcile` "Ensure the artifacts" |
 | 8 | `setup/s08-flexprice-seed.sh` | seed-once the 4 flexprice-owned containers (never fleet-postgres-password — one-home rule) | none, same as s05 |
-| 9 | `setup/s09-flexprice.sh` | pinned image build, chart staging+push, Secret mirror, plan+apply | `flexprice_reconcile` |
+| 9 | `setup/s09-flexprice.sh` | pinned image build, chart staging+push, Secret mirror, plan+apply | `flexprice_reconcile` (the image step runs only when `deploy/flexprice/VERSION`, the tracked chart or the staging script moved — `flexprice_build` forces it) |
 | 10 | `setup/s10-app-root.sh` | app root (delegates `deploy/gcp/deploy.sh`, prefix `ai-fleet/gcp`) | separate flows |
 | 11 | `setup/s11-verify.sh` | cross-root gate: shared DB host, callbacks digest, wiring outputs, re-plan checks | the two `Verify` jobs' assertions |
 | 12 | `setup/s12-telemetry-seed.sh` | seed-once the telemetry containers: grafana admin pair (one k8s Secret — never half), agentevals judge key when the flag is on | `reconcile telemetry plane (gke)` mirror step (fails closed without them; the 2026-12-08 incident) |

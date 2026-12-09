@@ -11,10 +11,15 @@ name: Deploy to GCP
 #                                  and applies the multi-tenant Substrate GKE
 #                                  module (separate state prefix, no images).
 #   • deploy/gcp/terraform-flexprice/**, deploy/flexprice/** or scripts/flexprice-*
-#                                  changed → the flexprice-reconcile job builds
-#                                  the pinned upstream image + stages the chart
-#                                  and applies that module (separate state
-#                                  prefix, separate concurrency group).
+#                                  changed → the flexprice-reconcile job stages the
+#                                  chart and applies that module (separate state
+#                                  prefix, separate concurrency group). It rebuilds
+#                                  the upstream image ONLY when an artifact input
+#                                  moved — deploy/flexprice/VERSION, the tracked
+#                                  chart copy or the staging script — because a
+#                                  module edit cannot change a byte of that binary;
+#                                  otherwise it plans against the image already
+#                                  running. See the job's build gate.
 #   • deploy/gcp/terraform-litellm/** or fleet-local/deploy/litellm/** changed →
 #                                  the litellm-reconcile job mirrors the pinned
 #                                  upstream image into Artifact Registry and
@@ -48,6 +53,10 @@ on:
         default: false
       flexprice_reconcile:
         description: "Reconcile the self-hosted FlexPrice stack (plan + apply)"
+        type: boolean
+        default: false
+      flexprice_build:
+        description: "FlexPrice only: force the upstream image rebuild (a reconcile otherwise reuses what is live)"
         type: boolean
         default: false
       flexprice_plan_only:
@@ -111,6 +120,7 @@ jobs:
       run_terraform: ${{ steps.plan.outputs.run_terraform }}
       run_gke: ${{ steps.plan.outputs.run_gke }}
       run_flexprice: ${{ steps.plan.outputs.run_flexprice }}
+      flexprice_build: ${{ steps.plan.outputs.flexprice_build }}
       run_litellm: ${{ steps.plan.outputs.run_litellm }}
       run_observability: ${{ steps.plan.outputs.run_observability }}
     steps:
@@ -145,6 +155,19 @@ jobs:
             # too, because the pinned commit is what the image and chart are built
             # from — not the module's own choice.
             flexprice: ['deploy/gcp/terraform-flexprice/**', 'deploy/flexprice/**', 'scripts/flexprice-*']
+            # The BUILD half of the same stack, deliberately narrower: these are the
+            # only paths a byte of either artifact is made from — the image builds
+            # from the commit in deploy/flexprice/VERSION, the chart is staged from
+            # this repo's tracked copy of it (the top-level flexprice/ tree, NOT
+            # deploy/flexprice/) by scripts/flexprice-stage-chart.js. Everything else
+            # in the flexprice filter describes what is APPLIED to the cluster, and
+            # reconciling that must not pay for an upstream Go compile — nor, because
+            # the image tag is content-derived, mint a new digest for identical
+            # behavior and rename the migration Job. A chart edit that does not also
+            # re-record patched_chart_sha256 in deploy/flexprice/VERSION fails
+            # flexprice-infra.test.js, so the reconcile filter still sees every chart
+            # that needs pushing.
+            flexprice_build: ['deploy/flexprice/VERSION', 'flexprice/**', 'scripts/flexprice-stage-chart.js']
             # LiteLLM + the shared stores. `fleet-local/deploy/litellm/**` is here
             # because callbacks.tf renders those files into the ConfigMap the
             # Deployment mounts — a guardrail fix must be able to roll the cloud
@@ -191,6 +214,8 @@ jobs:
           GKE: ${{ steps.filter.outputs.gke }}
           GKE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.gke_reconcile }}
           FLEXPRICE: ${{ steps.filter.outputs.flexprice }}
+          FLEXPRICE_BUILD_PATHS: ${{ steps.filter.outputs.flexprice_build }}
+          FLEXPRICE_BUILD_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.flexprice_build }}
           FLEXPRICE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.flexprice_reconcile }}
           LITELLM: ${{ steps.filter.outputs.litellm }}
           LITELLM_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.litellm_reconcile }}
@@ -253,10 +278,24 @@ jobs:
           # FlexPrice is its own stack on the same cluster: own state prefix, own
           # concurrency group, own artifacts. It is deliberately NOT pulled in by
           # `services != "[]"` the way terraform is — rebuilding a fleet image says
-          # nothing about the billing chart, and a reconcile here builds an
-          # upstream Go binary, so it is minutes of work nobody asked for.
+          # nothing about the billing chart, and a reconcile here is minutes of work
+          # nobody asked for. The same reasoning one level down: the reconcile's own
+          # build steps are gated on `flexprice_build`, so a module edit reconciles
+          # without recompiling upstream.
           run_fp=false
           if [ "$FORCE_ALL" = "true" ] || [ "$FLEXPRICE" = "true" ] || [ "$FLEXPRICE_REQUESTED" = "true" ]; then run_fp=true; fi
+
+          # Whether the artifacts themselves must be re-made. Only the paths they are
+          # built FROM can change a byte of them, so that filter — not the reconcile
+          # filter — is what justifies the compile. A dispatch of flexprice_reconcile
+          # alone does NOT force it: "reconcile the stack" and "rebuild upstream" are
+          # different asks, and the second one is the explicit `flexprice_build` input.
+          # Subordinate to run_fp — a build with no reconcile would push artifacts
+          # nothing installs, which is the same waste on a different schedule.
+          fp_build=false
+          if [ "$run_fp" = "true" ] && { [ "$FORCE_ALL" = "true" ] || [ "$FLEXPRICE_BUILD_PATHS" = "true" ] || [ "$FLEXPRICE_BUILD_REQUESTED" = "true" ]; }; then
+            fp_build=true
+          fi
 
           # LiteLLM is its own stack for the same reasons, and it is the root that
           # now OWNS the database FlexPrice boots against — so a litellm-path change
@@ -282,11 +321,12 @@ jobs:
             echo "run_terraform=$run_tf"
             echo "run_gke=$run_gke"
             echo "run_flexprice=$run_fp"
+            echo "flexprice_build=$fp_build"
             echo "run_litellm=$run_ll"
             echo "run_observability=$run_obs"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  run_litellm=$run_ll  run_observability=$run_obs"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -1389,8 +1429,9 @@ jobs:
             --format 'table(name, status, config.machineType, autoscaling.minNodeCount, autoscaling.maxNodeCount)'
 
   # --------------------------------------------------------------------------
-  # 4. Self-hosted FlexPrice: build the pinned upstream artifact, stage the
-  #    patched chart, and reconcile deploy/gcp/terraform-flexprice.
+  # 4. Self-hosted FlexPrice: build the pinned upstream artifact when its inputs
+  #    moved, stage the patched chart, and reconcile
+  #    deploy/gcp/terraform-flexprice.
   #
   #    Own state prefix and own concurrency group. It must NOT join
   #    `substrate-cluster-power`: that group exists so nothing flips a substrate
@@ -1405,6 +1446,19 @@ jobs:
   #    artifacts exist only if something builds them from the commit recorded in
   #    deploy/flexprice/VERSION. Anything that must happen in that order, with
   #    registry credentials, is CI work.
+  #
+  #    Why the image build is GATED and not unconditional: an upstream Go compile
+  #    is minutes, and the only thing it can change is the commit in VERSION —
+  #    `deploy/gcp/terraform-flexprice/**` describes what is APPLIED, never what the
+  #    binary contains. Skipping it is also the difference between a no-op plan and
+  #    a silent rollout: the tag is derived from the digest, and a rebuild that is
+  #    not byte-reproducible would mint a new `<ref>-ci<digest12>` for identical
+  #    behaviour — renaming the migration Job (variables.tf:106) and re-rendering
+  #    all three helm_release objects on a commit that asked for none of it.
+  #    `steps.artifact` below therefore resolves the image the stack is actually
+  #    running, the same rule the terraform job applies to unchanged Cloud Run
+  #    services (`live_tag()`); when nothing can be resolved — a stack that has
+  #    never been applied, a registry the pod does not name — it builds.
   # --------------------------------------------------------------------------
   flexprice_reconcile:
     needs: [changes, litellm_reconcile]
@@ -1496,22 +1550,7 @@ jobs:
           fi
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "Building FlexPrice from $REF ($COMMIT)"
-
-      - name: Check out the pinned upstream commit
-        id: src
-        run: |
-          set -euo pipefail
-          # Fetched by SHA rather than cloned at a branch: `main` moves, and a
-          # deployment built from whatever `main` was is not the deployment the
-          # findings and the chart patch were derived from.
-          git clone --filter=blob:none --no-checkout "$UPSTREAM" /tmp/fp-upstream
-          git -C /tmp/fp-upstream fetch --depth 1 origin '${{ steps.pin.outputs.commit }}'
-          git -C /tmp/fp-upstream checkout --quiet FETCH_HEAD
-          # The checkout exists to BUILD THE IMAGE; the chart comes from the
-          # tracked copy (env CHART_SRC), which actions/checkout already placed.
-          test -f "$CHART_SRC/Chart.yaml"
-          echo "dir=/tmp/fp-upstream" >> "$GITHUB_OUTPUT"
+          echo "Pin: FlexPrice $REF ($COMMIT)"
 
       - uses: actions/setup-node@v5
         with:
@@ -1560,15 +1599,119 @@ jobs:
             -var="project_id=$PROJECT_ID" -var="zone=$ZONE" -var="cluster_name=$CLUSTER" \
             -target=kubernetes_namespace_v1.flexprice
 
+      - name: Decide whether the pinned image must be rebuilt
+        id: artifact
+        env:
+          BUILD_PATHS: ${{ needs.changes.outputs.flexprice_build }}
+          REF: ${{ steps.pin.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # The chart is staged from the tracked copy either way, and this is the
+          # assertion the upstream checkout used to carry — it stays unconditional so
+          # a reconcile can never lose the check that the chart it packages exists.
+          test -f "$CHART_SRC/Chart.yaml"
+
+          # Exactly the string helm_infra.tf renders into
+          # local.flexprice_image_ref.repository: an image the pod points at anywhere
+          # else (a mirror, another project, ghcr) is not this job's artifact and must
+          # not be laundered into a terraform var.
+          REPO="$AR_HOST/$PROJECT_ID/$FP_IMAGE_REPO"
+          IMG="$REPO/flexprice-app"
+
+          # <live-image-ref> -> "<tag> <digest>", non-zero when the running artifact
+          # cannot be tied back to one CI-built tag here. Called from an `if`, so a
+          # failing gcloud inside it is a *false answer* at this step rather than an
+          # exit: the fallback is a build, which is always a correct outcome.
+          resolve() {
+            local ref="$1" digest="" tag="" hits=""
+            case "$ref" in
+              "$IMG@sha256:"*) digest="${ref##*@}" ;;
+              "$IMG:"*) tag="${ref##*:}" ;;
+              *) return 1 ;;
+            esac
+            if [ -n "$digest" ]; then
+              # One digest carries TWO tags in this repo: the run-numbered build tag
+              # and the content tag, so only `<ref>-ci<12>` candidates count, and two
+              # of those means the pin moved under an unchanged ref — guessing which
+              # one the stack is meant to run is not this step's call.
+              hits="$(gcloud artifacts docker tags list "$REPO" --format 'value(version,tag)')"
+              tag="$(printf '%s\n' "$hits" \
+                      | awk -v d="$digest" -v p="$REF-ci" '$1 == d && index($2, p) == 1 { n++; t = $2 } END { if (n == 1) print t }')"
+              [ -n "$tag" ] || return 1
+            else
+              digest="$(gcloud artifacts docker images describe "$IMG:$tag" \
+                          --format 'value(image_summary.digest)' --quiet)"
+            fi
+            printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 1
+            # A tag this job minted for this ref — the shape is `<ref>-ci<digest12>`,
+            # so a hand-runbooked image (APPLY.md's `v2.1.48-fleet1`) is refused here
+            # and the pinned commit gets built, which is what the pin means.
+            case "$tag" in
+              "$REF-ci"*) ;;
+              *) return 1 ;;
+            esac
+            printf '%s' "${tag#"$REF-ci"}" | grep -Eq '^[0-9a-f]{12}$' || return 1
+            printf '%s %s\n' "$tag" "$digest"
+          }
+
+          build=true
+          reason="the paths the image is built from changed"
+          if [ "$BUILD_PATHS" != "true" ]; then
+            reason="nothing the image is built from changed"
+            if LIVE="$(kubectl -n "$FP_NAMESPACE" get deploy flexprice-api \
+                         -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)" \
+               && RESOLVED="$(resolve "$LIVE")"; then
+              read -r TAG DIGEST <<< "$RESOLVED"
+              build=false
+            else
+              reason="no reusable artifact for this ref (fresh stack, or the live image is not a CI tag here)"
+            fi
+          fi
+
+          {
+            echo "build=$build"
+            if [ "$build" = "false" ]; then
+              echo "tag=$TAG"
+              echo "digest=$DIGEST"
+            fi
+          } >> "$GITHUB_OUTPUT"
+          echo "### FlexPrice image: $([ "$build" = "true" ] && echo 'rebuild' || echo 'reuse')" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$build" = "true" ]; then
+            echo "$reason — building \`flexprice-app\` from \`${REF}\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$reason — planning against the live \`flexprice-app:$TAG\` @ \`$DIGEST\`, so the image is a no-op for this apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check out the pinned upstream commit
+        id: src
+        if: steps.artifact.outputs.build == 'true'
+        env:
+          COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # Fetched by SHA rather than cloned at a branch: `main` moves, and a
+          # deployment built from whatever `main` was is not the deployment the
+          # findings and the chart patch were derived from.
+          git clone --filter=blob:none --no-checkout "$UPSTREAM" /tmp/fp-upstream
+          git -C /tmp/fp-upstream fetch --depth 1 origin "$COMMIT"
+          git -C /tmp/fp-upstream checkout --quiet FETCH_HEAD
+          # The checkout exists to BUILD THE IMAGE; the chart comes from the
+          # tracked copy (env CHART_SRC), which actions/checkout already placed.
+          echo "dir=/tmp/fp-upstream" >> "$GITHUB_OUTPUT"
+
       - name: Build + push the app image
         id: image
+        if: steps.artifact.outputs.build == 'true'
+        env:
+          SRC_DIR: ${{ steps.src.outputs.dir }}
+          REF: ${{ steps.pin.outputs.ref }}
         run: |
           set -euo pipefail
           IMG="$AR_HOST/$PROJECT_ID/$FP_IMAGE_REPO/flexprice-app"
           BUILD_TAG="$IMG:ci-$GITHUB_RUN_ID"
           # The Dockerfile is upstream's own (compose.yaml builds the same way
           # locally); nothing here re-implements how FlexPrice compiles.
-          docker build -t "$BUILD_TAG" -f '${{ steps.src.outputs.dir }}/Dockerfile' '${{ steps.src.outputs.dir }}'
+          docker build -t "$BUILD_TAG" -f "$SRC_DIR/Dockerfile" "$SRC_DIR"
           docker push "$BUILD_TAG"
           DIGEST="$(gcloud artifacts docker images describe "$BUILD_TAG" \
             --format 'value(image_summary.digest)' --quiet)"
@@ -1581,7 +1724,7 @@ jobs:
           # the silent-skip case: the new image's versioned migrations never run
           # and /health does not notice. This tag cannot describe anything other
           # than the bytes it was computed from.
-          SHORT_TAG="${{ steps.pin.outputs.ref }}-ci${DIGEST:7:12}"
+          SHORT_TAG="$REF-ci${DIGEST:7:12}"
           docker tag "$BUILD_TAG" "$IMG:$SHORT_TAG"
           docker push "$IMG:$SHORT_TAG"
           {
@@ -1619,11 +1762,12 @@ jobs:
             echo "* upstream commit: \`${{ steps.pin.outputs.commit }}\`"
             echo "* chart version: \`$FP_CHART_VERSION\`"
             echo "* patched-chart sha256: \`$SHA\` — record this in deploy/flexprice/VERSION"
-            echo "* image: \`flexprice-app:${SHORT}\` @ \`$DIGEST\`"
+            echo "* image: \`flexprice-app:${SHORT}\` @ \`$DIGEST\` $([ "$REBUILT" = 'true' ] && echo '(built in this run)' || echo '(reused: the image already running)')"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
-          SHORT: ${{ steps.image.outputs.tag }}
-          DIGEST: ${{ steps.image.outputs.digest }}
+          SHORT: ${{ steps.image.outputs.tag || steps.artifact.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest || steps.artifact.outputs.digest }}
+          REBUILT: ${{ steps.artifact.outputs.build }}
 
       - name: Mirror the Secret Manager values into the cluster
         env:
@@ -1684,8 +1828,12 @@ jobs:
         working-directory: ${{ env.FP_TF_DIR }}
         env:
           PLAN_ONLY: ${{ inputs.flexprice_plan_only }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-          TAG: ${{ steps.image.outputs.tag }}
+          # Either the image built above, or the one `steps.artifact` resolved from the
+          # live stack. Exactly one of the two is populated: the build steps are gated
+          # on the same flag the resolver skipped itself with.
+          DIGEST: ${{ steps.image.outputs.digest || steps.artifact.outputs.digest }}
+          TAG: ${{ steps.image.outputs.tag || steps.artifact.outputs.tag }}
+          SOURCE: ${{ steps.artifact.outputs.build == 'true' && 'built here' || 'reused (live)' }}
           CHART_VERSION: ${{ steps.chart.outputs.version }}
           INGRESS_HOSTNAME: ${{ vars.FLEXPRICE_INGRESS_HOSTNAME }}
           CERT_EMAIL: ${{ vars.FLEXPRICE_CERT_EMAIL }}
@@ -1704,7 +1852,13 @@ jobs:
           echo "$MODE" > /tmp/fp-mode
           # The plan-only path is the reviewable-first-run path, so it must still
           # carry a REAL digest and tag: an empty digest makes the plan render
-          # `:tag` references that no apply will ever match.
+          # `:tag` references that no apply will ever match. Both producers are
+          # conditional now, so this is the seam where a gate bug would surface —
+          # refuse rather than converge a release onto an unnamed image.
+          if [ -z "$DIGEST" ] || [ -z "$TAG" ]; then
+            echo "::error::No image identity for this plan (digest=${DIGEST:-<empty>} tag=${TAG:-<empty>}). The build gate and the live-artifact resolver both produced nothing — re-run with flexprice_build."
+            exit 1
+          fi
           terraform plan -refresh=true -input=false \
             -var="project_id=$PROJECT_ID" -var="zone=$ZONE" -var="cluster_name=$CLUSTER" \
             -var="chart_version=$CHART_VERSION" \
@@ -1719,7 +1873,7 @@ jobs:
           {
             echo "## Terraform plan — FlexPrice (GKE)"
             echo ""
-            echo "Mode: **$MODE** · chart \`$CHART_VERSION\` · image \`$TAG\` @ \`$DIGEST\`"
+            echo "Mode: **$MODE** · chart \`$CHART_VERSION\` · image \`$TAG\` @ \`$DIGEST\` ($SOURCE)"
             echo ""
             echo '```'
             terraform show -no-color fp.tfplan
