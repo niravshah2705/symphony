@@ -658,6 +658,28 @@ test('prometheus_retention_size is a size the Prometheus CRD accepts, not a frac
     'retentionSize must be a positive ceiling no larger than prometheus_pvc_size (0 is the CRD\'s "no size ceiling" shape, which puts the restart-loop back); got ' + size + ' against ' + asText(varDefault('prometheus_pvc_size')));
 });
 
+test('loki retention uses the 3.x key, because a removed field crashes the binary', () => {
+  // The live failure this pins: loki-0 CrashLoopBackOff with
+  // `failed parsing config: ... field max_look_back_period not found in type
+  // validation.plain`. Loki 3.x dropped that field from limits_config, so the pod never
+  // passes the chart's /ready probe and helm holds the release at pending-install until its
+  // wait times out — a config error that presents as a slow install.
+  const raw = readTf('values/loki/base.yaml');
+  const loki = parsedArtifact('values/loki/base.yaml');
+  assert.match(raw, /limits_config:[\s\S]*?\n {4}retention_period:\s*@@LOKI_RETENTION@@/,
+    'the window must come from the token for var.loki_retention, not from a literal in the values file');
+  assert.ok(/^[0-9]+[smhdwy]$/.test(String(loki.loki.limits_config.retention_period)),
+    'limits_config.retention_period is the Loki 3.x key (CLI -store.retention) that compactor.retention_enabled acts on, and must render to a duration');
+  assert.doesNotMatch(raw, /limits_config:[\s\S]{0,900}?\n[ ]{0,4}max_look_back_period\s*:/,
+    'max_look_back_period is not a limits_config field in Loki 3.x — carrying it makes the binary exit at parse');
+  assert.ok(loki.loki.structuredConfig.compactor.retention_enabled === true,
+    'retention_period is inert unless the compactor is told to apply it');
+  for (const text of [raw, lokiTf]) {
+    assert.doesNotMatch(text, /limits?_config[^\n]*max_look_back_period/,
+      'the root still documents the retention window under the field name Loki 3.x removed');
+  }
+});
+
 // --- 4. the collector ---------------------------------------------------------
 
 test('the collector binary is read from fleet-local, not restated', () => {

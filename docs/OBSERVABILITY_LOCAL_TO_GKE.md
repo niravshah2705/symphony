@@ -140,7 +140,7 @@ reference fleet. `deploy/gcp/terraform-observability/APPLY.md` §10 is the per-v
 | Scrape filter | keep `(substrate\|otelcol)_.*` | `(substrate\|otelcol\|gen_ai)_.*` on the collector, `(substrate\|otelcol)_.*` on the actors | cloud adds `gen_ai_*` for the judge path |
 | Selection | annotation-based, everything in two namespaces | `serviceMonitorSelector` / `podMonitorSelector` / `ruleSelector` all from `var.monitor_selector_labels`; `*SelectorNilUsesHelmValues` stays `true` | **the blog's `false` is out** — on a multi-tenant plane it ingests every namespace's cardinality into one billable pool |
 | Storage | `emptyDir` (a kind restart loses it, and nobody minds) | `fleet-retained` StorageClass PVCs for Prometheus, Tempo and Loki. The class itself is produced by `terraform-litellm`, not here | deliberate deviation |
-| Retention | Prometheus' default | 15d metrics, 72h traces, 15d logs (`var.prometheus_retention`, `var.trace_retention`, `var.loki_retention`), plus a Prometheus size ceiling as a byte quantity (`var.prometheus_retention_size` = `40GiB`) — the CRD refuses the `80%` fraction form, and discovers that by uninstalling the release | deliberate addition |
+| Retention | Prometheus' default | 15d metrics, 72h traces, 15d logs (`var.prometheus_retention`, `var.trace_retention`, `var.loki_retention`), plus a Prometheus size ceiling as a byte quantity (`var.prometheus_retention_size` = `40GiB`) — the CRD refuses the `80%` fraction form, and discovers that by uninstalling the release. The log window is `limits_config.retention_period`: the older `max_look_back_period` is not a `limits_config` field in Loki 3.x, and a config carrying it stops the binary at parse | deliberate addition |
 | Dashboards | none | `dashboards/*.json`, ConfigMaps labelled `grafana_dashboard = "1"`, sidecar-imported into a `Fleet` folder | new capability |
 | Alerting | none (and nothing to alert on without a store) | `alerts/fleet-agentic.yaml` always, `alerts/fleet-evals.yaml` with the judge; Alertmanager routes to `blackhole` until `var.alertmanager_receiver_url` is set — including the chart's inherited Watchdog-silencing child route, which must be re-declared onto a receiver this root names or the operator never builds the Alertmanager at all | new capability, dark by default |
 | Evaluation | none | agentevals judge, `storage.backend = "memory"`, own namespace, `rbac.create = false`, `automountServiceAccountToken = false` | new capability, opt-in |
@@ -167,6 +167,11 @@ the `fleet-agentic`-style rule set. Rejected or corrected:
 - Loki `limits_config` at the top level of the values — the chart reads it under
   `loki.limits_config`; a top-level block is silently ignored, so retention would have
   come from the chart default rather than from `var.loki_retention`.
+- `limits_config.max_look_back_period` — the pre-3.0 name for the per-tenant retention
+  look-back. Loki 3.x removed the field from that block, and a config that still carries it
+  fails to parse at start: the pod crash-loops and helm sits in `pending-install`, which
+  reads as a slow install rather than a bad key. The 3.x key is
+  `limits_config.retention_period`, applied by `compactor.retention_enabled`.
 - The `kubectl get secret … | kubectl create secret` judge-key copy — a provider key
   through a terminal, and a second home for a credential that already has one.
 - The blog's node target labels (`prometheus.dev/<pool>` for scraping) — this plane
