@@ -169,8 +169,12 @@ test('only the reviewed services join the VPC, and each flag answers for its own
   // internal front (P2) lives in the subnet's primary range and a Cloud Run instance is off-node,
   // billing and the orchestrator for the plane's ILB front, and provisioner / admin for the
   // Substrate front once it is an ILB too (they are the other two workloads that render
-  // SUBSTRATE_URL). A seventh file joining the VPC means someone found a destination; it should
-  // arrive with that sentence, not as a copy-paste.
+  // SUBSTRATE_URL). flexprice_sync_service.tf is the seventh, and its destination is the same
+  // internal LiteLLM front plus the shared-stores Postgres the fleet BFF reaches: a Job task with
+  // no vpc_access fails every call, and this service's failure mode is an inert pass that blocks
+  // nobody rather than a crash — so the VPC is what turns its silence into evidence. An eighth
+  // file joining the VPC means someone found a destination; it should arrive with that sentence,
+  // not as a copy-paste.
   const all = fs.readdirSync(TF).filter((f) => f.endsWith('.tf'));
   const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f))).sort();
   assert.deepEqual(
@@ -180,6 +184,7 @@ test('only the reviewed services join the VPC, and each flag answers for its own
       'billing_service.tf',
       'cloud_run.tf',
       'fleet_bff_service.tf',
+      'flexprice_sync_service.tf',
       'pipeline.tf',
       'provisioner.tf',
     ],
