@@ -228,9 +228,11 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   project's retention, users and alerts stay vendor-managed either way.
 * **The shared databases have no Langfuse schema until first boot.** Neither `../terraform-litellm` nor
   `../terraform-flexprice` creates a `langfuse` database or role: `fleet-postgres` boots with
-  `POSTGRES_DB=flexprice` and the `flexprice` role, and ClickHouse's only user is the `default` one the
-  bitnaml chart makes. So the release would migrate into a database that does not exist, and a
-  `langfuse` user that cannot `CREATE`. `langfuse.tf` closes this with two `kubectl_manifest` Jobs —
+  `POSTGRES_DB=flexprice` and the `flexprice` role, and ClickHouse's only user carrying a password is
+  the `flexprice` one that same root's values file names (`SHOW USERS` on the live server answers one
+  row; `default` exists implicitly with no password and *rejects* a client that sends one). So the
+  release would migrate into a database that does not exist, and as a user that cannot `CREATE`.
+  `langfuse.tf` closes this with two `kubectl_manifest` Jobs —
   `CREATE DATABASE IF NOT EXISTS` and `GRANT`/`CREATE USER` as the store's own admin, read from the same
   mirrored Secret — because Helm has no hook ordering that puts them before the release's migration
   container. They are `create_before_destroy` and named by the content hash of their manifest, so changing

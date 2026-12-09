@@ -293,3 +293,44 @@ test('a dark langfuse_enabled never indexes a gated resource from a local', () =
   assert.ok(/storageProvider\s*=\s*"gcs"/.test(lf) || lf.includes('storageProvider'),
     'the blob store stays the chart-native gcs provider: Workload Identity is what makes the dark-flag rendering of an empty GSA email harmless');
 });
+
+// The install's first live failure, 2026-12: `langfuse-web` crash-looped on
+// `failed to open database: code: 516, default: Authentication failed: password is incorrect, or
+// there is no user with such name` while the mirrored ClickHouse password was correct in all three
+// places it lives (Secret Manager, `flexprice-secrets`, `langfuse-stores`). The root was dialing the
+// server as `default`, and the shared release's only user with a password is the one its own values
+// file names. A credential that is right, presented under the wrong name, is an auth error — so the
+// name is pinned to the other root's file rather than to a guess about the server.
+test('the clickhouse identity is read from the root that owns the server', () => {
+  const obsVars = read('deploy', 'gcp', 'terraform-observability', 'variables.tf');
+  const defaultOf = (name) => {
+    const m = new RegExp(`variable "${name}[^{]*\\{[^}]*default\\s*=\\s*"([^"]+)"`, 's').exec(obsVars);
+    assert.ok(m, `variable ${name} has no readable default`);
+    return m[1];
+  };
+  const flexValues = read('deploy', 'gcp', 'terraform-flexprice', 'values', 'base.yaml');
+  const chBlock = flexValues.slice(flexValues.indexOf('\nclickhouse:'), flexValues.indexOf('\n  standalone:'));
+  const user = /username:\s*(\S+)/.exec(chBlock);
+  assert.ok(user, 'terraform-flexprice no longer names its clickhouse.username where this test can read it');
+  assert.equal(defaultOf('langfuse_clickhouse_user'), user[1],
+    'langfuse must connect as the user the shared release creates: `default` exists implicitly with no password, and a password sent for it is refused as bad auth');
+  const tfvars = read('deploy', 'gcp', 'terraform-observability', 'terraform.tfvars.example');
+  assert.ok(!/langfuse_clickhouse_user\s*=\s*"default"/.test(tfvars),
+    'the example must not carry the user that crash-looped the web pod');
+  // The same reasoning already held for Postgres; the two halves must not disagree about the server.
+  assert.equal(defaultOf('langfuse_postgres_user'), user[1], 'postgres and clickhouse share one role name on the shared stores');
+});
+
+// A Job whose readiness probe includes its credentials cannot tell "not up yet" from "never will
+// be": the unbounded `until SELECT 1` sat Running for the whole apply while `wait = true` held
+// Terraform, and scrolled `waiting for clickhouse` — about a server that was up and answering.
+test('the clickhouse db-init wait is bounded and prints the server error', () => {
+  const lf = read('deploy', 'gcp', 'terraform-observability', 'langfuse.tf');
+  const script = lf.slice(lf.indexOf('langfuse_ch_init_script = ['), lf.indexOf('langfuse_ch_init_image_ref'));
+  assert.ok(script.length > 200, 'the clickhouse init script was not found');
+  assert.ok(/-ge 30/.test(script), 'the wait must be bounded, or a permanent auth failure looks like a slow server forever');
+  assert.ok(/sleep 2/.test(script), 'the bound is attempts times a sleep; both halves must be explicit');
+  assert.ok(/>&2/.test(script), 'the exhausted case must say so on stderr');
+  assert.ok(/ch \\"SELECT 1\\" \|\| true/.test(script),
+    'the final attempt must run un-suppressed so `Authentication failed` reaches the Job log instead of /dev/null');
+});

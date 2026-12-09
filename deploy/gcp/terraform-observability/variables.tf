@@ -591,9 +591,9 @@ variable "langfuse_clickhouse_native_port" {
 }
 
 variable "langfuse_clickhouse_user" {
-  description = "ClickHouse user. `default` rather than a dedicated `langfuse` user: kind creates one with its own password (20-langfuse.sh:47-50), but on cloud that password would need a Secret Manager container and a rotation path of its own, for isolation between two internal workloads that already share the Postgres role."
+  description = "ClickHouse user — `flexprice`, the name ../terraform-flexprice/values/base.yaml gives its `clickhouse.username`, because that is the ONLY real user on the shared server: `SHOW GRANTS FOR flexprice` is ALL ON *.* WITH GRANT OPTION, so it can create and migrate this install's database, and `flexprice-clickhouse-password` is its password (the same 48-char value in Secret Manager, `flexprice-secrets`, and `langfuse-stores`). NOT `default`: that user exists implicitly with no password, and ClickHouse answers a password sent for it as `default: Authentication failed: password is incorrect, or there is no user with such name` — an auth error for a credential that is correct, which is why the name has to track the other root's value rather than the server's folklore. A dedicated `langfuse` user, which kind creates (20-langfuse.sh:47-50), would be a second password and a second rotation path on a server whose password already has exactly one home."
   type        = string
-  default     = "default"
+  default     = "flexprice"
 }
 
 variable "langfuse_clickhouse_database" {
