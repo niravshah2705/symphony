@@ -1,0 +1,429 @@
+name: Observability node pool (cleanup / recreate)
+
+# Runs deploy/gcp/observability-cleanup.sh and observability-recreate.sh on a runner, the telemetry
+# twin of substrate-nodepools.yml, flexprice-nodepools.yml and litellm-nodepools.yml: the
+# teardown-and-restore of observability-node-pool should not depend on someone having gcloud + kubectl
+# + jq configured on the right machine. Both actions are manual-only on purpose: neither has a
+# schedule and neither is triggered by a push, because one of them deletes the only machine the
+# fleet's metrics, traces and logs live on.
+#
+# What makes this one different from the other three, and what the scripts encode:
+#
+#   * There is no logical dump behind these volumes. LiteLLM's teardown can pg_dumpall the shared
+#     Postgres and keep the Retain PD as a second path; here the stores are a Prometheus TSDB, a Tempo
+#     block store and a Loki chunk store, none of which has a dump format. The Retain PD is the ONLY
+#     recovery path, so the reclaim-policy proof in the cleanup is the entire safety design, and this
+#     workflow has NO skip_backup input to disarm it. destroy_pvc is therefore the most destructive
+#     thing any of the four runbooks can do, and its consent word says so: destroy-stores.
+#   * This root owns a reserved address. observability-otlp-ilb (terraform-observability/front.tf) is
+#     the private front the Cloud Run producers push OTLP through, so release_ip belongs here as it
+#     does for substrate — with a consequence substrate does not have: the address VALUE is copied
+#     into the TELEMETRY_OTLP_METRICS_ENDPOINT repository variable, and no apply re-points it. A run
+#     that releases the front without re-reading that variable leaves the Cloud Run half of the plane
+#     dialing a dead IP, which for a metrics path is not an error but a series that quietly stops.
+#   * The restore has to reproduce two things the other three scripts never touch: the pool's SIZING
+#     SHAPE (node_pool.tf:48 makes the pool either statically reserved or autoscaled, and
+#     variables.tf records that this cluster's autoscaler is disabled, where an autoscaling block is
+#     accepted, read back as configured, and inert — the pool sits at zero nodes and five releases go
+#     Pending), and the NETWORK TAG fleet-observability, which is the target axis of front.tf's
+#     firewall and is NOT inherited from GKE's auto tag because that hash changes when a pool is
+#     recreated. Both are captured by the cleanup and both are verified after the restore.
+#
+# This workflow deliberately does NOT join the substrate-cluster-power concurrency group, and the pool
+# is deliberately absent from that workflow's inputs (node_pool.tf:4-11: a parked pool under a zonal
+# PersistentDisk is a corrupted TSDB, not a paused workload; deploy/gcp/observability-infra.test.js
+# asserts the name never appears there). It serialises instead on observability-reconcile — the group
+# of the Terraform job in deploy.yml that OWNS this pool — because that apply is the only other writer.
+# cancel-in-progress: false: a half-run teardown is the state this script exists to escape from.
+#
+# ── Required permissions, same deployer SA as the other three ──
+#
+#   Needed for                          Role
+#   ──────────────────────────────────  ──────────────────────────────────────────────────
+#   pool get/list/park/delete/create    roles/container.admin          (held)
+#   every kubectl call in the scripts    — GKE IAM-derived authorization covers it
+#   bucket read + backup write           roles/storage.admin           (held)
+#   disk/instance/address/firewall list  roles/compute.viewer          (held)
+#   --release-ip (observability-otlp-ilb) projects/<p>/roles/substrateStaticIpAdmin
+#                                        (held: addresses create/delete/get/list — the same custom
+#                                         role substrate-nodepools.yml documents for substrate-ip)
+#   --with-disk-snapshot                 roles/compute.storageAdmin    **MISSING**
+#   ──
+#   compute.snapshots.create is granted nowhere in this project for this SA (same gap the other three
+#   workflows document), so a cleanup run with --with-disk-snapshot fails that step with
+#   PERMISSION_DENIED. The Retain PD is the only backup either way — do not enable the flag until the
+#   grant is made. "Report authorization" re-checks at run time and fails before anything starts.
+#   Granting is NOT automated here: an IAM write is a wider blast radius than a node-pool delete,
+#   because this runner runs the code of whatever branch is dispatched.
+#
+# dry_run defaults to true, and a live destructive run additionally needs the `confirm` input typed to
+# the exact word the run prints. A green button with no words is a rehearsal.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Which script to run
+        type: choice
+        required: true
+        default: recreate
+        options:
+          - recreate
+          - cleanup
+      dry_run:
+        description: "Print every step, change nothing"
+        type: boolean
+        required: true
+        default: true
+      confirm:
+        description: "Live runs only: type the word the run prints as REQUIRED (teardown | release-front | destroy-stores | restore)"
+        type: string
+        required: false
+        default: ""
+      cleanup_mode:
+        description: "cleanup: what to do with the pool after the capture"
+        type: choice
+        required: false
+        default: delete
+        options:
+          - delete
+          - park
+          - backup
+      snapshot:
+        description: "recreate: snapshot to restore from. latest = newest pools.json in the backup bucket"
+        type: string
+        required: false
+        default: latest
+      release_ip:
+        description: "cleanup: also delete observability-otlp-ilb (this strands TELEMETRY_OTLP_METRICS_ENDPOINT: re-read otel_otlp_front_metrics_endpoint after the restore)"
+        type: boolean
+        required: false
+        default: false
+      destroy_pvc:
+        description: "cleanup: also delete every PVC in telemetry + agentevals (unrecoverable: a Retain PD is the only copy of the TSDB, the trace blocks and the log chunks — there is no dump format for any of them)"
+        type: boolean
+        required: false
+        default: false
+      with_disk_snapshot:
+        description: "cleanup: also snapshot each Retain PD before clearing (needs roles/compute.storageAdmin — not granted)"
+        type: boolean
+        required: false
+        default: false
+
+# Serialised with the only other writer of this pool: deploy.yml's observability_reconcile applies the
+# root that owns google_container_node_pool.observability. NOT substrate-cluster-power — that workflow
+# must never learn this pool's name (deploy/gcp/observability-infra.test.js asserts it), and a restore
+# queued behind a 03:00 substrate drain would be waiting on a teardown that must not include this pool.
+concurrency:
+  group: observability-reconcile
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # Workload Identity Federation for the deployer SA
+
+jobs:
+  observability_node_pool:
+    name: ${{ inputs.action }} ${{ inputs.dry_run && '(dry run)' || '(LIVE)' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      # Same cluster and zone as deploy.yml's observability_reconcile job: the root READS the substrate
+      # cluster (main.tf's data source) and its pool must sit in the zone its zonal Retain PDs live in.
+      # The region is the address/firewall half, which is regional, so it comes from the same variable
+      # the Terraform job passes.
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+      # OBS_NS, AV_NS, POOL, TAG and KPS are literals, not repo variables: they are the
+      # terraform-observability module defaults (namespace, agentevals_namespace, node_pool_name) plus
+      # main.tf's observability_node_tag and kps_release_name, and every release in that root renders
+      # its placement and its service names from the SAME values. A repo variable here would be a
+      # second spelling a rename forgets to update; deploy/gcp/observability-infra.test.js pins all
+      # five against the module.
+      OBS_NS: 'telemetry'
+      AV_NS: 'agentevals'
+      POOL: 'observability-node-pool'
+      TAG: 'fleet-observability'
+      KPS: 'fleet-kps'
+      ACTION: ${{ inputs.action }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      CONFIRM: ${{ inputs.confirm }}
+      CLEANUP_MODE: ${{ inputs.cleanup_mode }}
+      SNAPSHOT: ${{ inputs.snapshot }}
+      RELEASE_IP: ${{ inputs.release_ip && 'true' || 'false' }}
+      DESTROY_PVC: ${{ inputs.destroy_pvc && 'true' || 'false' }}
+      DISK_SNAPSHOT: ${{ inputs.with_disk_snapshot && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT }}
+
+      - name: Set up kubectl
+        run: |
+          set -euo pipefail
+          # GKE 1.30+ kubeconfigs authenticate by shelling out to this plugin; without it every kubectl
+          # call dies with "gke-gcloud-auth-plugin: not found" and both scripts read the cluster as
+          # gone.
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT"
+          kubectl get nodes >/dev/null
+
+      - name: Report authorization
+        run: |
+          set -euo pipefail
+          # The SA email is the GCP_DEPLOYER_SA secret, so the runner masks it in every log; the grant
+          # command below therefore carries a placeholder, not a value.
+          SA="$(gcloud auth list --filter=status:ACTIVE --format='value(account)')"
+          echo "identity: $SA  (masked in logs: this is secrets.GCP_DEPLOYER_SA)"
+
+          # Read the live policy rather than trusting the header comment — the failure mode of a stale
+          # matrix is a teardown that aborts halfway with the capture unwritten and no undo.
+          # `bindings.members:` with a colon, not `=`: the `=` form matches nothing today and exits 0,
+          # which reads as "no roles at all" and fails a good run.
+          ROLES="$(gcloud projects get-iam-policy "$PROJECT" \
+                    --flatten='bindings[].members' \
+                    --filter="bindings.members:$SA" \
+                    --format='value(bindings.role)' | sort)"
+          if [ -z "$ROLES" ]; then
+            echo "::error::could not read $PROJECT's IAM policy for this identity — the role table below would be fiction"
+            exit 1
+          fi
+
+          MISSING=""
+          # The if-form matters: a bare `[ -z "$3" ] && MISSING=…` as the function's last statement
+          # returns non-zero on a held role and takes the whole step down.
+          need() {
+            if printf '%s\n' "$ROLES" | grep -qxF -- "$1"; then
+              echo "| $1 | $2 | yes |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $1 | $2 | **no** |" >> "$GITHUB_STEP_SUMMARY"
+              MISSING="$MISSING $1"
+            fi
+          }
+          # For the one grant with more than one acceptable spelling: whichever of the custom role or
+          # the Google role is held is enough, and reporting both as required would fail a good run.
+          need_any() {
+            local desc="$1"; shift
+            for role in "$@"; do
+              if printf '%s\n' "$ROLES" | grep -qxF -- "$role"; then
+                echo "| $role | $desc | yes |" >> "$GITHUB_STEP_SUMMARY"
+                return 0
+              fi
+            done
+            echo "| ${1} (or the others) | $desc | **no** |" >> "$GITHUB_STEP_SUMMARY"
+            MISSING="$MISSING $1"
+          }
+          echo '### Authorization for this run' >> "$GITHUB_STEP_SUMMARY"
+          echo '| Role | Needed for | Held |' >> "$GITHUB_STEP_SUMMARY"
+          echo '|---|---|---|' >> "$GITHUB_STEP_SUMMARY"
+          need roles/container.admin 'node-pool describe/update/delete/create + every kubectl verb (GKE authorization is IAM-derived)'
+          need roles/storage.admin   'the pools.json + pv-inventory + monitors capture write, and reading --snapshot=latest'
+          need roles/compute.viewer  'disk / instance / address / firewall lookups in the teardown and restore reports'
+          if [ "$ACTION" = cleanup ] && [ "$RELEASE_IP" = true ]; then
+            # compute.addresses.delete is NOT in compute.viewer. The fleet grants it through the same
+            # custom role substrate-nodepools.yml uses for substrate-ip; roles/compute.admin or
+            # roles/compute.networkAdmin also satisfy it. Fail here, before anything is cleared.
+            need_any 'compute.addresses.delete for --release-ip' \
+              projects/"$PROJECT"/roles/substrateStaticIpAdmin roles/compute.admin roles/compute.networkAdmin
+          fi
+          if [ "$ACTION" = cleanup ] && [ "$DISK_SNAPSHOT" = true ]; then
+            # compute.snapshots.create lives only in compute.storageAdmin, which this project has
+            # never granted (see substrate-nodepools.yml), so a crash-consistent PD snapshot is the
+            # one backup this plane cannot take today.
+            need roles/compute.storageAdmin 'compute.snapshots.create for --with-disk-snapshot'
+          fi
+
+          # In-cluster half of the same question: the cleanup reads every PV's reclaimPolicy (its
+          # abort-if-not-Retain gate) across TWO namespaces, and the recreate waits on rollouts, the
+          # Alertmanager CR condition, and two port-forwards. Say so explicitly in case the cluster
+          # ever moves off IAM-derived authorization.
+          {
+            echo ''
+            echo '| kubectl verb+resource | Namespace | Needed for | Can-i |'
+            echo '|---|---|---|---|'
+            k8s_probe() {
+              printf '| %s %s | %s | %s |\n' "$1" "$2" "$4" \
+                "$(kubectl auth can-i "$1" "$2" -n "$3" 2>/dev/null || echo no)"
+            }
+            k8s_probe get  'persistentvolume'   "$OBS_NS" ''
+            k8s_probe get  'pods'               "$OBS_NS" ''
+            k8s_probe get  'servicemonitors'    "$OBS_NS" '(the monitor capture)'
+            k8s_probe get  'alertmanagers'      "$OBS_NS" '(the pager condition)'
+            k8s_probe create 'pods/portforward' "$OBS_NS" '(loki/tempo/prometheus /ready probes)'
+            k8s_probe get  'pods'               "$AV_NS" ''
+            if [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ]; then
+              k8s_probe delete 'persistentvolumeclaim' "$OBS_NS" '(the only copy of the stores)'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$MISSING" ]; then
+            for role in $MISSING; do
+              {
+                echo ''
+                echo "This identity lacks \`$role\`."
+                echo ''
+                echo '```'
+                echo "gcloud projects add-iam-policy-binding $PROJECT \\"
+                echo '  --member="serviceAccount:<GCP_DEPLOYER_SA>" \'
+                echo "  --role=\"$role\""
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            done
+            echo "::error::missing role(s):$MISSING for this run; the grant command is in the summary"
+            exit 1
+          fi
+
+      - name: Report the front and the producers this pool carries
+        env:
+          STACK_ENABLED: ${{ vars.OBSERVABILITY_STACK_ENABLED }}
+        run: |
+          set -euo pipefail
+          # Not a gate: an operator who has decided to take the plane down does not need this step to
+          # argue. It exists so the run log — the thing people read afterwards — says what else went
+          # dark with the pool, and which address a --release-ip run orphans.
+          {
+            echo "### What depends on $POOL"
+            echo ''
+            if [ "$STACK_ENABLED" != "true" ]; then
+              echo "::warning::OBSERVABILITY_STACK_ENABLED is not 'true', so var.stack_enabled is off and the next observability_reconcile plans this plane's DELETION rather than its update (APPLY.md §10). A hand-run teardown here is not what removes the plane, and a recreate run after that apply restores a pool Terraform has already decided to drop."
+            fi
+            BOUND="$(kubectl -n "$OBS_NS" get svc otel-collector-ilb -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+            ADDR="$(gcloud compute addresses describe observability-otlp-ilb --region "$REGION" \
+                      --project "$PROJECT" --format='value(address)' 2>/dev/null || true)"
+            echo "* in-cluster producers dial \`otel-collector.$OBS_NS.svc.cluster.local:4317\` (gRPC) and \`:4318\` (HTTP). Those names survive this pool; the pods behind them do not."
+            if [ -n "$BOUND" ]; then
+              echo "* Cloud Run producers (billing, the orchestrator) push through the private front at **$BOUND**."
+            else
+              echo "* no bound address on svc/otel-collector-ilb: this fleet runs the plane without the Cloud Run front."
+            fi
+            if [ -n "$ADDR" ]; then
+              echo "* reserved internal address observability-otlp-ilb = $ADDR (not billed while parked; releasing it is a plane removal, not a saving)."
+            fi
+            if [ "$ACTION" = cleanup ] && [ "$RELEASE_IP" = true ]; then
+              echo "::warning::This run deletes observability-otlp-ilb. TELEMETRY_OTLP_METRICS_ENDPOINT is a repository variable holding that IP; re-run the root and set it from 'terraform output -raw otel_otlp_front_metrics_endpoint', or the Cloud Run half of the plane dials a dead address with no error anywhere."
+            fi
+            # The firewall follows the pool by TAG, not by name — which is the whole reason the restore
+            # has to pass --tags. Report the live pair so a run that starts already broken says so.
+            TARGETS="$(gcloud compute firewall-rules describe fleet-observability-otlp-from-services \
+                        --project "$PROJECT" --format='value(targetTags)' 2>/dev/null || true)"
+            if [ -n "$TARGETS" ]; then
+              echo "* firewall fleet-observability-otlp-from-services targets [$TARGETS]; the pool must keep carrying \`$TAG\` for OTLP to arrive."
+            else
+              echo "* no fleet-observability-otlp-from-services rule found: the front is closed at the network layer today."
+            fi
+            for ns in "$OBS_NS" "$AV_NS"; do
+              if kubectl get ns "$ns" >/dev/null 2>&1; then
+                echo "* namespace $ns: $(kubectl -n "$ns" get pods --no-headers 2>/dev/null | grep -c ' Running' | tr -d ' ') Running / $(kubectl -n "$ns" get pods --no-headers 2>/dev/null | grep -c ' Pending' | tr -d ' ') Pending pod(s), $(kubectl -n "$ns" get pvc --no-headers 2>/dev/null | wc -l | tr -d ' ') claim(s)."
+              else
+                echo "* namespace $ns: absent."
+              fi
+            done
+            if [ "$ACTION" = cleanup ]; then
+              echo "::notice::Every OTLP producer loses its collector for the duration of this teardown. An exporter with nowhere to send drops the batch rather than blocking the workload, so the gap is silent — restore before you trust a metric read."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the inputs agree with each other
+        id: gate
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$1"; exit 1; }
+
+          if [ "$ACTION" = recreate ]; then
+            for flag in RELEASE_IP DESTROY_PVC DISK_SNAPSHOT; do
+              if [ "${!flag}" = true ]; then
+                echo "::warning::$flag is a cleanup-only input and is ignored by recreate"
+              fi
+            done
+          fi
+
+          # The one combination that has no safe reading. The other three roots can fall back on a
+          # dump; this plane cannot, so destroy_pvc is refused unless the operator named the stores.
+          if [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ] && [ "$CLEANUP_MODE" = backup ]; then
+            die "cleanup_mode=backup takes no teardown flag: --backup-only and --destroy-pvc contradict each other."
+          fi
+          if [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ] && [ "$RELEASE_IP" = true ]; then
+            die "destroy_pvc + release_ip together is a terraform destroy, not a pool teardown: run deploy.yml's observability_reconcile with observability_allow_destroy instead (APPLY.md §8), so the releases, the namespace and the monitors go with it rather than being left orphaned around a deleted front."
+          fi
+
+          # The typed word. Strongest applicable requirement wins, so an operator who ticks destroy_pvc
+          # cannot satisfy the gate with the word for a plain pool teardown. The store word is
+          # destroy-stores rather than flexprice's destroy-pvc because there is no dump behind these
+          # claims and the consent should say what is actually being lost.
+          REQUIRED=restore
+          [ "$ACTION" = cleanup ] && REQUIRED=teardown
+          [ "$ACTION" = cleanup ] && [ "$RELEASE_IP" = true ] && REQUIRED=release-front
+          [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ] && REQUIRED=destroy-stores
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: no confirmation needed, nothing will change."
+          else
+            [ "$CONFIRM" = "$REQUIRED" ] \
+              || die "LIVE $ACTION requires confirm=\"$REQUIRED\" (got \"$CONFIRM\"). Flip dry_run back on to rehearse."
+          fi
+          echo "required-confirm: $REQUIRED" >> "$GITHUB_STEP_SUMMARY"
+          # Exported instead of recomputed downstream: the word an operator must type has exactly one
+          # definition, and a second copy of the mapping is how a rehearsal and a live run start
+          # disagreeing about what counts as consent.
+          echo "required=$REQUIRED" >> "$GITHUB_OUTPUT"
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          # Every conditional here is an if-block, not `[ cond ] && FLAGS+=(…)`: as the last command of
+          # the step a false test exits 1, and a real false — an unticked box — would then fail the job.
+          FLAGS=()
+          if [ "$DRY_RUN" = true ]; then FLAGS+=(--dry-run); fi
+          if [ "$ACTION" = cleanup ]; then
+            case "$CLEANUP_MODE" in
+              park)   FLAGS+=(--keep-pool) ;;
+              backup) FLAGS+=(--backup-only) ;;
+            esac
+            if [ "$RELEASE_IP" = true ]; then FLAGS+=(--release-ip); fi
+            if [ "$DISK_SNAPSHOT" = true ]; then FLAGS+=(--with-disk-snapshot); fi
+            # --yes is the script-side half of the consent: the workflow gate above decides WHICH word
+            # an operator had to type, and the script refuses a destructive flag without a second
+            # acknowledgement for a local run that never passed through this gate.
+            if [ "$DESTROY_PVC" = true ]; then FLAGS+=(--destroy-pvc --yes); fi
+            if [ "$RELEASE_IP" = true ]; then FLAGS+=(--yes); fi
+            SCRIPT=deploy/gcp/observability-cleanup.sh
+          else
+            # `latest` is what makes this usable after a teardown nobody planned: the restore pulls the
+            # newest pools.json from the bucket instead of asking for a gs:// URI that only existed in
+            # the terminating operator's shell history. The pool's sizing shape and network tag come
+            # out of that file, which is the only reason a rehearsed cleanup is worth running first.
+            FLAGS+=(--snapshot="$SNAPSHOT")
+            SCRIPT=deploy/gcp/observability-recreate.sh
+          fi
+          echo "::group::$SCRIPT ${FLAGS[*]}"
+          bash "$SCRIPT" "${FLAGS[@]}"
+          echo "::endgroup::"
+
+      - name: What to look at next
+        if: always()
+        env:
+          REQUIRED_WORD: ${{ steps.gate.outputs.required }}
+        run: |
+          {
+            if [ "$DRY_RUN" = true ]; then
+              echo "This was a rehearsal. Re-run with dry_run=false and confirm=\`${REQUIRED_WORD:-the word this run prints}\` to make it real."
+            elif [ "$ACTION" = cleanup ]; then
+              echo "Pool is gone; the Retain PDs and both namespaces are waiting for it. Restore with this workflow (action=recreate, snapshot=latest)."
+              if [ "$RELEASE_IP" = true ]; then
+                echo "The front address was released too: re-apply the root, then set TELEMETRY_OTLP_METRICS_ENDPOINT from 'terraform output -raw otel_otlp_front_metrics_endpoint'."
+              fi
+              echo "Producers dropped telemetry for the whole window — the exporters do not block, so nothing on their side reported an error."
+            else
+              echo "The recreate step proved the four stores Bound to their original Retain disks, the operator/Prometheus/Alertmanager/Grafana/collector converged, loki and tempo answered /ready, and a pool instance still carries the fleet-observability network tag."
+            fi
+            echo "Terraform still owns this pool: the next observability_reconcile refreshes and adopts whatever this run created (APPLY.md §1)."
+            echo "For the full post-restore read — monitors matched, targets up, Fleet rules loaded — use APPLY.md §6 rather than trusting this job's green."
+          } >> "$GITHUB_STEP_SUMMARY"

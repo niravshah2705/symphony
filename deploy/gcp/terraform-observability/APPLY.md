@@ -333,6 +333,20 @@ firewall and policy. It does **not** remove:
   the plane exists — and it is also the reason §1 puts this root's destroy *before* the litellm root's
   (the StorageClass is its dependency).
 
+For the cheaper operation — the pool's compute, with the plane intended to come back — use
+`.github/workflows/observability-nodepools.yml`, which runs
+`../observability-cleanup.sh` and `../observability-recreate.sh`. Two things about it follow from the
+list above. There is no logical dump behind these volumes (the Retain PVs this section describes are the
+*only* copy of a TSDB, a block store and a chunk store), so the cleanup has no backup-skipping flag and opens by
+proving every bound PV is Retain in **both** namespaces. And the reserved address is in this section's
+"kept" list even though `front.tf` creates it: `terraform destroy` removes it, but a pool teardown does
+not, and `--release-ip` is the flag that makes it do so — after which
+`TELEMETRY_OTLP_METRICS_ENDPOINT` holds a dead IP until you re-read
+`terraform output otel_otlp_front_metrics_endpoint` (§5's pairing again). Nothing here parks the pool
+on a schedule: `substrate-cluster-power.yml` must never name it, which
+`observability-infra.test.js` asserts, because a parked pool under a zonal PD is a corrupted TSDB
+rather than a paused workload.
+
 ## 9. Adding a dashboard or a rule
 
 Both are file edits plus one name:
@@ -371,6 +385,17 @@ authoritative:
 | `OBSERVABILITY_CLOUD_RUN_EGRESS_CIDR` | `var.cloud_run_egress_cidr` | the subnet's PRIMARY range, §5 |
 | `OBSERVABILITY_NAMESPACE` / `OBSERVABILITY_AGENTEVALS_NAMESPACE` | `var.namespace` / `var.agentevals_namespace` | defaults `telemetry` / `agentevals` |
 | `OBSERVABILITY_GRAFANA_SECRET_NAME` / `OBSERVABILITY_AGENTEVALS_SECRET_NAME` | the k8s Secret the mirror step writes | must equal `var.grafana_admin_secret_name` / `var.agentevals_judge_secret_name` |
+
+The job above is the only CI writer of the *plane*. The pool itself has a second, manual runbook —
+`.github/workflows/observability-nodepools.yml`, the telemetry twin of
+`substrate-nodepools.yml`/`flexprice-nodepools.yml`/`litellm-nodepools.yml`, which dispatches
+`../observability-cleanup.sh` and `../observability-recreate.sh` (§8). It is `workflow_dispatch`-only
+with `dry_run: true` by default, it serialises on **this** job's concurrency group
+(`observability-reconcile`) rather than the cluster-power one, and it passes no repository variable: its
+`OBS_NS`/`AV_NS`/`POOL`/`TAG`/`KPS` are literals pinned against `variables.tf` and `main.tf` by
+`observability-infra.test.js`, so a rename here or there fails a check instead of aiming a teardown at a
+namespace the module never created. Nothing in it runs `terraform`: it moves compute under the stores and
+leaves §8's kept list exactly as a destroy would.
 
 **This fleet's current state (2026-12-08).** `OBSERVABILITY_STACK_ENABLED=true` is set, so the master
 gate is open and the next `observability_reconcile` run creates the pool, the two namespaces, the
