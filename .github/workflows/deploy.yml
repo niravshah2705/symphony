@@ -3396,7 +3396,7 @@ jobs:
           # "executable file not found in $PATH" and the proof never happens (first live run).
           kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- /velero backup create "$STAMP" \
             --storage-location gcp-default --snapshot-volumes --include-cluster-resources \
-            --label "fleet.dev/backup=preflight" | sed 's/^/created: /'
+            --labels "fleet.dev/backup=preflight" | sed 's/^/created: /'
           PHASE=""
           for _ in $(seq 1 60); do
             PHASE="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o jsonpath='{.status.phase}' 2>/dev/null || true)"

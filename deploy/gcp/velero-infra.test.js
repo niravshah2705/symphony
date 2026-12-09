@@ -505,6 +505,14 @@ test('the preflight proves what the first live run could not', () => {
   assert.match(job, /exec deploy\/velero -- \/velero backup create/, 'the CLI must be invoked as /velero');
   assert.doesNotMatch(job, /kubectl [^\n]*exec deploy\/velero -- velero /, 'bare `velero` is not on PATH in the server image');
 
+  // 1b. The flag is `--labels` (a mapStringString). `--label` does not exist in 1.18.2, and because
+  //     the create is piped into `sed` under `set -e`, the typo aborts the whole step with
+  //     "An error occurred: unknown flag: --label" — no Backup is ever created, so the proof never
+  //     happens. It hid behind the VSL gate above until that was fixed, then failed 3s later.
+  assert.match(job, /--labels "fleet\.dev\/backup=preflight"/, 'velero backup create takes --labels, not --label');
+  assert.doesNotMatch(job, /--label "/, 'there is no --label flag on velero backup create');
+  assert.doesNotMatch(apply, /--label "/, 'the runbook must not carry the same unknown flag');
+
   // 2. Workload Identity needs ~minutes to propagate after the apply that creates the binding.
   //    The first run read the BSL phase once, saw Unavailable (getAccessToken 403), failed the
   //    job — and the same object was Available nine minutes later, unchanged.

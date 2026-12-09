@@ -112,6 +112,14 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The preflight's proof backup could never be taken.** `/velero backup create … --label
+  "fleet.dev/backup=preflight"` used a flag velero does not have (`--labels mapStringString` is the
+  real one), so the CLI printed `An error occurred: unknown flag: --label` and `set -e` ended the step
+  three seconds after the corrected VSL gate passed — leaving no `Backup` object and no compute
+  snapshot, which is why the run reported failure while the plane stayed healthy. It survived three
+  applies because every earlier run died upstream of it: a gate that cannot pass also hides everything
+  after it, so the assertion that the step's commands are runnable has to reach the last line, not the
+  first. `velero-infra.test.js` now pins `--labels` and forbids `--label` in both the job and APPLY.md.
 - **The preflight demanded a status velero never writes.** Its location loop covered
   `volumesnapshotlocation` and failed the run when that object never read `Available` — but
   velero 1.18.2 starts 17 controllers and none reconciles a `VolumeSnapshotLocation`, so the CRD's
