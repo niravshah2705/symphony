@@ -19,7 +19,14 @@ locals {
   # A digest wins over a tag: the BFF is the one workload in this cluster that
   # holds cluster-admin, so "which bytes" must not be a question a mutable tag
   # can answer differently after a re-push.
-  fleet_image = var.image_digest != "" ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
+  #
+  # `image_repository` is the AR REPOSITORY (`.../ai-fleet`) and `image_name` is the
+  # PACKAGE within it (`fleet-bff`); the reference needs both. Composing them here is
+  # what keeps the tfvars example — and `artifact_repo`, which is the same repository
+  # spelled as a NAME for the IAM grant — a value that actually pulls. Measured
+  # 2026-12-09: `${var.image_repository}:${var.image_tag}` renders
+  # `.../ai-fleet:<sha>`, which the kubelet reports as ErrImagePull on a fresh node.
+  fleet_image = var.image_digest != "" ? "${var.image_repository}/${var.image_name}@${var.image_digest}" : "${var.image_repository}/${var.image_name}:${var.image_tag}"
 }
 
 resource "kubernetes_service_account_v1" "fleet_bff" {
@@ -106,8 +113,8 @@ resource "kubernetes_config_map_v1" "fleet_bff_config" {
     }
 
     precondition {
-      condition     = trimspace(var.image_repository) != "" && (trimspace(var.image_digest) != "" || trimspace(var.image_tag) != "")
-      error_message = "image_repository plus image_digest (preferred) or image_tag are required when fleet_enabled: CI pushes fleet-bff to Artifact Registry tagged with the commit SHA, and an empty reference is an ErrImagePull with an event that reads like a cluster problem."
+      condition     = trimspace(var.image_repository) != "" && trimspace(var.image_name) != "" && (trimspace(var.image_digest) != "" || trimspace(var.image_tag) != "")
+      error_message = "image_repository plus image_digest (preferred) or image_tag are required when fleet_enabled: CI pushes fleet-bff to Artifact Registry tagged with the commit SHA, and an empty reference is an ErrImagePull with an event that reads like a cluster problem. The repository alone is still not a reference — image_name is the package inside it, and `.../ai-fleet:<tag>` names nothing."
     }
 
     precondition {
@@ -121,6 +128,18 @@ resource "kubernetes_config_map_v1" "fleet_bff_config" {
 
 resource "kubernetes_deployment_v1" "fleet_bff" {
   count = var.fleet_enabled ? 1 : 0
+
+  # APPLY.md steps 4-5 happen AFTER this resource exists: Terraform renders the
+  # namespace and the Secret Manager container names, and an operator (or a future CI
+  # job) mirrors `fleet-system/fleet-bff-env` — the one value set this root deliberately
+  # does not hold. With the provider default (`true`) the first apply therefore blocks
+  # ten minutes on a pod that can only be Pending, then ERRORS with "1 replicas wanted;
+  # 0 replicas Ready", and the errored resource comes back in state with a null
+  # identity: every subsequent plan on it fails the provider's "Unexpected Identity
+  # Change" until the object is deleted and re-created. Measured on the first apply of
+  # this root, 2026-12-09. Creation is what Terraform can assert; the rollout is
+  # verified in APPLY.md step 6, once the Secret exists.
+  wait_for_rollout = false
 
   metadata {
     name      = "fleet-bff"

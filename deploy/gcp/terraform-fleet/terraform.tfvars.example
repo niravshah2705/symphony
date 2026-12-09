@@ -21,7 +21,10 @@ zone          = "asia-south1-a"
 #   gcloud artifacts docker images list \
 #     asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet/fleet-bff \
 #     --include-tags --sort-by=~update_time --limit=1
+# The reference Terraform composes is repository + image_name, so the list command
+# above and the two values below describe the same object.
 image_repository = "asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet"
+image_name       = "fleet-bff"
 image_digest     = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 # image_tag      = "0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c"   # fallback if no digest
 

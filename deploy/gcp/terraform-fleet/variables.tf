@@ -92,7 +92,7 @@ variable "image_repository" {
   # (.github/workflows/deploy.yml:258 — `push fleet-bff fleet-bff
   # fleet-local/deploy/bff/Dockerfile fleet-local`), into the `ai-fleet`
   # Artifact Registry repository, tagged with the full commit SHA.
-  description = "Artifact Registry repository path for the fleet-bff image, without a tag or digest."
+  description = "Artifact Registry repository holding the fleet-bff image, without the package, tag or digest — image_name supplies the package."
   default     = ""
 }
 
@@ -103,6 +103,15 @@ variable "artifact_repo" {
   # the node pool's service account read on it.
   description = "Artifact Registry repository CI pushes fleet-bff into."
   default     = "ai-fleet"
+}
+
+variable "image_name" {
+  type = string
+  # The package path WITHIN image_repository. AR stores an image at
+  # `<registry>/<repo>/<package>`, so a repository on its own names no image and the
+  # kubelet's complaint is a plain ErrImagePull.
+  description = "Artifact Registry package CI builds fleet-bff under, appended to image_repository."
+  default     = "fleet-bff"
 }
 
 variable "image_tag" {
