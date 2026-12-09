@@ -143,7 +143,13 @@ echo "  granted ${#DEPLOYER_ROLES[@]} roles"
 # succeeds on the first verb and 403s on the next one, leaving the address
 # half-made. Re-apply the list on an existing role so a project bootstrapped
 # before that grant landed converges instead of keeping the stale set.
-STATIC_IP_PERMS="compute.addresses.create,compute.addresses.delete,compute.addresses.update,compute.addresses.get,compute.addresses.list,compute.addresses.setLabels"
+#
+# createInternal is the same trap with a different verb: Compute treats an
+# INTERNAL address as its own permission, so `compute.addresses.create` authorizes
+# substrate-ip and 403s on substrate-ip-internal. It surfaced mid-cutover, after the
+# plan had already released the public address — the front had no IP at all until the
+# role was re-applied.
+STATIC_IP_PERMS="compute.addresses.create,compute.addresses.createInternal,compute.addresses.delete,compute.addresses.update,compute.addresses.get,compute.addresses.list,compute.addresses.setLabels"
 if gcloud iam roles describe substrateStaticIpAdmin --project "$PROJECT_ID" >/dev/null 2>&1; then
   gcloud iam roles update substrateStaticIpAdmin --project "$PROJECT_ID" --quiet \
     --permissions "$STATIC_IP_PERMS" >/dev/null

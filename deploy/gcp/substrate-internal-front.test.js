@@ -32,8 +32,13 @@
 //      the opt-in fleet_internal zone and the `dns.googleapis.com` gate must not grow a
 //      second, front-shaped reason to exist, and no solver identity, key, or issuer may
 //      come back with the front.
+//   5. Creating an INTERNAL address is a different IAM permission. Compute gates it on
+//      compute.addresses.createInternal, and `compute.addresses.create` — which the
+//      deployer has held since the public front — does not imply it. This is the one
+//      failure that cannot be caught by terraform validate or a plan: the apply released
+//      substrate-ip, then 403'd creating the replacement, leaving a front with no address.
 //
-// The failure mode for all four is identical and it is the reason this file exists:
+// The failure mode for all five is identical and it is the reason this file exists:
 // `terraform apply` reports success, every pod is Running, and the front does not
 // serve.
 
@@ -280,6 +285,47 @@ test('the preflight checks the TLS Secret instead of a DNS delegation it cannot 
   assert.doesNotMatch(preflight, /dns\.managedZones|resourceRecordSets|dig \+short NS/,
     'the preflight no longer has any business asserting Cloud DNS reach');
   assert.doesNotMatch(deploy, /SUBSTRATE_ACME_(ZONE|DELEGATED)/, 'deploy.yml still threads a removed variable');
+});
+
+// ---------------------------------------------------------------------------
+// 4c. The grant and the preflight name the verb Compute actually checks.
+// ---------------------------------------------------------------------------
+
+test('an internal front is created with compute.addresses.createInternal, and both the role and the preflight know it', () => {
+  // `create` authorizes an EXTERNAL address and nothing else: an INTERNAL one is a
+  // separate permission. The first cutover apply found out mid-run — substrate-ip was
+  // already released when substrate-ip-internal 403'd — so the grant list, not just the
+  // doc, is what has to carry this.
+  const grants = [...bootstrap.matchAll(/^STATIC_IP_PERMS="(.*)"$/gm)];
+  assert.equal(grants.length, 1, 'two STATIC_IP_PERMS lists means one of them can write a stale role');
+  const perms = grants[0][1].split(',');
+  assert.ok(perms.includes('compute.addresses.createInternal'),
+    'the deployer cannot create the internal address, and the failure lands after the public one is released');
+  assert.ok(perms.includes('compute.addresses.create'),
+    'the rollback branch recreates an EXTERNAL address, which createInternal alone would not permit');
+  assert.ok(perms.includes('compute.addresses.setLabels'),
+    'google_compute_address labels in a second call, so create without setLabels half-makes the address');
+  // The preflight asked about `create` and reported PASS while the apply 403'd, because
+  // that is the verb the public front needed. It must ask about the one this branch uses.
+  assert.match(preflight, /front_internal="\$\{SUBSTRATE_FRONT_INTERNAL:-true\}"/);
+  assert.match(preflight, /create_perm="compute\.addresses\.createInternal"/);
+  assert.match(preflight, /create_perm="compute\.addresses\.create"/,
+    'the rollback branch needs its own verb asked about, not createInternal only');
+  assert.match(preflight, /\\"permissions\\":\[\\"\$create_perm\\"/,
+    'the preflight still posts a hardcoded permission instead of the front-type-specific one');
+});
+
+test('the runbook that grants the role by hand lists the same verbs bootstrap.sh grants', () => {
+  // An operator who bootstraps from docs/GCP_CICD.md instead of running the script gets
+  // whatever that literal says, so a doc that lags the script reproduces this exact
+  // outage: the deployer can create the public address, cannot create the internal one.
+  const granted = /(^|\n)STATIC_IP_PERMS="([^"]*)"/.exec(bootstrap)[2];
+  const documented = /--permissions "([^"]*)"/.exec(read('docs', 'GCP_CICD.md'))[1];
+  assert.ok(documented, 'the runbook no longer spells out the substrateStaticIpAdmin permissions');
+  assert.deepEqual(documented.split(',').sort(), granted.split(',').sort(),
+    'docs/GCP_CICD.md and deploy/gcp/bootstrap.sh now describe two different roles');
+  assert.ok(read(GKE_DIR, 'README.md').includes('compute.addresses.createInternal'),
+    'the root README still tells the operator that create is enough for an internal address');
 });
 
 // ---------------------------------------------------------------------------
