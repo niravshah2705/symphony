@@ -40,6 +40,7 @@ Entry points, in order (the fleet-local wizard, `fleet-local/scripts/`):
 | BYOK | `fleet-local/scripts/fixes/t36-openrouter-byok.sh` | per-tenant keys move into LiteLLM's own credential store (`byok-<orgToken>` deployments), sealed with `LITELLM_SALT_KEY`; the management key that mints them stays out of the pod (`litellm-fleet-admin` is absent from `environmentSecrets`) |
 | mock | `fleet-local/deploy/litellm/llm-mock.yaml` + `llm-mock-server.py` | `http://llm-mock:8000/v1` behind the `mock-gpt` model entry, so the guardrail's canned reply is measurable end to end |
 | drift | `python3 -m unittest discover -s fleet-local/deploy/litellm -p 'test_*.py'` | `test_litellm_values.py` (a flag declared only in values-base never reaches a `--reuse-values` release), `test_topic_guardrail.py`, `test_usage_guardrail.py`, `test_flexprice_callback.py` |
+| verify (gate) | `fleet-local/scripts/verify-usage-gate.sh` | read-only walk of the wallet gate on kind, in the order a request crosses it: callback ConfigMap → rendered chain → `USAGE_GUARDRAIL_*` flags → the bearer on both ends (sha256 prefix only, never the value) → the route dialed **from inside the proxy pod** → the decision record → the posture. A green cluster with a dark gate is a legitimate state, so it exits non-zero only on a FAIL and prints the remediating `scripts/NN-*.sh` for each. `ORG_UUID=<uuid>` asserts a real verdict; `SHOW_LOG=1` echoes the gate's own lines |
 
 The configuration lives in `fleet-local/deploy/litellm/values-base.yaml` (208 lines,
 no plaintext credential anywhere) plus `values-patch.yaml` (the langfuse + guardrail
@@ -216,7 +217,11 @@ design, which is the same failure mode FlexPrice's bulk-metering zero had.
   `litellm-usage-gate` with key `token` from the same container. Until then the read answers 401,
   the state degrades to `unknown`, and the default fail mode is `open`, so the call proceeds —
   visible as `"cache": "error"` in the decision record, but not enforcement. That is why the gate
-  ships `ENABLED: "false"` on both stacks.
+  ships `ENABLED: "false"` on both stacks. `fleet-local/scripts/verify-usage-gate.sh` is the
+  read-back for the kind half: it names which of the four hops (code, flags, bearer, route) is
+  dark, and it also reports the *pre-deploy* state — a cluster whose step 30 and step 50 have not
+  run since the gate merged fails sections 1–3, which is the check to run before concluding the
+  gate itself is broken.
 * **No per-org OpenRouter workspace minting on cloud.** Without
   `litellm-fleet-admin` the control plane cannot mint/revoke tenant inference keys
   from GKE; BYOK (a key the owner pasted, sealed into LiteLLM's credential store)
