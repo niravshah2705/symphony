@@ -24,9 +24,10 @@
 #      upgrade would reset it. A separate front means the ClusterIP stays exactly as
 #      values/otel-collector/base.yaml renders it.
 #
-# The address field/annotation asymmetry is the repo's own, recorded twice already
-# (terraform-substrate-gke/agentgateway.tf:89-120 and substrate.tf:368-377, with the test
-# deploy/gcp/substrate-ingress-config.test.js:77-83 asserting it): `loadBalancerIP` takes the
+# The address field/annotation asymmetry is the repo's own, recorded in each front
+# (terraform-substrate-gke/agentgateway.tf:89-120 and substrate.tf:368-377) and asserted for
+# every public front by substrate-ingress-config.test.js's "the static IP annotation is fed the
+# address NAME" test: `loadBalancerIP` takes the
 # VALUE, `networking.gke.io/load-balancer-ip-addresses` takes the NAME — an IP literal in the
 # annotation is rejected by the forwarding-rule create, so the front silently never gets its
 # reserved address. Kept as the raw deprecated field here for the same reason the substrate root
