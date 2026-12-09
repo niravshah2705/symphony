@@ -884,9 +884,43 @@ as an error rather than a silent no-op:
   Cloud Run workload in this stack has a k8s client). The run refuses before it creates
   an atespace or an actor, and names the scopes it needed. A credential the spec does not
   grant is not an error: it is withheld and reported as `substrate.credentialWithheld`.
-  Until a cluster-side applier exists, apply the `substrate-credentials` Secret and the
-  `atenet-egress` read grant out of band (`substrate.tf` owns the read grant in
-  Terraform), or smoke against an organization whose vault resolves nothing.
+  Until a cluster-side applier exists, apply the `substrate-credentials` Secret out of band,
+  or smoke against an organization whose vault resolves nothing.
+- `PUT /api/agent/substrate/secrets/sync` has the same missing seam and now answers it the
+  way the run path does: **`503 credential_sync_incomplete`** carrying the thrown reason and
+  the fingerprint-only state — not the `200 { ok: true, sync: { pending: true } }` it returned
+  for a swallowed throw. `pending` was the defect: it reads as queued, nothing was ever
+  queued, and the operator found out from the actor's origin-side auth error two hops away.
+  Nothing in `public/js` or `e2e/` called the route, so no caller had to move.
+- **Two grants share the word "grant", and only one is Terraform's.** `substrate.tf` owns the
+  RBAC one (`substrate-credential-reader`: the `atenet-egress` ServiceAccount may
+  `get/list/watch` Secrets in the credentials namespace). The other is the credential
+  provider's own gate — a `{ atespace, allowedNamespaces }` entry in the
+  `k8s-credential-provider-namespace-policy` ConfigMap, which `--namespace-policy-file`
+  mounts, or the Helm value `credentialProvider.namespacePolicies` where an installer owns the
+  list (fleet-local: `clients/substratePolicy.ts`, serialized through
+  `withSubstratePolicyWrite`; GKE: the upstream `ate-setup`, which leaves `policies: []` until
+  someone edits it). A correct Secret in a namespace the policy does not name injects
+  nothing, so the entry is a hard prerequisite and a control-plane re-install resets it.
+  `syncSubstrateSecrets` therefore *reports* that entry as `grant` and sets `grantApplied:
+  false` unless the caller passes a `grantCredentialRead` seam: it is one shared list that
+  every tenant would read-modify-write, and no per-run credential sync owns it. The applier
+  seam is handed `Secret` objects only — the earlier `kind: 'CredentialProviderReadGrant'`
+  was a fabricated object no client could apply, so the second half of the path looked done.
+  One further requirement on an applier: these manifests carry only the keys they own, so it
+  must merge rather than replace (the same reason `onboarding/steps/key.ts` patches instead of
+  applying — a verbatim apply deletes data keys the manifest omits).
+- One credential namespace is one tenant. The Secret names are the upstream gateway's
+  (`ghcr-pull-and-clone`, `openrouter-api-key`, `image-registry-creds`), so they cannot carry an
+  org token, and `namespaces.tf` creates a single credentials namespace with a single reader Role
+  deliberately. Two organizations syncing there overwrite each other, and both atespaces then
+  read whichever credential landed last — that is a cross-tenant credential, not a name
+  collision. Isolation is the `namespace` argument, which needs the cluster objects to match: a
+  namespace per tenant, its policy entry, and a reader Role inside it. fleet-local already
+  provisions the first two per tenant (`onboarding/steps/namespace.ts` creates the namespace and
+  merges its policy entry, and seeds no Secret itself — the credential material is operator
+  supplied); the GKE root templates neither, so its single shared namespace stands as
+  single-tenant until it does.
 
 ## 12. A2A: the seam exists, nothing is behind it
 

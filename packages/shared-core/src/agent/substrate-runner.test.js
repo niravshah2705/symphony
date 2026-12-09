@@ -319,6 +319,89 @@ test('a scope the spec never grants is withheld by name, not an error', async ()
   }
 });
 
+// ── syncSubstrateSecrets: the two halves of the credential path ──────────────
+
+// The provider serves a Secret only to an atespace named in its own namespace-policy
+// ConfigMap, so a sync that applied the Secret and claimed the grant too was reporting
+// a path that ended at an object `kubectl apply` has no kind for. Both halves are
+// asserted here: what the applier is handed, and what the grant is reported as.
+test('the applier seam is handed Secrets only, and the grant is reported as data', async () => {
+  const applied = [];
+  const result = await runner.syncSubstrateSecrets({
+    organizationId: 'acme',
+    atespace: 'tenant-a',
+    secrets: { githubToken: 'ghp_secretvalue' },
+    guardrailSpec: { credentials: { scopes: ['github'] } },
+    applyManifest: async (manifest) => { applied.push(manifest); },
+  });
+  assert.deepEqual(applied.map((m) => m.kind), ['Secret'],
+    'a fabricated grant kind reaches a real k8s client as an error, or as a no-op if it filters by kind');
+  assert.equal(result.syncedSecrets.length, 1, 'the Secret half did apply');
+  assert.equal(result.grantApplied, false, 'nobody merged the namespace policy, so the grant is not applied');
+  assert.deepEqual(result.grant, {
+    helmValue: 'credentialProvider.namespacePolicies',
+    configMap: 'k8s-credential-provider-namespace-policy',
+    key: 'namespace-policy.yaml',
+    entry: { atespace: 'tenant-a', allowedNamespaces: ['substrate-credentials'] },
+  }, 'the return must name the exact operator step the path is still missing');
+});
+
+// The Secret names are fixed by the upstream gateway, so the namespace is the only
+// isolation axis a per-tenant sync has. Both halves must follow the caller's namespace,
+// or a tenant-scoped write lands in the shared one and the grant points at nothing.
+test('a caller-scoped namespace moves both the Secret and the grant entry', async () => {
+  const applied = [];
+  const result = await runner.syncSubstrateSecrets({
+    organizationId: 'acme',
+    atespace: 'tenant-acme',
+    namespace: 'tenant-acme',
+    secrets: { githubToken: 'ghp_secretvalue', imageRegistryPassword: 'ghcr-secret', imageRegistryUsername: 'bot' },
+    guardrailSpec: { credentials: { scopes: ['github', 'image-registry'] } },
+    applyManifest: async (manifest) => { applied.push(manifest); },
+  });
+  assert.deepEqual(applied.map((m) => [m.metadata.name, m.metadata.namespace]), [
+    ['ghcr-pull-and-clone', 'tenant-acme'],
+    ['image-registry-creds', 'tenant-acme'],
+  ]);
+  assert.deepEqual(result.grant.entry, { atespace: 'tenant-acme', allowedNamespaces: ['tenant-acme'] },
+    'fleet-local names a tenant atespace after its namespace; the grant has to say the same pair');
+});
+
+test('a caller that owns the policy merges the entry the provider reads', async () => {
+  const grants = [];
+  const result = await runner.syncSubstrateSecrets({
+    organizationId: 'acme',
+    atespace: 'tenant-a',
+    secrets: { openrouterApiKey: 'sk-or-secret' },
+    guardrailSpec: { credentials: { scopes: ['openrouter'] } },
+    applyManifest: async () => {},
+    grantCredentialRead: async (grant) => { grants.push(grant); },
+  });
+  assert.equal(grants.length, 1, 'the grant seam is called once per sync, not once per Secret');
+  assert.deepEqual(grants[0], result.grant);
+  assert.equal(result.grantApplied, true);
+});
+
+// The other direction of the same honesty: a tenant with no managed credential yet has
+// nothing for the provider to serve, so it must not come back as grant-pending.
+test('a sync with no credentials claims no grant', async () => {
+  const result = await runner.syncSubstrateSecrets({
+    organizationId: 'acme',
+    atespace: 'tenant-a',
+    secrets: {},
+    guardrailSpec: { credentials: { scopes: ['github'] } },
+    grantCredentialRead: async () => { throw new Error('must not be called'); },
+  });
+  assert.equal(result.grant, null);
+  assert.equal(result.grantApplied, false);
+  assert.deepEqual(result.syncedSecrets, []);
+  assert.deepEqual(result.withheld, []);
+  assert.equal(result.applied, false, 'no applier is a correct answer when there is no Secret to write');
+});
+
+// The entry keys are the upstream chart's, not this module's: the pin between this
+// spelling and fleet-local's values file lives in deploy/gcp/substrate-env.test.js.
+
 // ── runPlanningOnSubstrate: the ateapi credential ────────────────────────────
 
 function okFrame(payload) {

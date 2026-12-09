@@ -183,6 +183,37 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The credential sync said `ok` about work it could not do, and applied a grant object
+  that does not exist.** Two halves of one path were fiction.
+  `PUT /api/agent/substrate/secrets/sync` caught the `no applyManifest seam is wired` throw
+  and answered `200 { ok: true, sync: { pending: true } }` — `pending` reads as queued, and
+  nothing was ever queued, so an operator watching that response saw a sync in flight while
+  the actor two steps later failed on an origin-side auth error that named neither the scope
+  nor the Secret. The route now answers **`503 credential_sync_incomplete`** with the reason
+  and the fingerprint-only state (`applied: false` stays honest in the other direction, and
+  nothing in `public/js` or `e2e/` called the route, so no caller had to move). Second half:
+  after applying the Secrets, `syncSubstrateSecrets` passed a fabricated
+  `kind: 'CredentialProviderReadGrant'` to the applier — no such Kubernetes object exists, so
+  a real k8s client rejects it and a kind-filtering one drops it, and either way the run
+  reported a grant that was never made. The provider's actual gate is a
+  `{ atespace, allowedNamespaces }` entry in the
+  `k8s-credential-provider-namespace-policy` ConfigMap it mounts via
+  `--namespace-policy-file` (fleet-local: the Helm value
+  `credentialProvider.namespacePolicies`, merged by `clients/substratePolicy.ts`; GKE: the
+  upstream `ate-setup`, where it is live as `policies: []`). That list is shared state every
+  tenant would read-modify-write, so the module now **reports** it as `grant` with
+  `grantApplied: false` and applies only through a new `grantCredentialRead` seam a caller that
+  owns the merge can pass — and the applier is handed `Secret` objects and nothing else. Two
+  consequences are written down rather than left to discovery: an applier must **merge** these
+  Secrets (a verbatim apply deletes the data keys the manifest omits — the lesson already in
+  `onboarding/steps/key.ts`), and because the Secret *names* are the upstream gateway's, the
+  only isolation axis is the namespace, so the shared `substrate-credentials` default is a
+  single-tenant namespace where two orgs would hand each other's credentials. Pinned by three
+  new route tests in `agent.substrate.test.js`, four in `substrate-runner.test.js`, and a
+  vocabulary test in `substrate-env.test.js` that ties the entry keys and the namespace default
+  to the four places they are spelled. Contract text in
+  [`docs/SUBSTRATE_INTEGRATION.md`](./docs/SUBSTRATE_INTEGRATION.md) §11.
+
 - **The wallet gate's registration shipped without its imports**, so `main` did not
   compile. PR #510 added `if (servesUsageGate(config.role)) await app.register(usageGateRoutes)`
   to `fleet-local/apps/control-plane/src/server.ts` and imported neither symbol. The merge
