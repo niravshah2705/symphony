@@ -781,7 +781,15 @@ test('the three overlays restate different keys of the same pipeline, in the ord
   }
   const cloud = parsedArtifact('values/otel-collector/cloud-trace.yaml');
   assert.equal(cloud.config.exporters.googlecloud.sending_queue.enabled, true);
-  assert.equal(cloud.config.exporters.googlecloud.retry_on_failure.enabled, true);
+  // The googlecloud exporter at this binary declares TimeoutSettings and QueueSettings
+  // beside the squashed collector.Config, and `retry_on_failure` is not among its keys — it
+  // left when retry moved into the Google client libraries. Asserting it existed here pinned
+  // the crash: the collector refuses to start, and wait + atomic fails the release.
+  assert.deepEqual(Object.keys(cloud.config.exporters.googlecloud).sort(), ['sending_queue'],
+    'the googlecloud exporter may only carry keys the pinned binary declares; an unknown one is a config-parse error, not a warning');
+  const cloudRaw = codeOf(readTf('values/otel-collector/cloud-trace.yaml'));
+  assert.doesNotMatch(cloudRaw.slice(cloudRaw.indexOf('googlecloud:')).match(/^[\s\S]*?\n  service:/m)?.[0] || '', /retry_on_failure/,
+    'retry_on_failure under the googlecloud exporter is an invalid key at this binary (exporter/googlecloudexporter/config.go)');
   assert.deepEqual(cloud.config.service.pipelines.traces.exporters, ['otlp_grpc/tempo', 'googlecloud']);
   const judge = parsedArtifact('values/otel-collector/agentevals.yaml');
   assert.deepEqual(Object.keys(judge.config.service.pipelines).sort(), ['logs/agentevals', 'traces/agentevals']);
