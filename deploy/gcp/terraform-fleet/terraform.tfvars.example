@@ -7,15 +7,21 @@
 # =============================================================================
 
 fleet_enabled = true
-project_id    = "ai-fleet"
+project_id    = "adlc-9e72f"
 region        = "asia-south1"
 zone          = "asia-south1-a"
 
 # --- REQUIRED: the image ----------------------------------------------------
 # CI builds and pushes this image (.github/workflows/deploy.yml:258), tagged
-# with the full commit SHA. Prefer a digest for this workload: it is the one
-# that holds cluster-admin, and a tag is mutable.
-image_repository = "asia-south1-docker.pkg.dev/ai-fleet/ai-fleet"
+# with the full commit SHA, into the `ai-fleet` Artifact Registry repository —
+# which is a repository NAME inside project adlc-9e72f, not a project. The two
+# share a word, and getting them backwards reads as a valid path that pulls
+# nothing. Prefer a digest for this workload: it is the one that holds
+# cluster-admin, and a tag is mutable.
+#   gcloud artifacts docker images list \
+#     asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet/fleet-bff \
+#     --include-tags --sort-by=~update_time --limit=1
+image_repository = "asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet"
 image_digest     = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 # image_tag      = "0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c"   # fallback if no digest
 
@@ -23,12 +29,18 @@ image_digest     = "sha256:00000000000000000000000000000000000000000000000000000
 # ingress_hostname is PUBLIC_ORIGIN, the certificate's dnsName, and the
 # HTTPRoute's hostnames — one value, three uses.
 ingress_hostname = "fleet.archagentix.com"
-cert_email       = "ops@archagentix.com"
-static_ip_name   = "fleet-bff-ip"
+# The ACME contact. Use the same mailbox the cluster's other fronts already
+# registered, so expiry notices land on one inbox:
+#   gh variable get SUBSTRATE_CERT_EMAIL
+cert_email = "ops@archagentix.com"
+static_ip_name = "fleet-bff-ip"
 
 # --- REQUIRED: platform identity --------------------------------------------
 # google_client_id: the OAuth Web client whose ID tokens the BFF verifies.
-# A public audience string, not a credential.
+# A public audience string, not a credential. The SPA signs people in with the
+# One Tap client, so the BFF must verify tokens issued to THAT id — read it from
+# the same place the gateway does:
+#   gcloud secrets versions access latest --secret=google-one-tap-client-id
 google_client_id = "xxxx.apps.googleusercontent.com"
 
 # auth_project_id: the platform's Firebase projectId. The SPA sends a Firebase
@@ -38,18 +50,28 @@ auth_project_id = "adlc-9e72f"
 
 # allowed_origins: the SPA's origin (it is cross-origin from this BFF).
 # An empty list means src/http/cors.ts registers no CORS layer at all and
-# every browser call fails preflight.
-allowed_origins = "https://platform.archagentix.com"
+# every browser call fails preflight. This root wants a COMMA-separated string;
+# the platform root's FLEET_BFF_ALLOWED_ORIGINS CI variable is a JSON array, so
+# it cannot be pasted here verbatim. Both of the platform's current origins —
+# the Firebase hosting domain and the custom domain — belong on the list.
+allowed_origins = "https://adlc-9e72f.web.app,https://platform.archagentix.com"
 
 # --- REQUIRED: Langfuse (hosted; GKE installs none) --------------------------
+# Both containers exist in this project, but as of 2026-12 they hold ZERO
+# enabled versions, and config.ts req()s LANGFUSE_SECRET_KEY regardless of the
+# host. Seed them or the pod crash-loops on that name (APPLY.md step 4).
 langfuse_host       = "https://cloud.langfuse.com"
 langfuse_public_key = "pk-lf-xxxxxxxx"
 
 # --- Optional, but check ----------------------------------------------------
-# The FlexPrice environment this stack bills into. Read it from the platform
-# root's flexprice_environment_id input, or from the litellm-fleet-secrets
-# blob that CI already mirrors.
-flexprice_environment_id = "00000000-0000-0000-0000-000000000000"
+# The FlexPrice environment this stack bills into. Read it from the CI variable
+# FLEXPRICE_ENVIRONMENT_ID that the platform root threads
+# (.github/workflows/deploy.yml:671). Do NOT read it from the
+# litellm-fleet-secrets blob: that key holds the all-zeros placeholder, which
+# used to validate here and then bill into nothing. The validation below now
+# rejects the placeholder; empty remains a real choice (no billing env).
+#   gh variable get FLEXPRICE_ENVIRONMENT_ID
+flexprice_environment_id = ""
 
 # "" = the Credentials tab reports "not configured" (a real state, not a
 # permission error). If this names a project OTHER than project_id, grant

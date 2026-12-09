@@ -42,6 +42,7 @@ const workloadTf = read(FLEET_DIR, 'workload.tf');
 const frontTf = read(FLEET_DIR, 'front.tf');
 const iamTf = read(FLEET_DIR, 'iam.tf');
 const dbInitTf = read(FLEET_DIR, 'db_init.tf');
+const tfvarsExample = read(FLEET_DIR, 'terraform.tfvars.example');
 const configTs = read('fleet-local', 'apps', 'control-plane', 'src', 'config.ts');
 
 const lines = (source, needle) => source.split('\n').filter((line) => line.includes(needle));
@@ -144,6 +145,28 @@ test('Terraform mints only the ownerless session key, and never the DSN', () => 
   const minted = lines(secretsTf, 'resource "random_password"');
   assert.equal(minted.length, 1, 'exactly one random_password: a minted third-party key is permanently invalid');
   assert.doesNotMatch(secretsTf, /google_secret_manager_secret_version"?\s+\w*database/);
+});
+
+// The example file is the interface an operator copies, and nothing applied the
+// root before discovering it was wrong: it named `.../ai-fleet/ai-fleet`, but
+// `ai-fleet` is an Artifact Registry repository NAME inside project adlc-9e72f, so
+// the path it advertises pulls nothing. An example that fails its own root's
+// validation is worse than no example.
+test('the tfvars example is a path that actually resolves', () => {
+  assert.match(tfvarsExample, /project_id\s*=\s*"adlc-9e72f"/);
+  assert.match(tfvarsExample, /image_repository\s*=\s*"asia-south1-docker\.pkg\.dev\/adlc-9e72f\/ai-fleet"/);
+  assert.doesNotMatch(tfvarsExample, /pkg\.dev\/ai-fleet\/ai-fleet/, 'the registry repo name is not a project id');
+});
+
+// config.ts's FLEXPRICE_ENVIRONMENT_ID reaches the kind ConfigMap as the all-zeros
+// placeholder, and the placeholder is a well-formed UUID: the old shape-only
+// validation accepted it, so the stack booted, passed every precondition, and
+// billed into an environment that does not exist. The literal is therefore the
+// contract, in both files.
+test('the all-zeros placeholder is rejected rather than merely shape-checked', () => {
+  assert.match(varsTf, /lower\(var\.flexprice_environment_id\)\s*!=\s*"00000000-0000-0000-0000-000000000000"/);
+  assert.doesNotMatch(tfvarsExample, /flexprice_environment_id\s*=\s*"00000000/,
+    'an example cannot carry a value the validation refuses');
 });
 
 test('every config.ts req() has a home in this root', () => {
