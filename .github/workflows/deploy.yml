@@ -1347,15 +1347,16 @@ jobs:
           # and so the rollback (false) is a repo variable instead of an edit here.
           SUBSTRATE_FRONT_INTERNAL: ${{ vars.SUBSTRATE_FRONT_INTERNAL }}
           SUBSTRATE_FRONT_HOST: ${{ vars.SUBSTRATE_FRONT_HOST }}
-          SUBSTRATE_ACME_ZONE: ${{ vars.SUBSTRATE_ACME_ZONE }}
-          # The DNS-01 interlock. Terraform cannot read a parent zone's NS records, so
-          # substrate.tf refuses the internal front's address until an operator asserts
-          # the delegation of _acme-challenge.<substrate_ingress_hostname>. Unset here
-          # keeps it at false, which is right for a stack that has not cut over; once it
-          # has, this stays set to true, because the assertion is a fact about the DNS
-          # host rather than a one-time input. It is forwarded from a repo variable so a
-          # reconcile cannot flip a cut-over front back to refusing its own plan.
-          SUBSTRATE_ACME_DELEGATED: ${{ vars.SUBSTRATE_ACME_DELEGATED }}
+          # The manual-prerequisite interlock. This root publishes no DNS record and no
+          # Certificate for an internal front, so substrate.tf refuses the internal
+          # address until an operator asserts that the hostname already answers with the
+          # VIP and that TLS Secret substrate-server-external-tls exists in ate-system.
+          # Unset here keeps it at false, which is right for a stack that has not cut
+          # over; once it has, this stays set to true, because the assertion describes a
+          # DNS answer and a Secret rather than a one-time input. It is forwarded from a
+          # repo variable so a reconcile cannot flip a cut-over front back to refusing its
+          # own plan.
+          SUBSTRATE_FRONT_DNS_TLS_READY: ${{ vars.SUBSTRATE_FRONT_DNS_TLS_READY }}
           SUBSTRATE_LIVE_MIN: ${{ steps.bounds.outputs.smin }}
           SUBSTRATE_LIVE_MAX: ${{ steps.bounds.outputs.smax }}
           # Workflow publishing is opt-in the same way, and it needs a CI path for
@@ -1393,8 +1394,7 @@ jobs:
           [ -n "$SUBSTRATE_CONTROL_PLANE_PUBLIC" ] && substrate_args+=(-var="substrate_control_plane_public=$SUBSTRATE_CONTROL_PLANE_PUBLIC")
           [ -n "$SUBSTRATE_FRONT_INTERNAL" ]   && substrate_args+=(-var="substrate_front_internal=$SUBSTRATE_FRONT_INTERNAL")
           [ -n "$SUBSTRATE_FRONT_HOST" ]       && substrate_args+=(-var="substrate_front_host=$SUBSTRATE_FRONT_HOST")
-          [ -n "$SUBSTRATE_ACME_ZONE" ]        && substrate_args+=(-var="substrate_acme_zone=$SUBSTRATE_ACME_ZONE")
-          [ -n "$SUBSTRATE_ACME_DELEGATED" ]   && substrate_args+=(-var="substrate_acme_delegated=$SUBSTRATE_ACME_DELEGATED")
+          [ -n "$SUBSTRATE_FRONT_DNS_TLS_READY" ] && substrate_args+=(-var="substrate_front_dns_tls_ready=$SUBSTRATE_FRONT_DNS_TLS_READY")
           [ -n "$SUBSTRATE_LIVE_MIN" ]         && substrate_args+=(-var="substrate_min_nodes=$SUBSTRATE_LIVE_MIN")
           [ -n "$SUBSTRATE_LIVE_MAX" ]         && substrate_args+=(-var="substrate_max_nodes=$SUBSTRATE_LIVE_MAX")
           # Empty leaves both fronts switches at the module default (false), which is what

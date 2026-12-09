@@ -16,19 +16,22 @@
 //      release of substrate-ip plus a create of substrate-ip-internal, so the old
 //      public address is gone and not recoverable — which makes the default a
 //      decision, not a convenience.
-//   2. An internal VIP has no public path, so HTTP-01 dies with it. A front that is
-//      internal but still issued by an HTTP-01 ClusterIssuer has no certificate and
-//      no data plane (Programmed=False, AddressNotAssigned), and the only symptom is
-//      a hostname that stops answering. dns01.tf is the other half of the switch.
-//   3. The DNS-01 challenge must be delegable at the DNS host, which lives outside
-//      this repo. Terraform cannot read a parent zone's NS records, so
-//      substrate_acme_delegated is the operator's assertion — and it has to be false
-//      by default, because "default true" plus a missing delegation is a guaranteed
-//      outage rather than a guarded one.
-//   4. The front's hostname keeps its public A record (this change does not own that
-//      DNS host), so VPC clients need a private answer. A shadow zone that is wider
-//      than the one hostname turns Cloud DNS into an outage for every other name in
-//      the suffix.
+//   2. An internal front has no issuer this root may use. HTTP-01 dies with the
+//      port-80 listener, and DNS-01 needs a Cloud DNS zone for cert-manager to write
+//      the challenge TXT into — which this root does not manage. So the branch ships
+//      NO Certificate and the TLS Secret is the operator's, and a front that quietly
+//      kept `letsencrypt-prod` would read healthy for one renewal cycle and then serve
+//      an expired certificate.
+//   3. Resolution is the operator's too. Nothing here publishes a record for the
+//      hostname, so the public answer keeps pointing at the released substrate-ip
+//      until somebody changes it. substrate_front_dns_tls_ready is the assertion that
+//      both the DNS answer and the Secret exist — and it has to default false, because
+//      "default true" plus a missing manual step is a guaranteed outage rather than a
+//      guarded one.
+//   4. Every DNS-adjacent resource this root does own stays owned by its own switch:
+//      the opt-in fleet_internal zone and the `dns.googleapis.com` gate must not grow a
+//      second, front-shaped reason to exist, and no solver identity, key, or issuer may
+//      come back with the front.
 //
 // The failure mode for all four is identical and it is the reason this file exists:
 // `terraform apply` reports success, every pod is Running, and the front does not
@@ -45,13 +48,15 @@ const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
 const gke = (name) => read(GKE_DIR, name);
 
 const substrateTf = gke('substrate.tf');
-const dns01Tf = gke('dns01.tf');
 const networkTf = gke('network.tf');
 const helmTf = gke('helm_components.tf');
 const gkeVars = gke('variables.tf');
 const gkeOutputs = gke('outputs.tf');
 const tfvars = gke('terraform.tfvars.example');
 const deploy = read('.github', 'workflows', 'deploy.yml');
+const preflight = read('.github', 'workflows', 'substrate-control-plane.yml');
+const bootstrap = read('deploy', 'gcp', 'bootstrap.sh');
+const gkeTf = fs.readdirSync(path.join(ROOT, GKE_DIR)).filter((f) => f.endsWith('.tf'));
 
 /** Body of `variable "<name>" { … }` from the GKE root's variables.tf. */
 function gkeVarBlock(name) {
@@ -153,29 +158,37 @@ test('the data-plane Service is declared Internal, Regional, and never globally 
   // Global access would advertise the unauthenticated ateapi route to every peered or
   // attached network. Not even `= "false"`: an unknown annotation is silently ignored,
   // which reads as a decision nobody made rather than one that was refused.
-  for (const file of [substrateTf, dns01Tf, networkTf, helmTf]) {
-    assert.doesNotMatch(file, /internal-load-balancer-allow-global-access\s*[=:]/,
-      'an internal LB was given cross-network reach — the control-plane route has no caller authentication');
+  for (const name of gkeTf) {
+    assert.doesNotMatch(gke(name), /internal-load-balancer-allow-global-access\s*[=:]/,
+      `${name} gives an internal LB cross-network reach — the control-plane route has no caller authentication`);
   }
 });
 
 // ---------------------------------------------------------------------------
-// 3. Issuance follows the address, or the front has no certificate.
+// 3. Issuance does NOT follow the address: the internal front has no issuer.
 // ---------------------------------------------------------------------------
 
-test('the certificate follows the front: DNS-01 when internal, HTTP-01 when external', () => {
-  assert.match(
-    substrateTf,
-    /substrate_front_cert_issuer = local\.substrate_front_internal_enabled \? "letsencrypt-dns01" : "letsencrypt-prod"/,
-  );
+test('no Certificate is created for an internal front, and HTTP-01 stays the only issuer', () => {
   const cert = /resource "kubectl_manifest" "substrate_certificate" \{([\s\S]*?)\n\}/.exec(substrateTf);
   assert.ok(cert, 'the substrate Certificate resource is gone');
-  assert.match(cert[1], /name: \$\{local\.substrate_front_cert_issuer\}/,
-    'a hardcoded issuerRef is how an internal front ends up with an unreachable HTTP-01 challenge');
-  assert.doesNotMatch(cert[1], /name: letsencrypt-(prod|staging|dns01)$\n/m, 'the issuer must come from the local');
-  // The DNS-01 issuer has to exist before the Certificate is applied, or the first
-  // reconcile of a cut-over front sits Pending on an issuerRef that resolves to nothing.
-  assert.match(cert[1], /kubectl_manifest\.letsencrypt_dns01/);
+  assert.match(
+    countOf(substrateTf, 'kubectl_manifest" "substrate_certificate'),
+    /local\.substrate_front_enabled && !local\.substrate_front_internal_enabled \? 1 : 0/,
+    'a Certificate on the internal branch is an Order that can never validate, and the issuer it would name cannot reach the front',
+  );
+  // Only one issuer is left for the Certificate that does exist. An `issuerRef` that
+  // came from a local choosing between two would be the seam a DNS-01 issuer creeps
+  // back in through, and there is nothing on this branch for it to validate against.
+  assert.match(cert[1], /name: letsencrypt-prod/, 'the public front still issues by HTTP-01');
+  assert.doesNotMatch(cert[1], /\$\{local\./, 'no issuer-selection local may survive on this field');
+  assert.doesNotMatch(substrateTf, /substrate_front_cert_issuer/);
+  assert.doesNotMatch(substrateTf, /letsencrypt-dns01|dns01\.tf/);
+  // The Gateway reads the Secret by name on both branches, so the name is the contract
+  // between Terraform and whatever the operator creates.
+  assert.match(cert[1], /secretName: substrate-server-external-tls/);
+  const listeners = /substrate_front_listeners = concat\(([\s\S]*?)\n  \)/.exec(substrateTf);
+  assert.match(listeners[1], /certificateRefs = \[\{ name = "substrate-server-external-tls" \}\]/,
+    'the listener must reference the Secret the operator is asked to create, not a name only the Certificate knows');
 });
 
 test('the retired port-80 listener leaves, and takes its parentRef with it', () => {
@@ -202,80 +215,71 @@ test('the retired port-80 listener leaves, and takes its parentRef with it', () 
 });
 
 // ---------------------------------------------------------------------------
-// 4. DNS: the private answer, and the public challenge.
+// 4. No DNS is managed for the front, on either branch.
 // ---------------------------------------------------------------------------
 
-test('the shadow zone is one label wide and answers only the front', () => {
+test('the root creates no Cloud DNS resource, solver identity, or DNS-01 issuer for the front', () => {
+  // The point of the whole section: DNS resolution and the certificate are the
+  // operator's. Each of these would be a silent re-entry of the automation this
+  // change deliberately does not have — and each arrives with a grant (dns.admin,
+  // workloadIdentityUser) and a secret path that nobody owns here.
+  for (const name of gkeTf) {
+    const file = gke(name);
+    assert.doesNotMatch(file, /google_dns_managed_zone" "substrate/, `${name} creates a front zone`);
+    assert.doesNotMatch(file, /google_dns_record_set" "substrate/, `${name} publishes a front record`);
+    assert.doesNotMatch(file, /substrate_acme|substrate_front_shadow/, `${name} still names the removed front DNS`);
+    assert.doesNotMatch(file, /letsencrypt-dns01|hostedZoneName/, `${name} carries a DNS-01 issuer`);
+    assert.doesNotMatch(file, /cert_manager_dns01|iam\.gke\.io\/gcp-service-account/, `${name} binds a solver identity`);
+  }
+  // The design record for that automation is gone, not merely unreferenced: a stale file
+  // is the cheapest way for the next reader to reinstate it.
+  assert.equal(fs.existsSync(path.join(ROOT, GKE_DIR, 'dns01.tf')), false, 'dns01.tf still exists');
+  // And the chart's ServiceAccount carries no annotation, so the Helm release is
+  // byte-identical to the one that predates this change.
+  assert.doesNotMatch(helmTf, /serviceAccount = \{/);
+  // Cloud DNS stays gated on the zone that needs it. Widening that disjunction to the
+  // front would be a project-wide API enablement for a resource nothing creates.
+  assert.match(networkTf, /\], var\.internal_dns_enabled \? \["dns\.googleapis\.com"\] : \[\]\)/);
+  assert.doesNotMatch(networkTf, /substrate_front_internal_enabled/);
   assert.equal(
-    countOf(networkTf, 'google_dns_managed_zone" "substrate_front_shadow'),
-    'local.substrate_front_internal_enabled ? 1 : 0',
+    (networkTf.match(/^resource "google_dns_managed_zone"/gm) || []).length, 1,
+    'exactly one zone belongs in this root: the opt-in fleet_internal one',
   );
-  const zone = /resource "google_dns_managed_zone" "substrate_front_shadow" \{([\s\S]*?)\n\s*depends_on/.exec(networkTf);
-  assert.ok(zone, 'the private shadow zone is missing');
-  assert.match(zone[1], /dns_name      = "\$\{var\.substrate_ingress_hostname\}\."/);
-  assert.match(zone[1], /visibility    = "private"/);
-  // An apex zone (archagentix.com.) is authoritative for its whole suffix inside the
-  // bound network, so it would answer NXDOMAIN for the platform origin and every other
-  // name a VPC client resolves. One label, one record.
-  assert.doesNotMatch(zone[1], /dns_name\s+= "\$\{var\.(domain|apex|parent)/);
-  assert.doesNotMatch(zone[1], /internal_dns_suffix/, 'the front must not be folded into the fleet-internal zone');
-  const record = /resource "google_dns_record_set" "substrate_front_shadow" \{([\s\S]*?)\n\s*depends_on/.exec(networkTf);
-  assert.ok(record, 'the shadow A record is missing');
-  assert.match(record[1], /type    = "A"/);
-  assert.match(record[1], /rrdatas = \[google_compute_address\.substrate_ip_internal\[0\]\.address\]/,
-    'the private answer must be the VIP itself, not the public address that no longer exists');
-  assert.match(record[1], /name    = "\$\{var\.substrate_ingress_hostname\}\."/);
-  // Cloud DNS is enabled with this zone, not with the cluster.
-  assert.match(networkTf, /var\.internal_dns_enabled \|\| local\.substrate_front_internal_enabled/);
+  // No DNS grant arrives with the front, either.
+  assert.doesNotMatch(bootstrap, /roles\/dns\.admin/, 'bootstrap.sh grants Cloud DNS for a root that uses none');
 });
 
-test('the DNS-01 credential is Workload Identity, never a key', () => {
-  assert.match(dns01Tf, /resource "google_service_account" "cert_manager_dns01"/);
-  assert.match(dns01Tf, /roles\/iam\.workloadIdentityUser/);
-  assert.match(dns01Tf, /serviceAccount:\$\{var\.project_id\}\.svc\.id\.goog\[cert-manager\/cert-manager\]/,
-    'the member must name the KSA cert-manager actually runs as');
-  // A key would be a secret in state under any spelling, and this root has no rotation owner.
-  assert.doesNotMatch(dns01Tf, /^resource "google_service_account_key"/m);
-  assert.doesNotMatch(dns01Tf, /private_key/, 'no private key may be rendered into a manifest or a variable');
-  // Zone-scoped, so the solver cannot reach any other zone in the project.
-  const binding = /resource "google_dns_managed_zone_iam_binding" "substrate_acme_dns_admin" \{([\s\S]*?)\n\s*depends_on/.exec(dns01Tf);
-  assert.ok(binding, 'the solver has no zone grant');
-  assert.match(binding[1], /role\s+= "roles\/dns\.admin"/);
-  assert.match(binding[1], /managed_zone = google_dns_managed_zone\.substrate_acme\[0\]\.name/);
-  // The Helm value is the half that makes the exchange legal, and it must arrive with
-  // the issuer rather than as a kubernetes_annotations read of a chart-owned object.
-  assert.match(helmTf, /annotations = local\.substrate_acme_enabled \? \{/);
-  assert.match(helmTf, /"iam\.gke\.io\/gcp-service-account" = google_service_account\.cert_manager_dns01\[0\]\.email/);
-});
-
-test('the challenge zone is public, underscore-labelled, and named not addressed', () => {
-  assert.equal(
-    countOf(dns01Tf, 'google_dns_managed_zone" "substrate_acme'),
-    'local.substrate_acme_enabled ? 1 : 0',
-  );
-  assert.match(dns01Tf, /substrate_acme_enabled = local\.substrate_front_internal_enabled/);
-  assert.match(dns01Tf, /substrate_acme_zone_dns_name = "_acme-challenge\.\$\{var\.substrate_ingress_hostname\}\."/);
-  const zone = /resource "google_dns_managed_zone" "substrate_acme" \{([\s\S]*?)\n\s*depends_on/.exec(dns01Tf);
-  assert.match(zone[1], /visibility  = "public"/, 'DNS-01 must be answerable from the public chain');
-  assert.match(zone[1], /name        = var\.substrate_acme_zone/);
-  // cert-manager's clouddns solver wants the zone NAME; the DNS name finds no zone and
-  // leaves the Certificate Pending with no event saying why.
-  assert.match(dns01Tf, /hostedZoneName: \$\{google_dns_managed_zone\.substrate_acme\[0\]\.name\}/);
-  // `hostedZoneId` is the numeric alternative and appears in this file as prose only:
-  // as a rendered field it would be a second, undocumented way to point at a zone.
-  assert.doesNotMatch(dns01Tf, /^\s*hostedZoneId\s*:/m, 'the numeric id is not what this field reads');
-  assert.doesNotMatch(dns01Tf, /hostedZoneName: \$\{[^}]*dns_name/, 'the zone DNS name is not its name');
-});
-
-test('the delegation interlock refuses the cutover until DNS is ready', () => {
-  assert.equal(gkeDefault('substrate_acme_delegated'), 'false',
-    'a true default turns an unmet prerequisite into a front with no certificate');
-  assert.equal(gkeDefault('substrate_acme_zone'), '"substrate-acme-challenge"');
-  assert.match(tfvars, /^substrate_acme_delegated   = false$/m);
-  assert.match(tfvars, /_acme-challenge\.<substrate_ingress_hostname>/);
+test('the manual prerequisite interlock defaults false and sits on the address', () => {
+  assert.equal(gkeDefault('substrate_front_dns_tls_ready'), 'false',
+    'a true default turns two unmet manual steps into a front with no DNS answer and no certificate');
+  assert.match(tfvars, /^substrate_front_dns_tls_ready = false$/m);
+  // The assertion has to name both halves, or an operator reads it as the DNS one and
+  // applies into a Gateway whose certificateRefs resolve to nothing.
+  const block = gkeVarBlock('substrate_front_dns_tls_ready');
+  assert.match(block, /substrate-server-external-tls/);
+  assert.match(block, /google_dns_managed_zone|private zone|resolver/i);
   const internal = /resource "google_compute_address" "substrate_ip_internal" \{([\s\S]*?)\n\s*depends_on/.exec(substrateTf);
-  assert.match(internal[1], /condition     = var\.substrate_acme_delegated/,
+  assert.match(internal[1], /condition     = var\.substrate_front_dns_tls_ready/,
     'the interlock must sit on the internal address, since that is the resource whose creation releases the public one');
+  // The two removed variables are absent, not merely unused: a declared variable nobody
+  // reads is how a cutover gets driven from the wrong switch.
+  assert.doesNotMatch(gkeVars, /variable "substrate_acme_(zone|delegated)"/);
+  assert.doesNotMatch(tfvars, /substrate_acme_/);
+});
+
+// ---------------------------------------------------------------------------
+// 4b. The preflight reads the half Terraform cannot.
+// ---------------------------------------------------------------------------
+
+test('the preflight checks the TLS Secret instead of a DNS delegation it cannot grant', () => {
+  assert.match(preflight, /check "internal front TLS Secret"/);
+  assert.match(preflight, /kubectl -n ate-system get secret substrate-server-external-tls/);
+  // It must stay gated: with the public front this check would report a Secret that
+  // cert-manager creates on its own, and FAIL the run for nothing.
+  assert.match(preflight, /SUBSTRATE_FRONT_INTERNAL:-true/);
+  assert.doesNotMatch(preflight, /dns\.managedZones|resourceRecordSets|dig \+short NS/,
+    'the preflight no longer has any business asserting Cloud DNS reach');
+  assert.doesNotMatch(deploy, /SUBSTRATE_ACME_(ZONE|DELEGATED)/, 'deploy.yml still threads a removed variable');
 });
 
 // ---------------------------------------------------------------------------
@@ -289,9 +293,12 @@ test('the outputs never name one branch, and the DNS instruction changes with th
   assert.doesNotMatch(ip[1], /google_compute_address\.substrate_ip\[0\]/);
   const dns = /output "substrate_ingress_dns" \{([\s\S]*?)\n\}/.exec(gkeOutputs);
   assert.match(dns[1], /local\.substrate_front_internal_enabled/);
-  // With the front internal there is no record to create, and a stale public A record is
-  // actively wrong: it points at a released address.
-  assert.match(dns[1], /Do NOT create or repoint a public A record/);
+  // The output is the only place the apply tells the operator what they owe, so it names
+  // the two manual steps and the flag that asserts them. A stale public A record is the
+  // specific trap: it points at a released address and reads as a working front.
+  assert.match(dns[1], /substrate_front_dns_tls_ready/);
+  assert.match(dns[1], /substrate-server-external-tls/);
+  assert.match(dns[1], /Do NOT leave a public A record/);
   // The URL is unchanged by the cutover, and that is the point of keeping the hostname.
   const url = /output "substrate_ingress_url" \{([\s\S]*?)\n\}/.exec(gkeOutputs);
   assert.match(url[1], /"https:\/\/\$\{var\.substrate_ingress_hostname\}"/);
@@ -306,18 +313,18 @@ test('deploy.yml threads the front switches from repo variables with no fallback
   for (const [envKey, tfVar] of [
     ['SUBSTRATE_FRONT_INTERNAL', 'substrate_front_internal'],
     ['SUBSTRATE_FRONT_HOST', 'substrate_front_host'],
-    ['SUBSTRATE_ACME_ZONE', 'substrate_acme_zone'],
-    ['SUBSTRATE_ACME_DELEGATED', 'substrate_acme_delegated'],
+    ['SUBSTRATE_FRONT_DNS_TLS_READY', 'substrate_front_dns_tls_ready'],
   ]) {
     const binding = envBinding(deploy, envKey);
     assert.ok(binding, `${tfVar} has no repo variable in deploy.yml, so the pattern stays dark`);
     assert.match(deploy, new RegExp(`-var="${tfVar}=\\$\\{?${envKey}`), `${tfVar} is never passed to terraform`);
     // A fallback would decide the cutover on every apply, including the ones nobody reads,
-    // and the delegation assertion especially must never be supplied for an operator.
+    // and the manual-prerequisite assertion especially must never be supplied for an
+    // operator: it is a statement about DNS and a Secret nobody in CI has touched.
     assert.equal(binding.fallback, undefined, `deploy.yml supplies a ${envKey} fallback`);
   }
   assert.doesNotMatch(deploy, /substrate_front_internal=false/, 'CI must not force the public front back on');
-  assert.doesNotMatch(deploy, /substrate_acme_delegated=true/, 'CI must not assert a DNS delegation nobody verified');
+  assert.doesNotMatch(deploy, /substrate_front_dns_tls_ready=true/, 'CI must not assert manual steps nobody verified');
 });
 
 // ---------------------------------------------------------------------------
@@ -338,17 +345,34 @@ test('the operator-facing docs describe the internal front, not the public one',
     'terraform-substrate-gke/README.md': gke('README.md'),
     'terraform-substrate-gke/APPLY.md': gke('APPLY.md'),
   };
-  for (const [name, text] of Object.entries(docs)) {
-    assert.match(text, /substrate-ip-internal|substrate_front_internal|SUBSTRATE_FRONT_INTERNAL/, `${name} never mentions the internal front`);
+  const operatorDocs = ['docs/SUBSTRATE_STATUS.md', 'docs/SUBSTRATE_INTEGRATION.md', 'docs/GCP_DEPLOY.md',
+    'CLAUDE.md', 'terraform-substrate-gke/README.md', 'terraform-substrate-gke/APPLY.md'];
+  for (const name of operatorDocs) {
+    assert.match(docs[name], /substrate-ip-internal|substrate_front_internal|SUBSTRATE_FRONT_INTERNAL/, `${name} never mentions the internal front`);
+    // An operator-facing doc that still points at dns01.tf or a DNS-01 issuer tells the
+    // reader to wait for an automation that no longer exists.
+    assert.doesNotMatch(docs[name], /dns01\.tf|letsencrypt-dns01|substrate_acme_|SUBSTRATE_ACME_/, `${name} still describes the removed DNS-01 path`);
   }
+  // The design record is the exception, and only because it says so: it keeps the declined
+  // DNS-01 design struck through as history, so the deletion is reviewable. It must name the
+  // replacement variable and carry the banner that marks the old text as not-shipped.
+  const record = docs['docs/SUBSTRATE_INTERNAL_FRONT.md'];
+  assert.match(record, /SUPERSEDED/);
+  assert.match(record, /~~[^~]*(dns01|challenge zone|substrate_acme)[^~]*~~/);
+  assert.match(record, /substrate_front_dns_tls_ready/);
   // The design record was written before the code existed and said so; that banner is
   // now the false half of it.
-  assert.doesNotMatch(docs['docs/SUBSTRATE_INTERNAL_FRONT.md'], /not an applied change/);
-  // APPLY.md is the one an operator follows on the day. It must carry the delegation
+  assert.doesNotMatch(record, /not an applied change/);
+  // APPLY.md is the one an operator follows on the day. It must carry the manual-prerequisite
   // gate, and the A-record instruction must be readable as the rollback branch.
-  assert.match(docs['terraform-substrate-gke/APPLY.md'], /substrate_acme_delegated/);
-  assert.match(docs['terraform-substrate-gke/APPLY.md'], /no A record to create/);
-  assert.match(docs['CLAUDE.md'], /DNS-01/, 'CLAUDE.md must name the issuer the renewal depends on');
+  for (const name of ['docs/GCP_DEPLOY.md', 'docs/SUBSTRATE_INTEGRATION.md', 'terraform-substrate-gke/APPLY.md']) {
+    assert.match(docs[name], /substrate_front_dns_tls_ready|SUBSTRATE_FRONT_DNS_TLS_READY/,
+      `${name} tells the operator to cut over without naming the interlock that gates it`);
+  }
+  assert.match(docs['terraform-substrate-gke/APPLY.md'], /no\n`Certificate` is created at all|no `Certificate` is created at all/);
+  assert.match(docs['CLAUDE.md'], /substrate-server-external-tls|TLS Secret/i,
+    'CLAUDE.md must say the certificate is the operator\'s on this branch');
+  assert.match(docs['CLAUDE.md'], /no DNS-01|not a public IP|internal VIP/i);
 });
 
 // ---------------------------------------------------------------------------
@@ -365,7 +389,7 @@ test('the operator-facing docs describe the internal front, not the public one',
 // passes (it never parses the string), and the failure appears as an invalid manifest
 // at apply time — mid-cutover, on the resource that carries the front.
 test('indent() inside a heredoc matches the stripped column of its own line', () => {
-  const files = ['substrate.tf', 'dns01.tf', 'helm_components.tf', 'agentgateway.tf', 'internal_fronts.tf', 'network.tf'];
+  const files = ['substrate.tf', 'helm_components.tf', 'agentgateway.tf', 'internal_fronts.tf', 'network.tf'];
   let checked = 0;
   for (const name of files) {
     const file = path.join(ROOT, GKE_DIR, name);
@@ -399,5 +423,5 @@ test('indent() inside a heredoc matches the stripped column of its own line', ()
       i = j;
     }
   }
-  assert.ok(checked >= 4, `expected the front's own indent() sites plus the two ACME issuers, checked ${checked}`);
+  assert.ok(checked >= 4, `expected the front's own indent() sites plus the two HTTP-01 issuers, checked ${checked}`);
 });

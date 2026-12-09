@@ -4,13 +4,7 @@
 
 locals {
   # Cloud DNS arrives with the zone that needs it rather than with the cluster: enabling an
-  # API is a project-wide side effect that outlives a destroy of this root. Two zones need it
-  # now — the opt-in fleet_internal zone, and the substrate front's pair (the private shadow
-  # zone below and the public ACME challenge zone in dns01.tf), which arrive together with
-  # substrate_front_internal. The disjunction is load-bearing: gated on internal_dns_enabled
-  # alone, a deployment that internalizes the front but never opted into fleet-internal DNS —
-  # which is this project's live state — plans a zone create against an API that is not
-  # enabled, and the failure names neither variable.
+  # API is a project-wide side effect that outlives a destroy of this root.
   required_apis = concat([
     "container.googleapis.com",
     "compute.googleapis.com",
@@ -18,7 +12,7 @@ locals {
     "cloudresourcemanager.googleapis.com",
     "iam.googleapis.com",
     "iamcredentials.googleapis.com",
-  ], (var.internal_dns_enabled || local.substrate_front_internal_enabled) ? ["dns.googleapis.com"] : [])
+  ], var.internal_dns_enabled ? ["dns.googleapis.com"] : [])
 }
 
 resource "google_project_service" "required_apis" {
@@ -127,64 +121,6 @@ resource "google_dns_managed_zone" "fleet_internal" {
   }
 
   depends_on = [google_project_service.required_apis]
-}
-
-# ---------------------------------------------------------------------------
-# The substrate front's private shadow of its own hostname
-# ---------------------------------------------------------------------------
-# The front keeps the hostname it already has — so SUBSTRATE_URL and
-# SUBSTRATE_INGRESS_URL do not change — but resolves it to the internal VIP for
-# every client inside the VPC. A Cloud Run instance on Direct VPC egress asks the
-# subnetwork resolver (169.254.169.164), and a private zone's answer wins over the
-# public one for clients in the bound network. Without it the edge dials whatever
-# the public record says, which after the cutover is a released IP.
-#
-# The record at the DNS host is deliberately left alone: this zone shadows it, it
-# does not replace it. See docs/SUBSTRATE_INTERNAL_FRONT.md §"The shadow zone must
-# be one label wide" for why the public A record going stale is the lesser problem.
-#
-# ONE LABEL WIDE, never the apex. A private zone is authoritative for its ENTIRE
-# suffix inside the bound network, so a zone for archagentix.com. would answer
-# NXDOMAIN to every VPC client for app.archagentix.com — the platform origin that
-# fleet_bff_allowed_origins expects — and for anything the actor egress path
-# resolves. One label, one record, no collateral.
-#
-# This is NOT a reuse of fleet_internal above: that zone publishes
-# var.internal_dns_suffix (fleet.internal.), and pointing the substrate front at it
-# would rename every consumer URL for no benefit.
-resource "google_dns_managed_zone" "substrate_front_shadow" {
-  count = local.substrate_front_internal_enabled ? 1 : 0
-
-  project       = var.project_id
-  name          = "substrate-front-shadow"
-  dns_name      = "${var.substrate_ingress_hostname}."
-  visibility    = "private"
-  description   = "Private answer for ${var.substrate_ingress_hostname} -> the internal front VIP. One label wide; an apex zone here would shadow every other name in the suffix for VPC clients."
-  force_destroy = true
-
-  private_visibility_config {
-    networks {
-      # Same pre-existing-VPC reasoning as fleet_internal above.
-      network_url = "https://www.googleapis.com/compute/v1/projects/${var.project_id}/global/networks/${var.vpc_name}"
-    }
-  }
-
-  depends_on = [google_project_service.required_apis]
-}
-
-resource "google_dns_record_set" "substrate_front_shadow" {
-  count = local.substrate_front_internal_enabled ? 1 : 0
-
-  project      = var.project_id
-  managed_zone = google_dns_managed_zone.substrate_front_shadow[0].name
-  # The trailing dot makes this the zone's own apex and stops the API appending the
-  # zone name to a value that already is it.
-  name    = "${var.substrate_ingress_hostname}."
-  type    = "A"
-  ttl     = 300
-  rrdatas = [google_compute_address.substrate_ip_internal[0].address]
-
-  depends_on = [google_dns_managed_zone.substrate_front_shadow]
 }
 # ---------------------------------------------------------------------------
 

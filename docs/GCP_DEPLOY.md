@@ -824,35 +824,39 @@ the VPC, and a Cloud Run instance only reaches it over Direct VPC egress — so 
 `VPC_NETWORK`/`VPC_SUBNET` names gain a third switch:
 
 ```bash
-# 1. in deploy/gcp/terraform-substrate-gke — the front's address, and its DNS prerequisite
-gh variable set SUBSTRATE_FRONT_INTERNAL --body "true"      # module default; set it so a reconcile cannot forget it
-gh variable set SUBSTRATE_ACME_DELEGATED --body "true"      # ONLY after the NS delegation below answers
-#    dig +short NS _acme-challenge.$(gh variable get SUBSTRATE_INGRESS_HOSTNAME)
+# 1. in deploy/gcp/terraform-substrate-gke — the front's address, and its two manual prerequisites
+gh variable set SUBSTRATE_FRONT_INTERNAL    --body "true"   # module default; set it so a reconcile cannot forget it
+gh variable set SUBSTRATE_FRONT_HOST        --body "21"     # the carve host that becomes the VIP
+gh variable set SUBSTRATE_FRONT_DNS_TLS_READY --body "true" # ONLY after you resolved the name AND placed the TLS Secret
+#    getent hosts $(gh variable get SUBSTRATE_INGRESS_HOSTNAME)   # from inside the VPC: 10.10.0.21
+#    kubectl -n ate-system get secret substrate-server-external-tls
 # 2. the route to it, in the root stack:
-gh variable set SUBSTRATE_VPC_EGRESS_ENABLED --body "true"  # default: unset = false
+gh variable set SUBSTRATE_VPC_EGRESS_ENABLED  --body "true" # default: unset = false
 ```
 
 - **Both halves or neither**, and they are in different roots, so nothing in a plan links them.
   `SUBSTRATE_VPC_EGRESS_ENABLED=true` with the front still public is a harmless extra
-  attachment. The reverse — front internal, egress off — is the trap: the name resolves (to the
-  private shadow zone's answer) and the connection never completes. The orchestrator's actor
+  attachment. The reverse — front internal, egress off — is the trap: the name resolves (to whatever
+  answer you wrote for it) and the connection never completes. The orchestrator's actor
   dispatch fails closed, which reads as an application bug rather than a missing route.
 - **It is not the telemetry switch.** `TELEMETRY_VPC_EGRESS_ENABLED` meters actor sessions; this
   one dispatches actors. The orchestrator needs either or both and joins the VPC once
   (`local.orchestrator_vpc_access` is the union); billing stays keyed on telemetry alone, so
   turning off the metrics plane cannot unroute a run.
-- **`SUBSTRATE_ACME_DELEGATED` is an assertion, not a feature flag.** Terraform cannot read the
-  parent zone's NS records, so it refuses the internal address until an operator states the
-  delegation exists — and the same plan releases `substrate-ip`, which is not recoverable. It
-  stays `true` afterwards: the fact does not un-happen between reconciles.
+- **`SUBSTRATE_FRONT_DNS_TLS_READY` is an assertion, not a feature flag.** Terraform creates no Cloud
+  DNS record and no `Certificate` for the internal front, so it can neither read the name nor mint the
+  leaf; it refuses the internal address until an operator states that both are in place — and the same
+  plan releases `substrate-ip`, which is not recoverable. It
+  stays `true` afterwards: the fact does not un-happen between reconciles. What does change is the
+  certificate's expiry date, so record `notAfter` from the Secret and renew it by hand.
 - **A wrong `VPC_NETWORK`/`VPC_SUBNET` fails the plan** on each of the three services
   (`substrate-internal-front.test.js` and `gateway-vpc-egress.test.js`), because an empty pair
   with the flag on otherwise deploys a service that keeps its old routing and reads as switched
   on.
 
-[SUBSTRATE_INTERNAL_FRONT.md](SUBSTRATE_INTERNAL_FRONT.md) is the record of the cutover: what the
-two zones are for, why the credential is Workload Identity, and what `deploy/gcp/bootstrap.sh`
-must grant before the first internal-front apply.
+[SUBSTRATE_INTERNAL_FRONT.md](SUBSTRATE_INTERNAL_FRONT.md) is the record of the cutover: why the front
+has no issuer this root can use, which two artifacts moved to the operator, and what the apply outputs
+tell you to place.
 
 ## Observability and alerting (`observability.tf`)
 

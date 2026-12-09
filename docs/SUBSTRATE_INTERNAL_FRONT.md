@@ -8,23 +8,31 @@ asia-south1-a`, from the live cluster plus `main` at `1fdf7e22`, and it still st
 
 ## As implemented
 
-Four decisions moved between that record and the code. Each is stated with what it changes below.
+Five decisions moved between that record and the code. Each is stated with what it changes below.
 
 | The doc assumed | What shipped | Why |
 | --- | --- | --- |
-| the credential is a **service-account key**; Workload Identity was ruled out because "this cluster has no Workload Identity" (§DNS-01, cost 2) | **Workload Identity** on the cert-manager KSA (`dns01.tf`), no key anywhere | that premise was wrong: `gcloud container clusters describe substrate-multitenant --zone asia-south1-a --format="json(workloadIdentityConfig)"` returns `adlc-9e72f.svc.id.goog`, and every node pool runs `--workload-metadata=GKE_METADATA`. `gke.tf` declares both, so this is a check and not a migration — and a key in state needs a rotation owner nobody has here. §DNS-01's cost-2 paragraph is superseded; its cost-1 (NS delegation) is not. |
-| Step 1 → Step 3, **two applies**, internal built alongside public and proven first | **one cutover**: `substrate_front_internal` defaults **true**, so the next apply releases `substrate-ip` and creates `substrate-ip-internal` | the operator asked for the cutover rather than a rehearsal, and the two resources are mutually exclusive by count-gate, so the parallel-front state was never written. The *reason* for staging — no verification before the public IP goes — is instead carried by `substrate_acme_delegated`: the plan refuses the internal address until the NS delegation is asserted. Step 0 below stays the recommended pre-flight; it is no longer enforced by the code. |
+| the credential is a **service-account key**; Workload Identity was ruled out because "this cluster has no Workload Identity" (§DNS-01, cost 2) | **neither** — there is no DNS-01 issuer, no challenge zone, and no solver identity. `dns01.tf` was written and then deleted, and the TLS Secret is the operator's | the operator took DNS configuration out of scope, and DNS-01 is made of DNS: cert-manager writes the challenge TXT into a Cloud DNS zone, so with no zone in this root there is no validation path for a front that has no reachable port 80 either. (The record's cost-2 premise was also wrong on its own terms — `gcloud container clusters describe substrate-multitenant --zone asia-south1-a --format="json(workloadIdentityConfig)"` returns `adlc-9e72f.svc.id.goog` with `--workload-metadata=GKE_METADATA` on every pool — so the automation was buildable; it is simply not owned here. §DNS-01 below is superseded whole, cost 1 and cost 2 alike.) |
+| the front is issued automatically, so a cutover keeps TLS | the internal branch creates **no `Certificate`**, and the existing Secret survives the destroy | `substrate_certificate`'s count is `substrate_front_enabled && !substrate_front_internal_enabled`. The Secret cert-manager wrote today has no `ownerReferences` (checked 2026-12-09 against `ate-system`, where `Certificate/substrate-server-tls` is `Ready=True` and its leaf runs to 2027-02-07), so deleting the `Certificate` leaves the front serving that leaf until its own expiry instead of dropping it on the apply — which is a grace period, not a renewal path. |
+| Step 1 → Step 3, **two applies**, internal built alongside public and proven first | **one cutover**: `substrate_front_internal` defaults **true**, so the next apply releases `substrate-ip` and creates `substrate-ip-internal` | the operator asked for the cutover rather than a rehearsal, and the two resources are mutually exclusive by count-gate, so the parallel-front state was never written. The *reason* for staging — no verification before the public IP goes — is instead carried by `substrate_front_dns_tls_ready`: the plan refuses the internal address until an operator asserts the name resolves to the VIP **and** `substrate-server-external-tls` exists. Step 0 below stays the recommended pre-flight; it is no longer enforced by the code. |
 | Step 2 covers the gateway and the orchestrator | **three** callers join the VPC: orchestrator, provisioner, admin | provisioner is the workload that most needs `SUBSTRATE_URL` (its `substrate.atespace` step answers every action SKIPPED without it) and admin lists per-org actors. `substrate_vpc_egress_enabled` in the app root gates all three; the orchestrator gets a union local because it also pushes OTLP. |
-| `substrate_control_plane_public` flips false as part of this | it **stays true** on this deployment (the repo variable), and the module default stays false | nothing in this repo can serve the control plane from inside the cluster instead: `Service api` is headless, serves TLS, has no `BackendTLPolicy`, and Cloud Run cannot dial a ClusterIP. Flipping it would have removed the only working path. What *was* wrong and is fixed here is the coupling: the token-minting Role/RoleBinding were gated on that flag, so turning the route off deleted the grant underneath a Job that still ran. It is now gated on the front alone (`local.substrate_token_minter_enabled`). |
+| `substrate_control_plane_public` flips false as part of this | it **stays true** on this deployment (the repo variable), and the module default stays false | nothing in this repo can serve the control plane from inside the cluster instead: `Service api` is headless, serves TLS, has no `BackendTLSPolicy`, and Cloud Run cannot dial a ClusterIP. Flipping it would have removed the only working path. What *was* wrong and is fixed here is the coupling: the token-minting Role/RoleBinding were gated on that flag, so turning the route off deleted the grant underneath a Job that still ran. It is now gated on the front alone (`local.substrate_token_minter_enabled`). |
 
 Two things the doc left open are now closed: the front host is **21** (`16/17/19/20` belong to
 `var.internal_fronts`, `18` is unclaimed and deliberately skipped, and a `precondition` refuses a
-collision with that map), and `deploy/gcp/bootstrap.sh` gained `roles/dns.admin` for the deployer —
-without it the first internal-front apply 403s on the zone create, mid-cutover.
+collision with that map), and no Cloud DNS permission is needed at all — the root creates no zone,
+so `bootstrap.sh` grants no `roles/dns.admin` and the deployer's address role stays
+permission-scoped rather than name-scoped.
+
+What the doc did not anticipate is the debt this moves onto the operator. Two artifacts that used to
+be Terraform's are now hand-maintained, both stated by `substrate_front_dns_tls_ready`:
+
+* the **DNS answer** that points `substrate_ingress_hostname` at the VIP for VPC clients, and
+* the **TLS Secret** `substrate-server-external-tls` in `ate-system`, including its renewal.
 
 Line citations in the rest of this doc point at `main` at `1fdf7e22`, before this change. Where it matters:
-the two address resources are now `substrate.tf:326-386` (`substrate_ip` at 330, `substrate_ip_internal` at 340,
-with the selection locals at 388-420), the EnvoyProxy is `substrate.tf:453-524` with `envoyService` at 478-483,
+the two address resources are now `substrate.tf:341-388` (`substrate_ip` at 331, `substrate_ip_internal` at 341,
+with the selection locals at 390-420), the EnvoyProxy is `substrate.tf:457-500` with `envoyService` at 478-483,
 and the Gateway is rendered from `substrate_front_listeners` rather than the inline block at 390-437.
 
 Everything below is the design record, kept as written. Where the two disagree, this section wins.
@@ -198,6 +206,12 @@ apply either — keep `Local`, which is what the front runs today and what prese
 
 ## DNS-01, and the two things it costs
 
+> **SUPERSEDED — this is the design record, not the delivered change.** The diagnosis below is still
+> correct (an internal front cannot keep an HTTP-01 certificate) but the prescription was not taken: the
+> operator handles DNS configuration, so this root creates no challenge zone and no solver identity, and
+> the internal front creates **no `Certificate` at all**. Read the two costs as the reason the automation
+> was declined rather than as work to do. See "As implemented" above.
+
 An internal-only front cannot keep the current certificate. `substrate-server-tls` is a real Let's Encrypt
 cert (`issuer=C=US, O=Let's Encrypt, CN=YR1`, `CN=substrate.archagentix.com`, issued 2026-11-09, expires
 **2027-02-07**) obtained by **HTTP-01 through the port-80 listener of this very Gateway** — that is why the
@@ -205,6 +219,11 @@ listener exists, and `substrate.tf:417-423` says so: with only the HTTPS listene
 at all, and HTTP-01 "connects to port 80 of whatever the A record resolves to". Once the front has only a
 VPC VIP, Let's Encrypt cannot reach it, renewal fails, and the front serves an expired cert to every
 caller in February 2027. So hostname/issuer and LB mode must change together.
+
+That February 2027 date is the operator's deadline, not a hypothetical: the delivered change removes the
+`Certificate` that renews this leaf, and the Secret it wrote has no `ownerReferences`, so the leaf outlives
+the object that minted it. Every in-VPC caller keeps working on it until then and stops working after it,
+with no controller watching.
 
 DNS-01 is the right validation for an unreachable front, and it has two costs that are not in the Terraform:
 
@@ -229,17 +248,21 @@ DNS-01 is the right validation for an unreachable front, and it has two costs th
      updated with `--workload-metadata=GKE_METADATA`, i.e. **rebooting the gVisor worker pool and killing
      live actors**. Wrong vehicle for this change.
 
-   This doc assumed the key. The decision is recorded as open.
-
-   **Closed as Workload Identity, and cost 2's premise was false** — see "As implemented". The pool
-   migration described above is already in place cluster-wide, so the SA bound to `roles/dns.admin`
-   **on that zone only** exists (`dns01.tf`) and is reached by the cert-manager KSA rather than by a
-   key. Nothing here writes a `google_service_account_key`, and a `kubectl_manifest` holding one
-   would be the same secret in state with a different name. Cost 1 stands unchanged: Workload Identity
-   makes the solver able to *write* the zone, not able to *be asked* by Let's Encrypt, so the manual
-   NS delegation remains the one prerequisite no apply can satisfy.
+   **Neither was built.** Cost 2's premise was false — the pool migration described above is already in
+   place cluster-wide, so Workload Identity was available and a solver could have been bound to
+   `roles/dns.admin` on one zone with no key in state. It does not matter: with DNS configuration out of
+   scope there is no zone to write into, so there is no solver, no grant, and no identity
+   (`deploy/gcp/bootstrap.sh` grants no `roles/dns.admin`, and `dns.googleapis.com` stays gated on
+   `var.internal_dns_enabled` alone). Cost 1 was the deeper problem anyway — Workload Identity makes a
+   solver able to *write* a zone, not able to *be asked* by Let's Encrypt, so the NS delegation at
+   `bmctech.in` would have stayed a manual prerequisite no apply could satisfy. Both costs collapse into
+   one manual step now: the operator supplies a certificate for the hostname.
 
 ## The shadow zone must be one label wide
+
+> **SUPERSEDED — no zone is created here.** This section describes the private-zone answer that was
+> designed and then declined with the rest of DNS configuration. Its warning still applies to whoever
+> does the manual record: bind a zone to `var.vpc_name` at **one label**, never the apex.
 
 Keep the hostname `substrate.archagentix.com` and make it resolve to the VIP inside the VPC by creating a
 **private** Cloud DNS zone bound to `var.vpc_name` (`default`) whose `dns_name` is
@@ -275,10 +298,13 @@ last step.
 ## Sequence
 
 > As delivered, Steps 1 and 3 are one apply: `substrate_front_internal` **defaults true**, and the
-> precondition on `substrate_acme_delegated` replaces the "prove it before you delete it" staging that
-> Step 1 → Step 3 existed to provide. Read Step 0 as the pre-flight it still is (the DVE probe is not
-> enforced by any plan) and Step 2 as the app-root half, which shipped in the same change rather than a
-> week later. The lists below are otherwise what was written.
+> precondition on `substrate_front_dns_tls_ready` replaces the "prove it before you delete it" staging that
+> Step 1 → Step 3 existed to provide. It asserts two things Terraform cannot see and, on this branch, does
+> not create: that the hostname already answers with the VIP for VPC clients, and that
+> `substrate-server-external-tls` exists in `ate-system`. Read Step 0 as the pre-flight it still is (the DVE
+> probe is not enforced by any plan) and Step 2 as the app-root half, which shipped in the same change
+> rather than a week later. **Step 1's DNS and certificate bullets are the part that did not ship** —
+> resolution and the Secret are the operator's, so those lines read as the design that was declined.
 
 ### Step 0 — prove DVE before touching the load balancer
 
@@ -302,9 +328,11 @@ backend port is firewalled. Delete the job afterwards; it exists to answer one q
 
 In `deploy/gcp/terraform-substrate-gke/`:
 
-- `variables.tf`: `substrate_front_internal` (bool, **default false** — dark until a repo variable turns it,
-  matching every other network switch in this root), `substrate_front_host` (number, default **21**),
-  `substrate_acme_zone` (name of the public challenge zone).
+- `variables.tf`: ~~`substrate_front_internal` (bool, **default false** — dark until a repo variable turns it,
+  matching every other network switch in this root)~~ — delivered with **default true**, at the operator's
+  decision, so the next apply *is* the cutover; see "As implemented" above. `substrate_front_host` (number,
+  default **21**) landed as planned. ~~`substrate_acme_zone` (name of the public challenge zone)~~ — not
+  taken; `substrate_front_dns_tls_ready` is the variable that replaced both it and `substrate_acme_delegated`.
 - `substrate.tf`: `google_compute_address.substrate_ip_internal`, mirroring `internal_fronts.tf:55-87` —
   `subnetwork = google_compute_subnetwork.subnet.name`, `address_type = "INTERNAL"`,
   `purpose = "SHARED_LOADBALANCER_VIP"`, `address = cidrhost(local.front_ip_carve,
@@ -313,22 +341,27 @@ In `deploy/gcp/terraform-substrate-gke/`:
 - `substrate.tf`, `substrate_envoy_proxy`: select the address by `substrate_front_internal`, and when
   internal add the `Internal` + `Regional` annotations. Keep one
   `networking.gke.io/load-balancer-ip-addresses` line and keep it fed the **name**.
-- `network.tf`: the one-label private zone + `@ A` record, `force_destroy = true` (a destroy of this root is
-  a cluster teardown; the zone goes with it rather than stranding "zone is not empty").
-- new `dns01.tf`: public challenge zone, `cert-manager-dns01` SA, `roles/dns.admin` on that zone, the key
+- `network.tf`: ~~the one-label private zone + `@ A` record, `force_destroy = true`~~ — **not taken.** No
+  zone and no record are created for the front; the operator resolves the name, and the one-label warning
+  above is written for whoever does. `dns.googleapis.com` therefore stays gated on `var.internal_dns_enabled`.
+- ~~new `dns01.tf`: public challenge zone, `cert-manager-dns01` SA, `roles/dns.admin` on that zone, the key
   Secret in `cert-manager`, and a **new** `ClusterIssuer letsencrypt-dns01` with
-  `solvers[0].clouddns { project, hostedZoneName }`. Leave `letsencrypt-prod` alone — `agentgateway.tf`
-  still expects HTTP-01 if its hostname is ever set, and `local.acme_solver_parent_refs` is shared.
-- `substrate.tf`, `substrate_certificate`: `issuerRef.name` → `letsencrypt-dns01` when internal. Keep
-  `secretName = substrate-server-external-tls` (`:329`), because the Gateway's `certificateRefs` names it
-  (`:413`) and changing it mid-cutover forces a re-issue and a window with no served certificate. The name
-  becomes a misnomer; renaming is listed as follow-up, not done here.
+  `solvers[0].clouddns { project, hostedZoneName }`~~ — **not taken**, for the same reason: no zone means no
+  solver and no second issuer. `letsencrypt-prod` is untouched either way, which is the half that still
+  matters: `agentgateway.tf` expects HTTP-01 if its hostname is ever set, and
+  `local.acme_solver_parent_refs` is shared.
+- `substrate.tf`, `substrate_certificate`: instead of repointing `issuerRef.name` at a DNS-01 issuer when
+  internal, the resource is **gated off** that branch (`count = … && !local.substrate_front_internal_enabled`).
+  `secretName = substrate-server-external-tls` (`:329` of the old file) stays the name on both branches,
+  because the Gateway's `certificateRefs` names it and changing it mid-cutover forces a re-issue and a
+  window with no served certificate. On the internal branch that Secret is now created by hand, and the
+  name becomes a misnomer; renaming is listed as follow-up, not done here.
 - `outputs.tf:45-62`: `substrate_ingress_ip`, `substrate_ingress_dns`, `substrate_ingress_url` and
   `substrate_control_plane_url` must follow the selected address. `substrate_ingress_dns` currently emits
   `"A record: <host> -> <ip>"` as an instruction for a **public** record that will no longer be the answer —
   rewrite it to name the private zone, or the next operator will "fix" the public record.
-- `terraform.tfvars.example:98-108`: document the internal front, the chosen host, and the bmctech.in
-  delegation as a prerequisite rather than a footnote.
+- `terraform.tfvars.example:98-108`: document the internal front, the chosen host, and the two manual
+  prerequisites — the VPC answer for the name, and the TLS Secret — rather than a footnote.
 
 ### Step 2 — point the edge at it, and give it a route
 
@@ -352,12 +385,15 @@ In `deploy/gcp/terraform/`:
 
 ### Step 3 — retire the public half
 
-Only after Step 1's front is `Programmed=True` on the VIP, the certificate is `READY=True` **from the
-DNS-01 issuer**, and Step 0's probe reaches it by name over TLS:
+Only after Step 1's front is `Programmed=True` on the VIP, the operator's TLS Secret is serving that name, and
+Step 0's probe reaches it by name over TLS:
 
-- delete `google_compute_address.substrate_ip` and its `.address` references;
-- delete the port-80 listener (`substrate.tf:424-429`) and `substrate_http_redirect` (`:439-474`). Both
-  existed solely so HTTP-01 could reach the front (`:417-423`); every real route already pins
+- ~~delete `google_compute_address.substrate_ip` and its `.address` references~~ — **not done as a separate
+  apply**: `substrate_front_internal` defaults true, so the same plan that creates `substrate-ip-internal`
+  destroys the external address. That is the deliberate cutover a reviewer must read first.
+- delete the port-80 listener (`substrate.tf:523-528`, the `local.substrate_front_internal_enabled ? []` arm of
+  `substrate_front_listeners`) and `substrate_http_redirect` (`:559-596`). Both
+  existed solely so HTTP-01 could reach the front (`substrate.tf:505-511`); every real route already pins
   `sectionName: https`, so nothing else loses a path. Leaving them is not neutral — it is a cleartext
   listener plus a redirect route whose stated reason for existing has disappeared;
 - decide the public record at bmctech.in: delete it, or leave it with a note in `docs/GCP_DEPLOY.md` that
@@ -376,19 +412,25 @@ DNS-01 issuer**, and Step 0's probe reaches it by name over TLS:
    `kubectl -n envoy-gateway-system get svc -o wide` → `10.10.0.21`. **Read this column carefully: GKE
    prints an ILB's VIP under `EXTERNAL-IP`.** An internal front looking external is the same confusion that
    started this investigation, so record it here rather than in a screenshot someone loses.
-4. **The cert is DNS-01, not leftover HTTP-01**: `kubectl -n ate-system get certificate substrate-server-tls
-   -o jsonpath='{.spec.acme.issuerRef.name} {.status.conditions[0].reason}'` → `letsencrypt-dns01 Ready`;
-   `kubectl -n ate-system describe certificate substrate-server-tls` shows a `clouddns` solver and **no**
-   gateway HTTPRoute challenge events; `gcloud dns record-sets list --zone <acme zone>` shows no stale TXT.
-5. **Renewal actually works — the check that matters.** HTTP-01's failure was silent, so prove the loop
-   rather than the first issuance: `kubectl cert-manager renew certificate substrate-server-tls -n
-   ate-system`, wait for `Ready`, then
-   `kubectl -n ate-system get secret substrate-server-external-tls -o jsonpath='{.data.tls\.crt}' |
-   base64 -d | openssl x509 -noout -enddate` must show `notAfter` **moved forward**. A front that issues once
-   and cannot renew is worse than a plaintext one, because it fails on a date rather than on a config.
+4. **The served certificate is the internal front's, not a stale HTTP-01 leftover.** On the internal branch
+   this root creates no `Certificate`, so the check is against the Secret the operator placed:
+   `kubectl -n ate-system get secret substrate-server-external-tls -o jsonpath='{.data.tls\.crt}' | base64 -d |
+   openssl x509 -noout -subject -issuer -enddate` must name `substrate.archagentix.com`, and
+   `openssl s_client -connect 10.10.0.21:443 -servername substrate.archagentix.com </dev/null` must present
+   that same leaf. `kubectl -n ate-system get certificate` should show **no** `substrate-server-tls` after the
+   cutover apply — and the Secret should still be there, because it carries no `ownerReferences`; if the
+   Secret vanished with the `Certificate`, the operator-managed name was wrong and the Gateway now has no
+   `certificateRefs` answer.
+5. **Renewal is a calendar entry, not a controller — record the deadline.** There is nothing to `kubectl
+   cert-manager renew` here. The Let's Encrypt leaf this front inherited expires **2027-02-07**; after that date
+   a VPC client gets a TLS failure with no reconciler to blame, so the operator's runbook needs a re-issue path
+   (their own ACME client, a private CA the runners trust, or re-enabling `substrate_front_internal=false` until
+   a DNS-01 solver exists). If a DNS-01 issuer is ever built, this item becomes the loop test it was written as:
+   renew, wait for `Ready`, and prove `notAfter` **moved forward**. A front that issues once and cannot renew is
+   worse than a plaintext one, because it fails on a date rather than on a config.
 6. **Name resolution from the edge**: from the probe job, `getent hosts substrate.archagentix.com` →
-   `10.10.0.21`. SERVFAIL here means the private zone is not bound to the right network, not that the LB is
-   broken.
+   `10.10.0.21`. SERVFAIL here means the operator's answer is not bound to the right network (Cloud DNS zone →
+   `var.vpc_name`, or the `/etc/hosts` equivalent), not that the LB is broken.
 7. **Real traffic, both planes**:
    `curl -sS -X POST https://substrate.archagentix.com/internal/plan/run` → an application 401/400, not a
    connection error (proves TLS + `substrate-actors` route + `atenet-router:8444` backend resolution); and a
@@ -405,22 +447,24 @@ DNS-01 issuer**, and Step 0's probe reaches it by name over TLS:
 
 ## Rollback
 
-`substrate_front_internal=false` (or a destroy of the internal address, the annotations, and the shadow
-record) restores the public front, because Step 1 never removes it and the public address still exists until
-Step 3. Repointing `SUBSTRATE_URL` / `SUBSTRATE_INGRESS_URL` and setting the egress switches false returns
-Cloud Run to the public path. After Step 3, rollback is a re-apply plus a new public IP and a new record at
-bmctech.in — which is the reason Step 3 is a separate, deliberate apply.
+`substrate_front_internal=false` (or a destroy of the internal address and the annotations, plus whatever
+private DNS answer the operator wrote) restores the public front, because Step 1 never removes it and the
+public address still exists until Step 3. Repointing `SUBSTRATE_URL` / `SUBSTRATE_INGRESS_URL` and setting the
+egress switches false returns Cloud Run to the public path. After Step 3, rollback is a re-apply plus a new
+public IP and a new record at bmctech.in — which is the reason Step 3 is a separate, deliberate apply.
 
 **As built, only the last sentence applies.** Because the cutover ships in one apply, `substrate-ip` is
 released by the same plan that creates `substrate-ip-internal`, so rollback is always the post-Step-3 case:
 `substrate_front_internal=false` re-creates a **new** public address (`google_compute_address` with
-`address_type = "EXTERNAL"` has no `address` argument here, so the old value is not preserved) and destroys the
-`substrate-front-shadow` zone with it, which means every in-VPC client falls back to the public answer at
-bmctech.in — still the released IP until someone repoints it. Two consequences worth stating plainly: a rollback
-switches `local.substrate_front_cert_issuer` back to `letsencrypt-prod`, whose HTTP-01 solver can only answer
-through the new public front once the A record follows it, so the certificate is NotReady in that window; and
+`address_type = "EXTERNAL"` has no `address` argument here, so the old value is not preserved), which means
+every in-VPC client falls back to the public answer at bmctech.in — still the released IP until someone
+repoints it. Two consequences worth stating plainly: the `Certificate` comes back with the external branch and
+its HTTP-01 solver can only answer through the new public front once the A record follows it, so the
+certificate is NotReady in that window until the name is repointed; and
 the egress switches in the app root (`substrate_vpc_egress_enabled`) may
 stay enabled after a rollback, because dialing a public IP over the VPC is harmless where the reverse is not.
+Set `substrate_front_dns_tls_ready=true` only for the *forward* direction — it is the interlock on the internal
+address, not on the rollback, so flipping `substrate_front_internal=false` alone always works.
 
 ## Corrections this investigation forces in the docs
 
@@ -443,10 +487,16 @@ issued". Live on 2026-12-08, `dig +short A substrate.archagentix.com` returns **
 operator repointed it at bmctech.in — and `kubectl -n ate-system get certificate substrate-server-tls` is
 `READY=True` with a secret holding a Let's Encrypt chain valid to 2027-02-07. The front is serving. Worth
 recording here because the stale paragraph invites someone to "fix" a DNS record that is already correct,
-and because it is the same nameserver fact (`ns1/ns2.bmctech.in`, not Cloud DNS) that makes DNS-01 need the
-delegation described above.
+and because it is the same nameserver fact (`ns1/ns2.bmctech.in`, not Cloud DNS) that means this root has no
+issuer it can reach the name with — the reason the internal branch ships no `Certificate` and the Secret is
+operator-owned.
 
 ## Files to touch, when this is implemented
+
+Several rows below describe DNS work that was **declined** before merge — the `network.tf` shadow-zone row, the
+whole `dns01.tf` row, and the DNS halves of `variables.tf`, `terraform.tfvars.example`, the test row and the
+docs row. They are kept verbatim as the design that was written and then removed, so the deletion is
+reviewable; the "as delivered" table records what replaced them.
 
 | Path | Change |
 | --- | --- |
@@ -474,17 +524,25 @@ The table above is the plan as written; every row landed, with these deltas.
 | `substrate.tf` | plus a `substrate_front_enabled` / `substrate_front_internal_enabled` pair of derived gates and four selection locals (`substrate_front_address_name`, `_address_ip`, `_lb_annotations`, `_cert_issuer`) — the name/value asymmetry is what `substrate-ingress-config.test.js` pins, and inlining it across two branches is what made the annotation `:` become `=`. |
 | `substrate.tf` | **not in the plan**: `local.acme_solver_parent_refs` had to drop `substrate-ingress` on the internal branch. `agentgateway.tf` issues against `letsencrypt-prod`, whose http01 solver shares this list; retire the port-80 listener and leave the parentRef and the agentgateway certificate breaks on its next renewal. This is the one piece of collateral damage the design read missed. |
 | `substrate.tf` | the token-minting Role/RoleBinding move to `local.substrate_token_minter_enabled` (= the front alone). The control-plane HTTPRoute keeps its inline `&& var.substrate_control_plane_public`. |
-| `variables.tf` | plus `substrate_acme_delegated` — the interlock the precondition needs, since Terraform cannot `dig` the delegation. |
-| `dns01.tf` | no key Secret (Workload Identity instead); the `ClusterIssuer` uses `hostedZoneName` = the zone's **name**, not its DNS name. |
-| `helm_components.tf` | the KSA annotation goes in as a Helm value, not a `kubernetes_annotations` resource: the chart owns that KSA, so patching it reads an object that does not exist on a fresh cluster at plan time. |
-| `deploy/gcp/bootstrap.sh` | **not in the plan**: the deployer had no Cloud DNS permission at all, yet this root now creates two zones and writes a zone IAM policy. Granted project-level `roles/dns.admin`, because a principal may only bind a role it already holds — a narrow custom role cannot grant `dns.admin` on the challenge zone. |
+| `variables.tf` | plus **`substrate_front_dns_tls_ready`** (default **false**) — the interlock the precondition needs, replacing `substrate_acme_delegated`. Terraform cannot `dig` the name or read the Secret, so the operator asserts both. |
+| `network.tf`, `dns01.tf` | **the DNS half was written, then deleted.** No shadow zone, no challenge zone, no solver GSA, no Workload Identity binding, no `roles/dns.admin`, no second `ClusterIssuer`; `helm_components.tf` is unchanged from `main` (no KSA annotation, because there is no identity to bind). `letsencrypt-prod`/`-staging` and their `dns01`-free parentRefs are the only issuers in the root, exactly as before. |
+| `substrate.tf` | `substrate_certificate` is gated **off** the internal branch rather than repointed at a DNS-01 issuer; `local.substrate_front_cert_issuer` does not exist. |
+| `deploy/gcp/bootstrap.sh` | **no change**: the plan's project-level `roles/dns.admin` grant is unnecessary once this root creates no zone or record. |
+| `.github/workflows/substrate-control-plane.yml` | the preflight's `check "internal front DNS"` (an `iam testPermissions` + a `dig +short NS`) became `check "internal front TLS Secret"` — a `kubectl get secret` + `openssl x509 -enddate`, which the job can actually run because it has cluster credentials. |
 | `deploy/gcp/terraform/` | `provisioner.tf` and `admin_service.tf` join the orchestrator (the plan named `pipeline.tf` only); `locals.substrate_vpc_access` is dark-gated and `locals.orchestrator_vpc_access` is the union of the substrate and telemetry switches. |
-| tests | `substrate-internal-front.test.js` (new, 12 tests) carries the internal-front invariants; `substrate-ingress-config.test.js`, `substrate-workflow-config.test.js`, `internal-dns.test.js` and `gateway-vpc-egress.test.js` were extended. `internal-fronts.test.js` needed no change and stayed green. |
+| tests | `substrate-internal-front.test.js` (new, 13 tests) carries the internal-front invariants, including one that **fails if any Cloud DNS resource, solver identity, or DNS-01 issuer returns** to the root; `substrate-ingress-config.test.js`, `substrate-workflow-config.test.js`, `internal-dns.test.js` and `gateway-vpc-egress.test.js` were extended. `internal-dns.test.js` reverted to its `main` shape once the shadow zone went away, and `internal-fronts.test.js` needed no change and stayed green. |
 
 ## Open, deliberately
 
-- **~~The credential decision~~** — closed as Workload Identity, on a corrected premise: the cluster
-  already has the pool and the `GKE_METADATA` mode, so there is no maintenance window to wait for.
+- **~~The credential decision~~** — opened as Workload Identity, then **closed as neither**: the operator
+  handles DNS by hand, so the root needs no credential for it at all. The corrected premise stays worth
+  recording (the cluster already has the pool and the `GKE_METADATA` mode, so Workload Identity was never the
+  maintenance window it was assumed to be) for whoever builds a DNS-01 issuer later.
+- **DNS and the certificate are now operator-owned, on a date.** `substrate_front_dns_tls_ready` is the only
+  thing standing between a merge and a front that resolves to nothing. The trade is explicit: this root can no
+  longer self-heal the front's TLS, and the inherited leaf expires **2027-02-07** with no renewal controller
+  behind it. Building the challenge-zone + Workload Identity half of the declined design is the fix; until
+  then, renewal belongs in the operator runbook, and `docs/GCP_DEPLOY.md` says so.
 - **~~`substrate_control_plane_public` should probably go false~~** — examined and **left true**. It is
   reachable from inside the VPC now, but nothing in this repo can *serve* it from inside the cluster
   instead (`Service api` is headless, serves TLS, has no `BackendTLSPolicy`, and Cloud Run cannot dial a

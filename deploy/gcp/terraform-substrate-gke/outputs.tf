@@ -48,11 +48,11 @@ output "substrate_ingress_ip" {
 }
 
 output "substrate_ingress_dns" {
-  description = "What an operator has to do about DNS for substrate_ingress_hostname — and, with the internal front, what they must NOT do"
+  description = "What an operator has to do about DNS for substrate_ingress_hostname — this root manages no Cloud DNS record for the front on either branch"
   value = local.substrate_front_enabled ? (
     local.substrate_front_internal_enabled
-    ? "No record to create. Resolved inside ${var.vpc_name} by private zone ${google_dns_managed_zone.substrate_front_shadow[0].name}: ${var.substrate_ingress_hostname} -> ${local.substrate_front_address_ip}. Do NOT create or repoint a public A record for this name: the address it would point at no longer exists, and the public answer is what a stale record would silently restore."
-    : "A record: ${var.substrate_ingress_hostname} -> ${local.substrate_front_address_ip}"
+    ? "Nothing is published for you. ${var.substrate_ingress_hostname} must answer ${local.substrate_front_address_ip} to every client in ${var.vpc_name} (a private zone bound to that network, or your existing resolver), AND ate-system must hold TLS Secret substrate-server-external-tls for that name; substrate_front_dns_tls_ready is the assertion that both are done. Do NOT leave a public A record pointing at the released substrate-ip: that is the answer a stale record silently restores."
+    : "A record: ${var.substrate_ingress_hostname} -> ${local.substrate_front_address_ip} (created by hand, as always; only the Certificate for this branch is managed here)"
   ) : null
 }
 

@@ -81,15 +81,6 @@ resource "helm_release" "cert_manager" {
       global = {
         nodeSelector = local.system_node_selector
       }
-      # The DNS-01 solver authenticates to Cloud DNS through Workload Identity
-      # (dns01.tf), which needs the chart-owned ServiceAccount annotated with the
-      # GSA it is allowed to impersonate. Conditional, so a deployment with no
-      # internal front carries no annotation and no GSA reference.
-      serviceAccount = {
-        annotations = local.substrate_acme_enabled ? {
-          "iam.gke.io/gcp-service-account" = google_service_account.cert_manager_dns01[0].email
-        } : {}
-      }
     })
   ]
 
@@ -97,7 +88,6 @@ resource "helm_release" "cert_manager" {
     kubernetes_namespace_v1.cert_manager,
     google_container_node_pool.system_nodes,
     kubectl_manifest.gateway_class,
-    google_service_account.cert_manager_dns01,
   ]
 }
 

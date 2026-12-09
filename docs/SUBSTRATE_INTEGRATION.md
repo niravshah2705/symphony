@@ -170,11 +170,13 @@ The preflight reports this as the `GKE 1.37+ control plane and nodes` row.
 
 > **The hostname is public; the front is not.** `substrate_front_internal` defaults **true**
 > (2026-12), so this address resolves — inside the VPC only — to a fixed internal L4 VIP
-> (`substrate-ip-internal`, host 21 of the front carve) rather than a public static IP. Two of the
+> (`substrate-ip-internal`, host 21 of the front carve) rather than a public static IP. Three of the
 > mechanics below are therefore the *rollback* branch, not the live one: the **A record at
-> bmctech.in** is replaced by a one-label private Cloud DNS shadow zone that Terraform owns, and the
-> **HTTP-01 / port-80** dance this section is mostly about is replaced by **DNS-01** through a
-> delegated `_acme-challenge` zone, because a VPC VIP is unreachable to Let's Encrypt. The name/value
+> bmctech.in** becomes an operator step with a private answer instead of a public one, the
+> **HTTP-01 / port-80** dance this section is mostly about disappears entirely, and so does the
+> `Certificate` — a VPC VIP is unreachable to Let's Encrypt, and DNS-01 would need a Cloud DNS zone this
+> root does not manage, so the TLS Secret `substrate-server-external-tls` is placed and renewed by hand.
+> The name/value
 > asymmetry of the two Service fields (cause 10 in the status doc) is unchanged and now binds through
 > `local.substrate_front_address_name` / `_address_ip`. Everything below is kept as written because it
 > is the reason the rollback branch is shaped the way it is; the cutover, the two out-of-repo
@@ -192,8 +194,9 @@ Two things make the hostname usable rather than decorative:
   front's class-level `EnvoyProxy` would fight it for the same address, so
   `substrate.tf` renders a per-Gateway
   `EnvoyProxy substrate-proxy-config` (in `ate-system`, so `parametersRef` needs no
-  ReferenceGrant) bound to `substrate-ip`, and points
-  `spec.infrastructure.parametersRef` at it.
+  ReferenceGrant) bound to the front address — `substrate-ip-internal`, host 21 of the
+  front carve, by default (`var.substrate_front_internal`), or `substrate-ip` on the
+  rollback branch — and points `spec.infrastructure.parametersRef` at it.
 - **A control-plane route.** The orchestrator reaches ateapi over gRPC, and ateapi only
   listens in-cluster. Set `SUBSTRATE_CONTROL_PLANE_PUBLIC=true` to also publish a
   path-prefixed route for `/substrate.ateapi.v1.Control` →
@@ -215,26 +218,26 @@ hostname (no `:8443`) is the correct value; Envoy terminates TLS and forwards th
 Then:
 
 ```bash
-gh variable set SUBSTRATE_INGRESS_HOSTNAME      --body "substrate.archagentix.com"
-gh variable set SUBSTRATE_CONTROL_PLANE_PUBLIC  --body "true"   # only if you accept the caveat above
-gh variable set SUBSTRATE_ACME_DELEGATED        --body "true"   # AFTER the NS delegation exists, not before
+gh variable set SUBSTRATE_INGRESS_HOSTNAME       --body "substrate.archagentix.com"
+gh variable set SUBSTRATE_CONTROL_PLANE_PUBLIC   --body "true"   # only if you accept the caveat above
+gh variable set SUBSTRATE_FRONT_DNS_TLS_READY    --body "true"   # ONLY after you resolved the name and placed the TLS Secret
 ```
 
-`SUBSTRATE_ACME_DELEGATED` is an assertion, not a feature flag: the internal front's address
-resource refuses to plan without it, because retiring the port-80 listener while the challenge
-still has to be solved is exactly how a front ends up with an expired certificate in three months.
-Set it only once `dig +short NS _acme-challenge.substrate.archagentix.com @8.8.8.8` returns the
-Cloud DNS nameservers of the zone Terraform creates. The token-minting Role and RoleBinding in
+`SUBSTRATE_FRONT_DNS_TLS_READY` is an assertion, not a feature flag: the internal front's address
+resource refuses to plan without it, because that same plan releases the public `substrate-ip` — and this
+root creates no DNS record and no `Certificate` for the internal branch, so there is nothing for Terraform
+to verify. Set it only once (1) the name answers `10.10.0.21` to your VPC clients, and (2) `ate-system`
+holds a `kubernetes.io/tls` Secret named `substrate-server-external-tls` with a leaf for that hostname. The
+token-minting Role and RoleBinding in
 `substrate.tf` are gated on the front alone (`local.substrate_token_minter_enabled`), not on
 `SUBSTRATE_CONTROL_PLANE_PUBLIC`: the `substrate-access` Job mints through the *data-plane* front,
 so a flag that only removes the control-plane route must not delete the grant underneath it.
 
 Apply, read the IP back from the `substrate_ingress_ip` output. On the internal branch
-`substrate_ingress_dns` then prints **"no record to create"**: Terraform already publishes the
-answer in the private shadow zone, and `archagentix.com` is not served by Cloud DNS in this project
-anyway — its nameservers are `ns1/ns2.bmctech.in`, so the only operator step left is the
-`_acme-challenge` NS delegation, not an A record. On the public rollback branch the record stays an
-operator step, and with no record there is nothing to reach the front and nothing to validate.
+`substrate_ingress_dns` prints **nothing to create, because nothing is created for you**: `archagentix.com`
+is served by `ns1/ns2.bmctech.in`, not Cloud DNS, so both the answer and the certificate are yours to place
+and to renew. On the public rollback branch the record stays an
+operator step too, and with no record there is nothing to reach the front and nothing to validate.
 
 #### The certificate is the chicken, the front is the egg
 
@@ -276,12 +279,16 @@ Two manifests carry that through:
   PathPrefix, and a `/` prefix is scored as zero characters), and the solver path is
   an Exact match.
 - **`local.acme_solver_parent_refs`** (substrate.tf, consumed by both
-  `ClusterIssuer`s) lists both fronts. cert-manager's `gatewayHTTPRoute` solver
+  `ClusterIssuer`s) lists both fronts **while the front is public**. cert-manager's
+  `gatewayHTTPRoute` solver
   creates one HTTPRoute carrying every `parentRefs` entry, and an unprogrammed
   parent still Accepts it, so the challenge answers on whichever front the A record
   resolves to — including an operator who points the hostname at the agentgateway
   front instead of `substrate-ip`. The issuer used to be pinned to a single front,
-  which silently made every substrate challenge depend on that one front.
+  which silently made every substrate challenge depend on that one front. On the
+  internal branch `substrate-ingress` is **dropped** from this list: the solver is
+  shared with `agentgateway.tf`, so a stale parentRef there would keep pushing
+  substrate's challenge onto a front that no longer serves port 80.
 
 So the sequence is one step, not a dance: apply → create the **A record for
 `substrate_ingress_ip`** → cert-manager issues and the `https` listener lights up.
@@ -289,12 +296,12 @@ Watch it with `kubectl -n ate-system get gateway substrate-ingress -o wide`
 (`PROGRAMMED=True` + an address) and `kubectl -n ate-system get certificate`; the
 Service gains `443` in the same minute the Secret lands.
 
-On the internal branch that paragraph is the rollback branch's sequence. The live one is:
-delegate `_acme-challenge.<hostname>` at bmctech.in → set `SUBSTRATE_ACME_DELEGATED` → apply →
-`kubectl -n cert-manager get clusterissuer letsencrypt-dns01` and
-`kubectl -n ate-system get certificate substrate-server-external-tls -o wide`. Nothing waits on a
-listener for the challenge any more, which is the point of the exchange: the front no longer has to be
-reachable from the internet to keep its certificate. The `secretName` keeps the word `external`
+On the internal branch that paragraph is the rollback branch's sequence. The live one has no
+issuance step at all: point the name at the VIP, place `substrate-server-external-tls` in
+`ate-system` yourself, set `substrate_front_dns_tls_ready=true`, apply. This root creates no
+`Certificate` on that branch, so `kubectl -n ate-system get certificate` should show none, and
+renewal is a calendar entry rather than a reconciler — the leaf the public front inherited runs to
+**2027-02-07**. The `secretName` keeps the word `external`
 because renaming it during a cutover forces a re-issue window on top of a re-address; rename it later.
 
 Because every one of those manifests lives in `ate-system` and the apply runs
@@ -339,7 +346,7 @@ the clone is pinned to the same revision the images carry.
 
 | Mode | What it does | Mutates? |
 |---|---|---|
-| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** the front's static address, whether it may write Cloud DNS and whether `_acme-challenge.<host>` is actually delegated (the two internal-front prerequisites, skipped when `substrate_front_internal` is off), and whether the release images actually exist at the pinned tag, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
+| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** the front's static address, whether `ate-system` already holds the `substrate-server-external-tls` Secret the internal front serves and how long its leaf runs (the manual prerequisite, skipped when `substrate_front_internal` is off), and whether the release images actually exist at the pinned tag, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
 | `install` | After the same report: provisions the GCS snapshot bucket + IAM through substrate-gke's `setup-gcp`, clones substrate at the pinned tag, and runs `deploy ate-system` | Yes (creates `ate-system`) |
 
 Before the first install, three rows read FAIL by design — the snapshot bucket,
@@ -697,8 +704,10 @@ nobody exposed.
   kubectl -n ate-system get envoyproxies substrate-proxy-config
   kubectl -n ate-system get httproutes substrate-actors substrate-control-plane
   kubectl get svc -A -l gateway.envoyproxy.io/owning-gateway-name=substrate-ingress
-  kubectl -n ate-system get certificate substrate-server-external-tls -o wide   # READY=True, DNS-01 issuer
-  dig +short A substrate.<your-domain>       # inside the VPC: the shadow zone's VIP, not a public IP
+  kubectl -n ate-system get secret substrate-server-external-tls \
+    -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -enddate   # the name matches, and note the date
+  kubectl -n ate-system get certificate   # empty on the internal branch by design — no Certificate is created there
+  dig +short A substrate.<your-domain>       # inside the VPC: the VIP your own answer points at, not a public IP
   curl -sI https://substrate.<your-domain>/  # reply from atenet-router, not a TLS error
   ```
   Envoy names the front `envoy-<namespace>-<gateway>-<hash>` and stamps the owning
@@ -712,7 +721,7 @@ nobody exposed.
   address *name*, and an IP literal there fails the forwarding-rule create
   (`SyncExternalLoadBalancerFailed … Invalid value for field 'address'`) while
   DNS, the certificate and the pods all still read healthy; then, for an internal
-  front, whether the address exists at all — `substrate_acme_delegated=false` fails the
+  front, whether the address exists at all — `substrate_front_dns_tls_ready=false` fails the
   *plan* rather than the front, so a `Programmed=False` with `substrate-ip-internal`
   showing `RESERVED` is a binding problem, and one showing *nothing* is the apply never
   having run. `kubectl describe
@@ -841,10 +850,13 @@ as an error rather than a silent no-op:
   listener resolves (§5.1, and the same correction in
   [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md)). Worth recording because the stale
   paragraph invited someone to "fix" a DNS record that was already correct — and because that
-  nameserver fact (`ns1/ns2.bmctech.in`, not Cloud DNS) is exactly why DNS-01 needs the
-  `_acme-challenge` delegation instead of an apply that can just write the answer. The public
-  `substrate-ip` (34.14.188.214) is released by the cutover apply; the name now resolves to the
-  private shadow zone's internal VIP, and no public record should point at it.
+  nameserver fact (`ns1/ns2.bmctech.in`, not Cloud DNS) is exactly why this root has no issuer it can
+  reach the name with: HTTP-01 needs a reachable port 80 and DNS-01 would need a Cloud DNS zone, so the
+  internal branch ships no `Certificate` and the Secret is operator-owned (§DNS-01 in
+  [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md)). The public
+  `substrate-ip` (34.14.188.214) is released by the cutover apply; from that apply on the name must
+  answer `10.10.0.21` to VPC clients by the operator's own record, and no public record should point at
+  the released address.
 - `SUBSTRATE_VERSION` is pinned to `v1.0.0` (checkout + image tag together, §5.2).
 - The `ate-system` control plane is never installed by Terraform; it lands when the
   **Substrate control plane (preflight / install)** workflow runs with `mode=install`

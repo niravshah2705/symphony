@@ -269,12 +269,13 @@ from asking it to, which is why it is the one still open.
    > ingress front is now a fixed internal VIP. Nothing outside the VPC dials it
    > (the actor data plane has exactly one call site, from the orchestrator).
    > `substrate_front_internal` (default **true**) selects `substrate-ip-internal` +
-   > the `Internal`/`Regional` annotations + a one-label private shadow zone + the
-   > DNS-01 issuer; `substrate_vpc_egress_enabled` in the app root puts the three
+   > the `Internal`/`Regional` annotations and retires the front's `Certificate`;
+   > `substrate_vpc_egress_enabled` in the app root puts the three
    > `SUBSTRATE_URL` callers (orchestrator, provisioner, admin) on that VPC. It ships as
    > **one** cutover apply rather than the doc's two, guarded by the
-   > `substrate_acme_delegated` precondition, because the NS delegation at bmctech.in and
-   > the DVE probe are the two prerequisites no plan can satisfy.
+   > `substrate_front_dns_tls_ready` precondition, because the name resolution, the TLS
+   > Secret, and the DVE probe are the prerequisites no plan can satisfy — this root
+   > manages no Cloud DNS for the front, so DNS and the certificate are operator-owned.
    > `SUBSTRATE_CONTROL_PLANE_PUBLIC` **stays true** — flipping it removes the only
    > working path, since `Service api` is headless and Cloud Run cannot dial a ClusterIP
    > (the three items above) — but the coupling this note suspected underneath it was

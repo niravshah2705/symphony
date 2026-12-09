@@ -154,14 +154,18 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   caller authentication. Nothing outside the VPC dials either one. `substrate_front_internal`
   (default **true**) now reserves `substrate-ip-internal` instead —
   `SHARED_LOADBALANCER_VIP` carved at host 21 of the front's `/24`, never with
-  `internal-load-balancer-allow-global-access` — and keeps the hostname: a one-label
-  private Cloud DNS zone answers it inside `var.vpc_name`. `address_type` is immutable, so
+  `internal-load-balancer-allow-global-access` — and keeps the hostname, which the operator
+  resolves to that VIP themselves: this root publishes no Cloud DNS record and creates no
+  Cloud DNS zone for the front, on either branch. `address_type` is immutable, so
   the plan **releases** the public address rather than converting it; that makes the switch
   a cutover, and it is why the change ships with an interlock rather than a rehearsal.
-  Two things an internal VIP takes with the port-80 listener, both handled here: the
-  certificate moves to a **DNS-01** issuer bound to the cert-manager service account by
-  Workload Identity (new `dns01.tf` — no key material anywhere, `roles/dns.admin` scoped to
-  the delegated `_acme-challenge` zone), and `local.acme_solver_parent_refs` drops
+  Two things go with the port-80 listener. The `Certificate` is **not created at all**:
+  HTTP-01 has no reachable listener, and DNS-01 would need a Cloud DNS zone for cert-manager
+  to write the challenge into, so the TLS Secret `substrate-server-external-tls` in
+  `ate-system` is operator-owned and renewal is manual. (The Secret cert-manager issued today
+  carries no `ownerReferences`, so destroying the `Certificate` leaves it serving until its own
+  expiry rather than dropping the front on the apply.) And
+  `local.acme_solver_parent_refs` drops
   `substrate-ingress`, because that list also feeds `letsencrypt-prod` and leaving a dead
   parent would have broken the **agentgateway** certificate instead. On the app side,
   `substrate_vpc_egress_enabled` puts all three `SUBSTRATE_URL` callers — orchestrator,
@@ -172,15 +176,15 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   grant underneath a workload that still ran) and the flag itself **stays true** on this
   deployment: `Service api` is headless, serves TLS, and has no `BackendTLSPolicy`, so no
   in-cluster path exists to replace it with. CI threads
-  `SUBSTRATE_FRONT_INTERNAL` / `_HOST` / `_ACME_ZONE` / `_ACME_DELEGATED` with no fallback,
-  the `substrate-control-plane` preflight reports the Cloud DNS grant and the delegation
-  instead of 403ing mid-cutover, and `bootstrap.sh` grants `roles/dns.admin` (project
-  scope: the root writes a zone IAM policy, and a principal cannot bind a role it does not
-  hold). The two prerequisites no apply can satisfy — the NS delegation at the DNS host and
-  the DVE probe — are operator steps, guarded by `substrate_acme_delegated=false` by
-  default. New `deploy/gcp/substrate-internal-front.test.js` (14 tests, including a heredoc
+  `SUBSTRATE_FRONT_INTERNAL` / `_HOST` / `_DNS_TLS_READY` with no fallback,
+  and the `substrate-control-plane` preflight reads the TLS Secret the interlock asserts —
+  the one half of the manual prerequisite a cluster can actually answer. The steps no apply
+  can satisfy — pointing the name at the VIP and supplying the certificate — are operator
+  steps, guarded by `substrate_front_dns_tls_ready=false` by
+  default. New `deploy/gcp/substrate-internal-front.test.js` (13 tests, including a heredoc
   `indent()` check that catches a mis-indented second annotation key `terraform validate`
-  cannot see); `docs/SUBSTRATE_INTERNAL_FRONT.md` is the as-built record of a design that
+  cannot see, and one that fails if any Cloud DNS resource or DNS-01 issuer returns);
+  `docs/SUBSTRATE_INTERNAL_FRONT.md` is the as-built record of a design that
   assumed a service-account key, two applies, and one caller. **Not yet applied.**
 
 ## 2026-11-20

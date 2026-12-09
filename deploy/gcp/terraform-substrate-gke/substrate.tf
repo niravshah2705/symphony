@@ -61,8 +61,9 @@ locals {
   # against letsencrypt-prod. With the port-80 listener gone, cert-manager would
   # keep creating one HTTPRoute whose parentRef matches no listener — the route
   # is rejected and retried forever, and the collateral damage is the AGENTGATEWAY
-  # certificate, not the substrate one. letsencrypt-prod itself stays HTTP-01; the
-  # substrate Certificate moves to letsencrypt-dns01 (dns01.tf).
+  # certificate, not the substrate one. letsencrypt-prod stays the only issuer here:
+  # an internal front ships no Certificate at all (substrate_certificate's count),
+  # because DNS-01 would need a Cloud DNS zone this root does not manage.
   #
   # With no front enabled the list is empty and that is correct: nothing here
   # requests a certificate, so the solver has no challenge to place. Do not
@@ -301,9 +302,11 @@ resource "kubernetes_role_binding_v1" "substrate_credential_reader" {
 }
 
 # ---------------------------------------------------------------------------
-# Actor data-plane ingress (substrateIngressUrl): front atenet-router over the
-# public static IP + LE cert, reusing the existing Envoy Gateway + cert-manager.
-# Skipped entirely when substrate_ingress_hostname is empty.
+# Actor data-plane ingress (substrateIngressUrl): front atenet-router on its own
+# Envoy data plane, reusing the existing Envoy Gateway + cert-manager stack. The
+# front is an INTERNAL L4 VIP from the front carve by default
+# (var.substrate_front_internal); the EXTERNAL static IP + Let's Encrypt cert is
+# the rollback branch. Skipped entirely when substrate_ingress_hostname is empty.
 # ---------------------------------------------------------------------------
 
 # The ingress below lives in ate-system, and Terraform runs BEFORE the installer
@@ -370,12 +373,13 @@ resource "google_compute_address" "substrate_ip_internal" {
       error_message = "substrate_front_host=${var.substrate_front_host} collides with an internal_fronts entry in ${local.front_ip_carve}; two fronts on one VIP is a Service that never gets a forwarding rule."
     }
     precondition {
-      # The interlock. Terraform cannot read the parent zone's NS records, so this
-      # is the only thing standing between a green apply and a front with no
-      # certificate: with the delegation missing, DNS-01 cannot validate, the
-      # Gateway has no TLS Secret, and the external address is already gone.
-      condition     = var.substrate_acme_delegated
-      error_message = "substrate_front_internal=true destroys the external front, so the DNS-01 challenge must already be answerable: delegate _acme-challenge.${var.substrate_ingress_hostname} at the DNS host to the ${var.substrate_acme_zone} zone, confirm with `dig +short NS _acme-challenge.${var.substrate_ingress_hostname}`, then set substrate_acme_delegated=true."
+      # The interlock. This root creates no Cloud DNS record and no Certificate on
+      # the internal branch, so it cannot observe whether the name answers with this
+      # VIP or whether the TLS Secret exists — and a green apply here destroys the
+      # public front, leaving a hostname that resolves to a released address and a
+      # listener with no Secret. The assertion is the only gate that holds.
+      condition     = var.substrate_front_dns_tls_ready
+      error_message = "substrate_front_internal=true destroys the external front, so point ${var.substrate_ingress_hostname} at ${cidrhost(local.front_ip_carve, var.substrate_front_host)} for VPC clients and create TLS Secret substrate-server-external-tls in ate-system for that name first, then set substrate_front_dns_tls_ready=true. Neither is managed here; docs/SUBSTRATE_INTERNAL_FRONT.md has both."
     }
     # No guard against a host outside the carve, because none is reachable: cidrhost
     # FAILS the plan on an out-of-range host ("prefix of 24 does not accommodate a
@@ -415,13 +419,17 @@ locals {
   # not even `= "false"`. Global access would advertise the ateapi route — which
   # carries no caller authentication — to every network peered or attached to this
   # VPC, and the only callers that need this VIP reach it from inside it.
-
-  substrate_front_cert_issuer = local.substrate_front_internal_enabled ? "letsencrypt-dns01" : "letsencrypt-prod"
 }
 
 resource "kubectl_manifest" "substrate_certificate" {
-  count = local.substrate_front_enabled ? 1 : 0
+  count = local.substrate_front_enabled && !local.substrate_front_internal_enabled ? 1 : 0
 
+  # HTTP-01 only works while the front is publicly reachable on port 80, which is
+  # exactly what substrate_front_internal removes — and no DNS-01 issuer may be
+  # substituted here either, because that needs a Cloud DNS zone for cert-manager to
+  # write the challenge TXT into and this root manages no Cloud DNS. So the internal
+  # branch ships no Certificate at all: the operator places the tls Secret by hand,
+  # substrate_front_dns_tls_ready asserts it exists, and renewal is theirs.
   yaml_body = <<-YAML
     apiVersion: cert-manager.io/v1
     kind: Certificate
@@ -431,22 +439,20 @@ resource "kubectl_manifest" "substrate_certificate" {
     spec:
       secretName: substrate-server-external-tls
       issuerRef:
-        name: ${local.substrate_front_cert_issuer}
+        name: letsencrypt-prod
         kind: ClusterIssuer
         group: cert-manager.io
       dnsNames:
         - "${var.substrate_ingress_hostname}"
   YAML
 
-  # The Secret name stays `substrate-server-external-tls` even though there is no
-  # external front any more: the Gateway's certificateRefs names it, and renaming
-  # mid-cutover forces a re-issue into a new Secret with a window where the Gateway
-  # references a Secret that does not exist. The misnomer is follow-up work, not
-  # this change.
+  # The Secret name stays `substrate-server-external-tls` on both branches: the
+  # Gateway's certificateRefs names it, and renaming forces a re-issue into a new
+  # Secret with a window where the Gateway references one that does not exist. The
+  # misnomer is follow-up work, not this change.
   depends_on = [
     helm_release.cert_manager,
     kubernetes_namespace_v1.substrate_system,
-    kubectl_manifest.letsencrypt_dns01,
   ]
 }
 

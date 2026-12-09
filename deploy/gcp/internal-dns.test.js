@@ -50,19 +50,9 @@ test('the API that Direct VPC egress resolves the network through is enabled', (
 test('Cloud DNS is enabled with the zone that needs it, not with the cluster', () => {
   // The gke root's API list is unconditional, so a plain addition would enable Cloud DNS for
   // every cluster deploy — including kind-era stacks that never publish a front.
-  const list = /locals \{\s*\n(?:[^\n]*\n)*?\s*required_apis = concat\(\[([\s\S]*?)\], \(([^)]+)\) \? \["dns\.googleapis\.com"\] : \[\]\)/.exec(gkeNetworkTf);
-  assert.ok(list, 'dns.googleapis.com must arrive through a concat gated on variables');
-  const gate = list[2];
-  // Two consumers of Cloud DNS now, and the gate names both: the opt-in fleet_internal
-  // zone, and the substrate front's pair (the private shadow zone in network.tf plus the
-  // public ACME challenge zone in dns01.tf), which arrive with the internal front. A gate
-  // that dropped either half is an apply-time zone-create error naming neither variable.
-  assert.match(gate, /\bvar\.internal_dns_enabled\b/);
-  assert.match(gate, /\blocal\.substrate_front_internal_enabled\b/);
-  // The front's DNS needs are a property of the front, not of "substrate is installed":
-  // a cluster that runs actors with no hostname owes no Cloud DNS.
-  assert.doesNotMatch(gate, /substrate_enabled/, 'the gate must key on the front, not on the substrate switch');
-  assert.doesNotMatch(gate, /\|\| true|\btrue\b/, 'nothing may enable the API unconditionally');
+  const list = /locals \{\s*\n(?:[^\n]*\n)*?\s*required_apis = concat\(\[([\s\S]*?)\], (var\.[a-z_]+) \? \["dns\.googleapis\.com"\] : \[\]\)/.exec(gkeNetworkTf);
+  assert.ok(list, 'dns.googleapis.com must arrive through a concat gated on a variable');
+  assert.equal(list[2], 'var.internal_dns_enabled');
   assert.match(gkeNetworkTf, /for_each = toset\(local\.required_apis\)/);
 });
 

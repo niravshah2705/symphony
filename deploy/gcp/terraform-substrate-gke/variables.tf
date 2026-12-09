@@ -432,16 +432,13 @@ variable "substrate_front_internal" {
     created — there is no alongside phase in this configuration, and the external
     IP is not recoverable afterwards. Read docs/SUBSTRATE_INTERNAL_FRONT.md first.
 
-    It also switches the Certificate to the DNS-01 issuer and removes the port-80
-    listener: HTTP-01 connects to port 80 of whatever the A record resolves to, so
-    on a VPC-only front it could never renew and the certificate would silently
-    expire. Two prerequisites are OUTSIDE this repo and must be true first, or the
-    front serves nothing:
-      * an NS delegation at the DNS host (bmctech.in) of
-        _acme-challenge.<substrate_ingress_hostname> to the public zone dns01.tf
-        creates. Asserted through substrate_acme_delegated, which refuses the plan.
-      * Workload Identity on the cluster. gke.tf already declares it and the live
-        cluster already runs it, so this is a check, not a migration.
+    It also drops the port-80 listener and creates NO Certificate. Both existed only
+    for HTTP-01, which connects to port 80 of whatever the A record resolves to — so
+    on a VPC-only front it could never validate, and there is no issuer this root may
+    substitute: DNS-01 needs a Cloud DNS zone to write the challenge TXT into, and
+    this root manages no Cloud DNS at all (the operator owns resolution and the
+    certificate). See substrate_front_dns_tls_ready for the two manual steps that
+    have to be true first, or the front serves nothing.
 
     Set false to hold the public front; that is the rollback, and it is a
     maintenance window, not a variable flip (see the doc's Rollback section).
@@ -467,35 +464,29 @@ EOT
   default     = 21
 }
 
-variable "substrate_acme_zone" {
+variable "substrate_front_dns_tls_ready" {
   description = <<EOT
-    NAME of the PUBLIC Cloud DNS zone dns01.tf creates to hold the DNS-01 challenge
-    TXT record. Its dns_name is computed as
-    _acme-challenge.<substrate_ingress_hostname>. — one label wide on purpose, so
-    the delegation at the DNS host is for a name nothing else uses and the parent
-    zone keeps answering everything else.
+    The operator's assertion that the TWO things this root does not create are already
+    in place for substrate_ingress_hostname, by hand:
 
-    This is the zone's name, which is what the issuer's `hostedZoneName` takes,
-    NOT its DNS name. Passing the DNS name there finds no zone, writes no TXT
-    record, and the Certificate stays Pending with no event saying why.
-EOT
-  type        = string
-  default     = "substrate-acme-challenge"
-}
+      1. RESOLUTION — the name answers with the internal VIP
+         (cidrhost(local.front_ip_carve, substrate_front_host)) to every client that
+         dials it: a private Cloud DNS zone bound to var.vpc_name, a split-horizon
+         record on the existing resolver, or an equivalent. This root creates no
+         google_dns_managed_zone and no google_dns_record_set for the front, so after
+         the cutover the public answer still points at a released address until
+         somebody changes it.
+      2. TLS — a kubernetes.io/tls Secret named substrate-server-external-tls in
+         ate-system holding a certificate for that hostname. The Gateway's
+         certificateRefs names it; with the Secret missing the listener reports
+         ResolvedRefs=False and the front never programs. Renewal is manual too: no
+         Certificate resource exists on this branch, so nothing watches the expiry.
 
-variable "substrate_acme_delegated" {
-  description = <<EOT
-    The operator's assertion that _acme-challenge.<substrate_ingress_hostname> is
-    delegated at the DNS host to the public zone this root creates. Terraform
-    cannot read a parent zone's NS records, so this is the interlock that stops
-    substrate_front_internal=true from destroying the public front before Let's
-    Encrypt can validate: without the delegation the Certificate never becomes
-    Ready, the Gateway has no TLS Secret, and every in-flight run's data-plane POST
-    fails with no rollback window.
-
-    Default false. Set it true only after
-    `dig +short NS _acme-challenge.<hostname>` returns the zone's four Cloud DNS
-    name servers.
+    Default false, and it is the interlock on the address resource: Terraform can
+    read neither a DNS answer nor a cluster Secret it does not own at plan time, so
+    the only thing standing between substrate_front_internal=true and a destroyed
+    public front with no replacement is this assertion. Flip it true in the same
+    change as the manual steps, never ahead of them.
 EOT
   type        = bool
   default     = false

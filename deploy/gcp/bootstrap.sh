@@ -130,10 +130,11 @@ done
 echo "  granted ${#DEPLOYER_ROLES[@]} roles"
 
 # The Envoy fronts publish on regional static addresses Terraform owns
-# (substrate-ip, substrate-ip-internal, agentgateway-ip). compute.viewer reads them but cannot create one,
-# and the substrate apply 403s on exactly that. substrate-ip-internal is the one the
-# front uses by default now (substrate_front_internal); substrate-ip is listed because
-# the resource still exists and rollback recreates it. Grant only addresses, not
+# (substrate-ip, substrate-ip-internal, agentgateway-ip). compute.viewer reads them
+# but cannot create one, and the substrate apply 403s on exactly that.
+# substrate-ip-internal is the one the front uses by default now
+# (substrate_front_internal); substrate-ip is listed because the resource still
+# exists and rollback recreates it. Grant only addresses, not
 # compute.networkAdmin — that would also hand CI this project's firewalls,
 # subnetworks and NAT configuration.
 #
@@ -181,25 +182,6 @@ gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${DEPLOYER}" \
   --role="projects/${PROJECT_ID}/roles/substrateNetworkProvisioner" --condition=None >/dev/null
 echo "  granted the network-provisioner custom role"
-
-# The internal substrate front (substrate_front_internal, the default) is resolved
-# inside the VPC by a private shadow zone and renewed by a DNS-01 challenge zone,
-# both of which this root creates from terraform-substrate-gke/dns01.tf and
-# network.tf. Nothing in the list above touches Cloud DNS, so the first apply after
-# turning the switch on 403s on the zone create — and because the same plan releases
-# the external address, that failure lands mid-cutover.
-#
-# This is the predefined roles/dns.admin rather than a fourth narrow custom role on
-# purpose: the root also WRITES a zone's IAM policy (it hands dns.admin on the
-# challenge zone to the cert-manager solver identity), and a principal may only bind
-# a role it already holds. A custom role listing the zone and record verbs would
-# still be refused the moment it tried to grant dns.admin it does not possess.
-# Project scope is therefore unavoidable; what it costs here is bounded by the fact
-# that these two zones are the only Cloud DNS resources this project holds.
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="serviceAccount:${DEPLOYER}" \
-  --role="roles/dns.admin" --condition=None >/dev/null
-echo "  granted dns.admin for the front's split-horizon and ACME zones"
 
 # --- 4. Workload Identity Federation (bind the repo to the deployer SA) ------
 log "Workload Identity Federation for ${REPO}"

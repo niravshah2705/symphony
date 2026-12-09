@@ -204,9 +204,9 @@ outbound call.
   Never write a *fifth* place for a key: a credential that lives in both
   `substrate-credentials` and the vault has two rotation paths and one audit gap.
 - **The Substrate ingress front is an internal VIP, not a public IP:**
-  `substrate.tf:326-386` reserves `substrate-ip-internal`
+  `substrate.tf:341-388` reserves `substrate-ip-internal`
   (`address_type = "INTERNAL"`, `SHARED_LOADBALANCER_VIP`, host 21 of the front carve) and pins it
-  through `EnvoyProxy.substrate-proxy-config` (`substrate.tf:453-524`), so
+  through `EnvoyProxy.substrate-proxy-config` (`substrate.tf:457-500`), so
   `envoy-<ns>-<gateway>-<hash>` showing a `10.10.0.21`-style `INTERNAL-IP` is the intent, not drift;
   `substrate_front_internal` (default **true**) selects it, and `substrate-ip` — the old EXTERNAL
   address — is only its rollback branch. Nothing outside the VPC dials it: the actor data plane has
@@ -214,11 +214,16 @@ outbound call.
   `packages/shared-core/src/agent/substrate-runner.js:159`), no browser and no actor resolves it.
   Two consequences of moving it inside, both load-bearing: the certificate can no longer be HTTP-01
   (the port-80 listener is gone, and with it the parentRef that would otherwise break the
-  *agentgateway* cert — `local.acme_solver_parent_refs`), so DNS-01 through the delegated
-  `_acme-challenge` zone and Workload Identity on the cert-manager KSA is the only issuer that can
-  renew (`dns01.tf`); and every Cloud Run caller of `SUBSTRATE_URL` must join the VPC to reach it
+  *agentgateway* cert — `local.acme_solver_parent_refs`), and there is no replacement issuer this
+  root may use — DNS-01 needs a Cloud DNS zone to write the challenge into, and **this root manages
+  no Cloud DNS for the front**. So the internal branch creates no `Certificate` at all: the hostname's
+  DNS answer and the TLS Secret `substrate-server-external-tls` in `ate-system` are the operator's, and
+  `substrate_front_dns_tls_ready` (default **false**) is the assertion that both are in place before the
+  external address is released; renewal is manual, and the existing Let's Encrypt Secret carries no
+  `ownerReferences`, so it survives the `Certificate` destroy and expires on its own date. The other
+  consequence is that every Cloud Run caller of `SUBSTRATE_URL` must join the VPC to reach it
   (orchestrator, provisioner, admin — `substrate_vpc_egress_enabled` in the app root). The design,
-  the two out-of-repo prerequisites, and the rollback are in
+  the manual prerequisites, and the rollback are in
   [`docs/SUBSTRATE_INTERNAL_FRONT.md`](./docs/SUBSTRATE_INTERNAL_FRONT.md). The address fields that
   would need changing are immutable, so converting back is a destroy-and-create, never an in-place
   edit.

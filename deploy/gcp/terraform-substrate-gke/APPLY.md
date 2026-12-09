@@ -65,18 +65,29 @@ gcloud container node-pools list --cluster substrate-multitenant --location asia
 helm list -A                            # eg, cert-manager (+ agentgateway after H3)
 kubectl get gateway,httproute -A
 kubectl get certificate -n ate-system   # Ready only once the issuer can reach its solver
-terraform output substrate_ingress_dns  # internal: "no record to create"; rollback: the A record
+terraform output substrate_ingress_dns  # internal: the two manual steps; rollback: the A record
 terraform output substrate_ingress_ip   # the VIP (or the public address on the rollback branch)
 ```
 
-**With `substrate_front_internal` (the default) the hostname is resolved by Terraform.** A private
-one-label zone answers `substrate_ingress_hostname` with the internal VIP inside the VPC, so there is
-no A record to create and no public listener to solve HTTP-01 through. Certificate issuance instead
-depends on the DNS-01 chain: the public `_acme-challenge.<hostname>` zone this root creates must be
-**delegated at the domain's nameservers** (outside this repo) and `substrate_acme_delegated` set true —
-the address resource refuses to plan otherwise, because retiring the external front with an
-unreachable solver leaves a front that serves an expired certificate in three months. Verify from
-inside the VPC; a laptop `dig` proves nothing either way.
+**With `substrate_front_internal` (the default) this root manages neither DNS nor the certificate.**
+The front is a reserved internal VIP with no public listener to solve HTTP-01 through, and no
+`Certificate` is created at all — DNS-01 would need a Cloud DNS zone for the challenge TXT, and this
+root creates no `google_dns_managed_zone` or `google_dns_record_set` for the front. Two steps are the
+operator's, and both must be done before the switch:
+
+1. **Resolution** — `substrate_ingress_hostname` must answer with `substrate_ingress_ip` (the VIP) to
+   every client that dials it: a private zone bound to `var.vpc_name`, a split-horizon record on the
+   existing resolver, or equivalent. The public A record still points at the old `substrate-ip` until
+   someone changes it, and that is what a stale record silently restores.
+2. **TLS** — a `kubernetes.io/tls` Secret named `substrate-server-external-tls` in `ate-system` holding
+   a certificate for that hostname. The Gateway's `certificateRefs` names it; missing, the listener
+   reports `ResolvedRefs=False` and the front never programs. Renewal is manual on this branch: nothing
+   watches the expiry.
+
+`substrate_front_dns_tls_ready` is the assertion that both are true. It defaults **false** and the
+internal address resource refuses to plan without it, because the same apply destroys the external
+front — Terraform cannot see a DNS answer or a Secret it does not own, so an operator states it. Verify
+from inside the VPC; a laptop `dig` proves nothing either way.
 
 **With `substrate_front_internal = false`**, the older rule applies: TLS will not issue until the
 hostname's A record resolves to `substrate_ingress_ip` — the front serves HTTP-01 on port 80 precisely
