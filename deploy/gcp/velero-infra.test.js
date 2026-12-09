@@ -183,6 +183,14 @@ test('the cron lands in the only window where the cluster has a node', () => {
   assert.ok(hour >= 4 && hour <= 16, `${cron} falls outside the 04:00-17:00 UTC weekday window the precondition allows`);
   // velero.tf must enforce it structurally, not with a loose regex that lets "5,6" through.
   assert.match(veleroTf, /contains\(\["1", "2", "3", "4", "5"\], split\(" ", var\.backup_cron\)\[4\]\)/);
+  // …and it must read the HOUR from field index 1. The first live plan died on
+  // tonumber(split(...)[2]) — index 2 is the day-of-month `*`, and tonumber("*") is an
+  // undiagnosed plan abort, not a false condition: the precondition that explains a
+  // missed window instead destroyed the plan. try()-with-a-sentinel keeps the
+  // comparison total; these pins are what would have caught the indexing offline.
+  assert.match(veleroTf, /try\(tonumber\(split\(" ", var\.backup_cron\)\[1\]\), -1\) >= 4/);
+  assert.doesNotMatch(veleroTf, /tonumber\(split\(" ", var\.backup_cron\)\[2\]\)/);
+  assert.doesNotMatch(veleroTf, /can\(tonumber\(split\(" ", var\.backup_cron\)\[\d\]\)\)/, 'can() short-circuit is not the guard here — use try()');
 });
 
 test('the excluded namespaces are spelled as terraform-substrate-gke spells them', () => {

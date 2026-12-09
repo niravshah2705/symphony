@@ -230,15 +230,20 @@ resource "helm_release" "velero" {
       # a cron that errors: the Schedule object exists and looks configured.
       # Parsed structurally rather than matched loosely so "0 10 * * 5,6" (which
       # contains a valid weekday) is refused too.
+      #
+      # Field order is minute HOUR dom month dow, so the hour is index 1. The first
+      # live plan caught this reading index 2 (the `*` day-of-month): tonumber("*")
+      # is not a false condition, it is an undiagnosed abort of the whole plan — the
+      # precondition that exists to explain the missed window instead destroyed the
+      # plan. try()-with-a-sentinel makes the comparison total, and deploy/gcp/
+      # velero-infra.test.js pins the index so a re-edit to [2] fails offline.
       condition = (
         length(compact(split(" ", var.backup_cron))) == 5 &&
         contains(["1", "2", "3", "4", "5"], split(" ", var.backup_cron)[4]) &&
-        can(tonumber(split(" ", var.backup_cron)[1])) &&
-        can(tonumber(split(" ", var.backup_cron)[2])) &&
-        tonumber(split(" ", var.backup_cron)[2]) >= 4 &&
-        tonumber(split(" ", var.backup_cron)[2]) <= 16
+        try(tonumber(split(" ", var.backup_cron)[1]), -1) >= 4 &&
+        try(tonumber(split(" ", var.backup_cron)[1]), -1) <= 16
       )
-      error_message = "backup_cron must be a 5-field cron with dow restricted to a single weekday (1-5) and a plain hour in 4-16 UTC. The cluster has no node between 18:30 UTC and 03:00 UTC, and none at all on Sat/Sun; a schedule that lands outside 04:00-17:00 UTC Mon-Fri will be missed rather than delayed."
+      error_message = "backup_cron must be a 5-field cron with dow restricted to a single weekday (1-5) and a plain hour (field 2 of 5) in 4-16 UTC. The cluster has no node between 18:30 UTC and 03:00 UTC, and none at all on Sat/Sun; a schedule that lands outside 04:00-17:00 UTC Mon-Fri will be missed rather than delayed."
     }
 
     precondition {
