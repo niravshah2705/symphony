@@ -157,6 +157,17 @@ a fresh-cluster operation while `features: ""`** — a namespace-mapped restore 
 create no `VolumeSnapshot` CR for the CSI driver to clone from. The root's own `velero_enabled` still
 defaults false, so a plan from any deployment that has not read the variable would take the plane
 down.
+**APPLY.md §2's credential reconciliation (2026-12-09) found the exclusion harmless and a bigger hole
+beside it.** `substrate-credentials` holds no Secrets between dispatches, and the three it ever
+gets are written from the settings service by `syncSubstrateSecrets`, so excluding them costs nothing
+— but their source is a **Firestore** document (`organizations/{org_id}/secrets/vault`), which is not
+a Kubernetes object and so is outside every Velero setting: the `(default)` database reports
+`POINT_IN_TIME_RECOVERY_DISABLED`, `DELETE_PROTECTION_DISABLED` and 0 backups. Its envelope seal is
+also nominal here — `gcloud kms keyrings list` is empty in every location, `KMS_KEY_NAME` is unset on
+the settings revision, and `get_kms()` therefore falls back to `InMemoryKms`, which is base64 with a
+marker prefix rather than encryption. Neither is a Velero defect; both mean the backup covers the
+substrate's *disks* while the credential store underneath it remains the unrecovered part of this
+fleet.
 Two things the table row above does not change.
 `roles/compute.storageAdmin` in `iam.tf` binds to **`substrate-velero-sa`**, a separate
 identity, not to `gh-deployer` — so a cleanup run with `--with-disk-snapshot` still fails

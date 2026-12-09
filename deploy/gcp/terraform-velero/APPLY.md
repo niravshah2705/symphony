@@ -70,24 +70,82 @@ pool, and no grant to the GitHub deployer SA.
 (when CMEK is on) `cloudkms.googleapis.com`. The other three this root needs are already enabled
 by `../terraform-substrate-gke/network.tf:10`, `:9` and `:14`.
 
-## 2. The `substrate-credentials` reconciliation — do this before trusting the scope
+## 2. The `substrate-credentials` reconciliation — run 2026-12-09, results below
 
-`exclude_credentials_namespace` is `true` because AGENTS.md forbids *"a fifth place for a key"*
-and `substrate-cleanup.sh:16-19` refuses in writing to copy these values into a bucket. The
-residual risk is the mirror image: **if any Secret in that namespace has no Secret Manager
-counterpart, excluding it makes it unrecoverable.** So run the diff once:
+`exclude_credentials_namespace` is `true` because AGENTS.md forbids *"a fifth place for a key"* and
+`substrate-cleanup.sh:16-19` refuses in writing to copy these values into a bucket. The residual risk
+is the mirror image: **if any Secret in that namespace has no counterpart elsewhere, excluding it
+makes it unrecoverable.** So the diff gets run once, honestly.
 
 ```bash
-kubectl get secrets -n substrate-credentials -o custom-columns=NAME:.metadata.name,TYPE:.type,KEYS:.data | tee /tmp/live.txt
-# list what ../terraform's secrets.tf actually seeds into that namespace
-grep -n 'substrate_credentials_namespace\|managedSecretNames' ../terraform-substrate-gke/*.tf ../terraform/secrets.tf
+# NAMES, TYPES and KEY-NAMES only. Never `.data` — that is the base64 of every value,
+# and a file holding it is a copy of every org credential. (The version of this command
+# that used to be here read KEYS:.data into /tmp/live.txt, i.e. it wrote the secrets out
+# while claiming to list their keys. `litellm-cleanup.sh`'s secretsPolicy is the rule:
+# names and keys only; values never copied.)
+kubectl get secrets -n substrate-credentials \
+  -o custom-columns=NAME:.metadata.name,TYPE:.type | tee /tmp/substrate-creds.txt
+# what the backup actually excludes, as the cluster sees it:
+kubectl -n velero get schedule velero-weekly-full -o jsonpath='{.spec.template.excludedNamespaces}{"\n"}'
 ```
 
-Every live Secret must be accounted for as either (i) Terraform-managed and therefore
-re-creatable by `terraform apply`, (ii) mirrored in Secret Manager, or (iii) throwaway. Anything
-in none of those three is a real gap: fix it by adding a managed counterpart, or accept the
-trade and flip `exclude_credentials_namespace = false` — at which point the CMEK bucket holds a
-second copy of every org credential **with its own rotation path**, and §0.5 stops being optional.
+**What came back (this plane, 2026-12-09).** The namespace is **empty**: no Secret object at all,
+only the `default` ServiceAccount and the CA ConfigMap. That is not luck, it is the design —
+
+* **No Terraform root in `deploy/gcp/` declares a `kubernetes_secret`.** `grep -rn 'resource
+  "kubernetes_secret'` across every root returns exactly one hit, and it is an assertion in
+  `agentgateway-config.test.js:211` that no Secret is written from there. So *nothing* in the
+  excluded namespace is category (i): a `terraform apply` recreates no Secret, because none was ever
+  declared. `terraform-substrate-gke/namespaces.tf:69-79` creates the **namespace** and its label, and
+  `substrate.tf:241` grants one Role to read it.
+* **The Secrets arrive at dispatch time.** `syncSubstrateSecrets`
+  (`packages/shared-core/src/agent/substrate-runner.js:55-151`) writes at most three names —
+  `ghcr-pull-and-clone`, `openrouter-api-key`, `image-registry-creds` — from `secrets.githubToken` /
+  `openrouterApiKey` / `imageRegistryPassword`, which the orchestrator resolves from the settings
+  service. Each is a **derived copy** whose source is the org vault, re-written on the next dispatch.
+  Category (iii): throwaway.
+* `substrate-cleanup.sh:23-28` independently reports its namespace export contains 0
+  `kind: Secret` objects — the same emptiness, observed from the other direction.
+
+**The correction, and it is the part that matters for what you protect.** §2 used to say every live
+Secret must be accounted for as *"mirrored in Secret Manager"*. That is the wrong map of this fleet.
+`gcloud secrets list` on the plane returns 33 secrets (`github-token`, `anthropic-api-key`,
+`substrate-ateapi-token`, `org-s2s-signing-key`, the FlexPrice/LiteLLM/Grafana ones, and two
+per-org-ish `archagentix--common--*`), and **there is no vault document in Secret Manager**: the
+encrypted per-org vault is a **Firestore** document — `services/settings/app/core/firestore.py`,
+paths like `organizations/{org_id}/secrets/vault`, which is what AGENTS.md's "vault doc" names.
+Firestore is not a Kubernetes object, so no Velero configuration — including flipping
+`exclude_credentials_namespace` to `false` — copies it. Two consequences, both outside this root:
+
+1. Excluding `substrate-credentials` costs nothing, because the copy it excludes is rebuildable from
+   a store the backup does not cover. The store, not the namespace, is the thing with no backup
+   here: on the `(default)` database in `asia-south1`, `gcloud firestore databases describe` reports
+   `pointInTimeRecoveryEnablement: POINT_IN_TIME_RECOVERY_DISABLED` and
+   `deleteProtectionState: DELETE_PROTECTION_DISABLED`, and `gcloud firestore backups list` returns
+   0 items. No runbook in `deploy/gcp/` mentions Firestore backup, because until this diff nothing in
+   the repo had a reason to look at it.
+2. The vault's encryption is nominal on this plane. `kms.tf` creates the keyring only under
+   `secret_vault_kms_enabled`, `settings_service.tf:275-277` emits `KMS_KEY_NAME` only
+   `for_each` over keys that exist, and `gcloud kms keyrings list` returns **0 items in every
+   location** — so `kms_key_name` is empty and `get_kms()` falls back to `InMemoryKms`, whose
+   `encrypt()` is `base64(_INMEM_PREFIX + plaintext)` (`crypto/kms.py:38-49`). Nothing about the
+   CMEK discussion in §0 or the exclusion in this section changes that, and a restore cannot fix it:
+   the KMS key, unlike the disks, has no backup anywhere.
+
+So the accounting §2 asks for now resolves as: **every object in the excluded namespace is category
+(iii), and the residual risk has moved to the source store.** No need to flip
+`exclude_credentials_namespace` for durability reasons; if it is ever flipped for convenience reasons,
+§0.5 stops being optional exactly as before, because then the CMEK bucket holds a second copy of
+every org credential with its own rotation path.
+
+**And one defect the diff caught, which is the reason to run it.** The `excludedNamespaces` the live
+`Schedule` reported were `[kube-node-lease, substrate-snapshots, substrate-credentials]` — the
+release's **own** namespace was not among them, even though `namespaces.tf` argued it was outside the
+scope "by construction". There is no such construction: a Backup with no `includedNamespaces` takes
+every namespace except the ones listed here, so the weekly tarball was collecting the live BSL/VSL/
+Schedule objects, the Helm release Secret (which holds the rendered values of this very root), and
+`velero-repo-credentials` — the double-GC failure the same comment describes as unacceptable.
+`local.excluded_namespaces` now includes `var.namespace`; applying it rewrites the Schedule.
 
 Do **not** exclude `cert-manager`'s Certificate Secrets: they live in the app namespaces, and a
 restore without them re-issues against Let's Encrypt's production rate limit.

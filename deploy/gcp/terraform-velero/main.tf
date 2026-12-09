@@ -88,6 +88,16 @@ locals {
   # `kube-node-lease` first: it holds only heartbeat Leases, which are worthless
   # to restore and churn enough to bloat every tarball.
   #
+  # Then `var.namespace` itself. There is no "by construction" way to keep the
+  # controller out of its own backup: a Backup with no includedNamespaces takes
+  # every namespace except the ones named here, `velero` included. Left in, a
+  # weekly tarball carries the live BSL/VSL/Schedule objects and this release's own
+  # Secret material (`sh.helm.release.v1.*` holds the rendered values, and the
+  # backup-repository controller adds `velero-repo-credentials`), and restoring it
+  # puts a second copy of the schedule over the one driving the restore. The
+  # namespace it runs in must not be one it backs up, and the only thing that can
+  # make that true is this entry.
+  #
   # The actor-snapshot namespace is excluded on the reasoning recorded in
   # substrate-cleanup.sh:20 — those disks are the workers' own state, already
   # deliberately left uncopied by every teardown runbook, and they are
@@ -97,7 +107,7 @@ locals {
   # fifth place for a key"; var.exclude_credentials_namespace is the documented
   # way to opt in, and APPLY.md §2 is the prerequisite for doing that honestly.
   excluded_namespaces = concat(
-    ["kube-node-lease", var.actor_snapshot_namespace],
+    ["kube-node-lease", var.namespace, var.actor_snapshot_namespace],
     var.exclude_credentials_namespace ? [var.credentials_namespace] : [],
     var.extra_excluded_namespaces,
   )

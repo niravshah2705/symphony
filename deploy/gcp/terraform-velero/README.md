@@ -30,7 +30,7 @@ a crash-consistent disk copy is not a replacement for either.
 |---|---|---|
 | Helm release | `velero` | chart `12.2.5` from `oci://ghcr.io/vmware-tanzu/charts`, appVersion/image tag `1.18.2` |
 | initContainer | `velero-plugin-for-gcp:v1.14.5` | the plugin — chart 12.x has no `configuration.plugins` key, an initContainer copying to `/target` is the whole mechanism |
-| Namespace | `velero` | owned here (`create_namespace = false` on the release) — and deliberately outside the backup's own scope |
+| Namespace | `velero` | owned here (`create_namespace = false` on the release) — and excluded from the backup by `local.excluded_namespaces`, which is the only thing that can make that true |
 | GSA / KSA | `substrate-velero-sa` / `substrate-velero` | Workload Identity pair, never a key file (`credentials.useSecret: false`) |
 | Bucket | `${project_id}-substrate-velero` | a NEW bucket, `force_destroy = false`, one lifecycle rule as a runaway guard |
 | BSL / VSL | `gcp-default` / `gcp-default` | rendered inside the release, so a malformed one is a Helm failure and `atomic` rolls back |
@@ -99,6 +99,12 @@ because a bucket rule that fires first deletes backups whose `Backup` object sti
   is itself a backup *subject* that is parked nightly. `base.yaml`'s `VeleroNoNewBackup`
   fires after 8 days, which is the only machine-readable evidence a backup ever ran — treat
   it as partial.
+* **The live `Schedule` still carries the pre-§2 exclusion list.** `main.tf` now puts
+  `var.namespace` in `local.excluded_namespaces`, but the deployed object was written before
+  that: until the next `velero_reconcile` apply it is `[kube-node-lease,
+  substrate-snapshots, substrate-credentials]`, and any backup taken in between holds the
+  plane's own BSL/VSL/Schedule and this release's Helm Secret. Verify with
+  `kubectl -n velero get schedule velero-weekly-full -o jsonpath='{.spec.template.excludedNamespaces}'`.
 * **Snapshots are crash-consistent, not application-consistent** — the same caveat
   `litellm-cleanup.sh:201` records. PostgreSQL replays WAL and recovers cleanly; the
   `pg_dump` remains the logically-consistent artifact.
@@ -193,6 +199,27 @@ regional `SSD-TOTAL-GB` quota is already exhausted so a drill disk must be `pd-s
 crash-consistent snapshot of a containerised PostgreSQL carries a `postmaster.pid` naming PID 1 —
 which exists in every new container, so the restore claims another server is running until the stale
 file is deleted.
+
+**§2's credential reconciliation ran on 2026-12-09 and it produced one defect and one correction to
+the reasoning.** The exclusion list on the live `Schedule` was
+`[kube-node-lease, substrate-snapshots, substrate-credentials]` — **the release's own namespace was
+missing**, so the weekly tarball was taking `velero` with it: the live BSL/VSL/Schedule objects, the
+Helm release Secret (which holds the rendered values), and `velero-repo-credentials`. Nothing about a
+Velero install keeps the controller out of its own scope; `local.excluded_namespaces` now names
+`var.namespace`, and `namespaces.tf` says that the guarantee is a rule rather than a construction.
+The other half of §2 came out clean, though not for the reason the section assumed: no Terraform root
+in `deploy/gcp/` declares a single `kubernetes_secret`, and the three names that ever appear in
+`substrate-credentials` (`ghcr-pull-and-clone`, `openrouter-api-key`, `image-registry-creds`) are
+written at dispatch time by `syncSubstrateSecrets` out of the settings service's org vault — so
+excluding the namespace destroys nothing that a later dispatch cannot rebuild, and the namespace is
+in fact empty right now (`substrate-cleanup.sh`'s own header reports 0 `kind: Secret` objects in its
+export for the same reason). The correction matters for what an operator should actually protect:
+that upstream counterpart is **not** Secret Manager as §2 used to say — it is a Firestore document
+(`organizations/{org_id}/secrets/vault`), which lives outside Velero's reach by definition, and on
+this plane it is sealed by `InMemoryKms` because no Cloud KMS keyring exists in the project
+(`secret_vault_kms_enabled` is off, so the settings revision carries no `KMS_KEY_NAME`) and that fake
+is base64 with a prefix rather than encryption. Backing up the cluster does not touch either half of
+that. See APPLY.md §2.
 
 ## Turning it on
 
