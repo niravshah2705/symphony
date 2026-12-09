@@ -2730,6 +2730,12 @@ jobs:
           kubectl -n "$OBS_NAMESPACE" rollout status deploy/fleet-kps-operator --timeout=300s
           kubectl -n "$OBS_NAMESPACE" rollout status statefulset/fleet-kps-prometheus --timeout=600s
           kubectl -n "$OBS_NAMESPACE" rollout status deploy/otel-collector --timeout=300s
+          # The pager is the one component Helm cannot see failing: the release waits on the
+          # Alertmanager CR, and the OPERATOR builds its StatefulSet afterwards, so a config the
+          # operator refuses — a route citing a receiver that no longer exists, APPLY.md §7 — leaves
+          # a green apply with no Alertmanager pod. Ask the CR about its own condition.
+          kubectl -n "$OBS_NAMESPACE" wait alertmanager/fleet-kps-alertmanager \
+            --for=condition=Available --timeout=600s
           # The monitors were READ, not merely created: this is the selector contract, and
           # the object being compared is the running Prometheus spec, not the values file.
           # Both sides go through the same jq normalisation, and sorted: a JSON object has no
