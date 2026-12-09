@@ -591,7 +591,28 @@ test('the preflight does not gate on a status velero never writes', () => {
   assert.match(apply, /exits \*\*141\*\*/, 'the pipefail + grep -q trap is documented');
 });
 
+test('the operator-summary step survives a list output and prints one claim per line', () => {
+  const start = deploy.indexOf('\n  velero_reconcile:');
+  const next = /\n {2}[a-z_]+:/.exec(deploy.slice(start + 1));
+  const job = deploy.slice(start, next ? start + 1 + next.index : undefined);
+
+  // `excluded_namespaces` is a list (and null when the plane is off). `terraform output -raw`
+  // refuses non-primitives, so the step aborted the first run that reached it, after the preflight
+  // had already succeeded — a green proof followed by a red job that teaches nothing.
+  assert.match(mainTf, /excluded_namespaces = concat\(/, 'the output is a list, so -raw cannot print it');
+  assert.doesNotMatch(job, /terraform output -raw excluded_namespaces/, 'a tuple output must not go through -raw');
+  assert.match(job, /terraform output -json excluded_namespaces/, 'the list must be read as JSON');
+  assert.match(job, /join\(" "\)/, 'and joined for one-line reading');
+  assert.match(job, /== null then/, 'the velero_enabled=false null must be handled, not crash the step');
+
+  // `terraform output -raw` writes no trailing newline, so piped seds concatenate the whole block:
+  // the failing run printed `schedule object = velero-weekly-fullbucket = gs://…`.
+  assert.match(job, /\{ terraform output -raw "\$1"; echo; \}/, 'each raw value needs its own newline');
+  assert.doesNotMatch(job, /terraform output -raw [a-z_]+\s+\| sed/, 'a bare -raw | sed loses the line breaks');
+});
+
 test('the runbook keeps the two claims the code actually makes', () => {
+
   // skipImmediately true means applying never snapshots the whole cluster; README and
   // APPLY must not promise a first run the module refuses to schedule.
   assert.equal(tfDefault('backup_skip_immediately'), 'true');

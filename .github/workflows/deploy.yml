@@ -3531,9 +3531,22 @@ jobs:
             echo ""
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          terraform output -raw schedule_name        | sed 's/^/schedule object      = /' | tee -a "$GITHUB_STEP_SUMMARY"
-          terraform output -raw backup_bucket        | sed 's/^/bucket               = /' | tee -a "$GITHUB_STEP_SUMMARY"
-          terraform output -raw next_run_window      | sed 's/^/cron (UTC)           = /' | tee -a "$GITHUB_STEP_SUMMARY"
-          terraform output -raw backup_ttl           | sed 's/^/ttl                  = /' | tee -a "$GITHUB_STEP_SUMMARY"
-          terraform output -raw excluded_namespaces  | sed 's/^/excluded             = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          # `excluded_namespaces` is a LIST, and `terraform output -raw` refuses anything that is not
+          # a primitive: the step aborted with `The -raw option only supports strings, numbers, and
+          # boolean values, but output value "excluded_namespaces" is tuple` on the first run that got
+          # this far. It is also null when the plane is off, which -raw cannot print either. Complex or
+          # nullable outputs go through -json + jq.
+          #
+          # The `echo` below is not decoration. `terraform output -raw` writes NO trailing newline, so
+          # five piped `sed`s concatenated the block into a single summary line — the run printed
+          # `schedule object = velero-weekly-fullbucket = gs://…cron (UTC) = …`. One claim per row is
+          # the entire reason the block exists.
+          raw() { { terraform output -raw "$1"; echo; } | sed "s|^|$(printf '%-20s' "$2")= |" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          raw schedule_name   "schedule object"
+          raw backup_bucket   "bucket"
+          raw next_run_window "cron (UTC)"
+          raw backup_ttl      "ttl"
+          terraform output -json excluded_namespaces \
+            | jq -r 'if . == null then "excluded            = n/a (velero_enabled = false)" else "excluded            = " + join(" ") end' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
