@@ -11,9 +11,11 @@ name: LiteLLM node pool (cleanup / recreate)
 # billing rows, Temporal's schemas and LiteLLM's spend rows (terraform-litellm/variables.tf:
 # three clients, one server). So a teardown here is not a gateway-only outage — every FlexPrice
 # service that dials the host loses its database for the same window. cleanup therefore records
-# the coupling as data (flexprice-dependency.json, the flexprice pod phases at teardown time) and
+# the coupling in manifest.json (sharedPostgresConsumers) and
 # --destroy-pvc is gated on a logical dump taken IN THE SAME RUN, because the orphaned Retain PD
-# that survives a claim delete is two stacks' data with one path back.
+# that survives a claim delete is two stacks' data with one path back. Neither script reads the
+# flexprice namespace: it is terraform-flexprice's object, and this workflow's failure half is
+# the shared host, which it owns.
 #
 # The substrate scripts' order carries over — nothing is destroyed before the backup is proven —
 # and the Retain-PV proof is the precondition, exactly as in flexprice-cleanup.sh: this pool's
@@ -136,9 +138,6 @@ jobs:
       LL_NS: 'litellm'
       PG_NS: 'shared-stores'
       POOL: 'litellm-pool'
-      # Read-only in both scripts: the namespace whose database this pool carries, so a restore
-      # reports whether billing recovered instead of asserting it.
-      FP_NS: 'flexprice'
       ACTION: ${{ inputs.action }}
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
       CONFIRM: ${{ inputs.confirm }}
@@ -254,20 +253,28 @@ jobs:
             exit 1
           fi
 
-      - name: Report the neighbour this pool carries
+      - name: Report what this pool carries
         run: |
           set -euo pipefail
           # Not a gate: an operator who has decided to take the gateway down does not need this
           # step to argue. It exists so the run log — the thing people read afterwards — says
-          # which other stack shares this pool's database, instead of a comment in a script.
-          if kubectl get ns "$FP_NS" >/dev/null 2>&1; then
-            LIVE="$(kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep -c ' Running' | tr -d ' ')"
-            echo "namespace $FP_NS exists with ${LIVE:-0} Running pod(s): its Postgres is $PG_NS/fleet-postgres, on $POOL."
-            if [ "$ACTION" = cleanup ] && [ "${LIVE:-0}" -gt 0 ]; then
-              echo "::notice::This teardown also stops FlexPrice's database for the duration. Restore before billing traffic resumes."
-            fi
-          else
-            echo "no $FP_NS namespace in this cluster: this pool carries the gateway alone."
+          # what is scheduled ON $POOL, which is two namespaces and not one: the gateway ($LL_NS)
+          # and the shared database ($PG_NS/fleet-postgres) that terraform-litellm installs beside
+          # it. Counting only $LL_NS would read "the pool carries litellm" and hide that the same
+          # delete stops FlexPrice's Postgres too.
+          # `grep -c` exits 1 on a zero match, and under pipefail that aborts this step instead of
+          # reporting 0 — which is exactly the rollout window this report exists to describe. The
+          # status is swallowed inside the substitution because `|| echo 0` would double-print:
+          # grep has already written its 0 by the time it fails.
+          running() {
+            { kubectl -n "$1" get pods --no-headers 2>/dev/null | grep -c ' Running'; true; } | tr -d ' '
+          }
+          LL_PODS="$(running "$LL_NS")"
+          PG_PODS="$(running "$PG_NS")"
+          echo "$POOL carries: $LL_NS=${LL_PODS} pod(s), $PG_NS=${PG_PODS} pod(s)."
+          echo "$PG_NS/fleet-postgres is the neighbour on this pool: the one database the gateway and FlexPrice both boot against."
+          if [ "$ACTION" = cleanup ] && [ "${PG_PODS}" -gt 0 ]; then
+            echo "::notice::This teardown takes $PG_NS/fleet-postgres down with it: the gateway and FlexPrice lose the same database until the recreate lands."
           fi
 
       - name: Check the inputs agree with each other

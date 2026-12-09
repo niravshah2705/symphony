@@ -564,15 +564,21 @@ test('the recreate defaults and cleanup abort-gates mirror the module design', (
 test('the teardown names the neighbour whose database this pool carries', () => {
   // This is the difference between this pool and flexprice-pool, and the thing an operator
   // is most likely to forget: shared-stores/fleet-postgres is FlexPrice's database too, so the
-  // cleanup must (a) inventory that namespace, (b) record what depended on it, and (c) refuse
+  // cleanup must (a) inventory that namespace, (b) write the coupling down, and (c) refuse
   // a claim delete with no dump. A script edit that drops any one of the three still "works".
   assert.match(cleanupScript, /PG_NS="\$\{PG_NS:-shared-stores\}/);
   assert.match(cleanupScript, /PV_SOURCE_NS="\$PG_NS \$LL_NS"/, 'the Retain proof must cover the shared namespace, not just the gateway');
-  assert.match(cleanupScript, /flexprice-dependency\.json/, 'the blast radius has to be written down, not remembered');
+  assert.match(cleanupScript, /sharedPostgresConsumers:/, 'the blast radius has to be written down, not remembered');
   assert.match(cleanupScript, /--destroy-pvc would delete every claim in \$PG_NS with no dump taken/,
     'the dump is the precondition for a claim delete that reaches two stacks');
   assert.match(recreateScript, /rollout status statefulset\/\$PG_STS/, 'a restore that skips the database can report green while billing is down');
-  assert.match(recreateScript, /FP_NS:-flexprice/, 'and it must still look at the neighbour');
+  // The neighbour is proved from OUR half of the boundary: the billing database on the shared
+  // server, not a pod sweep of a namespace another root owns.
+  assert.match(recreateScript, /SELECT datname FROM pg_database/, 'and it must still look at the neighbour');
+  for (const [name, src] of [['cleanup', cleanupScript], ['recreate', recreateScript]]) {
+    assert.doesNotMatch(src, /FP_NS/, `${name} must not reach into the flexprice namespace`);
+    assert.doesNotMatch(src, /kubectl -n ['"]?flexprice/, `${name} must not query the flexprice namespace`);
+  }
   // The workflow gate refuses skip_backup + destroy_pvc, the one combination that deletes the
   // shared claim with no copy anywhere.
   assert.match(nodepoolWorkflow, /skip_backup \+ destroy_pvc deletes the shared database's claim/,

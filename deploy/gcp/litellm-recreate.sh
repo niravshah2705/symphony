@@ -14,14 +14,15 @@
 # PDs all survived. Those pods have been sitting Pending waiting for a node that carries
 # cloud.google.com/gke-nodepool=litellm-pool and tolerates fleet.dev/dedicated=litellm:NoSchedule.
 # So the restore is: create the pool, wait for the node, prove the database came back on its OLD
-# disk, prove the gateway answers, and prove FlexPrice recovered. A PVC-level restore (after
-# cleanup --destroy-pvc) is terraform's job: run deploy.yml's litellm_reconcile, then
-# flexprice_reconcile, in that order (APPLY.md §1).
+# disk, prove the gateway answers, and prove the billing database is there for FlexPrice to
+# reattach. A PVC-level restore (after cleanup --destroy-pvc) is terraform's job: run deploy.yml's
+# litellm_reconcile, then flexprice_reconcile, in that order (APPLY.md §1).
 #
 # The one thing unique to this pool: two stacks converge on it, not one. fleet-postgres is the
 # database FlexPrice also runs against, so a restore that only checks the gateway can report
-# green while billing is still down. Step 3 therefore waits on the StatefulSet FIRST and reads
-# the flexprice namespace afterwards (absent is fine; Pending is not).
+# green while billing is still down. Step 3 therefore waits on the StatefulSet FIRST and then
+# proves the shared server still holds the flexprice database — from our own namespace, because
+# FlexPrice's is another root's object and this run does not read it.
 #
 # Config precedence, printed on every run so a restore is never a guess:
 #   1. --snapshot=latest            the newest pools.json in the backup bucket
@@ -45,7 +46,6 @@ ZONE="${ZONE:-asia-south1-a}"
 LL_NS="${LL_NS:-litellm}"
 PG_NS="${PG_NS:-shared-stores}"
 PG_STS="${PG_STS:-fleet-postgres}"
-FP_NS="${FP_NS:-flexprice}"
 SNAPSHOT="${SNAPSHOT:-.litellm-state/pools.json}"
 DRY_RUN=0
 EXPLICIT_SNAPSHOT=0
@@ -300,19 +300,16 @@ check "pods placed on $POOL_NAME" bash -c \
      case \" \$nodes \" in *\" \$pn \"*) ;; *) echo \"pod(s) landed on \$pn, outside the pool\"; bad=1;; esac; \
    done; [ \"\$bad\" -eq 0 ] && echo 'all on the pool'"
 
-# The neighbour, last and non-fatal by design: FlexPrice's namespace is another root's object,
-# so this run reports its state instead of failing on it. Absent is a legitimate cluster.
-if kubectl get ns "$FP_NS" >/dev/null 2>&1; then
-  pend=$(kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | awk '$3=="Pending"' | wc -l | tr -d ' ')
-  crash=$(kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep -cE 'CrashLoop|Error' || true)
-  if [ "${pend:-0}" -eq 0 ] && [ "${crash:-0}" -eq 0 ]; then
-    printf '  \033[32mPASS\033[0m %s reattached the shared database (%s pod(s) running)\n' "$FP_NS" \
-      "$(kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep -c ' Running' | tr -d ' ')"
-  else
-    printf '  \033[33mCHECK\033[0m %s still has %s Pending / %s CrashLoop-Error pod(s): their database was down for this whole window\n' "$FP_NS" "${pend:-0}" "${crash:-0}"
-  fi
+# The neighbour, last and non-fatal — and read from OUR side of the boundary. FlexPrice's
+# namespace belongs to another root, so this run proves the half it owns: the billing database
+# existing on the shared server is what those pods need to reattach. A server with no such
+# database is a legitimate cluster (the flexprice root was never applied here), so this reports
+# rather than fails.
+if kubectl -n "$PG_NS" exec statefulset/$PG_STS -- sh -c \
+     'psql -U "$POSTGRES_USER" -Atc "SELECT datname FROM pg_database"' 2>/dev/null | grep -qx flexprice; then
+  printf '  \033[32mPASS\033[0m %s/%s has the flexprice database (billing can reattach)\n' "$PG_NS" "$PG_STS"
 else
-  echo "  (no $FP_NS in this cluster — skipped the neighbour check)"
+  printf '  \033[33mCHECK\033[0m no flexprice database on %s/%s: run deploy.yml flexprice_reconcile before billing traffic resumes\n' "$PG_NS" "$PG_STS"
 fi
 
 printf '\n\033[1msummary\033[0m  %d failed check(s)\n' "$fail"
