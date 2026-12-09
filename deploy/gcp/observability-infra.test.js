@@ -557,6 +557,33 @@ test('the operator runs without the cluster-scoped writes, and Alertmanager page
   assert.ok(kpsTf.includes('receiver = "fleet-webhook"'));
 });
 
+test('every Alertmanager route names a receiver that exists, in both shapes', () => {
+  // The live failure this pins: kube-prometheus-stack's default route carries a child that silences
+  // Watchdog into a receiver NAMED "null", declared in the chart's default `receivers` list. This
+  // root replaces that list with `blackhole` — Helm merges lists by replacement, not append — so the
+  // inherited child route pointed at a name that no longer existed. Alertmanager refuses to load
+  // such a config, the operator logged `undefined receiver "null" used in route` on every sync, and
+  // the Alertmanager CR stayed RECONCILED=false with no StatefulSet, no pod, and no Helm error.
+  const kps = parsedArtifact('values/kps/base.yaml');
+  const cfg = kps.alertmanager.config;
+  const declared = new Set(cfg.receivers.map((r) => r.name));
+  assert.ok(!declared.has('null'), 'the chart\'s placeholder receiver name must not be inherited as a real one');
+  const referenced = [cfg.route.receiver, ...(cfg.route.routes || []).map((r) => r.receiver)];
+  for (const name of referenced) {
+    assert.ok(declared.has(name),
+      `route references receiver ${JSON.stringify(name)}, which this root does not declare: Alertmanager will not load the config and the operator never creates the StatefulSet`);
+  }
+  assert.ok((cfg.route.routes || []).length > 0,
+    'the chart\'s default child routes are inherited unless this file declares its own — that inheritance is what carried the dangling "null"');
+
+  // The wired shape replaces `receivers` again, so it has to keep naming blackhole for the same
+  // child route; a one-element list there reproduces the failure only when an operator sets a URL.
+  const wired = kpsTf.slice(kpsTf.indexOf('var.alertmanager_receiver_url != ""'));
+  const wiredNames = [...wired.slice(0, wired.indexOf('])')).matchAll(/name\s*=\s*"([a-z-]+)"/g)].map((m) => m[1]);
+  assert.ok(wiredNames.includes('fleet-webhook') && wiredNames.includes('blackhole'),
+    `the webhook override declares [${wiredNames}]: a list merge replaces base.yaml's receivers, so any name a route still cites has to appear here too`);
+});
+
 test('the scrape scope is the GKE-correct subset, and kube-state-metrics watches no credentials', () => {
   const kps = parsedArtifact('values/kps/base.yaml');
   assert.equal(kps.kubeApiServer.enabled, true);
@@ -1244,6 +1271,8 @@ test('the job verifies the plane rather than reporting a green apply', () => {
   assert.ok(verify.includes('deploy/fleet-kps-operator'), 'the operator Deployment is <fullnameOverride>-operator, and the fullnameOverride is fleet-kps');
   assert.ok(verify.includes('statefulset/fleet-kps-prometheus'));
   assert.ok(verify.includes('deploy/otel-collector'));
+  assert.ok(/wait alertmanager\/fleet-kps-alertmanager/.test(verify) && /--for=condition=Available/.test(verify),
+    'Alertmanager must be asked about its own CR condition: helm waits on the CR, the operator builds the StatefulSet afterwards, so a refused config is a green apply with no pager');
   assert.ok(/serviceMonitorSelector/.test(verify) && verify.includes('monitor_selector_labels'), 'the selector-vs-monitor label contract is the silent failure this root is most exposed to');
   assert.ok(/grafana_dashboard/.test(verify), 'the dashboards must be counted, not assumed');
   assert.ok(verify.includes('terraform output -raw otel_otlp_front_ip') || verify.includes('otel_otlp_front_ip'), 'the front is only real once the Service has bound an IP');
