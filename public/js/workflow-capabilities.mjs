@@ -306,12 +306,14 @@ export function modelFamilyChoices(families, current = '') {
       value: String(family.id),
       label: String(family.label || family.id),
       icon: String(family.icon || ''),
+      // '' for a family whose models have no single origin (byok).
+      sovereign: String(family.sovereign || ''),
       source: 'global',
     });
   }
   const saved = String(current || '');
   if (saved && !items.some((item) => item.value === saved)) {
-    items.push({ value: saved, label: saved, icon: '', source: 'saved' });
+    items.push({ value: saved, label: saved, icon: '', sovereign: '', source: 'saved' });
   }
   return items;
 }

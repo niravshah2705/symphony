@@ -11,6 +11,7 @@ const PROVIDER_DEPLOYMENT = Object.freeze({
   claude: 'hosted',
   antigravity: 'hosted',
   qoder: 'hosted',
+  sarvam: 'hosted',
 });
 const ROLE_DEPLOYMENT = Object.freeze({ byom: 'byom', global: 'hosted' });
 
@@ -345,6 +346,16 @@ function settingsPatchForPreset(preset, overrides = {}) {
       qoderMaxTokens: params.maxOutputTokens,
     };
   }
+  if (preset.provider === 'sarvam') {
+    return {
+      sarvamModel: params.model,
+      sarvamContextWindow: params.contextWindow,
+      sarvamMaxTokens: params.maxOutputTokens,
+      sarvamTemperature: params.temperature,
+      sarvamReasoningEffort: params.reasoningEffort,
+      sarvamReasoningAdapter: params.reasoningAdapter,
+    };
+  }
   return {
     claudeModel: params.model,
     claudeContextWindow: params.contextWindow,
@@ -570,6 +581,27 @@ function customPresetForSettings(provider, settings) {
         temperature: null,
         topP: null, topK: null, repeatPenalty: null,
         reasoning: { effort: 'none', parameter: null },
+        jsonMode: null, contextMode: null,
+      },
+    };
+  }
+  if (provider === 'sarvam') {
+    // LiteLLM-routed: the model id is the alias patch-litellm-sarvam.sh writes
+    // into the proxy's model_list, not a vendor id the SDK could resolve.
+    return {
+      id: 'custom', provider, deployment: 'hosted', model: settings.sarvamModel || 'sarvam-105b',
+      limits: { contextWindow: 131072, maxOutputTokens: 16384 },
+      requestLimits: { maxOutputContextFraction: null },
+      capabilities: {
+        temperature: true, contextWindowConfigurable: false, reasoningAdapter: 'openai',
+        reasoningEfforts: ['none'],
+      },
+      parameters: {
+        contextWindow: settings.sarvamContextWindow || 131072,
+        maxOutputTokens: settings.sarvamMaxTokens || 16384,
+        temperature: settings.sarvamTemperature ?? 0.2,
+        topP: null, topK: null, repeatPenalty: null,
+        reasoning: { effort: 'none', parameter: 'reasoning.effort' },
         jsonMode: null, contextMode: null,
       },
     };
