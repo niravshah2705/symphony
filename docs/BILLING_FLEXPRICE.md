@@ -1358,23 +1358,11 @@ secret containers.
       author"* — true of `sync-budgets.sh`'s `/key/update`, and the reason this design does not use
       it: `/team/block` flips its own `blocked` boolean and leaves `max_budget` untouched, so
       `defaultProjectBudgetCredits` remains the sole author of budgets and "what do we restore on
-      recharge" is a question with no answer to invent. What the pre-call gate below still buys is
-      the fast path: a refusal inside the routed call, which no scheduled reconcile can replace.
-    - ◻ **A pre-call gate now exists and needs none of the above.**
-      `fleet-local/deploy/litellm/usage_guardrail.py` reads the org's wallet state from
-      `GET /internal/usage-gate/:orgId` on the in-cluster control-plane leg before the
-      request is routed, and blocks an `exhausted` or `negative` org without a provider
-      call. It ships `USAGE_GUARDRAIL_ENABLED=false` / `MODE=shadow`, defaults to
-      failing **open** on an unreadable balance, and blocks on the org taken from the
-      **virtual key**, never from a request header — a caller-supplied
-      `x-fleet-org-id` would otherwise let an exhausted tenant present a funded org.
-      It does not consult `Organization.billing_status`: `fleet-local` has no client
-      for `services/org`'s billing-context route, so a `defunct` org is not yet folded
-      into this gate the way `gate.js` folds it in. It is also org-scoped rather than
-      team-scoped, because the wallet is: FlexPrice bills the organisation as the only
-      customer, so `project_id` rides in the decision record for attribution and plays no
-      part in the verdict. Per-team limits remain LiteLLM's native `max_budget`, which
-      `onboarding/steps/{limits,key,project}.ts` already set on org, team and key.
+      recharge" is a question with no answer to invent. What a pre-call check inside the routed
+      call buys, and no scheduled reconcile can, is the fast path: a refusal before the provider is
+      dialed. `fleet-local/deploy/litellm/topic_guardrail.py` is the in-proxy seam such a check
+      would ride — building that gate is a separate decision from this one, and item 12 is where
+      the two would have to be reconciled.
 11. **The recharge invoice is built and has two open dependencies** (§4 "Shape A as built").
     Neither is a code decision, and both are why the document is written but not yet *proven*:
     - ◻ **The supplier block is unset on any deployment that has not set it.** Terraform now
@@ -1428,10 +1416,10 @@ secret containers.
       no `billing_status` column, no balance poller). A blocked org exits only when a human credits
       Flexprice and a later pass reads positive — so `enforce` should ship alongside a top-up path,
       not ahead of one.
-    - ◻ **Two independent answers to "may this org spend" now exist**: this service and
-      `fleet-local/deploy/litellm/usage_guardrail.py`, with no shared code — the thing
-      `fleet-local/apps/control-plane/src/routes/internal.ts:96-103` warns about. They share the
-      four-state vocabulary, the same authoritative number, and the same
-      "a failed read writes nothing" rule, so they can disagree about *timing* (the guardrail is
-      instant, the block is one tick away) but not about *meaning*. Keeping that true is the
-      maintenance contract; the day one of them starts caching a verdict, it stops holding.
+    - ◻ **Two independent answers to "may this org spend" would exist** the moment the pre-call
+      check of item 10 is built: this service, and a refusal inside the routed call, with no shared
+      code between them. They must therefore share one vocabulary — the four wallet states, the same
+      authoritative number, and the same "a failed read writes nothing" rule — so that they can
+      disagree about *timing* (a pre-call check is instant, the block is one tick away) but never
+      about *meaning*. Keeping that true is the maintenance contract; the day one of them starts
+      caching a verdict rather than reading the balance, it stops holding.

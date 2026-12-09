@@ -34,8 +34,8 @@ test('a JSON body is parsed and an empty 2xx answers an object, not a throw', as
 });
 
 // The deliberate departure from the control plane's client (fleet-local/apps/control-plane/src/
-// clients/http.ts): this string is repeated on every decision line, and the in-cluster addresses are
-// what the usage-gate route works to keep out of a pod's stdout.
+// clients/http.ts): this string is repeated on every decision line, so it carries the endpoint
+// path only — never the in-cluster Service address a pod has no reason to publish.
 test('an error names the endpoint path, never the host', async (t) => {
   stubFetch(t, async () => reply(503, 'upstream exploded'));
   const err = await fetchJson(`${HOST}/key/list?team_id=t1`).catch((e) => e);

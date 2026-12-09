@@ -35,8 +35,8 @@ function dial(config, path, opts = {}) {
 // a block has to live on the blocked object, so that a block placed by a human — for fraud,
 // abuse, or a manual suspension — is never lifted by a reconcile that believes the org paid
 // up. It rides the same field the fleet already stamps at mint (key metadata fleet_org /
-// fleet_project, onboarding/steps/key.ts:64), for the same reason usage_guardrail.py:378's
-// "intercepted" marker exists: it is authored by us and cannot be asserted by a caller.
+// fleet_project, onboarding/steps/key.ts:64) because the marker is authored by us and cannot be
+// asserted by a caller — a value a request could set would be a claim, not an attribution.
 const MARKER_KEY = 'fleet_block_reason';
 const MARKER_VALUE = 'org_wallet_zero';
 

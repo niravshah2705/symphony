@@ -1945,8 +1945,8 @@ their `helm upgrade` line and that neither waits only 180 s on a boot that measu
 
 ## T-27 An org's Flexprice wallet is at zero and LiteLLM still accepts every key
 
-**Symptom:** `real_time_credit_balance` is `0` (or negative), the `usage_guardrail.py` pre-call check
-logs a refusal, yet `curl` against the proxy with a key from that org still returns a completion, and
+**Symptom:** `real_time_credit_balance` is `0` (or negative) and the org has kept spending, yet
+`curl` against the proxy with a key from that org still returns a completion, and
 `GET /team/info?team_id=<project>` says `"blocked": false`.
 
 **Cause: nothing in this stack has ever written a block onto LiteLLM.** Flexprice's own
@@ -2011,14 +2011,17 @@ then treats a block it made as somebody else's and will never lift it. The recov
 silent: re-write the marker (`litellm.writeMarker`) or `/team/unblock` by hand, and check
 `/admin/state`, whose `foreign_blocked` list is exactly the set this service now refuses to touch.
 
-**Also unsolved, and adjacent:** the guardrail's base URL is
-`http://fleet-provisioner.fleet-system.svc.cluster.local:8080` (`deploy/litellm/values-patch.yaml:45`),
-and the callback appends `/internal/usage-gate/<org>` (`usage_guardrail.py:183`) — but that route is
-served by the **BFF** (`apps/control-plane/src/routes/internal.ts:307`), and `Deployment/fleet-provisioner`
-exists only where `scripts/55-provisioner.sh` was run (it is opt-in, and on kind the BFF runs
-`role=all`). So on a stack that skipped step 55 the URL resolves to nothing, `FAIL_MODE=open` makes that
-invisible, and a guardrail decision record that shows no refusal is a Service-name question before it is
-a billing one. Both objects are in `fleet-system` on 8080; verify which Service the callback reaches.
+**The same trap, one hop earlier:** both of this service's upstreams are in-cluster names, and a
+wrong one fails *invisibly*. A `LITELLM_URL` that does not resolve, or a `FLEXPRICE_API_URL` pointed
+at a Service that exists but is not the API, makes every pass report `litellm_unreachable` /
+`skipped_unknown` and write nothing — a green Job and an org that keeps spending, because the failure
+direction here is deliberately open. So read the boot line and `GET /admin/state` before concluding a
+wallet is funded. On fleet-local the two names are `litellm.litellm.svc.cluster.local:4000` and
+`flexprice-api.flexprice.svc.cluster.local` (the API Service listens on **80**, not the 8080 a local
+`docker compose` Flexprice uses), and on a hosted stack both are internal fronts a Cloud Run task can
+only reach through `vpc_access` — which is why `flexprice_sync_service.tf` refuses a plan with empty
+`vpc_network` / `vpc_subnet` rather than letting that silence through, and why
+`flexprice_sync_litellm_url` has no default.
 
 **Scripts / files:** `services/flexprice-litellm-sync/probe.js` (the pre-flight that decides the
 shape) · `scripts/60-flexprice-litellm-sync.sh` ·

@@ -4,10 +4,9 @@
 // fleet-local/apps/control-plane/src/clients/http.ts: the error message names the ENDPOINT
 // PATH, never the host. That implementation's message is `${url} -> ${status}: ${body}`,
 // which is fine inside a BFF request log; here the same string would be emitted by every
-// decision line, and the in-cluster LiteLLM/Flexprice addresses are what the usage-gate
-// route goes out of its way to keep out of the proxy pod's stdout
-// (fleet-local/apps/control-plane/src/routes/internal.ts:327-334). The status and the body
-// stay on the error object for classification.
+// decision line, and these are the in-cluster addresses: a namespace, a Service name, and the
+// port on which the LiteLLM admin edge listens. A pod's stdout has no reason to publish them.
+// The status and the body stay on the error object for classification.
 
 class HttpError extends Error {
   constructor(status, path, body) {
