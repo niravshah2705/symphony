@@ -171,14 +171,44 @@ Then, in this order, because `wait = true` only proves the pod answers on `/metr
 
 ```bash
 kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=velero -o wide   # Ready, on the pinned pool?
-kubectl -n "$NAMESPACE" get backupstoragelocation volumesnapshotlocation    # BOTH must read Available
+kubectl -n "$NAMESPACE" get backupstoragelocation                           # must read Available
 kubectl -n "$NAMESPACE" get schedule velero-weekly-full -o yaml | yq .spec   # paused/schedule/template
 ```
 
 A BSL that reads `InvalidConfiguration` means a config key outside the GCP plugin's allowlist —
 check for a `region` key, which the chart README's generic example shows and the plugin rejects.
-`Available` on both is the pass condition; a pod that is Ready with a BSL that is not is the green
+`Available` on the BSL is the pass condition; a pod that is Ready with a BSL that is not is the green
 release with a dead plane.
+
+**A VSL never reads `Available`, and that is not a fault.** velero 1.18.2 starts 17 controllers and
+none of them reconciles a `VolumeSnapshotLocation`; the CRD's `status` is a single `phase` field that
+nothing writes, so `kubectl get vsl` shows `<none>` for the object's whole life. This section used to
+say *both must read Available*, and the CI preflight implemented that sentence — so the gate could
+never pass, and its error text blamed the Workload Identity pair of a plane that had just taken 10
+compute snapshots through that same VSL. What a VSL can be checked for is three things, none of them a
+phase:
+
+```bash
+# 1. the object exists and names the provider this root installs a plugin for
+kubectl -n "$NAMESPACE" get volumesnapshotlocation -o jsonpath='{.items[*].spec.provider}{"\n"}'   # velero.io/gcp
+
+# 2. the server REGISTERED a VolumeSnapshotter under that name. The initContainer that copies the
+#    binary into /plugins is the whole mechanism, and a pod that never got it is still Ready.
+kubectl -n "$NAMESPACE" logs deploy/velero | grep 'kind=VolumeSnapshotter'
+
+# 3. every config key is inside the plugin's allowlist: snapshotLocation, snapshotType, project,
+#    credentialsFile, volumeProject (velero-plugin-for-gcp volume_snapshotter.go)
+kubectl -n "$NAMESPACE" get volumesnapshotlocation -o jsonpath='{.items[*].spec.config}{"\n"}'
+```
+
+The third is the one worth scripting: an out-of-allowlist key is rejected when a backup asks the
+plugin for a snapshot, so it surfaces in no release status, no event, and no object — only in a failed
+weekly window. The definitive proof a VSL works is a `Backup` with `volumeSnapshotsAttempted >= 1`,
+which is §5, not §4.
+
+> If you paste check 2 into a `set -o pipefail` shell: `kubectl logs | grep -q` exits **141** even
+> when the line matches, because `grep -q` stops at the first match and `kubectl` dies on the
+> resulting SIGPIPE. Capture the log stream into a variable and grep a here-string, or use `grep -c`.
 
 **Give `Unavailable` ten minutes before believing it.** The binding that lets the pod mint a token
 is created by the same apply that starts the pod, and GCP's IAM needs minutes to agree — the first

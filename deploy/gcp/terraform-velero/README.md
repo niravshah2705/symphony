@@ -221,6 +221,22 @@ this plane it is sealed by `InMemoryKms` because no Cloud KMS keyring exists in 
 is base64 with a prefix rather than encryption. Backing up the cluster does not touch either half of
 that. See APPLY.md §2.
 
+**What the second live run caught was the check, not the plane.** The preflight failed on
+`volumesnapshotlocation never reached Available`, and the VSL had **no `.status` at all**: velero
+1.18.2 starts 17 controllers and not one reconciles a `VolumeSnapshotLocation`, so the CRD's lone
+`status.phase` field is never written and `<none>` is the correct terminal state. The step's own
+`// "Pending"` fallback turned that silence into a fake phase, and its error text pointed at a
+Workload Identity pair belonging to a plane that had just snapshotted 10 disks through that exact VSL.
+The gate now polls the BSL alone (that half *is* a real async validation, and the 9-minute propagation
+window above is why) and checks the VSL for the three things that are observable: that it exists, that
+the server logged `kind=VolumeSnapshotter … name=velero.io/gcp` (the initContainer is the whole
+mechanism, and a pod without the plugin is still Ready), and that every config key sits inside the
+plugin's allowlist — an unknown key is rejected at backup time and appears nowhere else. Fixing that
+exposed a second trap in the same line: under `set -o pipefail`, `kubectl logs | grep -q` exits **141**
+even when the line matches, because `grep -q` stops at the match and `kubectl` dies on the SIGPIPE. The
+check was therefore a permanent false negative on the one signal it had left, which is why the log
+stream is now captured and matched off a here-string.
+
 ## Turning it on
 
 [`APPLY.md`](./APPLY.md) is the runbook: §0 the CMEK/`cloudkms.admin` prerequisite, §1 the
