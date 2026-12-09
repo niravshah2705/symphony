@@ -201,6 +201,32 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **`scripts/60-flexprice-litellm-sync.sh` could not put the pod on a node, and the pod it did
+  reach could not reach FlexPrice.** Both fail without a word about the cause, which is the failure
+  direction this service was designed for. `fleet-local/deploy/flexprice-litellm-sync/deployment.yaml`
+  set `runAsNonRoot: true` over an image whose runtime stage says `USER node` — a name, not a uid,
+  so the kubelet cannot verify the claim and refuses the container with `CreateContainerConfigError`:
+  no log line, just a `rollout status` timeout. It now pins `runAsUser: 1000` (what `node` is, and
+  what every `COPY --chown=node:node` writes for). Second half:
+  `fleet-local/deploy/networkpolicy/flexprice-litellm-sync.yaml` allowed egress to
+  the Flexprice namespace on `:80`, which is `Service/flexprice-api`'s port, while its container
+  listens on **8080** — and kindnet evaluates an egress match on the post-DNAT destination, so the
+  request was dropped, not refused. Every tick then reported `flexprice_unreachable` with an
+  `AbortError` at stage `candidates`, next to a Ready pod and a healthy-looking boot line, i.e.
+  indistinguishable from a Flexprice outage. Both ports are named now. The `litellm` rule needed no
+  change only because its Service port and container port are both 4000.
+- **Six of the ten enforcement gates in `fleet-local/docs/TROUBLESHOOTING.md` were hypotheses after
+  all**, including the two that decide whether `enforce` is safe to turn on at all. A wallet was
+  driven to −25 INR through `POST /v1/wallets/:id/debit` on kind with the worker in `enforce`:
+  `/team/block` and `/team/unblock` both answered (gate A, no T-04-style Enterprise 403), the same
+  probe key went 401 `Team=… is blocked` → 200 across a block and a recovery (gate **C**, the hard
+  stop), the `fleet_block_reason` marker survived write → read → delete (gate **D2**), and the
+  alerts path resolves wallet → customer → org uuid (gates H, I, J). Measured cost: the
+  `alert_logs` row lands ~100 s after the debit — with **zero rows in `alert_settings`**, and
+  `wallets.alert_state` still reading `ok`, so that column is not a signal — then up to one
+  `FLSYNC_TICK_SECONDS` before the write, so ~7 minutes worst case. Gates E, F and G are still
+  unprobed, and they are the per-key half: the org's 9 key rows never changed `blocked`, because
+  the refusal comes from LiteLLM's own team check.
 - **The wallet gate shipped a bearer flag and no place to put the bearer.**
   `values-patch.yaml` repeated the ten `USAGE_GUARDRAIL_*` flags — the file's own header says
   `--reuse-values` never re-reads `values-base.yaml` — but not the `volumes`/`volumeMounts`

@@ -42,9 +42,17 @@ spec:
       ports:
         - protocol: TCP
           port: 4000
-    # Flexprice API (:80) for wallet balance + alert search, and the shared Postgres (:5432) for
-    # the orgs/projects read. One policy because one namespace; the service never reaches for
-    # anything else — there is no LLM call and no internet egress in this process.
+    # Flexprice API for wallet balance + alert search, and the shared Postgres (:5432) for the
+    # orgs/projects read. One policy because one namespace; the service never reaches for anything
+    # else — there is no LLM call and no internet egress in this process.
+    #
+    # BOTH port numbers for the API, because they are not the same socket: Service/flexprice-api is
+    # 80 -> targetPort 8080, and kindnet evaluates an egress match on the post-DNAT destination, so
+    # a rule naming only :80 drops the request to the pod that the alias points at. The failure is a
+    # timeout, not a refusal — no policy error, no log line naming the NetworkPolicy, and the tick
+    # reports `flexprice_unreachable` with an AbortError, which reads exactly like a dead upstream.
+    # `litellm` above does not need the pair because its Service port and container port are both
+    # 4000; that coincidence is the reason this rule was never exercised before.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -52,5 +60,7 @@ spec:
       ports:
         - protocol: TCP
           port: 80
+        - protocol: TCP
+          port: 8080
         - protocol: TCP
           port: 5432
