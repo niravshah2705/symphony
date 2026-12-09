@@ -127,6 +127,14 @@ errors at install instead of failing quietly). The rendered Deployment, `Schedul
 ServiceAccount annotation, `nodeSelector` on both the Deployment and the upgrade-CRDs Job, and the
 absence of any `/credentials` mount are what `deploy/gcp/velero-infra.test.js` pins by name.
 
+**What the first live plan caught:** `terraform validate` is type-checking, not precondition
+evaluation, and the cron-window precondition aborted the plan rather than refusing it — it read
+`split(" ", var.backup_cron)[2]` as the hour, but field 3 of a 5-field cron is the day-of-month
+`*`, and `tonumber("*")` is an undiagnosed abort, not a false condition. The fix (`velero.tf:240-245`)
+indexes field 1 inside `try(…, -1)` so the comparison is total against any input; the suite pins
+the index, and the corrected condition was verified against seven cron shapes in a scratch root.
+The lesson generalises: a precondition whose expression can error defeats its own error message.
+
 **Not checked, and it is the check that matters:** no `Completed` Backup with
 `volumeSnapshotsAttempted >= 1` has been observed, because the root is `velero_enabled = false`
 and an uninstalled plane cannot be drilled. `APPLY.md` §5 and §6 are the steps that produce that

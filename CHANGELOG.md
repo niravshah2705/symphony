@@ -40,6 +40,21 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   backup has been observed `Completed` yet, so §5 and §6 are steps and not
   results.
 
+### Fixed
+
+- **The Velero cron precondition aborted the plan instead of refusing it.**
+  `velero.tf`'s window check read field index 2 as the hour, but in a 5-field
+  cron field 3 (`[2]`) is day-of-month — a `*` for every legal value of
+  `backup_cron` — so `tonumber("*")` errored mid-precondition and `terraform
+  plan` died with `Invalid function argument` rather than the explanatory
+  message. `terraform validate` cannot see this (preconditions evaluate at
+  plan, not validate), and the offline suite parsed the hour correctly but only
+  regex-pinned the day-of-week assertion. The condition now indexes field 1
+  inside `try(…, -1)` so it is total for any input, and
+  `velero-infra.test.js` pins the hour index and forbids the `can(tonumber(…))`
+  shape it replaces. Caught by the first live plan-only run after #490 merged,
+  against a recreated cluster — the sequence APPLY.md §3 exists for.
+
 ## 2026-11-20
 
 ### Added
