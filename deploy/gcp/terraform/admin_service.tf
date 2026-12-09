@@ -44,6 +44,13 @@ resource "google_cloud_run_v2_service" "admin" {
   labels              = merge(local.common_labels, { component = "admin" })
   deletion_protection = false
 
+  lifecycle {
+    precondition {
+      condition     = !var.substrate_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
+      error_message = "vpc_network and vpc_subnet are required when substrate_vpc_egress_enabled is true; the admin console dials the Substrate front's internal VIP for the per-org actor roster, and an empty pair leaves the service with no route while reading as switched on."
+    }
+  }
+
   template {
     service_account                  = google_service_account.admin.email
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
@@ -138,6 +145,22 @@ resource "google_cloud_run_v2_service" "admin" {
         }
         cpu_idle          = true
         startup_cpu_boost = true
+      }
+    }
+
+    # The console lists each organization's actors, which means it is the third
+    # workload to render SUBSTRATE_URL. Once the front is an internal VIP the
+    # roster is unreachable without this attachment; the page then loads and every
+    # org shows zero actors rather than erroring.
+    dynamic "vpc_access" {
+      for_each = local.substrate_vpc_access
+      content {
+        egress = var.vpc_egress_mode
+
+        network_interfaces {
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet
+        }
       }
     }
   }

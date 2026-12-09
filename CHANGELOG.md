@@ -211,6 +211,48 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   install — the only moment the evidence is wanted — a clean plan skipped them
   unconditionally. They now also run when `velero_backup_preflight` is set.
 
+### Changed
+
+- **The Substrate ingress front is an internal L4 VIP, not a public IP.**
+  `substrate_ingress_hostname` was served by a reserved **EXTERNAL** static address
+  (`substrate-ip`), which made the actor data plane reachable from anywhere that could
+  resolve the name — while the `ateapi` control-plane route sharing that front carried no
+  caller authentication. Nothing outside the VPC dials either one. `substrate_front_internal`
+  (default **true**) now reserves `substrate-ip-internal` instead —
+  `SHARED_LOADBALANCER_VIP` carved at host 21 of the front's `/24`, never with
+  `internal-load-balancer-allow-global-access` — and keeps the hostname, which the operator
+  resolves to that VIP themselves: this root publishes no Cloud DNS record and creates no
+  Cloud DNS zone for the front, on either branch. `address_type` is immutable, so
+  the plan **releases** the public address rather than converting it; that makes the switch
+  a cutover, and it is why the change ships with an interlock rather than a rehearsal.
+  Two things go with the port-80 listener. The `Certificate` is **not created at all**:
+  HTTP-01 has no reachable listener, and DNS-01 would need a Cloud DNS zone for cert-manager
+  to write the challenge into, so the TLS Secret `substrate-server-external-tls` in
+  `ate-system` is operator-owned and renewal is manual. (The Secret cert-manager issued today
+  carries no `ownerReferences`, so destroying the `Certificate` leaves it serving until its own
+  expiry rather than dropping the front on the apply.) And
+  `local.acme_solver_parent_refs` drops
+  `substrate-ingress`, because that list also feeds `letsencrypt-prod` and leaving a dead
+  parent would have broken the **agentgateway** certificate instead. On the app side,
+  `substrate_vpc_egress_enabled` puts all three `SUBSTRATE_URL` callers — orchestrator,
+  provisioner, admin — on Direct VPC egress; the plan refuses it without a network and
+  subnet rather than deploying a service that parks at `RUNNING`. The token-minting
+  Role/RoleBinding are decoupled from `substrate_control_plane_public` (that flag gates one
+  path-prefixed route; the Job mints through the other, so flipping it had been deleting a
+  grant underneath a workload that still ran) and the flag itself **stays true** on this
+  deployment: `Service api` is headless, serves TLS, and has no `BackendTLSPolicy`, so no
+  in-cluster path exists to replace it with. CI threads
+  `SUBSTRATE_FRONT_INTERNAL` / `_HOST` / `_DNS_TLS_READY` with no fallback,
+  and the `substrate-control-plane` preflight reads the TLS Secret the interlock asserts —
+  the one half of the manual prerequisite a cluster can actually answer. The steps no apply
+  can satisfy — pointing the name at the VIP and supplying the certificate — are operator
+  steps, guarded by `substrate_front_dns_tls_ready=false` by
+  default. New `deploy/gcp/substrate-internal-front.test.js` (13 tests, including a heredoc
+  `indent()` check that catches a mis-indented second annotation key `terraform validate`
+  cannot see, and one that fails if any Cloud DNS resource or DNS-01 issuer returns);
+  `docs/SUBSTRATE_INTERNAL_FRONT.md` is the as-built record of a design that
+  assumed a service-account key, two applies, and one caller. **Not yet applied.**
+
 ## 2026-11-20
 
 ### Added

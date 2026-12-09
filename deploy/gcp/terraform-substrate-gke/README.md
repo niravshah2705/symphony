@@ -48,11 +48,18 @@ for what the pattern is and what this module deliberately does *not* install.
    `substrate-snapshots` namespaces, a PD `StorageClass` + `VolumeSnapshotClass`
    for atelet suspend/resume snapshots, a scoped Role/RoleBinding letting the
    atenet-egress service account read Secrets **only** in
-   `substrate-credentials`, and (when `substrate_ingress_hostname` is set) a
-   cert-manager Certificate + Envoy Gateway + HTTPRoute fronting the
-   atenet-router actor data plane. The `ate-system` control plane itself
-   (`ateapi`, `atelet`, `atecontroller`, `ate-idp-server`, `atenet-*`, CRDs) is
-   installed by the upstream substrate installer, **not** here.
+   `substrate-credentials`, and (when `substrate_ingress_hostname` is set) an
+   Envoy Gateway + HTTPRoute fronting the
+   atenet-router actor data plane, plus a cert-manager Certificate on the public
+   branch only. That front is an **internal** L4 load balancer
+   by default (`substrate_front_internal`): a reserved VIP from the front carve and
+   no Certificate. Resolution and the TLS Secret are the operator's — this root
+   creates no Cloud DNS record and no DNS-01 issuer, so
+   `substrate_front_dns_tls_ready` asserts both are in place before the external
+   front is destroyed. See `docs/SUBSTRATE_INTERNAL_FRONT.md`.
+   The `ate-system` control plane
+   itself (`ateapi`, `atelet`, `atecontroller`, `ate-idp-server`, `atenet-*`, CRDs)
+   is installed by the upstream substrate installer, **not** here.
 6. **agentgateway (`agentgateway.tf`)** — the in-cluster L7 front for LLM
    traffic and the `/a2a` seam: two pinned OCI charts, its own static address
    and Certificate when published, a per-Gateway `AgentgatewayParameters`

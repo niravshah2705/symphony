@@ -43,23 +43,27 @@ output "substrate_credentials_namespace" {
 }
 
 output "substrate_ingress_ip" {
-  description = "Static IP of the Substrate Envoy data plane; the A record target for substrate_ingress_hostname"
-  value       = var.substrate_enabled && var.substrate_ingress_hostname != "" ? google_compute_address.substrate_ip[0].address : null
+  description = "Address of the Substrate Envoy data plane: the internal VIP from the front carve when substrate_front_internal is true (the default), the reserved EXTERNAL substrate-ip otherwise"
+  value       = local.substrate_front_enabled ? local.substrate_front_address_ip : null
 }
 
 output "substrate_ingress_dns" {
-  description = "DNS record to create so the ingress hostname serves the Envoy data plane"
-  value       = var.substrate_enabled && var.substrate_ingress_hostname != "" ? "A record: ${var.substrate_ingress_hostname} -> ${google_compute_address.substrate_ip[0].address}" : null
+  description = "What an operator has to do about DNS for substrate_ingress_hostname — this root manages no Cloud DNS record for the front on either branch"
+  value = local.substrate_front_enabled ? (
+    local.substrate_front_internal_enabled
+    ? "Nothing is published for you. ${var.substrate_ingress_hostname} must answer ${local.substrate_front_address_ip} to every client in ${var.vpc_name} (a private zone bound to that network, or your existing resolver), AND ate-system must hold TLS Secret substrate-server-external-tls for that name; substrate_front_dns_tls_ready is the assertion that both are done. Do NOT leave a public A record pointing at the released substrate-ip: that is the answer a stale record silently restores."
+    : "A record: ${var.substrate_ingress_hostname} -> ${local.substrate_front_address_ip} (created by hand, as always; only the Certificate for this branch is managed here)"
+  ) : null
 }
 
 output "substrate_ingress_url" {
-  description = "Backend substrateIngressUrl value (atenet-router front)"
-  value       = var.substrate_enabled && var.substrate_ingress_hostname != "" ? "https://${var.substrate_ingress_hostname}" : null
+  description = "Backend substrateIngressUrl value (atenet-router front). Unchanged by the cutover: the hostname is the same, only where it resolves inside the VPC moved."
+  value       = local.substrate_front_enabled ? "https://${var.substrate_ingress_hostname}" : null
 }
 
 output "substrate_control_plane_url" {
   description = "Backend substrateUrl value when the ateapi route is published on the same host; null means reach ateapi over VPC egress instead"
-  value       = var.substrate_enabled && var.substrate_ingress_hostname != "" && var.substrate_control_plane_public ? "https://${var.substrate_ingress_hostname}" : null
+  value       = local.substrate_front_enabled && var.substrate_control_plane_public ? "https://${var.substrate_ingress_hostname}" : null
 }
 
 output "substrate_snapshot_storage_class" {

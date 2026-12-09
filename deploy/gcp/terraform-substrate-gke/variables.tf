@@ -375,7 +375,7 @@ variable "substrate_worker_disk_provisioned_throughput" {
 }
 
 variable "substrate_ingress_hostname" {
-  description = "Public hostname fronting the atenet-router actor data plane (substrateIngressUrl). Empty provisions no ingress; a hostname gets its own Envoy data plane bound to the substrate-ip static address."
+  description = "Hostname fronting the atenet-router actor data plane (substrateIngressUrl). Empty provisions no ingress; a hostname gets its own Envoy data plane bound to the front's reserved address — the internal VIP when substrate_front_internal is true, the EXTERNAL substrate-ip otherwise. The hostname is the same either way; only what it resolves to inside the VPC moves."
   type        = string
   default     = ""
 }
@@ -415,6 +415,78 @@ variable "substrate_control_plane_public" {
     and deletes actors and mints actor JWTs, and this config adds no caller
     authentication in front of it. Leave false until the orchestrator reaches ateapi
     over VPC egress or an authN policy is attached to that route.
+EOT
+  type        = bool
+  default     = false
+}
+
+variable "substrate_front_internal" {
+  description = <<EOT
+    Put the Substrate front on an internal LoadBalancer VIP carved from
+    local.front_ip_carve instead of a regional EXTERNAL static address, so nothing
+    outside the VPC can reach the actor plane or the ateapi route.
+
+    DEFAULT TRUE, which means the next apply IS the cutover: address_type,
+    subnetwork and purpose are immutable on google_compute_address, so
+    google_compute_address.substrate_ip is destroyed and substrate_ip_internal is
+    created — there is no alongside phase in this configuration, and the external
+    IP is not recoverable afterwards. Read docs/SUBSTRATE_INTERNAL_FRONT.md first.
+
+    It also drops the port-80 listener and creates NO Certificate. Both existed only
+    for HTTP-01, which connects to port 80 of whatever the A record resolves to — so
+    on a VPC-only front it could never validate, and there is no issuer this root may
+    substitute: DNS-01 needs a Cloud DNS zone to write the challenge TXT into, and
+    this root manages no Cloud DNS at all (the operator owns resolution and the
+    certificate). See substrate_front_dns_tls_ready for the two manual steps that
+    have to be true first, or the front serves nothing.
+
+    Set false to hold the public front; that is the rollback, and it is a
+    maintenance window, not a variable flip (see the doc's Rollback section).
+EOT
+  type        = bool
+  default     = true
+}
+
+variable "substrate_front_host" {
+  description = <<EOT
+    Host number inside local.front_ip_carve for the internal front VIP, so
+    cidrhost(carve, host) is 10.10.0.<host>. STATED, never derived from a map
+    index, for the reason var.internal_fronts states it: an index that moves
+    changes a live front's address, and the DNS record plus every connection pool
+    pointed at the old IP move with it.
+
+    var.internal_fronts claims 16/17/19/20 and 18 is unclaimed, so 21 is the next
+    free host. The address resource refuses a value below 16 (GCP keeps .0-.1, the
+    gateway, the broadcast and .2-.15 for the internal LB's own machinery) and one
+    that collides with an entry of var.internal_fronts.
+EOT
+  type        = number
+  default     = 21
+}
+
+variable "substrate_front_dns_tls_ready" {
+  description = <<EOT
+    The operator's assertion that the TWO things this root does not create are already
+    in place for substrate_ingress_hostname, by hand:
+
+      1. RESOLUTION — the name answers with the internal VIP
+         (cidrhost(local.front_ip_carve, substrate_front_host)) to every client that
+         dials it: a private Cloud DNS zone bound to var.vpc_name, a split-horizon
+         record on the existing resolver, or an equivalent. This root creates no
+         google_dns_managed_zone and no google_dns_record_set for the front, so after
+         the cutover the public answer still points at a released address until
+         somebody changes it.
+      2. TLS — a kubernetes.io/tls Secret named substrate-server-external-tls in
+         ate-system holding a certificate for that hostname. The Gateway's
+         certificateRefs names it; with the Secret missing the listener reports
+         ResolvedRefs=False and the front never programs. Renewal is manual too: no
+         Certificate resource exists on this branch, so nothing watches the expiry.
+
+    Default false, and it is the interlock on the address resource: Terraform can
+    read neither a DNS answer nor a cluster Secret it does not own at plan time, so
+    the only thing standing between substrate_front_internal=true and a destroyed
+    public front with no replacement is this assertion. Flip it true in the same
+    change as the manual steps, never ahead of them.
 EOT
   type        = bool
   default     = false

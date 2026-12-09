@@ -85,6 +85,11 @@ jobs:
       SUBSTRATE_WORKER_NODE_POOL: ${{ vars.SUBSTRATE_WORKER_NODE_POOL || 'substrate-worker-pool' }}
       SUBSTRATE_WORKER_POOL: ${{ vars.SUBSTRATE_WORKER_POOL || 'planner-pool' }}
       SUBSTRATE_ATEAPI_SERVICE: ${{ vars.SUBSTRATE_ATEAPI_SERVICE }}
+      # No fallback on either: the front's default lives in the Terraform variable
+      # (substrate_front_internal = true), and re-spelling it here would let the
+      # preflight report a branch the apply does not take. Blank means "default".
+      SUBSTRATE_FRONT_INTERNAL: ${{ vars.SUBSTRATE_FRONT_INTERNAL }}
+      SUBSTRATE_INGRESS_HOSTNAME: ${{ vars.SUBSTRATE_INGRESS_HOSTNAME }}
     steps:
       - uses: actions/checkout@v6
 
@@ -500,10 +505,37 @@ jobs:
               esac
             done
             if [ -n "$missing" ]; then
-              echo "the CI identity is missing:${missing} — gke_reconcile will 403 on substrate-ip (deploy/gcp/bootstrap.sh grants the substrateStaticIpAdmin custom role)"
+              echo "the CI identity is missing:${missing} — gke_reconcile will 403 on the front's static address (deploy/gcp/bootstrap.sh grants the substrateStaticIpAdmin custom role)"
               exit 1
             fi
-            echo "the CI identity may create and label substrate-ip"
+            echo "the CI identity may create and label the substrate front address"
+          '
+          # An internal front (substrate_front_internal, the default) ships no Certificate
+          # and no DNS record, because this root manages neither: the answer that resolves
+          # the hostname to the VIP and the TLS Secret the Gateway's certificateRefs names
+          # are BOTH operator-owned. Terraform cannot see either at plan time, which is what
+          # substrate_front_dns_tls_ready is for — an operator asserts them. The Secret is
+          # the half this cluster can actually read, so read it here: a wrong assertion
+          # otherwise surfaces as a Gateway that never programs, in a run that has already
+          # released substrate-ip.
+          check "internal front TLS Secret" bash -c '
+            front_internal="${SUBSTRATE_FRONT_INTERNAL:-true}"
+            if [ "$front_internal" != "true" ]; then
+              echo "skipped — substrate_front_internal=$front_internal, the front still issues by HTTP-01 through its own port-80 listener"
+              exit 0
+            fi
+            host="${SUBSTRATE_INGRESS_HOSTNAME:-}"
+            if [ -z "$host" ]; then
+              echo "skipped — no SUBSTRATE_INGRESS_HOSTNAME, so there is no front to give a certificate"
+              exit 0
+            fi
+            crt="$(kubectl -n ate-system get secret substrate-server-external-tls \
+              -o jsonpath="{.data.tls\.crt}" 2>/dev/null)" \
+              || { echo "no TLS Secret substrate-server-external-tls in ate-system — an internal front has no issuer: create it for ${host}, and resolve ${host} to the VIP for VPC clients, before setting substrate_front_dns_tls_ready=true"; exit 1; }
+            [ -n "$crt" ] \
+              || { echo "Secret substrate-server-external-tls has no tls.crt — the Gateway needs a kubernetes.io/tls Secret this root does not create"; exit 1; }
+            not_after="$(printf "%s" "$crt" | base64 -d | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)"
+            echo "Secret substrate-server-external-tls is present, valid until ${not_after:-UNKNOWN} — renewal is manual on this branch, nothing watches the expiry"
           '
 
           {

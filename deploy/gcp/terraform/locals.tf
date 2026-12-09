@@ -197,4 +197,22 @@ locals {
   telemetry_otlp_env = var.telemetry_vpc_egress_enabled ? {
     OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = var.telemetry_otlp_metrics_endpoint
   } : {}
+
+  # --- Substrate front reachability ------------------------------------------
+  #
+  # Same 0/1-element idiom, for the same reason: an empty `vpc_access { }` is a
+  # rendered REQUEST for a VPC, not the absence of one.
+  #
+  # Three services need it once the front is an internal VIP, because three render
+  # SUBSTRATE_URL: the orchestrator (both planes), the provisioner (its atespace step)
+  # and admin (the per-org actor roster). They share one list — the destination is one
+  # address and the reason for joining is one sentence, so a second and third local
+  # would only let the three drift apart.
+  substrate_vpc_access = var.substrate_vpc_egress_enabled ? [1] : []
+
+  # The orchestrator joins the VPC for EITHER reason, so it gets its own merged list
+  # rather than either flag borrowing the other's. telemetry_vpc_access stays exactly
+  # what it is above: billing pushes OTLP and must not end up on the VPC because the
+  # substrate front moved.
+  orchestrator_vpc_access = (var.telemetry_vpc_egress_enabled || var.substrate_vpc_egress_enabled) ? [1] : []
 }

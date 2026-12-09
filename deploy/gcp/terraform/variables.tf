@@ -380,7 +380,9 @@ variable "gateway_vpc_egress_enabled" {
     VPC-reachable endpoint for the ateapi control plane — `Service api` in
     ate-system is headless, so a ClusterIP cannot be dialled from outside the
     cluster, and nothing in this repo provisions an internal load balancer for
-    it. See docs/SUBSTRATE_STATUS.md pending 2 (cause 9).
+    THAT Service. (The Envoy front in front of it is now an internal VIP —
+    substrate_front_internal — which is a different hop; it does not make the
+    headless ClusterIP dialable.) See docs/SUBSTRATE_STATUS.md pending 2 (cause 9).
   EOT
   default     = false
 }
@@ -418,6 +420,37 @@ variable "telemetry_otlp_metrics_endpoint" {
     meters nothing.
   EOT
   default     = ""
+}
+
+variable "substrate_vpc_egress_enabled" {
+  type        = bool
+  description = <<-EOT
+    Attach Direct VPC egress to the ORCHESTRATOR, PROVISIONER and ADMIN services so
+    they can dial the Substrate front once it is an internal LoadBalancer VIP
+    (deploy/gcp/terraform-substrate-gke, whose substrate_front_internal defaults true).
+    All three render SUBSTRATE_URL and therefore dial it: the orchestrator both planes
+    (pipeline.tf), the provisioner its atespace step (provisioner.tf) and admin the
+    per-org actor roster (admin_service.tf). One of the three without a route is a
+    handler that fails closed and reads as an application bug.
+
+    This is deliberately NOT the telemetry switch. Enabling
+    telemetry_vpc_egress_enabled must not silently repoint the substrate path, and
+    enabling this must not drag billing onto the VPC or demand
+    telemetry_otlp_metrics_endpoint. The orchestrator joins for EITHER reason, so it
+    gets its own merged list (local.orchestrator_vpc_access); billing's stays keyed on
+    telemetry alone.
+
+    It reuses vpc_network / vpc_subnet / vpc_egress_mode rather than introducing
+    substrate-specific names: the front's VIP is an ILB on that subnet, so an egress
+    path onto any other network is a route the firewall does not admit.
+
+    Dark by default, unlike the GKE root's substrate_front_internal, so a stack that
+    has never joined the VPC still plans without Compute reconfiguration. The pairing
+    is an operator obligation, stated in docs/GCP_DEPLOY.md: leaving this false while
+    the front is internal is a deployment that resolves a name to an address it cannot
+    reach.
+  EOT
+  default     = false
 }
 
 variable "settings_ingress" {

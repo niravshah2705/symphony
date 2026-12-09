@@ -95,19 +95,59 @@ substrate_worker_disk_type       = "hyperdisk-balanced"
 substrate_snapshot_storage_class = "substrate-snapshot-pd"
 substrate_credentials_namespace  = "substrate-credentials"
 
-# Public hostname fronting the actor data plane (substrateIngressUrl). Empty
-# skips the whole front; a hostname creates the static address, its own Envoy
-# data plane, a cert-manager Certificate and the HTTPRoutes. Terraform prints
-# substrate_ingress_dns — create that A record or the certificate never issues.
+# Hostname fronting the actor data plane (substrateIngressUrl). Empty skips the
+# whole front; a hostname creates its reserved address, its own Envoy data plane and
+# the HTTPRoutes. What the name resolves to, and who supplies the certificate, depend
+# on substrate_front_internal below — and Terraform prints substrate_ingress_dns to
+# say which of the two the operator owes.
 substrate_ingress_hostname = ""
+
+# --- the front's address: internal VIP (default) or public EXTERNAL ------------
+#
+# Default true, so the FIRST apply with a hostname is the cutover, not a rehearsal:
+# the front sits on an internal L4 VIP carved from the subnet's primary range and
+# nothing outside the VPC can reach it. google_compute_address cannot convert
+# address_type in place, so substrate-ip is destroyed and substrate-ip-internal
+# created — the old public IP is gone and is not recoverable.
+#
+# TWO STEPS ARE THE OPERATOR'S, and this root does neither:
+#   1. RESOLUTION — make the hostname answer with the VIP for the clients that dial
+#      it: a private zone bound to vpc_name, a split-horizon record on the existing
+#      resolver, or equivalent. Nothing here publishes a record, so the public A
+#      answer keeps pointing at the released substrate-ip until someone changes it.
+#   2. TLS — create kubernetes.io/tls Secret substrate-server-external-tls in
+#      ate-system for that hostname. No Certificate is created on this branch:
+#      HTTP-01 has no port-80 listener to answer on, and DNS-01 would need a Cloud
+#      DNS zone this root does not manage. Renewal is manual; nothing watches it.
+#
+# substrate_front_dns_tls_ready is the assertion that (1) and (2) are done. Terraform
+# cannot observe a DNS answer or a Secret it does not own, so it refuses the plan until
+# an operator states it — flipping it true is part of the manual step, never ahead of it.
+substrate_front_internal      = true
+substrate_front_host          = 21 # 16/17/19/20 belong to var.internal_fronts
+substrate_front_dns_tls_ready = false
+
+# Set substrate_front_internal = false to hold a public front instead: substrate-ip
+# (EXTERNAL), the port-80 listener, and a letsencrypt-prod / HTTP-01 Certificate that
+# Terraform does manage. The hostname is the same either way; only the address and who
+# owes the DNS and TLS change.
+# substrate_front_internal = false
 
 # The ateapi gRPC control plane on that SAME hostname (path prefix
 # /substrate.ateapi.v1.Control). Off by default and stays off until the route
 # has caller authentication in front of it: ateapi creates and deletes actors
-# and mints actor JWTs.
+# and mints actor JWTs. With substrate_front_internal=true the route stops being
+# internet-reachable, which narrows the exposure but does not authenticate the
+# route — anything with a path into the VPC still reaches it.
 substrate_control_plane_public = false
-substrate_ateapi_service       = "ateapi"
-substrate_ateapi_port          = 8443
+
+# The control-plane Service `ate-setup deploy ate-system` actually creates is
+# `api` on 443 (it also serves 8445 `exchange`). `ateapi` is the proto package in
+# the route's path match, and there is no 8443 anywhere in ate-system — an earlier
+# revision of this example named both wrongly, and the route then reads
+# Accepted=True while resolving to nothing.
+substrate_ateapi_service = "api"
+substrate_ateapi_port    = 443
 
 # ---------------------------------------------------------------------------
 # agentgateway — the in-cluster L7 front for LLM traffic and the /a2a seam.

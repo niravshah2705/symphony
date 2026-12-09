@@ -11,14 +11,18 @@
 //
 // The second half is scope. Egress changes the SOURCE IP of everything the
 // service sends into the VPC range, so a block that leaked onto a service nobody
-// reviewed would move unreviewed traffic. Three flags therefore exist, and each
+// reviewed would move unreviewed traffic. Four flags therefore exist, and each
 // one names its own service set: `gateway_vpc_egress_enabled` reaches the gateway
 // (substrate control-plane addresses) and the fleet BFF edge, which joined when its
 // upstreams became internal L4 fronts — a Cloud Run instance cannot dial a
 // ClusterIP; `telemetry_vpc_egress_enabled` reaches exactly the two OTLP producers
 // — billing's actor-session sweeper and the orchestrator's substrate runner —
-// because the observability plane's ILB front is a real destination. This file pins
-// every list so widening one stays a decision rather than a copy-paste.
+// because the observability plane's ILB front is a real destination; and
+// `substrate_vpc_egress_enabled` reaches the three services that render
+// SUBSTRATE_URL, once the Substrate front becomes an ILB VIP of its own. The
+// orchestrator appears under two flags and joins the VPC once: it is the only
+// service whose attachment is a union, which is why it has its own local. This
+// file pins every list so widening one stays a decision rather than a copy-paste.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -160,16 +164,25 @@ test('only the reviewed services join the VPC, and each flag answers for its own
   assert.deepEqual(withEgress, ['gateway'], `Direct VPC egress leaked onto a cloud_run.tf service: ${withEgress.join(', ')}`);
   // Every service in the root, not just cloud_run.tf's: the others live in their own files, and
   // a block copied into one of them would not show up in the check above. The legal set is
-  // exactly the services the two flags name, and each has a reason written where it is declared
+  // exactly the services the flags name, and each has a reason written where it is declared
   // — the gateway for the substrate control-plane addresses, fleet_bff_service.tf because every
   // internal front (P2) lives in the subnet's primary range and a Cloud Run instance is off-node,
-  // billing and the orchestrator for the plane's ILB front. A fifth file joining the VPC means
-  // someone found a destination; it should arrive with that sentence, not as a copy-paste.
+  // billing and the orchestrator for the plane's ILB front, and provisioner / admin for the
+  // Substrate front once it is an ILB too (they are the other two workloads that render
+  // SUBSTRATE_URL). A seventh file joining the VPC means someone found a destination; it should
+  // arrive with that sentence, not as a copy-paste.
   const all = fs.readdirSync(TF).filter((f) => f.endsWith('.tf'));
   const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f))).sort();
   assert.deepEqual(
     joinsVpc,
-    ['billing_service.tf', 'cloud_run.tf', 'fleet_bff_service.tf', 'pipeline.tf'],
+    [
+      'admin_service.tf',
+      'billing_service.tf',
+      'cloud_run.tf',
+      'fleet_bff_service.tf',
+      'pipeline.tf',
+      'provisioner.tf',
+    ],
     `unexpected files joined the VPC: ${joinsVpc.join(', ')}`,
   );
   for (const file of joinsVpc) {
@@ -195,6 +208,15 @@ test('only the reviewed services join the VPC, and each flag answers for its own
 // ---------------------------------------------------------------------------
 
 const TELEMETRY_PRODUCERS = ['billing_service.tf:billing', 'pipeline.tf:orchestrator'];
+
+// Each producer keys its dynamic off its OWN list, and the two differ on purpose:
+// billing pushes OTLP and nothing else, so it must not end up on the VPC because
+// the substrate front moved. The orchestrator dials both planes from one pod, so
+// it gets the union.
+const TELEMETRY_PRODUCER_LOCALS = {
+  'billing_service.tf:billing': 'telemetry_vpc_access',
+  'pipeline.tf:orchestrator': 'orchestrator_vpc_access',
+};
 
 test('the telemetry variables exist and are inert without an operator', () => {
   assert.equal(varDefault('telemetry_vpc_egress_enabled'), 'false');
@@ -246,8 +268,8 @@ test('both producers merge the env, carry the gated block, and refuse a half-app
     );
     assert.match(
       svc,
-      /dynamic "vpc_access" \{\s*\n\s*for_each = local\.telemetry_vpc_access/,
-      `${file} must render vpc_access only when the flag is on`,
+      new RegExp(`dynamic "vpc_access" \\{\\s*\\n\\s*for_each = local\\.${TELEMETRY_PRODUCER_LOCALS[key]}`),
+      `${file} must render vpc_access off local.${TELEMETRY_PRODUCER_LOCALS[key]} only`,
     );
     assert.match(svc, /network_interfaces \{/);
     assert.doesNotMatch(svc, /connector\s*=/, `${file} must use Direct VPC egress, not a paid Serverless connector`);
@@ -271,14 +293,100 @@ test('both producers merge the env, carry the gated block, and refuse a half-app
 });
 
 // ---------------------------------------------------------------------------
+// The substrate callers: the three services that dial SUBSTRATE_URL once the
+// front is an internal LoadBalancer VIP. The front lives in
+// deploy/gcp/terraform-substrate-gke and this root cannot read its state, so the
+// only thing holding the two halves together is this file plus docs/GCP_DEPLOY.md.
+// ---------------------------------------------------------------------------
+
+const SUBSTRATE_VARS = ['substrate_vpc_egress_enabled'];
+// Which local each caller's dynamic keys off. The orchestrator's is the union, not
+// the substrate list alone — one physical attachment serves both of its
+// destinations, which is the assertion in the test above rather than an omission here.
+const SUBSTRATE_CALLERS = {
+  'pipeline.tf:orchestrator': 'orchestrator_vpc_access',
+  'provisioner.tf:provisioner': 'substrate_vpc_access',
+  'admin_service.tf:admin': 'substrate_vpc_access',
+};
+
+test('the substrate egress switch exists, is dark, and names what it pairs with', () => {
+  assert.equal(varDefault('substrate_vpc_egress_enabled'), 'false');
+  for (const name of SUBSTRATE_VARS) {
+    assert.match(varBlock(name), /description\s*=\s*<<-EOT/, `${name} needs a heredoc description`);
+  }
+  // The pairing is with a variable in the OTHER root, which nothing in a plan links.
+  assert.match(varBlock('substrate_vpc_egress_enabled'), /substrate_front_internal/,
+    'the switch must say which GKE-root flag it pairs with, or an operator turns on one half');
+  // …and that it is deliberately NOT the telemetry switch — the mistake this avoids.
+  assert.match(varBlock('substrate_vpc_egress_enabled'), /telemetry_vpc_egress_enabled/,
+    'the description must disclaim the telemetry flag, which shares the network/subnet names');
+});
+
+test('the union belongs to the orchestrator alone', () => {
+  const locals = tfFile('locals.tf');
+  // Same 0/1-element idiom: an empty `vpc_access { }` is a rendered request for a
+  // VPC, not the absence of one.
+  assert.match(
+    locals,
+    /substrate_vpc_access\s*=\s*var\.substrate_vpc_egress_enabled\s*\?\s*\[1\]\s*:\s*\[\]/,
+    'the substrate dynamic must key off a 0/1-element list',
+  );
+  assert.match(
+    locals,
+    /orchestrator_vpc_access\s*=\s*\(var\.telemetry_vpc_egress_enabled \|\| var\.substrate_vpc_egress_enabled\)\s*\?\s*\[1\]\s*:\s*\[\]/,
+    'the orchestrator joins for either destination — one attachment serves both, so neither flag may own it alone',
+  );
+  // The union is one-directional. telemetry_vpc_access stays keyed on its own flag so
+  // switching off the metrics plane cannot unroute actor dispatches, and so billing
+  // never acquires a VPC it was not reviewed on.
+  assert.match(
+    locals,
+    /telemetry_vpc_access\s*=\s*var\.telemetry_vpc_egress_enabled\s*\?\s*\[1\]\s*:\s*\[\]/,
+    'billing must stay on the telemetry flag alone',
+  );
+  assert.doesNotMatch(locals, /telemetry_vpc_access\s*=[^\n]*substrate_vpc_egress_enabled/);
+});
+
+test('every substrate caller carries the gated block and refuses a half-apply', () => {
+  for (const [key, vpcLocal] of Object.entries(SUBSTRATE_CALLERS)) {
+    const [file, name] = key.split(':');
+    const svc = allServices[key];
+    assert.ok(svc, `${key} is not a google_cloud_run_v2_service in its file`);
+    assert.match(
+      svc,
+      new RegExp(`dynamic "vpc_access" \\{\\s*\\n\\s*for_each = local\\.${vpcLocal}`),
+      `${file} must render vpc_access off local.${vpcLocal} only`,
+    );
+    assert.match(svc, /network_interfaces \{/);
+    assert.doesNotMatch(svc, /connector\s*=/, `${file} must use Direct VPC egress, not a paid Serverless connector`);
+    assert.match(svc, /network\s*=\s*var\.vpc_network\b/);
+    assert.match(svc, /subnetwork\s*=\s*var\.vpc_subnet\b/);
+    const lifecycle = /lifecycle \{([\s\S]*?)\n  \}/.exec(svc);
+    assert.ok(lifecycle, `${file} lost the lifecycle block holding the substrate precondition`);
+    assert.ok(
+      [...lifecycle[1].matchAll(/precondition \{([\s\S]*?)\n    \}/g)]
+        .some(([, b]) => /var\.substrate_vpc_egress_enabled/.test(b)
+          && /var\.vpc_network/.test(b)
+          && /var\.vpc_subnet/.test(b)),
+      `${file}: substrate_vpc_egress_enabled=true with an empty network or subnetwork must fail the plan`,
+    );
+    // The route is pointless without the address it dials. Each of the three renders
+    // SUBSTRATE_URL out of a substrate env map; a fourth that joined without one would
+    // be moving traffic onto the VPC for a destination it never resolves.
+    assert.match(tfFile(file), /local\.substrate(?:_control)?_env|SUBSTRATE_URL/,
+      `${file} joins the VPC for substrate but renders no SUBSTRATE_URL (checked ${name})`);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // CI: every switch is reachable from a repo variable, with the same default.
 // ---------------------------------------------------------------------------
 
 test('deploy.yml passes every egress variable it declares, and vice versa', () => {
-  for (const name of [...VARS, ...TELEMETRY_VARS]) {
+  for (const name of [...VARS, ...TELEMETRY_VARS, ...SUBSTRATE_VARS]) {
     assert.match(deployYml, new RegExp(`-var="${name}=\\$\\{\\{`), `deploy.yml never sets ${name}`);
   }
-  for (const [, name] of deployYml.matchAll(/-var="((?:vpc_|telemetry_)[a-z_]+|gateway_vpc_egress_enabled)=/g)) {
+  for (const [, name] of deployYml.matchAll(/-var="((?:vpc_|telemetry_|substrate_vpc_)[a-z_]+|gateway_vpc_egress_enabled)=/g)) {
     assert.ok(varBlock(name), `deploy.yml sets ${name}, which variables.tf does not declare`);
   }
 });
@@ -287,11 +395,12 @@ test("CI's fallbacks match the Terraform defaults", () => {
   // A `|| 'true'` here would turn the switch on for every deployment that never
   // set the repo variable — the default would live in two places and disagree.
   const lines = Object.fromEntries(
-    [...deployYml.matchAll(/-var="((?:vpc_|telemetry_)[a-z_]+|gateway_vpc_egress_enabled)=\$\{\{ vars\.([A-Z_]+)(?: \|\| '([^']*)')? \}\}/g)]
+    [...deployYml.matchAll(/-var="((?:vpc_|telemetry_|substrate_vpc_)[a-z_]+|gateway_vpc_egress_enabled)=\$\{\{ vars\.([A-Z_]+)(?: \|\| '([^']*)')? \}\}/g)]
       .map(([, tfVar, , fallback]) => [tfVar, fallback]),
   );
   assert.equal(lines.gateway_vpc_egress_enabled, 'false');
   assert.equal(lines.telemetry_vpc_egress_enabled, 'false');
+  assert.equal(lines.substrate_vpc_egress_enabled, 'false');
   assert.equal(lines.vpc_egress_mode, 'PRIVATE_RANGES_ONLY');
   // The names have no fallback on purpose: unset must stay empty, and an
   // empty value is what the precondition above refuses the plan for. A `||
@@ -310,6 +419,7 @@ test('the docs name every switch CI sets, on both flags', () => {
     ['VPC_EGRESS_MODE', 'vpc_egress_mode'],
     ['TELEMETRY_VPC_EGRESS_ENABLED', 'telemetry_vpc_egress_enabled'],
     ['TELEMETRY_OTLP_METRICS_ENDPOINT', 'telemetry_otlp_metrics_endpoint'],
+    ['SUBSTRATE_VPC_EGRESS_ENABLED', 'substrate_vpc_egress_enabled'],
   ]) {
     assert.ok(deployDoc.includes(ciVar), `docs/GCP_DEPLOY.md never mentions the ${ciVar} repo variable (${tfVar})`);
   }

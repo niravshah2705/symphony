@@ -130,8 +130,11 @@ done
 echo "  granted ${#DEPLOYER_ROLES[@]} roles"
 
 # The Envoy fronts publish on regional static addresses Terraform owns
-# (substrate-ip, agentgateway-ip). compute.viewer reads them but cannot create one,
-# and the substrate apply 403s on exactly that. Grant only addresses, not
+# (substrate-ip, substrate-ip-internal, agentgateway-ip). compute.viewer reads them
+# but cannot create one, and the substrate apply 403s on exactly that.
+# substrate-ip-internal is the one the front uses by default now
+# (substrate_front_internal); substrate-ip is listed because the resource still
+# exists and rollback recreates it. Grant only addresses, not
 # compute.networkAdmin — that would also hand CI this project's firewalls,
 # subnetworks and NAT configuration.
 #
