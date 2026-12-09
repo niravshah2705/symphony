@@ -15,6 +15,7 @@
 // configured=false error the view renders as a hint, and NO request is issued.
 
 import { getFirebaseIdToken } from './auth.js';
+import { getRequestContext } from './api.js';
 
 export class FleetApiError extends Error {
   constructor(status, message, configured = true) {
@@ -35,6 +36,14 @@ async function authedHeaders(extra = {}) {
   const token = await getFirebaseIdToken();
   const headers = { ...extra };
   if (token) headers.Authorization = `Bearer ${token}`;
+  // The same application-owned workspace context api.js sends to the gateway, so a Fleet call
+  // is addressable the way every other workspace call is. Read from the validated selection
+  // rather than a caller argument, and only when set — an empty id is a different question
+  // from no header. The BFF must list both in Access-Control-Allow-Headers or the preflight
+  // fails and every call here becomes "Failed to fetch".
+  const context = getRequestContext();
+  if (context.organizationId) headers['X-AI-Fleet-Organization-Id'] = context.organizationId;
+  if (context.projectId) headers['X-AI-Fleet-Project-Id'] = context.projectId;
   return headers;
 }
 
