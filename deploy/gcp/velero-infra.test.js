@@ -1,0 +1,467 @@
+'use strict';
+
+// Contract test for the Velero backup plane. Nothing here runs terraform, helm or
+// gcloud: every assertion compares FILE TEXT to other FILE TEXT, because the failure
+// this root can actually have is a name or a number that two resources must agree on
+// and only this file says they do.
+//
+// The pairs that have no compiler behind them:
+//   * the Workload Identity triple — iam.tf's member string, velero.tf's KSA name and
+//     its annotation. A KSA whose name drifted from the binding leaves the pod on the
+//     NODE identity with its full cloud-platform scope, and the release stays green.
+//   * the ttl / bucket-lifecycle inequality. A rule that fires before Velero's GC
+//     deletes objects whose Backup still reads Completed.
+//   * the cron vs. the power cycle. A weekend or after-hours cron is a backup that
+//     silently never happens, because Velero does not backfill.
+//   * the composed Schedule name. The chart prefixes the release, so `weekly-full` is
+//     not an object anyone can query; a runbook that uses it reports an empty namespace.
+//   * the two Helm-values files' list keys. Helm REPLACES lists, so a key spelled in
+//     both base.yaml and velero.tf is one that silently loses half its entries.
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const YAML = require('yaml');
+
+const ROOT = path.resolve(__dirname, '../..');
+const VELERO_DIR = path.join('deploy', 'gcp', 'terraform-velero');
+const GKE_DIR = path.join('deploy', 'gcp', 'terraform-substrate-gke');
+const OBS_DIR = path.join('deploy', 'gcp', 'terraform-observability');
+const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+
+const dir = (file) => read(VELERO_DIR, file);
+
+// Source with the comment lines stripped. Every negative assertion below is about what
+// the root DOES, and these files are deliberately prose-heavy: a header that says "no
+// google_service_account_key here" would otherwise fail the test that forbids one.
+const code = (source) => source.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+const variables = dir('variables.tf');
+const mainTf = dir('main.tf');
+const veleroTf = dir('velero.tf');
+const iamTf = dir('iam.tf');
+const bucketTf = dir('bucket.tf');
+const rbacTf = dir('rbac.tf');
+const kmsTf = dir('kms.tf');
+const versionsTf = dir('versions.tf');
+const outputsTf = dir('outputs.tf');
+const tfvars = dir('terraform.tfvars.example');
+const baseYaml = YAML.parse(dir(path.join('values', 'velero', 'base.yaml')));
+const deploy = read('.github', 'workflows', 'deploy.yml');
+const power = read('.github', 'workflows', 'substrate-cluster-power.yml');
+const apply = dir('APPLY.md');
+const readme = dir('README.md');
+const gkeVars = read(GKE_DIR, 'variables.tf');
+const gkeSubstrate = read(GKE_DIR, 'substrate.tf');
+const obsVariables = read(OBS_DIR, 'variables.tf');
+
+// The `variable "x" { ... }` block's scalar default, as written in Terraform. An
+// empty-string default is a real value here (velero_image_tag = "" means "use the
+// chart's own appVersion"), so it must not read back as absent.
+function tfDefault(name) {
+  const block = variables.match(new RegExp(`variable "${name}" \\{[\\s\\S]*?\\n\\}`));
+  assert.ok(block, `variable "${name}" is not declared in the substrate root`);
+  const def = block[0].match(/default\s*=\s*("(?:[^"\n]*?)"|[^"\n]+?)\s*$/m);
+  if (!def) return undefined;
+  return def[1].startsWith('"') ? def[1].slice(1, -1) : def[1].trim();
+}
+
+// The same default restated in terraform.tfvars.example, so the example file cannot
+// advertise a shape the module no longer has.
+function tfvarsValue(name) {
+  const line = tfvars.match(new RegExp(`^${name}\\s*=\\s*("[^"\n]*"|[^#\n]+?)(\\s*#.*)?$`, 'm'));
+  assert.ok(line, `${name} is not restated in terraform.tfvars.example`);
+  const raw = line[1].trim();
+  return raw.startsWith('"') ? raw.slice(1, -1) : raw;
+}
+
+function assertPinned(tfName, label = tfName) {
+  assert.equal(
+    tfvarsValue(tfName),
+    tfDefault(tfName),
+    `${label}: terraform.tfvars.example no longer matches the module default`,
+  );
+}
+
+// The plugin's closed config allowlists (velero-plugin-for-gcp). A key outside these
+// fails the location's Init and puts it in InvalidConfiguration, which presents as
+// every Backup reading ValidationFailed while the Deployment is healthy.
+const BSL_KEYS = ['kmsKeyName', 'serviceAccount', 'credentialsFile', 'storeEndpoint', 'universeDomain'];
+const VSL_KEYS = ['snapshotLocation', 'snapshotType', 'project', 'credentialsFile', 'volumeProject'];
+
+function configKeys(source, localName) {
+  const block = source.match(new RegExp(`${localName}\\s*=\\s*\\{([\\s\\S]*?)\\n  \\}`));
+  assert.ok(block, `${localName} is not defined as an object local`);
+  return [...block[1].matchAll(/^\s*([A-Za-z_]+)\s*=/gm)].map((m) => m[1]);
+}
+
+test('the chart and image pins are ONE pairing, in three places', () => {
+  // Chart 12.2.5's appVersion is the image tag it was cut against, so these three
+  // files must not drift independently: the module default, the example tfvars, and
+  // the comment that states the pairing.
+  assert.equal(tfDefault('velero_chart_version'), '12.2.5');
+  assertPinned('velero_chart_version');
+  assertPinned('gcp_plugin_image');
+  assertPinned('velero_image_repository');
+  assert.match(veleroTf, /appVersion 1\.18\.2/, 'velero.tf no longer records the chart/appVersion pairing');
+  // An empty tag means "the pairing the chart was tested with". A pinned tag here
+  // would be the upgrade path, not the install default.
+  assert.equal(tfDefault('velero_image_tag'), '', 'velero_image_tag must default to empty');
+});
+
+test('the OCI chart reference is the container path, not the pages host', () => {
+  // The provider composes `${repository}/${chart}`, so the chart name must appear
+  // exactly once. `…/helm-charts` answers 403 at the token endpoint on an anonymous
+  // pull, which reads as missing registry credentials (collector.tf:23-32 trap).
+  assert.match(veleroTf, /repository\s*=\s*"oci:\/\/ghcr\.io\/vmware-tanzu\/charts"/);
+  assert.match(veleroTf, /^\s*chart\s*=\s*"velero"$/m);
+  assert.doesNotMatch(code(veleroTf), /oci:\/\/[^\n"]*helm-charts/, 'the OCI repository must not name helm-charts');
+  assert.doesNotMatch(code(veleroTf), /oci:\/\/[^\n"]*github\.io/, 'ghcr.io, not the GitHub Pages chart host');
+});
+
+test('the Workload Identity triple names one ServiceAccount, twice gated', () => {
+  // iam.tf's member, velero.tf's serviceAccount.server.name, and the annotation. The
+  // key path is serviceAccount.SERVER.name: serviceAccount.name does not exist in
+  // chart 12.x and silently leaves the chart on its <release>-server default.
+  const ksa = tfDefault('velero_ksa_name');
+  assert.ok(ksa, 'velero_ksa_name has no default');
+  assert.match(mainTf, new RegExp(`velero_ksa\\s*=\\s*var\\.velero_ksa_name`));
+  assert.match(veleroTf, /server\s*=\s*\{[\s\S]*?name\s*=\s*local\.velero_ksa\b/);
+  assert.match(veleroTf, /"iam\.gke\.io\/gcp-service-account"\s*=\s*local\.velero_gsa_email/);
+  assert.match(iamTf, new RegExp(
+    String.raw`serviceAccount:\$\{var\.project_id\}\.svc\.id\.goog\[\$\{var\.namespace\}/\$\{local\.velero_ksa\}\]`,
+  ), 'the WI member does not name the same KSA the release creates');
+
+  // Both halves gated on the same flag, or a plan with the plane off leaves a binding
+  // pointing at a namespace/SA that was never created.
+  assert.match(iamTf, /resource "google_service_account_iam_member" "velero_workload_identity"[\s\S]*?count = var\.velero_enabled/);
+  assert.match(veleroTf, /resource "helm_release" "velero" \{\n\s*count = var\.velero_enabled/);
+});
+
+test('no credential file anywhere in the root', () => {
+  // The repo's standing invariant: zero google_service_account_key resources. Chart
+  // 12.x defaults useSecret to TRUE, which renders a Secret holding the key.
+  assert.equal(baseYaml.credentials.useSecret, false);
+  for (const [name, source] of Object.entries({ iamTf, veleroTf, bucketTf, kmsTf, mainTf, rbacTf })) {
+    assert.doesNotMatch(code(source), /google_service_account_key/, `${name} declares a service account key`);
+  }
+  assert.doesNotMatch(code(dir(path.join('values', 'velero', 'base.yaml'))), /credentialsFile/, 'no plugin config may reference a credentials file');
+});
+
+test('the bucket lifecycle rule outlives the backup ttl', () => {
+  const retentionDays = Number(tfDefault('backup_retention_days'));
+  const expiryDays = Number(tfDefault('backup_object_expiry_days'));
+  assert.ok(retentionDays >= 14 && retentionDays <= 365, 'backup_retention_days is outside its own validation range');
+  assert.ok(
+    expiryDays * 24 > retentionDays * 24,
+    `backup_object_expiry_days (${expiryDays}) must exceed backup_retention_days (${retentionDays})`,
+  );
+  assert.equal(tfvarsValue('backup_object_expiry_days'), tfDefault('backup_object_expiry_days'));
+  // bucket.tf must read the SAME variable the rule is asserted against, not a literal.
+  assert.match(bucketTf, /age\s*=\s*var\.backup_object_expiry_days/);
+  assert.match(bucketTf, /var\.backup_object_expiry_days \* 24 > local\.backup_ttl_hours/);
+  // And ttl must be derived from retention in ONE place.
+  assert.match(mainTf, /backup_ttl_hours\s*=\s*var\.backup_retention_days \* 24/);
+  assert.match(veleroTf, /defaultBackupTTL = local\.backup_ttl/);
+  assert.match(veleroTf, /ttl\s*=\s*local\.backup_ttl/);
+});
+
+test('the cron lands in the only window where the cluster has a node', () => {
+  const cron = tfDefault('backup_cron');
+  assert.ok(cron, 'backup_cron has no default');
+  const fields = cron.trim().split(/\s+/);
+  assert.equal(fields.length, 5, `${cron} is not a 5-field cron`);
+  // .github/workflows/substrate-cluster-power.yml is the source of the constraint:
+  // every pool (including the system pool this pod pins to) parks 18:30 UTC nightly
+  // and restores 03:00 UTC Mon-Fri, and Velero does not backfill a missed window.
+  const stop = power.match(/cron:\s*['"]30 18 \* \* \*['"]/);
+  const start = power.match(/cron:\s*['"]0 3 \* \* 1-5['"]/);
+  assert.ok(stop && start, 'the power-cycle window moved; re-derive the cron constraint in velero.tf');
+  assert.deepEqual(fields[4].split(','), ['5'], 'day-of-week must be a single weekday: a list re-admits a weekend field');
+  const hour = Number(fields[1]);
+  assert.ok(Number.isInteger(hour), `hour field ${fields[1]} is not a plain integer`);
+  assert.ok(hour >= 4 && hour <= 16, `${cron} falls outside the 04:00-17:00 UTC weekday window the precondition allows`);
+  // velero.tf must enforce it structurally, not with a loose regex that lets "5,6" through.
+  assert.match(veleroTf, /contains\(\["1", "2", "3", "4", "5"\], split\(" ", var\.backup_cron\)\[4\]\)/);
+});
+
+test('the excluded namespaces are spelled as terraform-substrate-gke spells them', () => {
+  const creds = gkeVars.match(/variable "substrate_credentials_namespace" \{[\s\S]*?default\s*=\s*"([^"]+)"/);
+  assert.ok(creds, 'substrate-credentials has no default in the substrate root');
+  assert.equal(tfDefault('credentials_namespace'), creds[1]);
+  // substrate-snapshots is a hardcoded literal in substrate.tf, not a variable.
+  assert.ok(
+    new RegExp(`namespace[^\n]*"${tfDefault('actor_snapshot_namespace')}"`).test(gkeSubstrate) ||
+    gkeSubstrate.includes(tfDefault('actor_snapshot_namespace')),
+    'actor_snapshot_namespace does not match a namespace the substrate root actually creates',
+  );
+  assertPinned('credentials_namespace');
+  assertPinned('actor_snapshot_namespace');
+  // The exclusion list itself: credentials is conditional, the other two are not.
+  assert.match(mainTf, /var\.exclude_credentials_namespace \? \[var\.credentials_namespace\] : \[\]/);
+  assert.match(veleroTf, /excludedNamespaces = local\.excluded_namespaces/);
+  // And the namespace this root runs in must NOT be restated in the list: it is out of
+  // scope by construction (namespaces.tf's header), so a re-addition here is drift.
+  assert.doesNotMatch(code(mainTf), new RegExp(`excluded_namespaces[\\s\\S]{0,400}"\\$\\{var\\.namespace\\}"`));
+});
+
+test('the pod never reaches a dedicated pool', () => {
+  // node_pool_name defaults to the UNTAINTED system pool and this root declares no
+  // tolerations; a fleet.dev/dedicated toleration would let the server land on a pool
+  // the power workflow parks under a different name.
+  assert.deepEqual(baseYaml.tolerations, []);
+  assert.doesNotMatch(code(dir('namespaces.tf') + veleroTf + rbacTf + mainTf + iamTf), /fleet\.dev\/dedicated/);
+  assert.match(veleroTf, /nodeSelector = local\.velero_placement\.nodeSelector/);
+  assert.match(mainTf, /"cloud\.google\.com\/gke-nodepool" = var\.node_pool_name/);
+  assert.equal(tfDefault('node_pool_name'), 'substrate-system-node-pool');
+});
+
+test('the plugin config keys are drawn only from the allowlists', () => {
+  assert.deepEqual(configKeys(mainTf, 'bsl_config').sort(), ['serviceAccount']);
+  assert.deepEqual(
+    configKeys(mainTf, 'vsl_config').sort(),
+    ['project', 'snapshotLocation', 'snapshotType', 'volumeProject'],
+  );
+  for (const key of configKeys(mainTf, 'bsl_config')) {
+    assert.ok(BSL_KEYS.includes(key), `BSL config key ${key} is not accepted by the GCP plugin`);
+  }
+  for (const key of configKeys(mainTf, 'vsl_config')) {
+    assert.ok(VSL_KEYS.includes(key), `VSL config key ${key} is not accepted by the GCP plugin`);
+  }
+  // `region` is what the chart README's generic example shows and the GCP plugin
+  // rejects: the location travels as `snapshotLocation`, never as `region`.
+  for (const localName of ['bsl_config', 'vsl_config']) {
+    assert.ok(
+      !configKeys(mainTf, localName).includes('region'),
+      `${localName} carries a region key, which the GCP plugin rejects -> InvalidConfiguration`,
+    );
+  }
+  // No VSL encryption key exists, so snapshot CMEK must stay an admitted gap rather than
+  // a half-implementation an operator believes.
+  assert.doesNotMatch(dir('README.md'), /snapshot[s]? (?:are|is) (?:encrypted|CMEK)/);
+});
+
+test('the Schedule is referenced by its composed name everywhere', () => {
+  assert.match(mainTf, /schedule_key\s*=\s*"weekly-full"/);
+  assert.match(mainTf, /schedule_name = "velero-\$\{local\.schedule_key\}"/);
+  assert.match(veleroTf, new RegExp(`\\(local\\.schedule_key\\) = \\{`));
+  // A `get schedule weekly-full` prints nothing and reads as an unconfigured namespace.
+  for (const [name, source] of Object.entries({ deploy, apply, readme, outputsTf })) {
+    assert.match(source, /velero-weekly-full/, `${name} never uses the composed Schedule name`);
+    assert.doesNotMatch(source.replace(/#.*$/gm, ''), /(?:get|create|describe) schedule weekly-full/, `${name} queries the un-prefixed name`);
+  }
+  // `paused` (the object stays) rather than `disabled` (the object is omitted).
+  assert.match(veleroTf, /paused\s*=\s*var\.backup_schedule_paused/);
+  assert.doesNotMatch(code(veleroTf), /\bdisabled\s*=/);
+  // The two booleans that decide whether the backup contains anything at all.
+  assert.match(veleroTf, /snapshotVolumes = true/);
+  assert.match(veleroTf, /includeClusterResources = var\.include_cluster_scoped/);
+});
+
+test('the list keys live in exactly one of the two values sources', () => {
+  // Helm deep-merges maps and REPLACES lists, so a list key in base.yaml AND velero.tf
+  // is a key whose base.yaml entries vanish.
+  for (const key of ['initContainers', 'backupStorageLocation', 'volumeSnapshotLocation', 'excludedNamespaces', 'schedules']) {
+    assert.ok(veleroTf.includes(key), `velero.tf no longer writes ${key}`);
+    const dotted = YAML.stringify(baseYaml);
+    assert.ok(
+      !new RegExp(`^\\s*${key}:`, 'm').test(dotted),
+      `values/velero/base.yaml restates the list key ${key}, which velero.tf also writes`,
+    );
+  }
+  // The plugin contract: an initContainer copying to /target on the `plugins` volume.
+  assert.match(veleroTf, /mountPath = "\/target"/);
+  assert.match(veleroTf, /name\s*=\s*"plugins"/);
+  assert.doesNotMatch(code(veleroTf), /configuration\.plugins|plugins\s*=\s*\[/, 'chart 12.x has no configuration.plugins list');
+});
+
+test('every values key is one chart 12.2.5 actually reads', () => {
+  // Verified by rendering the pinned chart (helm template velero
+  // oci://ghcr.io/vmware-tanzu/charts/velero --version 12.2.5 -f base.yaml -f <generated>)
+  // and reading templates/deployment.yaml, templates/schedule.yaml and values.schema.json.
+  // A chart bump that moves one of these keys is a SILENT failure: Helm accepts unknown
+  // keys in a map, so the flag simply stops appearing in the rendered args while the
+  // release stays deployed and every Backup still reads Completed.
+  const generated = code(veleroTf).replace(/^.*yamlencode\(\{/s, '');
+
+  // `configuration.defaultBackupTTL` / `defaultItemOperationTimeout` become the server
+  // args --default-backup-ttl / --default-item-operation-timeout (deployment.yaml:118-122).
+  assert.match(generated, /defaultBackupTTL = local\.backup_ttl/);
+  assert.match(generated, /defaultItemOperationTimeout = var\.backup_item_operation_timeout/);
+  // These two ARE schema-gated (configuration.controller and
+  // .podVolumeOperationRequestTimeout have additionalProperties: false, and the chart
+  // never reads either), so they must be absent rather than quietly ignored.
+  assert.doesNotMatch(generated, /^\s*(controller|podVolumeOperationRequestTimeout)\s*=\s*\{/m);
+  // serviceAccount.SERVER.name, not serviceAccount.name — the latter does not exist in
+  // 12.x, so the chart falls back to <release>-server and iam.tf binds a KSA never created.
+  assert.match(generated, /serviceAccount = \{\s*server = \{/);
+  assert.doesNotMatch(generated, /^\s*serviceAccount\s*=\s*\{\s*create/m);
+  // The top-level nodeSelector is what pins BOTH the Deployment and the upgrade-CRDs Job.
+  assert.match(generated, /nodeSelector = local\.velero_placement\.nodeSelector/);
+  // schedules.<key>.skipImmediately and .paused are ScheduleSpec fields in the pinned
+  // CRD (crds/schedules.yaml carries skipImmediately); `disabled` is the chart's own key
+  // and deletes the object, which is why var.backup_schedule_paused does not reach it.
+  assert.match(generated, /skipImmediately = var\.backup_skip_immediately/);
+  assert.match(generated, /paused\s+= var\.backup_schedule_paused/);
+  assert.doesNotMatch(generated, /^\s*disabled\s*=/m);
+  // An empty features is omitted by `{{- with .features }}` rather than rendered as
+  // --features= ; EnableCSI would move snapshots out of the ttl -> DeleteSnapshot path.
+  assert.match(generated, /features = ""/);
+});
+
+test('the release posture matches every other Helm root in the fleet', () => {
+  for (const flag of ['create_namespace  = false', 'atomic            = true', 'cleanup_on_fail   = true', 'wait              = true', 'timeout           = 900', 'max_history       = 5']) {
+    assert.ok(veleroTf.includes(flag.replace(/\s+/g, ' ')) || veleroTf.includes(flag), `velero.tf is missing ${flag}`);
+  }
+  // Disabling metrics deletes the liveness/readiness probes: they render INSIDE the
+  // metrics.enabled guard, so `wait = true` would declare an unprobeable pod healthy.
+  assert.equal(baseYaml.metrics.enabled, true);
+  assert.equal(tfDefault('metrics_scrape_enabled'), 'true');
+  // No PriorityClass object exists in this root, and the chart's helper falls back to
+  // the release fullname — a name that does not exist is a pod refused at admission,
+  // which presents as a Helm timeout.
+  assert.equal(baseYaml.priorityClassName, '');
+  // cleanUpCRDs deletes the BSL/VSL instances; the CRDs must survive an uninstall.
+  assert.equal(baseYaml.cleanUpCRDs, false);
+  assert.equal(baseYaml.upgradeCRDs, true);
+  assert.equal(baseYaml.snapshotsEnabled, true);
+  assert.equal(baseYaml.backupsEnabled, true);
+  assert.equal(baseYaml.deployNodeAgent, false);
+  assert.equal(tfDefault('deploy_node_agent'), 'false');
+});
+
+test('the monitors are labelled for the selector the fleet actually runs', () => {
+  // Commit e91fb276: the telemetry plane selects monitors by LABEL, so an unlabelled
+  // Velero rule is created, correct, and never evaluated.
+  const selector = obsVariables.match(/variable "monitor_selector_labels" \{[\s\S]*?default\s*=\s*\{\s*"([^"]+)"\s*=\s*"([^"]+)"/);
+  assert.ok(selector, 'could not read the observability monitor selector default');
+  const pair = `${selector[1]}: ${selector[2]}`;
+  for (const monitor of ['serviceMonitor', 'prometheusRule']) {
+    assert.equal(baseYaml.metrics[monitor].enabled, true, `metrics.${monitor} is off`);
+    assert.equal(baseYaml.metrics[monitor].autodetect, true);
+    assert.deepEqual(
+      baseYaml.metrics[monitor].additionalLabels,
+      { [selector[1]]: selector[2] },
+      `metrics.${monitor}.additionalLabels does not carry ${pair}`,
+    );
+  }
+  assert.equal(baseYaml.metrics.nodeAgentPodMonitor.enabled, false, 'a PodMonitor for a DaemonSet that does not exist scrapes nothing');
+  // The alert that matters for a weekly cadence measures elapsed time, because
+  // backup_last_status stays 1 for the LAST run.
+  //
+  // `spec` is the RULES ARRAY, not a PrometheusRule spec: values.schema.json declares
+  // it {"type":"array"} because templates/prometheusrule.yaml wraps the list itself in
+  // groups: [{name: velero, rules: <spec>}]. Asserting the array type is the point —
+  // the {groups:[…]} shape passes a naive read of this file and fails the chart schema
+  // with "at '/metrics/prometheusRule/spec': got object, want array".
+  const rules = baseYaml.metrics.prometheusRule.spec;
+  assert.ok(Array.isArray(rules), 'metrics.prometheusRule.spec must be an array of rules, not a CR spec');
+  assert.deepEqual(rules.map((r) => r.alert).sort(), ['VeleroBackupFailed', 'VeleroBackupPartialFailure', 'VeleroNoNewBackup']);
+  const noNew = rules.find((r) => r.alert === 'VeleroNoNewBackup');
+  assert.match(noNew.expr, /velero_backup_last_successful_timestamp/);
+  assert.match(noNew.expr, /absent\(/, 'the absent case must fire too: a schedule that never ran has no series at all');
+  // A warning COUNT is a gauge (the last backup's count), so increase() would read 0
+  // across a reset — the alert must compare the gauge.
+  const partial = rules.find((r) => r.alert === 'VeleroBackupPartialFailure');
+  assert.doesNotMatch(partial.expr, /increase\(/, 'increase() over a gauge reports 0 across a reset');
+  // Chart 12.x has no metrics.port key; the containerPort 8085 is hardcoded in
+  // templates/deployment.yaml under the metrics.enabled guard. An unknown sibling is
+  // dropped by the schema (metrics has additionalProperties: false) and a rejected
+  // VALUES file would fail the whole release.
+  assert.equal(baseYaml.metrics.port, undefined, 'metrics.port is not a chart 12.x key');
+  assert.doesNotMatch(code(dir('values/velero/base.yaml')), /^\s*port:\s*\d+/m);
+});
+
+test('rbac.tf replaces the chart default rather than sitting beside it', () => {
+  assert.equal(baseYaml.rbac.clusterAdministrator, false);
+  assert.equal(tfDefault('restrictive_rbac'), 'true');
+  // velero.tf can only check the file exists; the content is asserted here.
+  assert.match(veleroTf, /fileexists\("\$\{path\.module\}\/rbac\.tf"\)/);
+  assert.match(rbacTf, /resource "kubectl_manifest" "velero_cluster_role"/);
+  assert.match(rbacTf, /resource "kubectl_manifest" "velero_cluster_role_binding"/);
+  assert.match(rbacTf, /count = var\.velero_enabled && var\.restrictive_rbac/);
+  assert.match(rbacTf, /name\s*=\s*local\.velero_ksa/);
+  assert.match(rbacTf, /namespace = var\.namespace/);
+  // The whole downgrade lives in the two WILDCARD-SCOPE verb lists, so those are what is
+  // checked — not the file. The velero.io rule's own `verbs = ["*"]` is correct (one API
+  // group, the controller's own objects), and rbac.tf's precondition has to name the
+  // forbidden strings in order to refuse them.
+  for (const local of ['velero_read_verbs', 'velero_write_verbs']) {
+    const def = code(rbacTf).match(new RegExp(`${local}\\s*=\\s*\\[([^\\]]*)\\]`));
+    assert.ok(def, `${local} is not defined as a verb list in rbac.tf`);
+    for (const verb of ['*', 'bind', 'escalate', 'impersonate']) {
+      assert.ok(
+        !def[1].includes(`"${verb}"`),
+        `${local} grants "${verb}" — that is cluster-admin's escalation graph`,
+      );
+    }
+  }
+});
+
+test('CMEK is dark by default and the prerequisite is written down', () => {
+  assert.equal(tfDefault('backup_cmek_enabled'), 'false');
+  // kms.tf READS the keyring that ../terraform owns; it never creates one.
+  assert.match(kmsTf, /data "google_kms_key_ring" "backup"/);
+  assert.match(kmsTf, /prevent_destroy = true/);
+  assert.equal(tfDefault('kms_keyring'), 'aifleet-secrets');
+  assert.match(apply, /cloudkms\.admin/);
+  // Only the bucket is encrypted. The plugin has no VSL encryption key at all.
+  assert.match(bucketTf, /default_kms_key_name = google_kms_crypto_key\.backup\[0\]\.id/);
+});
+
+test('the bucket is a new one, and destroy cannot empty it', () => {
+  assert.match(bucketTf, /force_destroy               = false|force_destroy\s*=\s*false/);
+  assert.match(bucketTf, /public_access_prevention    = "enforced"|public_access_prevention\s*=\s*"enforced"/);
+  assert.match(
+    mainTf,
+    /velero_bucket = var\.backup_bucket_name != "" \? var\.backup_bucket_name : "\$\{var\.project_id\}-substrate-velero"/,
+  );
+  // Never one of the four cleanup-script buckets: they have no retention owner.
+  for (const name of ['substrate-backup', 'flexprice-backup', 'litellm-backup', 'observability-backup']) {
+    assert.doesNotMatch(code(dir('bucket.tf') + mainTf), new RegExp(`"${name}"`), `${name} is the cleanup scripts' bucket`);
+  }
+});
+
+test('the root is wired into CI as a path-filtered reconcile, not a schedule', () => {
+  // The user chose the cluster Schedule as the only backup trigger, so CI must add no
+  // cron and no `velero backup create` on a timer.
+  // Anchored on the newline and bounded at the next job key: the leading two-space form
+  // is a substring of the 6-space `velero_reconcile:` line in the workflow_dispatch
+  // inputs block, and slicing from there would read the whole file's `cron:` absence as
+  // this job's.
+  const jobStart = deploy.indexOf('\n  velero_reconcile:');
+  assert.ok(jobStart > deploy.indexOf('\njobs:'), 'the velero job must live under jobs:, not in the inputs block');
+  const veleroJob = deploy.slice(jobStart);
+  assert.ok(veleroJob.length > 100, 'deploy.yml has no velero_reconcile job');
+  assert.doesNotMatch(veleroJob, /^\s*cron:/m);
+  assert.doesNotMatch(deploy.slice(0, deploy.indexOf('jobs:')), /schedule:/, 'deploy.yml must not gain a scheduled trigger');
+  assert.match(deploy, /velero:\s*\['deploy\/gcp\/terraform-velero\/\*\*'\]/);
+  assert.match(deploy, /run_velero: \$\{\{ steps\.plan\.outputs\.run_velero \}\}/);
+  assert.match(deploy, /VELERO:\s*\$\{\{ steps\.filter\.outputs\.velero \}\}/);
+  assert.match(deploy, /VELERO_REQUESTED:\s*\$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.velero_reconcile \}\}/);
+  // FORCE_ALL must NOT imply it: velero_enabled defaults false, so a forced run would
+  // plan the deletion of an installed plane (same rule as run_observability).
+  const runVelero = deploy.match(/run_velero=false\n\s*if ([^\n]+)/);
+  assert.ok(runVelero, 'run_velero is not initialised to false');
+  assert.doesNotMatch(runVelero[1], /FORCE_ALL/, 'deploy_all must not imply a backup-plane reconcile');
+  // The state prefix must equal the one versions.tf documents.
+  assert.match(deploy, /VELERO_TF_STATE_PREFIX: substrate\/velero/);
+  assert.match(versionsTf, /prefix=substrate\/velero/);
+  assert.match(deploy, /VELERO_TF_DIR: deploy\/gcp\/terraform-velero/);
+});
+
+test('the runbook keeps the two claims the code actually makes', () => {
+  // skipImmediately true means applying never snapshots the whole cluster; README and
+  // APPLY must not promise a first run the module refuses to schedule.
+  assert.equal(tfDefault('backup_skip_immediately'), 'true');
+  assert.match(apply, /backup_skip_immediately/);
+  assert.match(readme, /velero-weekly-full/);
+  // The node-agent is refused in two places (the values file and a precondition), and
+  // native snapshots are the mechanism the reclaim path depends on.
+  assert.match(veleroTf, /var\.deploy_node_agent == false/);
+  assert.match(veleroTf, /features = ""/);
+  assert.doesNotMatch(code(dir('values/velero/base.yaml')), /EnableCSI/);
+  // Helm cannot see an IAM failure; every verify step exists because of that.
+  assert.match(deploy, /volumeSnapshotsAttempted/);
+  assert.match(deploy, /Available/, 'the reconcile job must check the location PHASE, not mere presence');
+});

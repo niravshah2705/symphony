@@ -1,0 +1,197 @@
+# ---------------------------------------------------------------------------
+# Velero Helm values — the STATIC posture.
+#
+# Deliberate deviation from terraform-observability/values/*, which carries
+# @@TOKEN@@ placeholders substituted by chained replace() in HCL (kps.tf:27-37):
+# every value in this root that depends on a Terraform name — bucket, project, GSA
+# email, KMS key link, image pins, ttl, cron, namespace, node pool — is one
+# identity string that TWO resources must agree on (iam.tf's Workload Identity
+# member, velero.tf's annotation, the Schedule's storageLocation). Splitting those
+# across a YAML token and an HCL local is exactly the "second spelling a rename
+# forgets to update" failure the repo keeps guarding against, so they all arrive
+# through velero.tf's single yamlencode() block and this file contains only values
+# with no Terraform-side twin.
+#
+# Helm deep-merges successive values files (maps merge, LISTS REPLACE), so nothing
+# here may be restated by the generated block. The two lists below that the
+# generated block writes — initContainers and configuration.*Location — appear
+# ONLY there.
+# ---------------------------------------------------------------------------
+
+# --- the three flags that decide what Velero even is ------------------------
+
+# true => the BackupStorageLocation CRD instance is created. false renders no BSL
+# at all, and every Backup then reads ValidationFailed with no other clue.
+backupsEnabled: true
+
+# true => native cloud volume snapshots via the plugin's VolumeSnapshotter.
+# This is the entire point of this root: a compute snapshot is independent of the
+# PV lifecycle, so `dynamic-rwo`'s reclaimPolicy: Delete
+# (docs/SUBSTRATE_INTEGRATION.md:354) stops being able to destroy the substrate
+# control-plane database. false renders no VolumeSnapshotLocation.
+snapshotsEnabled: true
+
+# Native PD snapshots are taken by the GCP control plane and need no pod, which is
+# what makes them survive the nightly pool parking that
+# substrate-cluster-power.yml performs. A node-agent DaemonSet would be drained and
+# rescheduled every day and would stream a copy that gets interrupted mid-upload.
+# main.tf's precondition refuses true.
+deployNodeAgent: false
+
+# --- credentials: Workload Identity, never a key file -----------------------
+#
+# The chart default is TRUE, and with true the chart renders a Secret containing
+# secretContents.cloud and mounts /credentials/cloud on the pod. That is a GCP
+# service account key sitting in Kubernetes state — the repo has zero
+# google_service_account_key resources and this root does not add the first one.
+# Setting this false is the pair of iam.tf's workloadIdentityUser binding, and
+# deploy/gcp/velero-infra.test.js asserts BOTH halves.
+credentials:
+  useSecret: false
+
+# --- RBAC -------------------------------------------------------------------
+#
+# The chart default binds the server KSA to cluster-admin
+# (templates/clusterrolebinding.yaml, gated on rbac.clusterAdministrator: true).
+# On this cluster the same KSA is Workload-Identity-mapped to an identity holding
+# project-wide compute.storageAdmin, so one compromised velero pod would be
+# cluster-admin AND able to snapshot/delete any disk in the project. The narrower
+# grant is rbac.tf's, and the chart creates NO replacement when this is false — so
+# flipping it without installing rbac.tf's ClusterRole produces a server that
+# cannot list a single namespace, which fails as a silent zero-object backup.
+rbac:
+  create: true
+  clusterAdministrator: false
+  clusterAdministratorName: cluster-admin
+
+# --- metrics ----------------------------------------------------------------
+#
+# Do NOT disable metrics. The Deployment renders its liveness and readiness probes
+# INSIDE the `{{- if .Values.metrics.enabled }}` guard (templates/deployment.yaml),
+# so metrics.enabled = false produces a pod with no probes that `wait = true`
+# declares healthy the instant it starts, and the velero_backup_last_successful_*
+# series — the only machine-readable evidence a backup ever ran — disappear with it.
+metrics:
+  enabled: true
+  scrapeInterval: 30s
+
+  # ServiceMonitor + PrometheusRule are created only when the CRDs are detected
+  # (autodetect: true), which is why enabling them is safe on a cluster where the
+  # telemetry plane is parked or not yet installed: the objects simply do not
+  # appear, rather than failing the release.
+  serviceMonitor:
+    autodetect: true
+    enabled: true
+    additionalLabels:
+      fleet.dev/telemetry: enabled
+
+  prometheusRule:
+    autodetect: true
+    enabled: true
+    additionalLabels:
+      fleet.dev/telemetry: enabled
+    # The fleet's Prometheus selects monitors on this label ONLY
+    # (terraform-observability's var.monitor_selector_labels default), so a rule
+    # without it is created, correct, and never evaluated — the same silent
+    # failure docs/OBSERVABILITY_LOCAL_TO_GKE.md records for the monitor selector.
+    spec:
+      # An ARRAY OF RULES, not a PrometheusRule spec: templates/prometheusrule.yaml
+      # wraps this list itself in groups: [{name: velero, rules: <spec>}], and
+      # values.schema.json declares the key "type": "array". Writing the CR shape
+      # here — spec.groups — fails the schema with "got object, want array", and a
+      # nested list of one group renders a doubly-nested rules key Prometheus refuses.
+      - alert: VeleroNoNewBackup
+        # The one alert that matters for a weekly schedule: `backup_last_status`
+        # stays 1 for the LAST run, so a schedule that silently stopped firing
+        # looks healthy for weeks. This measures elapsed time instead, with the
+        # threshold one period plus a day of slack above the weekly cadence.
+        expr: |
+          (time() - velero_backup_last_successful_timestamp{schedule!=""} > bool 8 * 24 * 3600)
+            or absent(velero_backup_last_successful_timestamp{schedule!=""}) == 1
+        for: 6h
+        labels:
+          severity: critical
+          fleet_dev_service: velero
+        annotations:
+          summary: "No successful Velero backup in 8 days ({{ $labels.schedule }})."
+          description: "The weekly schedule has not produced a Completed backup in more than one period plus slack. Check that a node exists on the Velero pool at the scheduled hour: substrate-cluster-power.yml parks every pool 18:30-03:00 UTC and Velero does not backfill a missed window."
+      - alert: VeleroBackupPartialFailure
+        # PartiallyFailed is the dangerous state: the Backup reads Completed for
+        # its objects while ZERO volumes were snapshotted, which is the exact
+        # shape of "the backup exists and contains nothing you can restore".
+        # A GAUGE comparison, not increase(): velero_backup_warning_total is the
+        # warning count of the LAST backup for that schedule, and increase() over a
+        # gauge that never resets reports 0 across a counter reset — the alert would
+        # go quiet exactly when a backup goes partially missing.
+        expr: |
+          velero_backup_warning_total{schedule!=""} > 0
+        for: 30m
+        labels:
+          severity: warning
+          fleet_dev_service: velero
+        annotations:
+          summary: "Velero backup {{ $labels.schedule }} recorded warnings."
+          description: "Usually a volume that failed to snapshot (permission, quota, or a disk in a different zone than snapshotLocation)."
+      - alert: VeleroBackupFailed
+        expr: |
+          velero_backup_last_status{schedule!=""} != 1
+        for: 2h
+        labels:
+          severity: warning
+          fleet_dev_service: velero
+        annotations:
+          summary: "The last Velero backup for {{ $labels.schedule }} did not complete."
+
+  # Only meaningful with deployNodeAgent: true. Left off, and enabling it for a
+  # DaemonSet that does not exist is a PodMonitor scraping nothing.
+  nodeAgentPodMonitor:
+    enabled: false
+
+# --- CRD lifecycle ----------------------------------------------------------
+
+upgradeCRDs: true
+
+# false, and it is not laziness: cleanUpCRDs deletes the CRD instances too, which
+# includes the BackupStorageLocation and VolumeSnapshotLocation objects
+# (chart README, "cleanUpCRDs"). Toggling it true and back would drop the BSL and
+# leave eight orphaned Backup objects pointing at nothing. Uninstalling the release
+# already leaves the CRDs in place, so the restore path survives a full removal of
+# this root — which is the behaviour you want from a disaster-recovery component.
+cleanUpCRDs: false
+
+# --- pod shape --------------------------------------------------------------
+
+# priorityClassName stays empty ON PURPOSE. The chart's helper falls back to the
+# release fullname when the value is unset-but-truthy, and this root creates no
+# PriorityClass object, so a name that does not exist is a pod rejected at
+# admission — which presents as a Helm timeout, not as a scheduling error.
+priorityClassName: ""
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  # limits come from velero.tf (var.velero_cpu_limit / velero_memory_limit) so they
+  # are tunable without a values edit, matching terraform-observability's split.
+
+# terminationGracePeriodSeconds (chart default 3600) is left alone: it is what lets
+# an in-flight backup finish during the nightly node drain rather than being killed
+# at 30s. Do not "optimise" it downward.
+
+# No tolerations, by construction rather than by oversight: var.node_pool_name
+# defaults to substrate-system-node-pool, which declares no taint
+# (../terraform-substrate-gke/gke.tf:178-238). Adding a fleet.dev/dedicated
+# toleration would let the server land on a dedicated pool that the power workflow
+# parks under a different name. See main.tf's velero_placement.
+tolerations: []
+
+podSecurityContext: {}
+containerSecurityContext: {}
+# Not hardened in this change, and the reason is a concrete failure mode rather
+# than deference. The chart adds a /tmp emptyDir when
+# containerSecurityContext.readOnlyRootFilesystem is true (templates/deployment.yaml),
+# but whether the Velero binary writes anywhere else — /scratch, its item
+# workspace — is unverified for this image tag. A pod that becomes Ready on
+# /metrics while every Backup fails is precisely the "green release, dead plane"
+# shape this repo keeps fixing, so hardening belongs in the commit that also
+# records an observed Completed backup, not in the one that installs the tool.

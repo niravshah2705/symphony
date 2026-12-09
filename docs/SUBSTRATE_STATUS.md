@@ -130,6 +130,29 @@ single command instead of a URI hunt. A snapshot prefix it cannot read is a loud
 warning, not a silent fallback — the hyperdisk values took three attempts to get right
 and the defaults are the only other place they are written down.
 
+Neither script covers a disk that GKE deletes underneath it. `pv-inventory.json` is
+metadata, the `pg_dump` is one database's logical copy, and `dynamic-rwo` — the
+StorageClass the bundled Postgres claim is bound to — is `reclaimPolicy: Delete`, as the
+[`SUBSTRATE_INTEGRATION.md`](./SUBSTRATE_INTEGRATION.md) storage-size row records — so a PVC
+removed by hand, or a telemetry store that has no dump format at all, has no restore path
+in the pair above.
+[`deploy/gcp/terraform-velero`](../deploy/gcp/terraform-velero/README.md) adds the
+missing mechanism: Velero with a weekly in-cluster `Schedule`
+(`velero-weekly-full`, Fri 10:00 UTC) taking **native Compute PD snapshots** plus
+cluster-scoped manifests into its own bucket. It is **dark**: `velero_enabled` defaults
+false and no repository variable turns it on, so nothing is installed and the fleet's
+recovery story is still the two scripts. Two things the row above does not change.
+`roles/compute.storageAdmin` in `iam.tf` binds to **`substrate-velero-sa`**, a separate
+identity, not to `gh-deployer` — so a cleanup run with `--with-disk-snapshot` still fails
+exactly as the table says, and the snapshot grants live with the component that needs them
+rather than with the runner. And the Velero path is **unproven** in the way this document
+insists on: no `Completed` backup with `volumeSnapshotsAttempted >= 1` has been observed
+yet, which is why APPLY.md §5 (first backup) and §6 (restore drill) are written as steps to
+run rather than as results, and why the `velero_reconcile` job prints the location *phase*
+instead of merely listing the objects. The node-agent DaemonSet is refused outright in that
+root: it would be drained by the nightly parking every day and stream a copy interrupted
+mid-upload, where a control-plane snapshot survives the outage.
+
 One timing lesson is encoded in the verify step: worker pods are **Ready minutes after
 they are Running**, because ateworker first waits for atelet to create
 `/var/lib/ate/worker-support.sock` and then for an epoch from ateapi. Checking once

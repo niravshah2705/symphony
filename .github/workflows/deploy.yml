@@ -91,6 +91,22 @@ on:
         description: "Observability only: permit a plan that deletes resources"
         type: boolean
         default: false
+      velero_reconcile:
+        description: "Reconcile the Velero backup plane (bucket, GSA, release, weekly Schedule)"
+        type: boolean
+        default: false
+      velero_plan_only:
+        description: "Velero only: plan without applying"
+        type: boolean
+        default: false
+      velero_allow_destroy:
+        description: "Velero only: permit a plan that deletes resources"
+        type: boolean
+        default: false
+      velero_backup_preflight:
+        description: "Velero only: after apply, run one immediate Backup and prove it snapshotted a volume"
+        type: boolean
+        default: false
 
 # Never run two applies against the same Terraform state at once.
 concurrency:
@@ -123,6 +139,8 @@ jobs:
       flexprice_build: ${{ steps.plan.outputs.flexprice_build }}
       run_litellm: ${{ steps.plan.outputs.run_litellm }}
       run_observability: ${{ steps.plan.outputs.run_observability }}
+      run_velero: ${{ steps.plan.outputs.run_velero }}
+      velero_preflight: ${{ steps.plan.outputs.velero_preflight }}
     steps:
       - uses: actions/checkout@v6
 
@@ -185,6 +203,12 @@ jobs:
             # by deploy/gcp/observability-infra.test.js on every commit, and a kind-side edit
             # must not be able to roll four GKE Helm releases.
             observability: ['deploy/gcp/terraform-observability/**']
+            # The backup plane. Same single-glob reasoning as the plane above: velero.tf
+            # reads values/velero/base.yaml with file(), so every artifact the release
+            # renders lives under the root. The velero.io docs and the cleanup runbooks are
+            # deliberately NOT triggers — a prose edit must not roll a Helm release that owns
+            # a Schedule, and deploy/gcp/velero-infra.test.js cross-pins the runbook names.
+            velero:   ['deploy/gcp/terraform-velero/**']
             root:     ['package.json', 'package-lock.json']
             org:      ['services/org/**']
             settings: ['services/settings/**']
@@ -222,6 +246,9 @@ jobs:
           FLEET_BFF: ${{ steps.filter.outputs.fleet_bff }}
           OBSERVABILITY: ${{ steps.filter.outputs.observability }}
           OBSERVABILITY_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.observability_reconcile }}
+          VELERO: ${{ steps.filter.outputs.velero }}
+          VELERO_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.velero_reconcile }}
+          VELERO_PREFLIGHT: ${{ github.event_name == 'workflow_dispatch' && inputs.velero_backup_preflight }}
 
         run: |
           set -euo pipefail
@@ -315,6 +342,21 @@ jobs:
           run_obs=false
           if [ "$OBSERVABILITY" = "true" ] || [ "$OBSERVABILITY_REQUESTED" = "true" ]; then run_obs=true; fi
 
+          # The backup plane, for the identical reason: velero_enabled defaults to false, so a
+          # forced run whose repository variable does not name it would plan the DELETION of an
+          # installed backup plane plus its Schedule. And unlike the other roots, a mistaken
+          # reconcile here is not only an outage — a destroy of the release is fine (the bucket
+          # survives, force_destroy = false) but a mistaken EDIT to the Schedule can stop the
+          # weekly copy silently, which is discovered at restore time.
+          #
+          # The preflight backup is a separate dispatch input, not part of run_velero. The user
+          # chose the cluster Schedule as the only backup trigger, so creating a Backup from CI
+          # must be an explicit operator request; and its first run snapshots every in-scope PD,
+          # which is spend. velero.tf's backup_skip_immediately = true keeps the APPLY itself from
+          # doing it.
+          run_velero=false
+          if [ "$VELERO" = "true" ] || [ "$VELERO_REQUESTED" = "true" ]; then run_velero=true; fi
+
           {
             echo "services=$services"
             echo "spa=$spa"
@@ -324,9 +366,11 @@ jobs:
             echo "flexprice_build=$fp_build"
             echo "run_litellm=$run_ll"
             echo "run_observability=$run_obs"
+            echo "run_velero=$run_velero"
+            echo "velero_preflight=${VELERO_PREFLIGHT:-false}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs  run_velero=$run_velero"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -3015,3 +3059,364 @@ jobs:
           terraform output -raw observability_node_tag            | sed 's/^/pool network tag      = /'
           terraform output -raw grafana_url                       | sed 's/^/grafana (port-forward) = /'
 
+
+  # --------------------------------------------------------------------------
+  # 7. Reconcile the backup plane: the bucket, the GSA + Workload Identity pair,
+  #    the restricted ClusterRole, the Velero release and the weekly Schedule.
+  #    Cloned from observability_reconcile — auth, cluster creds, init → validate →
+  #    plan → assess → block-destroy → apply → verify — with the differences that are
+  #    real for THIS root:
+  #
+  #      * No node pool and no Secret mirror. The pod pins to the pool
+  #        ../terraform-substrate-gke owns (substrate-system-node-pool, untainted), so
+  #        the converge step is a WAIT for a Ready node rather than a targeted pool
+  #        apply — and credentials arrive through Workload Identity, never a mirrored
+  #        Secret (credentials.useSecret = false; iam.tf has no
+  #        google_service_account_key to mirror).
+  #
+  #      * No two-phase apply. The Schedule rides INSIDE the helm_release (velero.tf's
+  #        header), so there is no CRD-backed kubectl_manifest that needs the release to
+  #        exist first — which is the whole reason terraform-observability's job runs
+  #        Install-the-operator before Plan. rbac.tf's ClusterRole is a built-in type.
+  #
+  #      * The verify step asks about GCS and the Compute API, not about pods. `atomic`
+  #        + `wait` only prove the container answers on /metrics; every IAM error this
+  #        root can produce — a missing storageAdmin, an unseeded bucket permission, a
+  #        BSL with a rejected config key — is invisible to Helm and shows up as a Backup
+  #        that reads ValidationFailed twenty minutes later. So the gate is the BSL/VSL
+  #        phase plus, on an explicit dispatch input, one proof Backup that must show
+  #        volumeSnapshotsAttempted >= 1.
+  #
+  #    deploy_all does NOT imply this job, for the same reason it does not imply
+  #    observability: velero_enabled defaults to false, so a forced run whose repository
+  #    variables do not name it would plan the deletion of an installed backup plane.
+  # --------------------------------------------------------------------------
+  velero_reconcile:
+    needs: [changes, gke_reconcile]
+    if: |
+      always() &&
+      needs.changes.outputs.run_velero == 'true' &&
+      (needs.gke_reconcile.result == 'success' || needs.gke_reconcile.result == 'skipped')
+    runs-on: ubuntu-24.04
+    name: reconcile backup plane (gke)
+    concurrency:
+      group: velero-reconcile
+      cancel-in-progress: false
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      VELERO_TF_DIR: deploy/gcp/terraform-velero
+      VELERO_TF_STATE_PREFIX: substrate/velero
+      VELERO_TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      VELERO_NAMESPACE: ${{ vars.VELERO_NAMESPACE || 'velero' }}
+      VELERO_NODE_POOL: ${{ vars.SUBSTRATE_SYSTEM_NODE_POOL || 'substrate-system-node-pool' }}
+      # Flags as repository variables, not dispatch inputs: they describe per-environment
+      # state ("this fleet has a backup plane"), not per-run intent. An UNSET one stays out of
+      # the -var list below so the module default remains authoritative.
+      VELERO_ENABLED: ${{ vars.VELERO_ENABLED }}
+      VELERO_CMEK: ${{ vars.VELERO_BACKUP_CMEK_ENABLED }}
+      VELERO_CRON: ${{ vars.VELERO_BACKUP_CRON }}
+      VELERO_RETENTION_DAYS: ${{ vars.VELERO_BACKUP_RETENTION_DAYS }}
+      VELERO_PAUSED: ${{ vars.VELERO_BACKUP_SCHEDULE_PAUSED }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cluster credentials
+        run: |
+          set -euo pipefail
+          # No registry login: the chart is a public OCI artifact and the two images
+          # (docker.io/velero/*) are pulled anonymously by the kubelet.
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT_ID"
+
+      - name: Terraform init
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        run: |
+          set -euo pipefail
+          BUCKET="${VELERO_TF_STATE_BUCKET:-${PROJECT_ID}-tfstate}"
+          terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="prefix=$VELERO_TF_STATE_PREFIX"
+          STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=true
+          [ "$STATE_COUNT" -ge 1 ] && { GREENFIELD=false; echo "Remote state already holds $STATE_COUNT resources"; }
+          # A greenfield prefix with the flag off plans NOTHING, so the "everything is a
+          # create" claim belongs with the plan's count, not the prefix's emptiness — the
+          # same correction observability's job records for its own first dark run.
+          echo "$GREENFIELD" > /tmp/velero-greenfield
+
+      - name: Validate configuration
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # The third gate — deploy/gcp/velero-infra.test.js, which cross-pins the chart pins,
+          # the composed Schedule name, the namespace spellings and the ttl/lifecycle inequality
+          # — runs in the test workflow on every commit. These two are cheap to re-assert here.
+          terraform validate -no-color
+          if [ -n "$(terraform fmt -check -recursive -no-color)" ]; then
+            echo "::error::terraform fmt drifted; run 'terraform fmt -recursive' in $VELERO_TF_DIR."
+            terraform fmt -check -recursive -no-color || true
+            exit 1
+          fi
+
+      - name: Build the -var list
+        id: vars
+        run: |
+          set -euo pipefail
+          ARGS="-var=project_id=$PROJECT_ID -var=region=$REGION -var=zone=$ZONE -var=cluster_name=$CLUSTER"
+          [ -n "${VELERO_ENABLED:-}" ]          && ARGS="$ARGS -var=velero_enabled=$VELERO_ENABLED"
+          [ -n "${VELERO_CMEK:-}" ]             && ARGS="$ARGS -var=backup_cmek_enabled=$VELERO_CMEK"
+          [ -n "${VELERO_CRON:-}" ]             && ARGS="$ARGS -var=backup_cron=$VELERO_CRON"
+          [ -n "${VELERO_RETENTION_DAYS:-}" ]   && ARGS="$ARGS -var=backup_retention_days=$VELERO_RETENTION_DAYS"
+          [ -n "${VELERO_PAUSED:-}" ]           && ARGS="$ARGS -var=backup_schedule_paused=$VELERO_PAUSED"
+          # The chart/image pins stay module-owned, exactly as in the observability job:
+          # velero-infra.test.js asserts the module default equals what CI proves, and a
+          # repository variable shadowing it is the drift that test exists to refuse.
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+          echo "terraform ${ARGS}"
+
+      - name: Wait for a schedulable node
+        if: env.VELERO_ENABLED == 'true'
+        run: |
+          set -euo pipefail
+          # This root creates no pool, so it cannot target one into existence — but it inherits
+          # the same failure the observability job waits out: nodeSelector pins the pod to
+          # $VELERO_NODE_POOL, and substrate-cluster-power.yml parks EVERY pool at zero nodes from
+          # 18:30 UTC. With no Ready node in that pool the release sits Pending and `atomic` burns
+          # a 900s rollback to report a Helm timeout for what is a scheduling fact.
+          READY=0
+          for _ in $(seq 1 60); do
+            READY="$(kubectl get nodes -l "cloud.google.com/gke-nodepool=$VELERO_NODE_POOL" -o json | jq \
+              '[.items[] | select(.status.conditions[]? | .type == "Ready" and .status == "True")] | length')"
+            [ "$READY" -ge 1 ] && break
+            sleep 10
+          done
+          if [ "$READY" -lt 1 ]; then
+            echo "::error::Pool $VELERO_NODE_POOL has no Ready node after 10 minutes. Either the nightly park is active (the window is 18:30-03:00 UTC) or var.node_pool_name names a pool that does not exist. Re-run inside 03:00-18:30 UTC; do not add a toleration to make the pod schedulable elsewhere (base.yaml records why)."
+            exit 1
+          fi
+          echo "pool $VELERO_NODE_POOL has $READY Ready node(s)"
+
+      - name: Plan
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        env:
+          PLAN_ONLY: ${{ inputs.velero_plan_only }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
+          else echo "apply=true" >> "$GITHUB_OUTPUT"; MODE="plan + apply"; fi
+          echo "$MODE" > /tmp/velero-mode
+          # shellcheck disable=SC2086
+          terraform plan -refresh=true -input=false ${{ steps.vars.outputs.args }} -out=velero.tfplan
+          terraform show -json velero.tfplan > velero.json
+          {
+            echo "## Terraform plan — backup plane (GKE)"
+            echo ""
+            echo "Mode: **$MODE** · velero \`${VELERO_ENABLED:-module default (false)}\` · cmek \`${VELERO_CMEK:-module default (false)}\` · cron \`${VELERO_CRON:-module default (0 10 * * 5)}\`"
+            echo ""
+            echo '```'
+            terraform show -no-color velero.tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assess the plan
+        id: plan
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        run: |
+          set -euo pipefail
+          ADD="$(jq '[.resource_changes[]? | select(.change.actions | index("create"))] | length' velero.json)"
+          CHANGE="$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' velero.json)"
+          DESTROY="$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' velero.json)"
+          {
+            echo "add=$ADD"
+            echo "change=$CHANGE"
+            echo "destroy=$DESTROY"
+            echo "changed=$(( ADD + CHANGE + DESTROY ))"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(cat /tmp/velero-greenfield)" = "true" ] && [ "$ADD" -eq 0 ]; then
+            echo "::warning::Remote state is empty and the plan creates nothing: velero_enabled \`${VELERO_ENABLED:-module default (false)}\`. This run installs no backup plane; $VELERO_TF_DIR/terraform.tfvars.example is what changes that."
+          fi
+          # A Schedule that CHANGES is not a cosmetic diff: an edit to template.excludedNamespaces
+          # or to `paused` silently alters what the next Friday copies, and nothing downstream
+          # notices. Call it out by name rather than leaving it inside a count.
+          if [ "$CHANGE" -gt 0 ]; then
+            SCHED="$(jq -r '[.resource_changes[]? | select(.address | test("helm_release.velero")) | .address] | first // empty' velero.json)"
+            [ -n "$SCHED" ] && echo "::notice::$SCHED is being updated. Read the diff for template.ttl / excludedNamespaces / paused — those three are the backup's SCOPE, and a wrong value here is discovered at restore time, not now (APPLY.md §5, §6)."
+          fi
+          if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/velero-mode)" != "plan + apply" ]; then
+            echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the plane is NOT converged."
+          fi
+          if [ "$DESTROY" -gt 0 ] && [ "${VELERO_ENABLED:-}" != "true" ]; then
+            echo "::warning::The plan deletes $DESTROY object(s) while VELERO_ENABLED is unset. If this fleet HAS a backup plane, that is the cause: the flag defaults to false, so the plan is asking to take it down. Set the variable, not the allow-destroy input."
+          fi
+
+      - name: Block a destroying apply
+        if: inputs.velero_plan_only != 'true'
+        env:
+          DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
+          ALLOW_DESTROY: ${{ inputs.velero_allow_destroy }}
+        run: |
+          set -euo pipefail
+          if [ "$DESTROY_COUNT" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::The plan destroys $DESTROY_COUNT resource(s). Most often this is an unset VELERO_ENABLED (the flag defaults to false, so the plane is being asked to leave) rather than an intended teardown. Note what an intended teardown KEEPS: the bucket survives (force_destroy = false) and the CRD instances survive (cleanUpCRDs = false), so a restore is still possible after this root is gone — read $VELERO_TF_DIR/APPLY.md §8. Re-run with velero_reconcile + velero_allow_destroy only if it is intended."
+            exit 1
+          fi
+
+      - name: Apply
+        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        run: terraform apply -input=false -auto-approve velero.tfplan
+
+      - name: Preflight the plane
+        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.VELERO_ENABLED == 'true'
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        env:
+          RUN_BACKUP: ${{ needs.changes.outputs.velero_preflight }}
+        run: |
+          set -euo pipefail
+          # Everything below is a claim Helm cannot make. `wait` gates the Deployment's
+          # readiness, and the pod goes Ready on /metrics whether or not it can reach GCS or
+          # the Compute API — so an apply whose IAM is wrong is a green release whose first
+          # backup fails validation twenty minutes later, with no CI signal. APPLY.md §4, §5.
+          {
+            echo "### Backup plane: preflight"
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          kubectl -n "$VELERO_NAMESPACE" rollout status deploy/velero --timeout=300s \
+            | sed 's/^/deployment: /'
+          kubectl -n "$VELERO_NAMESPACE" get pods -l app.kubernetes.io/name=velero -o wide
+
+          # Available, not merely present. A BSL in InvalidConfiguration still exists.
+          for kind in backupstoragelocation volumesnapshotlocation; do
+            PHASES="$(kubectl -n "$VELERO_NAMESPACE" get "$kind" -o json | jq -r '.items[] | "\(.metadata.name)=\(.status.phase // "Pending")"' | tr '\n' ' ')"
+            echo "$kind: ${PHASES:-NONE}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ -n "$PHASES" ] || { echo "::error::No $kind object exists in $VELERO_NAMESPACE. With snapshotsEnabled/backupsEnabled true the chart always renders one, so its absence means the release did not install the configuration block (check velero.tf's values merge for a list key restated in base.yaml — Helm REPLACES lists)."; exit 1; }
+            case "$PHASES" in
+              *"=Available"*) : ;;
+              *) echo "::error::$kind never reached Available. For a BSL the two usual causes are a config key outside the GCP plugin's allowlist (a `region` key is rejected -> InvalidConfiguration -> every Backup reads ValidationFailed) or the Workload Identity pair being half-applied so the pod is using the NODE identity. APPLY.md §4."; exit 1 ;;
+            esac
+          done
+
+          # The composed name. `velero schedule get weekly-full` prints nothing and reads as an
+          # unconfigured namespace, which is the shape a missing Schedule pretends to be.
+          kubectl -n "$VELERO_NAMESPACE" get schedule velero-weekly-full \
+            -o jsonpath='{.spec.pause} {.spec.schedule} {.spec.template.ttl}{"\n"}' \
+            | sed 's/^/schedule (paused cron ttl) = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RUN_BACKUP" != "true" ]; then
+            echo "No proof backup taken (velero_backup_preflight was not set). The weekly Schedule is the only backup trigger by design; APPLY.md §5 is the manual run."
+            exit 0
+          fi
+
+          # One immediate Backup, from the SAME template the Schedule uses, and the count that
+          # decides whether it is worth anything. snapshotVolumes defaults to false in the CLI, so
+          # it is passed explicitly; attempted == 0 means every manifest was copied and no data
+          # was, which is the most convincing-looking empty backup there is.
+          STAMP="ci-preflight-$(date -u +%m%d%H%M)"
+          kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- velero backup create "$STAMP" \
+            --storage-location gcp-default --snapshot-volumes --include-cluster-resources \
+            --label "fleet.dev/backup=preflight" | sed 's/^/created: /'
+          PHASE=""
+          for _ in $(seq 1 60); do
+            PHASE="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+            case "$PHASE" in Completed|PartiallyFailed|Failed) break ;; esac
+            sleep 30
+          done
+          SNAP="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -r '.status.volumeSnapshotsAttempted // 0')"
+          DONE="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -r '.status.volumeSnapshotsCompleted // 0')"
+          ERRS="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -c '(.status.validationErrors // []) + ((.status.warnings.errors // [])[0:5]) + ((.status.errors.errors // [])[0:5])')"
+          {
+            echo ""
+            echo "### Preflight backup \`$STAMP\`"
+            echo ""
+            echo "* phase: \`$PHASE\`"
+            echo "* volumeSnapshotsAttempted: \`$SNAP\` · completed: \`$DONE\`"
+            echo "* validation/warning errors: \`$ERRS\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PHASE" != "Completed" ] || [ "$SNAP" -lt 1 ]; then
+            echo "::error::Preflight backup ended as phase=$PHASE with volumeSnapshotsAttempted=$SNAP. phase=Completed with attempted=0 is the silently-backing-up-nothing state this root exists to escape; check compute.storageAdmin on the GSA (iam.tf) and that the pod is not on the node identity. APPLY.md §5."
+            kubectl -n "$VELERO_NAMESPACE" delete backup "$STAMP" --wait=false || true
+            exit 1
+          fi
+          # The delete is the second half of the test: ttl -> DeleteBackupRequest ->
+          # DeleteSnapshot is the ONLY reclaim path, and a snapshot that lingers after the
+          # Backup is gone means the 60-day window is fiction.
+          kubectl -n "$VELERO_NAMESPACE" delete backup "$STAMP" --wait=false
+          LEFT=""
+          for _ in $(seq 1 20); do
+            LEFT="$(gcloud compute snapshots list --project "$PROJECT_ID" \
+              --filter="name~'${STAMP}'" --format='value(name)' | tr -d '\r' | paste -sd, -)"
+            [ -z "$LEFT" ] && break
+            sleep 15
+          done
+          [ -z "$LEFT" ] || { echo "::error::Snapshots [$LEFT] outlived their Backup object, so the GC chain is not reclaiming volume data and retention is spend that never stops. APPLY.md §5."; exit 1; }
+          echo "preflight backup completed with $DONE/$SNAP snapshots and its snapshots were reclaimed"
+
+      - name: Dump why the cluster is unhappy
+        if: failure()
+        run: |
+          set +e
+          # atomic + cleanup_on_fail removes a failed release, so after a rollback the evidence
+          # is in the pod and its events, not in `helm list` or `kubectl get bsl`.
+          kubectl get nodes -l "cloud.google.com/gke-nodepool=$VELERO_NODE_POOL" -o wide
+          kubectl -n "$VELERO_NAMESPACE" get pods -o wide
+          kubectl -n "$VELERO_NAMESPACE" get bsl vsl schedule backups 2>/dev/null
+          kubectl -n "$VELERO_NAMESPACE" describe pod -l app.kubernetes.io/name=velero | tail -80
+          kubectl -n "$VELERO_NAMESPACE" get events --sort-by=.lastTimestamp | tail -60
+          kubectl -n "$VELERO_NAMESPACE" logs deploy/velero --all-containers --tail=80 2>/dev/null
+          helm -n "$VELERO_NAMESPACE" list
+          gcloud storage ls "gs://$PROJECT_ID-substrate-velero" 2>&1 | head -20
+          gcloud iam service-accounts get-iam-policy \
+            "substrate-velero-sa@$PROJECT_ID.iam.gserviceaccount.com" 2>&1 | head -30
+
+      - name: What is still the operator's job
+        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.VELERO_ENABLED == 'true'
+        working-directory: ${{ env.VELERO_TF_DIR }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Backup plane: not done by this job"
+            echo ""
+            echo "* **The weekly run has not happened yet.** \`backup_skip_immediately\` is"
+            echo "  true, so applying this root never snapshots the cluster: the first copy"
+            echo "  waits for the cron or an explicit \`velero backup create\` (APPLY.md §5)."
+            echo "* **No restore has been drilled.** A backup nobody restored is a hypothesis."
+            echo "  APPLY.md §6 into a scratch namespace, and confirm \`data-postgres-0\` comes"
+            echo "  back with a query that answers. Nothing here can prove that for you."
+            echo "* **Nothing alerts outside the telemetry plane,** and the telemetry pool is"
+            echo "  itself a backup subject parked nightly. VeleroNoNewBackup fires after 8"
+            echo "  days; treat that as partial until someone reads it (README, Known gaps)."
+            echo "* **CMEK is dark unless you flipped it.** The deployer needs"
+            echo "  roles/cloudkms.admin and the keyring must exist (APPLY.md §0.5)."
+            echo "* **substrate-credentials is excluded.** Reconcile it against Secret"
+            echo "  Manager once, or accept the second copy of every org key (APPLY.md §2)."
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          terraform output -raw schedule_name        | sed 's/^/schedule object      = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          terraform output -raw backup_bucket        | sed 's/^/bucket               = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          terraform output -raw next_run_window      | sed 's/^/cron (UTC)           = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          terraform output -raw backup_ttl           | sed 's/^/ttl                  = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          terraform output -raw excluded_namespaces  | sed 's/^/excluded             = /' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

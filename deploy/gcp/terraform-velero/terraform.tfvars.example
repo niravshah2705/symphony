@@ -1,0 +1,74 @@
+# ---------------------------------------------------------------------------
+# Copy to terraform.tfvars, or pass with -var-file. NOTHING here is required for
+# a `velero_enabled = false` plan: every value below is either the module default
+# restated, or an input that only matters once the flag is on.
+#
+# The values are quoted, not left blank, so this file doubles as the list of which
+# inputs exist at all. deploy/gcp/velero-infra.test.js asserts the pins in it agree
+# with variables.tf and with the CI job's `-var=` flags — a bump that moves one of
+# the two and not the other is the drift this family of tests exists to catch.
+# ---------------------------------------------------------------------------
+
+# --- required, no defaults ---------------------------------------------------
+project_id = "your-gcp-project"
+
+# --- the master switch -------------------------------------------------------
+# false creates NOTHING: no bucket, no GSA, no IAM, no namespace, no release, no
+# Schedule. An opt-out deployment stays byte-identical to the one before this root.
+velero_enabled = true
+
+# --- in-cluster shape --------------------------------------------------------
+namespace           = "velero"   # must NOT be a namespace the Schedule backs up
+velero_ksa_name     = "substrate-velero"
+velero_gsa_name     = "substrate-velero-sa"   # GCP account_id caps at 30 chars
+restrictive_rbac    = true       # false re-binds the server to cluster-admin
+node_pool_name      = "substrate-system-node-pool"   # UNTAINTED: this root has no tolerations
+
+# --- chart / image pins: ONE pairing, not three independent choices ----------
+# Chart 12.2.5's appVersion is 1.18.2, and an empty velero_image_tag means "run
+# what the chart was cut against". Overriding the tag is the documented upgrade
+# path and must move velero_chart_version in the same commit.
+velero_chart_version    = "12.2.5"
+velero_image_tag        = ""
+velero_image_repository = "docker.io/velero/velero"
+gcp_plugin_image        = "docker.io/velero/velero-plugin-for-gcp:v1.14.5"
+
+# --- schedule ----------------------------------------------------------------
+# A weekday hour in 4-16 UTC, or the precondition refuses the plan: the cluster has
+# no node between 18:30 and 03:00 UTC, and none Sat/Sun, and Velero does not backfill.
+backup_cron               = "0 10 * * 5"   # Friday 10:00 UTC = 15:30 IST
+backup_schedule_paused    = false          # true keeps the object and stops it firing
+backup_skip_immediately   = true           # false = applying this root snapshots every in-scope PD NOW
+backup_retention_days     = 60             # the ONLY retention knob; ~8 weekly copies
+backup_object_expiry_days = 75             # runaway guard; must stay STRICTLY GREATER than retention
+backup_item_operation_timeout = "2h"
+
+# --- what is in scope --------------------------------------------------------
+exclude_credentials_namespace = true       # AGENTS.md: no fifth place for a key. APPLY.md §2 first
+credentials_namespace         = "substrate-credentials"   # must match terraform-substrate-gke
+actor_snapshot_namespace      = "substrate-snapshots"     # rebuildable, and the bulk of the bill
+include_cluster_scoped        = true       # false => a restore recreates no CRD => nothing comes back
+extra_excluded_namespaces     = []
+
+# --- object store ------------------------------------------------------------
+# "" derives "<project_id>-substrate-velero". Never point this at one of the four
+# gs://<project>-*-backup buckets the cleanup scripts create: they have no retention
+# owner and a bucket-wide age rule would delete a runbook's only snapshot.
+backup_bucket_name         = ""
+backup_bucket_storage_class = "STANDARD"   # not ARCHIVE: a restore reads these objects NOW
+snapshot_type              = "STANDARD"    # ARCHIVE bills 90 days minimum per snapshot
+
+# --- CMEK: ships false, and APPLY.md §0.5 is the prerequisite for flipping it -
+# roles/cloudkms.admin is not held by the deployer SA (terraform/kms.tf:15-20). The
+# path is fully implemented and gated; with this false the bucket is
+# Google-managed-encrypted and the Secrets inside it are protected by project IAM only.
+backup_cmek_enabled   = false
+kms_keyring           = "aifleet-secrets"          # ../terraform's, itself gated on secret_vault_kms_enabled
+backup_kms_key_name   = "substrate-velero-backups"
+debug_access_group    = ""                          # set only for a group that may already see Secrets
+backup_cli_signed_urls_enabled = true               # velero backup describe|logs|download during a drill
+
+# --- pod shape ---------------------------------------------------------------
+velero_cpu_limit    = "1"
+velero_memory_limit = "1Gi"   # one tarball per namespace is built in memory before upload
+metrics_scrape_enabled = true # false deletes the liveness/readiness probes, not just the metrics
