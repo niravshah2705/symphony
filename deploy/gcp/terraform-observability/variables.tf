@@ -169,9 +169,20 @@ variable "prometheus_retention" {
 }
 
 variable "prometheus_retention_size" {
-  description = "Secondary Prometheus limit: retention stops at this fraction of the PVC even if the time window is longer. Without it a cardinality spike fills the volume and Prometheus restart-loops instead of truncating history."
+  description = <<-EOT
+    Secondary Prometheus limit: retention stops once the TSDB holds this many bytes even if the
+    time window is longer. Without it a cardinality spike fills the volume and Prometheus
+    restart-loops instead of truncating history. A SIZE, not a percentage of the volume: the
+    Prometheus CRD validates this field against
+    `^0|([0-9]*[.])?[0-9]+((K|M|G|T|E|P)i?)?B$`, so a `80%` is refused by the API server and
+    `atomic = true` rolls the whole release back — a plan-time error is the only legible form of
+    that mistake. Note the trailing B: the Kubernetes spelling of the same quantity (`50Gi`) is
+    refused by this pattern too, so this field has its own grammar. The default is 80% of
+    var.prometheus_pvc_size (50Gi) written as 40GiB, so the two move together: raising the volume
+    while leaving this at 40GiB silently makes truncation happen earlier than the retention window.
+  EOT
   type        = string
-  default     = "80%"
+  default     = "40GiB"
 }
 
 variable "prometheus_pvc_size" {

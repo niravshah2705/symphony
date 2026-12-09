@@ -597,6 +597,40 @@ test('the plane is durable: three RWO PVCs on the retained class', () => {
   assert.ok(tempoTf.includes('var.storage_class') && lokiTf.includes('var.storage_class'), 'both stores must take the class from the variable');
 });
 
+test('prometheus_retention_size is a size the Prometheus CRD accepts, not a fraction of the volume', () => {
+  // The live failure this pins: the API server refused the Prometheus object with
+  // `spec.retentionSize: Invalid value: "80%": ... should match
+  // (^0|([0-9]*[.])?[0-9]+((K|M|G|T|E|P)i?)?B)`, helm's atomic=true uninstalled the whole
+  // fleet-kps release, and the job stopped before the plan step. Nothing was ever scheduled, so
+  // there is no pod to describe — the only legible form of this error is a plan-time refusal.
+  const CRD_PATTERN = /^((0)|([0-9]*[.])?[0-9]+((K|M|G|T|E|P)i?)?B)$/;
+  const kps = parsedArtifact('values/kps/base.yaml');
+  const size = kps.prometheus.prometheusSpec.retentionSize;
+  assert.ok(CRD_PATTERN.test(size),
+    `rendered retentionSize ${JSON.stringify(size)} is a shape the CRD rejects: the release renders, applies, and is rolled back by atomic=true`);
+  assert.ok(CRD_PATTERN.test(asText(varDefault('prometheus_retention_size'))),
+    'variables.tf must default prometheus_retention_size to a byte quantity (40GiB, 2TB, 0)');
+  assert.doesNotMatch(readTf('terraform.tfvars.example'), /prometheus_retention_size\s*=\s*"[^"]*%/,
+    'the tfvars example must not teach the percentage form the CRD refuses');
+  const guard = kpsTf.split('\n').find((l) => l.includes('can(regex(') && l.includes('K|M|G|T|E|P'));
+  assert.ok(guard && guard.includes('var.prometheus_retention_size'),
+    'kps.tf has no precondition refusing a bad retentionSize, so the refusal happens at apply and costs the whole release');
+
+  // And the ceiling has to sit under the volume it truncates: a size above the PVC makes the
+  // time window the only limit again, which is the restart-loop this field exists to prevent.
+  // One helper reads both spellings: the CRD wants 40GiB, a Kubernetes quantity is 50Gi.
+  const bytes = (value) => {
+    const m = /^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE])?(i?)B?$/.exec(String(value).trim());
+    if (!m) return Number.NaN;
+    return parseFloat(m[1]) * (m[3] ? 1024 : 1000) ** (m[2] ? 'KMGTPE'.indexOf(m[2]) + 1 : 0);
+  };
+  const [sizeBytes, pvcBytes] = [bytes(size), bytes(asText(varDefault('prometheus_pvc_size')))];
+  assert.ok(Number.isFinite(sizeBytes) && Number.isFinite(pvcBytes),
+    'retentionSize and prometheus_pvc_size must both parse as byte quantities for this comparison to mean anything');
+  assert.ok(sizeBytes > 0 && sizeBytes <= pvcBytes,
+    'retentionSize must be a positive ceiling no larger than prometheus_pvc_size (0 is the CRD\'s "no size ceiling" shape, which puts the restart-loop back); got ' + size + ' against ' + asText(varDefault('prometheus_pvc_size')));
+});
+
 // --- 4. the collector ---------------------------------------------------------
 
 test('the collector binary is read from fleet-local, not restated', () => {

@@ -60,7 +60,7 @@ node_autoscaling_enabled = false
 storage_class = "fleet-retained" # the Retain-class in ../terraform, so a destroy keeps the telemetry
 
 prometheus_retention      = "15d"
-prometheus_retention_size = "80%" # a fraction of the PVC: without it a spike restart-loops instead of truncating
+prometheus_retention_size = "40GiB" # a SIZE with a trailing B: the CRD refuses "80%" and "40Gi" alike, and atomic=true rolls the release back
 prometheus_pvc_size       = "50Gi"
 trace_retention           = "72h"
 tempo_pvc_size            = "30Gi"
