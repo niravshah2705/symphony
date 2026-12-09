@@ -177,6 +177,11 @@ the `fleet-agentic`-style rule set. Rejected or corrected:
   plus `chart = "opentelemetry-collector"` asks GHCR for the name twice. A nonexistent path on
   an anonymous pull is refused at the token endpoint (`403 Forbidden`), so the mistake looks
   like missing registry credentials rather than a URL. `repository` is the container path.
+- `retry_on_failure` on the `googlecloud` exporter — the pre-0.90 exporter-helper name. The
+  struct at the pinned binary (`exporter/googlecloudexporter/config.go` at v0.163.0) squashes
+  `TimeoutSettings` and the operations-go `collector.Config` and declares only
+  `sending_queue`, so the field is unknown and the collector exits before binding a port.
+  Retrying still happens, inside the Google client libraries; it is simply not a key here.
 - The `kubectl get secret … | kubectl create secret` judge-key copy — a provider key
   through a terminal, and a second home for a credential that already has one.
 - The blog's node target labels (`prometheus.dev/<pool>` for scraping) — this plane

@@ -21,12 +21,20 @@ config:
       # QueueSettings `mapstructure:"sending_queue"`), so the name the newer core
       # exporters use is an unknown field here — and an unknown field is a collector that
       # refuses to start, which with wait + atomic is a failed release.
+      #
+      # And there is NO retry block: that same struct declares TimeoutSettings and
+      # QueueSettings beside the squashed collector.Config, and the exporter's configuration
+      # reference lists `sending_queue` as its only exporter-helper field — `retry_on_failure`
+      # left when retry moved into the Google client libraries. Carrying it costs the release
+      # exactly the way the note above describes:
+      # `cannot unmarshal the configuration: 'exporters' error reading configuration for
+      # "googlecloud": 'googlecloudexporter.Config' has invalid keys: retry_on_failure`.
+      # Retries still happen, inside the Trace and Monitoring clients; they are simply not a
+      # key this binary accepts.
       sending_queue:
         enabled: true
         num_consumers: 2
         queue_size: 1000
-      retry_on_failure:
-        enabled: true
       # destination_project_quota and project stay unset: the collector's identity is in
       # the cluster's own project, which is the quota project an operator of this plane
       # can already account for.
