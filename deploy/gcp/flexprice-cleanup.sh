@@ -166,7 +166,9 @@ elif [ -n "$PG_TARGET" ]; then
     gzip -t "$DUMP" || die "the gzip is corrupt — refusing to clear anything"
     BYTES=$(wc -c <"$DUMP" | tr -d ' ')
     [ "${BYTES:-0}" -gt 200 ] || die "the dump is ${BYTES} bytes, which is not a billing DB"
-    gunzip -c "$DUMP" | grep -qE 'CREATE ROLE|\\connect' \
+    # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
+    # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
+    gunzip -c "$DUMP" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
       || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
     note "dump verified: ${BYTES} bytes gzipped"
     publish "$DUMP"
