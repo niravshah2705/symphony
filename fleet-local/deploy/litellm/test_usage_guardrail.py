@@ -636,10 +636,25 @@ class VerifyScript(unittest.TestCase):
             self.assertTrue(guarded or hashed,
                             f"line {i} expands the raw bearer outside a presence test or a hash: {line.strip()}")
 
+    def test_no_expansion_runs_into_a_non_ascii_character(self):
+        # macOS ships bash 3.2, where `$POD_SHA…` is one name — the trailing UTF-8 ellipsis joins
+        # it and `set -u` aborts the script on "unbound variable" mid-report. Braces fix it.
+        for i, line in enumerate(self.text().splitlines(), 1):
+            for m in re.finditer(r"\$\w+", line):
+                nxt = line[m.end():m.end() + 1]
+                self.assertTrue(
+                    not nxt or ord(nxt) < 128,
+                    f"line {i}: {m.group(0)} is followed by {nxt!r}; write ${{{m.group(0)[1:]}}}")
+
     def test_a_non_kind_context_is_refused(self):
         # This box's current-context is a live GKE cluster; the verifier must not read it by typo.
         self.assertIn('!= kind-*', self.text())
         self.assertIn("FORCE_CONTEXT", self.text())
+
+    def test_a_terminating_proxy_pod_is_not_probed(self):
+        # phase=Running is true of a pod being deleted, so mid-rollout the resolver can hand back
+        # the OLD pod and report yesterday's config as "absent".
+        self.assertIn("containerStatuses[0].ready", self.text())
 
 
 if __name__ == "__main__":

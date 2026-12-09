@@ -63,6 +63,19 @@ if [ -z "$POD" ]; then
   bad "no Running proxy pod to probe — nothing below can be observed"
   echo; echo "RESULT  pass=$PASS fail=$FAIL manual=$MAN"; exit 1
 fi
+# phase=Running is true of a pod that is Terminating, so during a rollout the resolver can hand
+# back the OLD pod — which then reports the pre-upgrade config as "absent" and the pre-upgrade
+# mounts as "missing". Prefer a container that passed its startup probe, i.e. the pod actually
+# serving.
+if [ "$(k -n litellm get pod "$POD" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" != "true" ]; then
+  ALT=$(k -n litellm get pods -l app.kubernetes.io/name=litellm --field-selector=status.phase=Running \
+        --sort-by=.metadata.creationTimestamp \
+        -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)][?(@.metadata.ownerReferences[0].kind=="ReplicaSet")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | tail -1)
+  if [ -n "$ALT" ]; then
+    echo "      note: $POD is Running but not Ready (a rollout is in progress); probing $ALT"
+    POD="$ALT"
+  fi
+fi
 echo "      proxy pod: $POD"
 
 # --- 1. the code half -----------------------------------------------------------
@@ -118,7 +131,7 @@ fi
 echo "=== 3. the gate's own credential ==="
 if k -n litellm exec "$POD" -c litellm -- sh -c "test -s '${TOKEN_FILE:-/nonexistent}'" 2>/dev/null; then
   POD_SHA=$(k -n litellm exec "$POD" -c litellm -- sh -c "sha256sum '${TOKEN_FILE}' | cut -c1-16" 2>/dev/null)
-  ok "the token file is present and non-empty in the proxy pod (sha256 $POD_SHA…)"
+  ok "the token file is present and non-empty in the proxy pod (sha256 ${POD_SHA}…)"
 else
   bad "no bearer file at ${TOKEN_FILE:-<USAGE_GUARDRAIL_API_TOKEN_FILE unset>} in the pod — the hook sends no bearer, so every gate read answers 401 and the org fails open"
   hint "bash scripts/50-bff-spa.sh   # mints FLEET_USAGE_GATE_TOKEN, then scripts/30-litellm.sh copies it"
@@ -126,7 +139,7 @@ fi
 GATE_TOKEN_B64=$(k -n fleet-system get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' 2>/dev/null)
 if [ -n "$GATE_TOKEN_B64" ]; then
   BFF_SHA=$(printf '%s' "$GATE_TOKEN_B64" | base64 -d | sha256sum | cut -c1-16)
-  ok "Secret/fleet-bff-env carries FLEET_USAGE_GATE_TOKEN (sha256 $BFF_SHA…)"
+  ok "Secret/fleet-bff-env carries FLEET_USAGE_GATE_TOKEN (sha256 ${BFF_SHA}…)"
   if [ -n "${POD_SHA:-}" ] && [ "$POD_SHA" != "$BFF_SHA" ]; then
     bad "the two halves of the bearer differ — one side was rotated alone, so every read answers 401"
     hint "bash scripts/30-litellm.sh   # re-copies the control plane's value into Secret/litellm-usage-gate"
