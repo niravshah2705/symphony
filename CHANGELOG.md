@@ -35,11 +35,12 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   new path-filtered `velero_reconcile` job in
   `.github/workflows/deploy.yml` — which `deploy_all` deliberately does not imply,
   because this is the root whose apply changes what the cluster does on a timer.
-  Pinned by the new `deploy/gcp/velero-infra.test.js` (21 tests); the rendered
+  Pinned by the new `deploy/gcp/velero-infra.test.js`; the rendered
   values were validated against the chart itself with `helm template`.
   [`README.md`](deploy/gcp/terraform-velero/README.md) is the design record and
-  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; §5 has
-  since been observed on the live plane (see *Changed*), §6 has not.
+  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; §5 and §6
+  have both since been observed on the live plane (see *Changed*), and §6 rewrote
+  itself against what it found.
 
 ### Changed
 
@@ -53,9 +54,33 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   `shared-stores` and telemetry stores. Deleting the backup reclaimed all 10
   compute snapshots and emptied the bucket, so the
   `ttl → DeleteBackupRequest → DeleteSnapshot` chain works and the 60-day
-  retention is real. **§6's restore drill is still open**, so this is a
-  backed-up fleet rather than a restorable one; `docs/SUBSTRATE_STATUS.md` and
-  the root's README now say which of the two they are describing.
+  retention is real. **§6's restore drill was still open at that merge**; it ran
+  hours later and is the next bullet.
+
+- **The restore drill ran, the data came back, and it said `velero restore` is not
+  the restore path for this configuration.** A native snapshot of
+  `ate-system/data-postgres-0` was cloned with
+  `gcloud compute disks create --source-snapshot`, mounted through a `Retain`
+  static PV, and started under the workload's own image: PostgreSQL 18 reported
+  `Database cluster state: in production`, logged `automatic recovery in progress`,
+  replayed `0/54AD9E0 → 0/54DB540` to `ready to accept connections`, and returned
+  `atepg` with its 23 `substrate` tables and rows where the live database has rows.
+  The live plane was untouched throughout. What failed first is in
+  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) §6 because each failure reads
+  as a broken backup and is not one: a namespace-mapped
+  `velero restore --include-resources persistentvolumeclaims` reports
+  `Phase: Completed, Items restored: 1` and produces a `Pending` claim bound by
+  name to the **live** PV — while `features: ""` there is no `VolumeSnapshot` CR to
+  clone from and the tarball's PV item still carries the live `volumeHandle`, so
+  `velero restore` is a **fresh-cluster** operation here, never an in-place one;
+  `data-source-type`/`data-source-uri` are rejected outright by
+  `pd.csi.storage.gke.io` (`parameters contains invalid option`); the regional
+  `SSD-TOTAL-GB` quota is already exhausted, so the drill disk must be
+  `pd-standard`; `PGDATA` is nested at `<mount>/pgdata` and arrives `2770`, which
+  PG 18 refuses; and the snapshot carries a `postmaster.pid` naming **PID 1**, so
+  the restored server claims another postmaster is running until that stale file is
+  deleted. Teardown re-proved the GC chain: the drill snapshot was reclaimed within
+  ~10 s of `/velero backup delete` and the project's snapshot list went empty.
 
 ### Fixed
 
@@ -98,11 +123,21 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   `gcloud compute snapshots list --filter="name~'<stamp>'"`, but the GCP plugin
   names a snapshot after the *disk* (`pvc-<uid>-<uuid>`) and records the backup
   name only in the description JSON — the filter matched nothing forever, so
-  "snapshots were reclaimed" passed while blind. It now reads the Backup's own
-  `status.volumeSnapshots` IDs before deleting, fails loudly if that map is
+  "snapshots were reclaimed" passed while blind. It now derives the list from the
+  snapshot's **description tag** before deleting, fails loudly when the list is
   empty, and deletes through the CLI (which creates the `DeleteBackupRequest`)
   rather than `kubectl delete backup` (which leaves the snapshots and the
   tarball behind). APPLY.md §4–§6 carry the same corrections.
+- **The first fix for that reclaim locator was itself unresolvable, and the drill
+  caught it.** #494 replaced the name filter with a read of
+  `status.volumeSnapshots` on the `Backup` object — a field this configuration never
+  writes. With `snapshotsEnabled: true` and `features: ""` the plugin records only
+  the *counts* (`volumeSnapshotsAttempted` / `volumeSnapshotsCompleted`), and the PV
+  item inside the tarball names the live disk rather than the snapshot, so there is
+  no in-cluster handle on the disks a backup produced. The description JSON is the
+  only join that exists on both sides, and CI, APPLY.md §5 and the invariant test all
+  now read it that way. The lesson generalises the same way the `name~` one did: a
+  reclaim assertion needs a locator, not a plausible field name.
 - **The Velero proof backup could not be taken from CI once the plane
   converged.** Both `Preflight the plane` and `What is still the operator's
   job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful

@@ -107,6 +107,13 @@ because a bucket rule that fires first deletes backups whose `Backup` object sti
   (`volume_snapshotter.go:71-79`) — no encryption key. `backup_cmek_enabled` therefore
   encrypts the **bucket** only, and ships `false` until `APPLY.md` §0's prerequisite is met.
 * **Restore is cross-zone-capable but not cross-region**: GCP PD snapshots are regional.
+* **`velero restore` is a whole-cluster / fresh-cluster operation here, never an in-place one.** The
+  same `features: ""` that makes the `ttl → DeleteSnapshot` chain work is what leaves no
+  `VolumeSnapshot` CR behind, so a namespace-mapped restore of one claim produces a `Pending` PVC
+  bound by name to the live disk (§6, observed). A single-database recovery therefore runs through
+  `gcloud compute disks create --source-snapshot` plus a static PV, not through the Velero CLI.
+  Enabling the CSI/Data-Mover features would change this, and would also change the reclaim chain the
+  retention policy depends on — it is not a free flag.
 
 ## What has and has not been checked
 
@@ -165,14 +172,32 @@ no warnings — covering `ate-system/data-postgres-0` (the `dynamic-rwo` PVC who
 removed all 10 compute snapshots and emptied the bucket, so
 `ttl → DeleteBackupRequest → DeleteSnapshot` works end to end and the 60-day window is real.
 
-**Still not checked, and it is the one that decides whether this is a backup:** §6's restore drill.
-`APPLY.md` §6 is the procedure; `data-postgres-0` is the object to bring back. A `Completed` backup
-that has never been restored is a hypothesis about a hypothesis.
+**§6's restore drill has been run too (2026-12-09), and it changed what this root is.** A
+`pd-balanced` snapshot of `ate-system/data-postgres-0` was cloned into a new Compute disk, mounted
+through a `Retain` static PV, and started: PostgreSQL 18 found `Database cluster state: in
+production`, logged `database system was not properly shut down; automatic recovery in progress`,
+replayed `0/54AD9E0 → 0/54DB540`, reached `ready to accept connections`, and returned `atepg` with
+all 23 `substrate` tables and rows wherever the live database had them. So the bytes are
+restorable, and the live plane was never touched.
+
+The drill also disproved the procedure it was written with, twice over. **A namespace-mapped
+`velero restore` restores no data while `features: ""`**: with native Compute snapshots there is no
+`VolumeSnapshot` CR for the CSI driver to clone from, the PV item in the tarball still names the
+*live* disk, and the restored claim comes back `Pending` — bound by name to a volume that is attached
+somewhere else — while the `Restore` reports `Phase: Completed` and no error. `velero restore` is
+therefore a **fresh-cluster** operation for this root, not an in-place one, and the data drill has to
+go through `gcloud compute disks create --source-snapshot`. Three further traps are in
+[`APPLY.md`](./APPLY.md) §6 because each one reads as a broken backup and is not: the
+`data-source-type` StorageClass parameter is rejected outright by `pd.csi.storage.gke.io`, the
+regional `SSD-TOTAL-GB` quota is already exhausted so a drill disk must be `pd-standard`, and a
+crash-consistent snapshot of a containerised PostgreSQL carries a `postmaster.pid` naming PID 1 —
+which exists in every new container, so the restore claims another server is running until the stale
+file is deleted.
 
 ## Turning it on
 
 [`APPLY.md`](./APPLY.md) is the runbook: §0 the CMEK/`cloudkms.admin` prerequisite, §1 the
 first apply, §2 the `substrate-credentials` reconciliation you must complete before you
-trust the exclusions, §5 the first backup, §6 the restore drill that has to happen before
-this is declared live, §7 the RBAC fallback decision.
+trust the exclusions, §5 the first backup, §6 the restore drill — run, and its outcome,
+§7 the RBAC fallback decision.
 [`terraform.tfvars.example`](./terraform.tfvars.example) is the input set.

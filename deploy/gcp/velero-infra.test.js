@@ -506,12 +506,19 @@ test('the preflight proves what the first live run could not', () => {
   assert.match(job, /never reached Available within 10 minutes/);
 
   // 3. The GCP plugin names a snapshot after the DISK (pvc-<uid>-<uuid>); the backup name only
-  //    appears inside the snapshot's description JSON. `--filter="name~<stamp>"` therefore matches
-  //    nothing forever, so the orphan assertion passed while it was blind. The names must come from
-  //    the Backup's own volumeSnapshots map, read before the delete.
+  //    appears inside the snapshot's description JSON, and with features: "" the Backup records the
+  //    COUNTS only — there is no status.volumeSnapshots map to read. So the description tag is the
+  //    only join between a Backup and the disks it copied. `--filter="name~<stamp>"` matches nothing
+  //    forever (the first live run proved it: 10 snapshots existed, the name filter listed none), and
+  //    so does a jq on a field that is never set — both make the orphan assertion pass while blind.
   assert.doesNotMatch(job, /name~'\$\{STAMP\}'/, 'snapshot names never contain the backup name');
-  assert.match(job, /\.status\.volumeSnapshots \/\/ \{\}/, 'reclaim must be checked against the snapshot IDs the Backup reports');
-  assert.match(job, /but its status\.volumeSnapshots map is empty/);
+  assert.doesNotMatch(job, /\.status\.volumeSnapshots[^AC]/, 'the Backup reports no snapshot ID map in the native path');
+  assert.match(
+    job,
+    /gcloud compute snapshots list --project "\$PROJECT_ID"[\s\S]{0,160}--filter="description~'\$\{STAMP\}'"/,
+    'the reclaim list must be derived from the snapshot description tag',
+  );
+  assert.match(job, /but no compute snapshot carries/);
 
   // 4. `kubectl delete backup` removes the CR and LEAVES the snapshots and the tarball — only the
   //    CLI creates the DeleteBackupRequest that drives DeleteSnapshot.
@@ -546,5 +553,32 @@ test('the runbook keeps the two claims the code actually makes', () => {
   // The doc must not teach the blind orphan check the first live run disproved (it may NAME the
   // bad filter while explaining why it is wrong, so pin the command form, not the substring).
   assert.doesNotMatch(apply, /snapshots list --filter="name~/, 'snapshot names never contain the backup name');
-  assert.match(apply, /\.status\.volumeSnapshots/, 'the reclaim check must use the Backup\'s snapshot IDs');
+  // ...nor the snapshot map that the native path never writes (it may NAME the missing field while
+  // explaining why it is absent, so pin the runnable form, as with the bad filter above).
+  assert.doesNotMatch(apply, /\.status\.volumeSnapshots[ |]/, 'a native Backup records counts, never an iterable snapshot map');
+  assert.match(apply, /--filter="description~/, 'the runbook must join a Backup to its snapshots by description');
+});
+
+test('the restore drill documents the path that actually restores data', () => {
+  // The drill was run on the plane (2026-12-09). Two things it disproved must stay disproved in
+  // the runbook, and four things it hit must stay written down, because each one costs an hour of
+  // "the backup is broken" when it is only the drill.
+  assert.match(apply, /## 6\..*restore drill/, 'the drill section exists');
+  // (1) `velero restore --namespace-mappings ... --include-resources persistentvolumeclaims`
+  //     reported Completed and produced a claim bound by name to the LIVE PV: Pending forever.
+  //     The runbook must say so rather than offer it as the drill.
+  assert.match(apply, /Pending/, 'the in-place restore failure mode is documented');
+  assert.match(apply, /fresh-cluster/, 'the scope of `velero restore` is stated where it can be found');
+  // (2) the data path that works: gcloud disk --source-snapshot + a Retain static PV + volumeName.
+  assert.match(apply, /gcloud compute disks create[\s\S]{0,200}--source-snapshot/);
+  assert.match(apply, /persistentVolumeReclaimPolicy: Retain/, 'the drill disk must survive PVC deletion');
+  assert.match(apply, /volumeName: drill-restored-pv/, 'static binding, so nothing provisions from the SC');
+  // The four traps, each named by the exact string the operator sees.
+  assert.match(apply, /parameters contains invalid option "data-source-type"/, 'the SC-parameter route is refused, with its error text');
+  assert.match(apply, /SSD-TOTAL-GB-per-project-region/, 'the regional SSD quota that blocks a pd-balanced drill disk');
+  assert.match(apply, /data directory .* has invalid permissions|has invalid permissions/, 'the fsGroup 2770 refusal');
+  assert.match(apply, /postmaster\.pid/, 'the stale PID-1 lock file the snapshot carries');
+  // And the proof lines that make the drill a drill.
+  assert.match(apply, /automatic recovery in progress/, 'WAL crash recovery is the evidence');
+  assert.match(apply, /redo done at/, 'recovery completed');
 });

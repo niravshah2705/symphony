@@ -163,13 +163,21 @@ and no data, which is the most convincing-looking empty backup there is. `errors
 line is the other half (`PartiallyFailed` reads `Completed` for its objects while zero volumes
 were snapshotted).
 
-Read the snapshot IDs off the Backup BEFORE deleting anything, because that list is the only
-handle on them:
+List the snapshots the backup produced BEFORE deleting anything. The join is the snapshot's
+**description**, because it is the only place the backup name appears:
 
 ```bash
-kubectl -n "$NAMESPACE" get backup preflight -o json \
-  | jq -r '.status.volumeSnapshots | to_entries[] | .value | split("/")[-1]'
+SNAPS="$(gcloud compute snapshots list --project "$PROJECT" \
+  --filter="description~'preflight'" --format='value(name)')"
+echo "$SNAPS" | sed 's/^/  /'
 ```
+
+**Do not read them off the `Backup`.** With `snapshotsEnabled: true` and `features: ""` the Backup
+records only the *counts* — `volumeSnapshotsAttempted` / `volumeSnapshotsCompleted` — and no ID map,
+so `jq` finds nothing on a backup that snapshotted ten volumes.
+The tarball's PV item is the same story from the other side: it names the **live** disk in
+`spec.csi.volumeHandle` and carries no snapshot reference. That is not a gap in the evidence, it is
+the reason §6 restores through the Compute API rather than through `velero restore`.
 
 Then delete it, because the delete is the test:
 ```bash
@@ -194,24 +202,125 @@ fiction and the 60-day window is a billing argument in waiting.
 To let the real schedule fire on its own, wait for Friday 10:00 UTC. To make it fire now,
 `/velero backup create --from-schedule velero-weekly-full` (inside the pod, as above).
 
-## 6. The restore drill — before declaring this live
+## 6. The restore drill — run 2026-12-09, and what it changed about this section
 
-A backup nobody has restored is a hypothesis. `data-postgres-0` is the object that matters,
-because it is the one the current runbooks cannot rebuild:
+A backup nobody has restored is a hypothesis. `data-postgres-0` is the object that matters, because
+it is the one the current runbooks cannot rebuild. The drill has now been run on the live plane and
+it **passed** — the substrate control-plane database came back off a native PD snapshot, through WAL
+crash recovery, and answered queries. Two findings came out of it and they lead, because both
+contradict the procedure this section used to carry.
+
+**Finding 1 — `velero restore` cannot bring volume data back *in place* in this configuration.** The
+shape this section used to document,
 
 ```bash
-kubectl -n "$NAMESPACE" exec deploy/velero -- /velero restore create "drill-$(date +%s)" \
-  --from-backup <a-completed-backup> \
-  --namespace-mappings ate-system:restore-drill \
-  --exclude-resources persistentvolumes   # into a scratch ns without stealing the live RWO disk
-kubectl -n "$NAMESPACE" exec deploy/velero -- /velero restore describe <name> | grep -E 'Phase|Errors|Warnings'
+/velero restore create drill --from-backup <b> \
+  --namespace-mappings ate-system:restore-drill --include-resources persistentvolumeclaims
 ```
 
-Confirm the disk comes back from the snapshot and Postgres answers a query after WAL replay.
-Then remove the drill namespace and the Restore object. Record the outcome in `CHANGELOG.md` —
-`base.yaml`'s pod-securityContext hardening is deferred to the commit that also holds an observed
-`Completed` backup and a finished drill, precisely so a "green pod, dead plane" cannot be mistaken
-for done.
+reports `Phase: Completed, Items restored: 1` and produces
+
+```
+NAME              STATUS    VOLUME                                       STORAGECLASS
+data-postgres-0   Pending   pvc-bae63b97-8553-4b69-bc25-bd699204414e     dynamic-rwo
+```
+
+— a claim bound by name to the PV that is still attached to the live pod, which therefore never
+schedules, and a Restore object that reports no error because it did restore the one item it was
+asked to. This is the direct consequence of `features: ""`: a native backup creates no
+`VolumeSnapshot`/`VolumeSnapshotContent` CRs for the CSI driver to clone from, and the PV item in the
+tarball still names the live disk in `spec.csi.volumeHandle`. **So `velero restore` is a
+*fresh-cluster* operation for this root** — an empty cluster, or an emptied `ate-system` after the
+original is gone, where the PVCs can bind their own disks. For a same-cluster data check, use the
+Compute path below.
+
+**Finding 2 — the drill that works is a disk cloned from the snapshot, and that is the path worth
+practising**, because it is also the recovery path when no cluster survives. Find the snapshot by
+description (§5), clone it, mount it statically:
+
+```bash
+NS=restore-drill
+SNAP=$(gcloud compute snapshots list --project "$PROJECT" \
+         --filter="description~'<backup-name>'" --format='value(name)')
+gcloud compute disks create drill-restored --project "$PROJECT" --zone asia-south1-a \
+  --source-snapshot="$SNAP" --type=pd-standard --size=50GB     # read the quota note before --type
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: drill-restored-pv}
+spec:
+  capacity: {storage: 50Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  csi:
+    driver: pd.csi.storage.gke.io
+    fsType: ext4
+    volumeHandle: projects/$PROJECT/zones/asia-south1-a/disks/drill-restored
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: drill-restored, namespace: $NS}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: drill-restored-pv
+  resources: {requests: {storage: 50Gi}}
+EOF
+```
+
+Then run the image the workload uses (`postgres:18-alpine`, `runAsUser: 70`) against the mount with a
+`nodeSelector` for the untainted `substrate-system-node-pool`, and read `pg_controldata`. Four things
+fail before it works; each is a property of the *drill*, not of the backup.
+
+* **The StorageClass-parameter route does not exist on this driver.** `parameters:
+  {data-source-type: snapshots|snapshot, data-source-uri: …}` on `pd.csi.storage.gke.io` is rejected
+  outright — `failed to extract parameters: parameters contains invalid option "data-source-type"` —
+  and the claim sits `Pending` on `ExternalProvisioning` retries forever. Do not spend the drill
+  window re-spelling the key: this driver takes a snapshot source through a `VolumeSnapshot` CR or a
+  PVC `dataSource`, never through StorageClass parameters.
+* **`SSD-TOTAL-GB-per-project-region` is already exhausted** in `asia-south1` (default 500 GB, and
+  the fleet's own `pd-ssd`/`pd-balanced` disks are past it), so a `--type=pd-balanced` restore disk
+  dies at create on a *quota* error, not a permissions one. Snapshots are disk-type agnostic, so
+  create the drill disk as **`pd-standard`**, which has headroom in its own regional bucket — and
+  record that a real restore of the same volume needs a quota raise or a freed disk. This is the most
+  likely way a future drill "fails" and it has nothing to do with Velero.
+* **PGDATA is nested one level down, and its mode arrives wrong.** The claim mounts at
+  `/var/lib/postgresql/data` while the StatefulSet's `PGDATA` is `<mount>/pgdata`, so
+  `pg_controldata <mount>` says "not a database cluster directory" on a perfectly good restore.
+  Kubelet's `fsGroup` recursion then leaves that directory `2770`, which PostgreSQL 18 refuses with
+  `FATAL: data directory … has invalid permissions`; `chmod 750` is enough.
+* **Delete `<PGDATA>/postmaster.pid`.** A crash-consistent snapshot of a containerised PostgreSQL
+  carries a lock file naming **PID 1**, and PID 1 exists in every new container, so the restored
+  server insists another postmaster is already running
+  (`lock file "postmaster.pid" already exists`). This is the crash-consistency caveat in
+  `README.md` arriving in a specific and confusing form — the file is stale, not the cluster.
+
+With those four handled, the server's own log is the evidence this section exists to produce:
+
+```
+LOG:  database system was interrupted; last known up at 2026-12-09 09:33:54 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/54AD9E0
+LOG:  redo done at 0/54DB540
+LOG:  database system is ready to accept connections
+```
+
+`atepg` returned with all 23 `substrate` tables and rows wherever the live database had rows
+(`workers` 2, `store` 1, `authorization_model` 1, `schema_migrations` 2; the actor tables were empty
+because the plane was drained at snapshot time, which is the state the live database is in too).
+Nothing in `ate-system` was disturbed: `data-postgres-0` stayed `Bound` and `postgres-0` stayed
+`Ready` throughout.
+
+Teardown is the last half of the drill, because it is the same GC chain §5 tests: delete the pod, the
+claim, and the PV (**`Retain`**, so the disk is removed deliberately with
+`gcloud compute disks delete drill-restored`), then `/velero backup delete <backup> --confirm` and
+re-run the description filter — it must come back **empty**. On the live run the snapshot was
+reclaimed within ~10 s of the delete request and the project's entire snapshot list went empty with
+it.
+
+Record any drill in `CHANGELOG.md` as this one was: `base.yaml`'s pod-securityContext hardening is
+deferred to the commit that also holds an observed `Completed` backup and a finished drill, precisely
+so a "green pod, dead plane" cannot be mistaken for done.
 
 ## 7. Decisions an operator has to own
 
