@@ -88,6 +88,98 @@ trap '[ -n "${WORK:-}" ] && rm -rf "$WORK"' EXIT
 FILES=()
 publish() { [ -s "$1" ] && FILES+=("$(basename "$1")"); return 0; }
 
+# ---------------------------------------------------------------------------
+# The dump routine. Every part of it exists because of the run that died with
+# "pg_dumpall failed — nothing will be cleared" five seconds after starting and no other
+# information: the exec's stderr went to /dev/null, so the log could not say whether the server
+# was in crash recovery, whether the pod had been replaced a second earlier, or whether the
+# credential was refused. It is the same shape in substrate-cleanup.sh and flexprice-cleanup.sh.
+#
+# preferred_container <want> <comma-separated-names> — the container to exec into: the one named
+# <want> when the pod has it, otherwise its first container.
+preferred_container() {
+  local want="$1" c
+  for c in ${2//,/ }; do [ "$c" = "$want" ] && { printf '%s' "$c"; return 0; }; done
+  printf '%s' "${2%%,*}"
+}
+
+# ready_pod <ns> <statefulset> <preferred-container> — prints "<pod> <container>" for one pod of
+# that StatefulSet, and nothing when there is none. It replaces two shortcuts:
+#   * `get pods --no-headers | grep ' Running'` — Running is a PHASE, not a health statement. A
+#     postgres still doing crash recovery is Running, refuses every connection, and turns the dump
+#     into the abort this script exists to avoid. The Ready condition means the probe passed.
+#   * `exec statefulset/<name>` — kubectl picks a pod of the set, and during a rollout the one it
+#     picked can be gone by the time the exec lands. Naming the pod makes the target knowable.
+# The container is named for the same reason: a pod with an injected sidecar execs into whichever
+# container comes first in the spec, and that is not necessarily the database.
+ready_pod() {
+  local line
+  line="$(kubectl -n "$1" get pods -o json 2>/dev/null | jq -r --arg s "$2" '
+    [.items[]
+     | select(any(.metadata.ownerReferences[]?; .kind == "StatefulSet" and .name == $s))
+     | select(.status.phase == "Running"
+              and any(.status.conditions[]?; .type == "Ready" and .status == "True"))]
+    | sort_by(.metadata.name) | .[0]
+    | select(. != null) | "\(.metadata.name) \([.spec.containers[].name] | join(","))"')"
+  [ -n "$line" ] || return 1
+  printf '%s %s' "${line%% *}" "$(preferred_container "$3" "${line#* }")"
+}
+
+# err_tail <file> — the tail of a captured stderr, safe to print: any scheme://user:pass@ in it is
+# reduced to scheme://***@, so an error that echoes a DSN cannot put a credential in the run log.
+err_tail() {
+  [ -s "$1" ] || { printf '(the pod wrote nothing to stderr)'; return 0; }
+  tail -4 "$1" | tr '\n' ' ' | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]*:[^@[:space:]]*@#\1***@#g'
+}
+
+# dump_postgres <ns> <sts> — pg_dumpall inside a Ready pod, gzipped, verified, published. On
+# success sets DUMP_TAKEN=1, DUMP_POD, DUMP_DBS and returns 0; after three failed attempts it
+# returns 1 with the last stderr in $WORK/pg-dump.err. A verification failure dies immediately
+# rather than retrying: a dump that wrote a bad file is not going to fix itself in 20 seconds.
+# The credential stays inside the pod — the pod's own sh expands it, so nothing here sees it.
+dump_postgres() {
+  local ns="$1" sts="$2" target pod cont attempt=1 dump="$WORK/postgres-${STAMP}.sql.gz" \
+        err="$WORK/pg-dump.err" bytes
+  while :; do
+    : > "$err"
+    if target="$(ready_pod "$ns" "$sts" postgres)"; then
+      pod="${target%% *}"; cont="${target#* }"
+      # pg_isready first, in the same exec: "the server is rejecting connections" (startup or
+      # recovery) and "password authentication failed" look the same from the outside, and exit 3
+      # is this script saying which one it was.
+      if kubectl -n "$ns" exec "pod/$pod" -c "$cont" -- sh -c \
+           'pg_isready -q -U "${POSTGRES_USER:-flexprice}" || exit 3
+            PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dumpall -U "${POSTGRES_USER:-flexprice}" --no-password' \
+           2>"$err" | gzip > "$dump"; then
+        gzip -t "$dump" || die "the gzip is corrupt — refusing to clear anything"
+        bytes="$(wc -c <"$dump" | tr -d ' ')"
+        [ "${bytes:-0}" -gt 200 ] || die "the dump is ${bytes} bytes, which is not a shared billing cluster"
+        # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
+        # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
+        gunzip -c "$dump" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
+          || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
+        # Name the databases rather than trusting the connection: \connect flexprice plus \connect
+        # litellm is the evidence that both consumers' rows are in this one file.
+        DUMP_DBS="$(gunzip -c "$dump" | sed -n 's/^\\connect \([^ ]*\).*$/\1/p' | grep -v '^postgres$' | tr '\n' ' ')"
+        note "dump verified: ${bytes} bytes gzipped from pod $pod (container $cont), databases: ${DUMP_DBS:-none listed}"
+        publish "$dump"
+        DUMP_TAKEN=1
+        DUMP_POD="$pod"
+        return 0
+      fi
+    else
+      printf 'no Running+Ready pod of statefulset/%s in %s\n' "$sts" "$ns" > "$err"
+    fi
+    # Bounded (3 tries, 20s apart) so a database that is genuinely not coming back cannot hang a
+    # 45-minute CI job, and re-resolved every try because the pod that failed may no longer exist.
+    [ "$attempt" -ge 3 ] && return 1
+    note "dump attempt $attempt failed: $(err_tail "$err")"
+    note "  retrying in 20s"
+    attempt=$((attempt + 1))
+    sleep 20
+  done
+}
+
 say "Preconditions"
 kubectl get ns "$PG_NS" >/dev/null 2>&1 || kubectl get ns "$LL_NS" >/dev/null 2>&1 \
   || gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1 \
@@ -160,36 +252,21 @@ say "2. Backup: the shared database"
 # that turns a cost-cutting teardown into an unplanned migration. It still does not unarm the
 # teardown (step 1's Retain proof is the gate), but it is recorded in the manifest.
 PG_TARGET=""
-if kubectl -n "$PG_NS" get pods --no-headers 2>/dev/null | grep "^${PG_STS}-" | grep -q ' Running'; then
-  PG_TARGET="$PG_NS $PG_STS"
+if [ "$SKIP_BACKUP" = 1 ] || [ "$DRY_RUN" = 1 ]; then
+  :
+else
+  PG_TARGET="$(ready_pod "$PG_NS" "$PG_STS" postgres || true)"
 fi
-DUMP_TAKEN=0
+DUMP_TAKEN=0; DUMP_POD=""; DUMP_DBS=""
 if [ "$SKIP_BACKUP" = 1 ]; then
   note "--skip-backup: no dump will be taken (the Retain PD is the recovery path for BOTH stacks)"
+elif [ "$DRY_RUN" = 1 ]; then
+  note "would resolve a Ready pod of statefulset/$PG_STS in $PG_NS, run pg_isready + pg_dumpall inside it, | gzip, verify it, upload it (3 attempts, stderr kept)"
 elif [ -n "$PG_TARGET" ]; then
-  DUMP="$WORK/postgres-${STAMP}.sql.gz"
-  # Read the credential INSIDE the pod, so no password passes through this shell or the log.
-  if [ "$DRY_RUN" = 1 ]; then
-    note "would run pg_dumpall inside the $PG_STS pod | gzip, verify it, upload it"
-  elif kubectl -n "$PG_NS" exec "statefulset/$PG_STS" -- \
-         sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dumpall -U "${POSTGRES_USER:-flexprice}" --no-password' 2>/dev/null | gzip > "$DUMP"; then
-    gzip -t "$DUMP" || die "the gzip is corrupt — refusing to clear anything"
-    BYTES=$(wc -c <"$DUMP" | tr -d ' ')
-    [ "${BYTES:-0}" -gt 200 ] || die "the dump is ${BYTES} bytes, which is not a shared billing cluster"
-    # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
-    # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
-    gunzip -c "$DUMP" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
-      || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
-    # Name the databases rather than trusting the connection: \connect flexprice plus \connect
-    # litellm is the evidence that both consumers' rows are in this one file.
-    note "dump verified: ${BYTES} bytes gzipped, databases: $(gunzip -c "$DUMP" | sed -n 's/^\\connect \([^ ]*\).*$/\1/p' | grep -v '^postgres$' | tr '\n' ' ')"
-    publish "$DUMP"
-    DUMP_TAKEN=1
-  else
-    die "pg_dumpall failed — nothing will be cleared (or pass --skip-backup to rely on the Retain PD)"
-  fi
+  dump_postgres "$PG_NS" "$PG_STS" \
+    || die "pg_dumpall failed after 3 attempts — nothing will be cleared. Last error from the pod: $(err_tail "$WORK/pg-dump.err") (or pass --skip-backup to rely on the Retain PD)"
 else
-  note "skipped: no Running postgres pod in $PG_NS. The Retain PD from step 1 is the only recovery path."
+  note "skipped: no Ready postgres pod in $PG_NS. The Retain PD from step 1 is the only recovery path."
 fi
 
 if [ "$DISK_SNAPSHOT" = 1 ]; then
@@ -263,12 +340,14 @@ jq -n --arg stamp "$STAMP" --arg project "$PROJECT" --arg cluster "$CLUSTER" --a
    --arg region "$REGION" --arg prefix "$PREFIX" --arg bucket "$BACKUP_BUCKET_URL" \
    --arg mode "$MODE" --arg pool "$POOL" --arg ns "$LL_NS" --arg pgns "$PG_NS" \
    --arg host "$HOST" --arg gateway "${GATEWAY:-none}" --argjson dump "$DUMP_TAKEN" \
+   --arg dumpsrc "${DUMP_POD:-none}" --arg dumpdbs "${DUMP_DBS:-}" \
    --argjson files "$(printf '%s\n' "${FILES[@]:-}" | jq -R . | jq -s 'map(select(. != ""))')" \
    --argjson volumes "$(cat "$WORK/pv-inventory.json" 2>/dev/null || echo '[]')" \
    '{capturedAt: $stamp, project: $project, cluster: $cluster, zone: $zone, region: $region,
      backupUri: ($bucket + "/" + $prefix + "/"), files: $files, mode: $mode,
      pool: $pool, namespace: $ns, sharedStoresNamespace: $pgns,
      sharedPostgresHost: $host, gatewayClusterIP: $gateway, logicalDumpTaken: ($dump == 1),
+     dumpSource: $dumpsrc, dumpDatabases: $dumpdbs,
      sharedPostgresConsumers: "this gateway and the flexprice stack (terraform-flexprice var.postgres_host) both dial sharedPostgresHost; that namespace is not read by this run",
      volumes: $volumes,
      staticAddress: "none — this root creates no address, no Ingress and no public front (ClusterIP only)",

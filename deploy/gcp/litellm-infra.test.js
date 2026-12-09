@@ -588,6 +588,34 @@ test('the teardown names the neighbour whose database this pool carries', () => 
   assert.match(recreateScript, /does NOT restore: the workloads/);
 });
 
+test('the pg_dump runs against a pod this run proved is serving, and says why when it fails', () => {
+  // Run 48223513252: LIVE cleanup aborted with "pg_dumpall failed" and nothing else, because
+  // the exec piped stderr into /dev/null and resolved the pod with a Running grep against a
+  // statefulset whose rollout had not converged. A teardown that cannot say which of those it
+  // hit is a teardown an operator re-runs blindly.
+  assert.match(cleanupScript, /ready_pod/, 'the dump must resolve a Ready pod by owner, not a Running name');
+  assert.match(cleanupScript, /phase == "Running"[^}]*Ready/, 'Running alone is not serving: the Ready condition is the gate');
+  assert.match(cleanupScript, /dump_postgres "\$PG_NS" "\$PG_STS"/, 'the shared server is dumped through the same helper the other cleanups use');
+  assert.match(cleanupScript, /pg_isready/, 'the server is asked whether it accepts connections before it is asked for a dump');
+  assert.match(cleanupScript, /-c "\$cont"/, 'and into a named container: fleet-postgres may grow a sidecar, as ate-system postgres has');
+  assert.match(cleanupScript, /2>"\$err" \| gzip/, 'the pod stderr must be kept, not discarded');
+  assert.match(cleanupScript, /err_tail/, 'and printed on failure, with any URI credential in it scrubbed');
+  assert.match(cleanupScript, /attempt" -ge 3/, 'three bounded attempts — enough for a converging rollout, short of a hung job');
+  // The verification half of the run survives on its own merits, and the manifest records who
+  // answered so a later "was the dump from the right pod?" question has an answer in the bucket.
+  for (const pin of [/gzip -t "\$dump"/, /CREATE ROLE/, /logicalDumpTaken/, /dumpSource/, /dumpDatabases/]) {
+    assert.match(cleanupScript, pin, `the dump contract lost ${pin}`);
+  }
+  assert.match(nodepoolWorkflow, /dumpSource, dumpDatabases/, 'the workflow header documents the same manifest fields');
+  assert.match(nodepoolWorkflow, /How the dump is taken, in all three cleanups/,
+    'and names the Ready-pod and kept-stderr contract an operator reads before dispatching');
+  // The flexprice namespace belongs to flexprice-cleanup.sh (its ClickHouse event store
+  // included); the litellm scripts inventory our half of the shared server and nothing else.
+  for (const [name, src] of [['cleanup', cleanupScript], ['recreate', recreateScript], ['workflow', nodepoolWorkflow]]) {
+    assert.doesNotMatch(src, /FP_NS/, `${name} must not reach into the flexprice namespace`);
+  }
+});
+
 // --- Secrets ------------------------------------------------------------------
 
 test('three owned containers, two shared, zero versions, and no material committed', () => {

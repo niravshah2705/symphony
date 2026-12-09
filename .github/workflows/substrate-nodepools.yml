@@ -228,7 +228,10 @@ jobs:
           # In-cluster half of the same question. These answer yes because
           # container.admin maps to the k8s verbs, but say so explicitly: if a
           # cluster is ever switched to pure RBAC (IAM authorization mode off), the
-          # scripts start failing on `exec statefulset/postgres` and `delete pvc`.
+          # scripts start failing on `get pods -o json`, `exec pod/postgres-0 -c
+          # postgres`, and `delete pvc`. The two reads are both needed: the dump
+          # resolves which pod is Ready before it execs, so a run that can exec but not
+          # list reports "no Ready postgres pod" and tears down with no logical copy.
           {
             echo ''
             echo '| kubectl | Allowed |'
@@ -238,6 +241,7 @@ jobs:
                 "$(kubectl auth can-i "$1" "$2" "$3" 2>/dev/null || echo no)"
             }
             k8s_probe create 'workerpool.ate.dev' "-n $POOL_NS"
+            k8s_probe get    'pods'              '-n ate-system'
             k8s_probe exec   'pods'              '-n ate-system'
             k8s_probe delete 'persistentvolumeclaim' '-n ate-system'
             k8s_probe delete 'service'           '-n envoy-gateway-system'

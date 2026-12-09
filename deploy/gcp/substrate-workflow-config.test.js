@@ -279,6 +279,40 @@ test('a live run needs a typed word and a rehearsal needs none', () => {
   assert.match(gate, /\[ "\$CONFIRM" = "\$REQUIRED" \]/);
 });
 
+test('the control-plane dump runs against a pod the script proved is serving', () => {
+  // The same three defects litellm-cleanup.sh shipped with, in the cleanup that was
+  // recovering an already-broken cluster: a phase grep as a readiness test, a bare
+  // `exec statefulset/…` into a pod that has a sidecar, and the server's stderr sent to
+  // /dev/null. Each one turns "the pod is not up yet" into an unexplained teardown abort,
+  // so all three scripts share one resolver and one failure path.
+  const scripts = {
+    'substrate-cleanup.sh': cleanup,
+    'flexprice-cleanup.sh': read('deploy', 'gcp', 'flexprice-cleanup.sh'),
+    'litellm-cleanup.sh': read('deploy', 'gcp', 'litellm-cleanup.sh'),
+  };
+  for (const [name, src] of Object.entries(scripts)) {
+    assert.match(src, /ready_pod/, `${name} no longer resolves the dump target as a Ready pod`);
+    assert.match(src, /select\(any\(\.metadata\.ownerReferences/, `${name} accepts a pod it never matched to the statefulset`);
+    assert.match(src, /\.status\.phase == "Running"/, `${name} no longer requires Running`);
+    assert.match(src, /\.type == "Ready" and \.status == "True"/, `${name} dropped the Ready condition check`);
+    assert.match(src, /preferred_container/, `${name} no longer prefers the database container by name`);
+    assert.match(src, /pg_isready/, `${name} no longer asks the server whether it accepts connections`);
+    assert.match(src, /2>"\$err" \| gzip/, `${name} sends the pod's stderr to /dev/null again`);
+    assert.match(src, /err_tail/, `${name} cannot print why the attempt failed`);
+    assert.match(src, /-c "\$cont"/, `${name} execs without naming the container`);
+    assert.doesNotMatch(src, /exec statefulset\/\$PG_STS/, `${name} went back to the unqualified statefulset exec`);
+    assert.doesNotMatch(src, /pg_dumpall[^\n]*2>\/dev\/null/, `${name} hides the database error again`);
+    // The outcome belongs in the bucket, not the terminal: a restore is planned from the
+    // manifest, and "which pod answered, which databases are in there" is the question it answers.
+    assert.match(src, /postgresDump|logicalDumpTaken/, `${name} does not record the dump in manifest.json`);
+  }
+  // The workflow's authorization table has to name the in-cluster reads the new resolver
+  // makes: `get pods -o json` is what proves Ready, and a run that can exec but not list
+  // reports "no Ready postgres pod" and tears down with no logical copy.
+  assert.match(nodepools, /k8s_probe get\s+'pods'\s+'-n ate-system'/,
+    'the authorization table does not probe the pod listing the dump depends on');
+});
+
 test('the worker namespace is one name across the scripts and the workflows', () => {
   // substrate-workers has no Terraform variable, so equality here is the only check
   // that a rename does not leave the recreate script applying a WorkerPool into a

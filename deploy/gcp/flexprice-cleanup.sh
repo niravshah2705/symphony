@@ -13,16 +13,18 @@
 # Retain, and the next recreate reattaches the same disks. So this script can clear a pool
 # without a logical DB dump and lose nothing — the disk is the backup.
 #
-# The logical dump is still taken when postgres is reachable, because it is cheap and it
-# is the only copy that survives a disk-level accident. But it is NOT a precondition for
-# the teardown the way the substrate control-plane dump is: here the Retain volumes are the
-# precondition, and this script VERIFIES them (reclaimPolicy + PD name) before it clears
-# anything. A volume that comes back Delete is the failure mode this checks for, because a
-# Delete PV behind a torn-down pool is an unrecoverable ClickHouse WAL and a Kafka cluster
-# id pointing at a disk that no longer exists.
+# The logical dumps are still taken when the servers are reachable, because they are cheap and
+# they are the only copy that survives a disk-level accident: a postgres that will not open a
+# restored disk, or a ClickHouse whose parts a version bump no longer reads, has no path back
+# through the PD. Both are NOT preconditions for the teardown the way the substrate control-plane
+# dump is: here the Retain volumes are the precondition, and this script VERIFIES them
+# (reclaimPolicy + PD name) before it clears anything. A volume that comes back Delete is the
+# failure mode this checks for, because a Delete PV behind a torn-down pool is an unrecoverable
+# ClickHouse WAL and a Kafka cluster id pointing at a disk that no longer exists.
 #
 # What lands in the bucket (and what deliberately does not):
 #   postgres-<utc>.sql.gz   pg_dumpall of the billing-metadata DB, when reachable
+#   clickhouse-<utc>.tar.gz every user table of the event store: schema.sql + Native rows
 #   pools.json              the live node-pool config — the input to flexprice-recreate.sh
 #   pv-inventory.json       every PVC in the namespace -> PV -> PD name + reclaimPolicy
 #   pvc.yaml                the PVCs and their workloads (so a restore knows the shapes)
@@ -87,6 +89,96 @@ trap '[ -n "${WORK:-}" ] && rm -rf "$WORK"' EXIT
 FILES=()
 publish() { [ -s "$1" ] && FILES+=("$(basename "$1")"); return 0; }
 
+# ---------------------------------------------------------------------------
+# The dump routine. Every part of it exists because of the sibling run that died with
+# "pg_dumpall failed — nothing will be cleared" and no other information: the exec's stderr went
+# to /dev/null, so the log could not say whether the server was in crash recovery, whether the
+# pod had been replaced a second earlier, or whether the credential was refused. Same shape in
+# substrate-cleanup.sh and litellm-cleanup.sh.
+#
+# preferred_container <want> <comma-separated-names> — the container to exec into: the one named
+# <want> when the pod has it, otherwise its first container.
+preferred_container() {
+  local want="$1" c
+  for c in ${2//,/ }; do [ "$c" = "$want" ] && { printf '%s' "$c"; return 0; }; done
+  printf '%s' "${2%%,*}"
+}
+
+# ready_pod <ns> <statefulset> <preferred-container> — prints "<pod> <container>" for one pod of
+# that StatefulSet, and nothing when there is none. It replaces two shortcuts:
+#   * `get pods --no-headers | grep ' Running'` — Running is a PHASE, not a health statement. A
+#     database still doing crash recovery is Running, refuses every connection, and turns the
+#     backup step into the abort this script exists to avoid. Ready means the probe passed.
+#   * `exec statefulset/<name>` — kubectl picks a pod of the set, and during a rollout the one it
+#     picked can be gone by the time the exec lands. Naming the pod makes the target knowable.
+# The container is named for the same reason: a pod with an injected sidecar execs into whichever
+# container comes first in the spec, and that is not necessarily the database.
+ready_pod() {
+  local line
+  line="$(kubectl -n "$1" get pods -o json 2>/dev/null | jq -r --arg s "$2" '
+    [.items[]
+     | select(any(.metadata.ownerReferences[]?; .kind == "StatefulSet" and .name == $s))
+     | select(.status.phase == "Running"
+              and any(.status.conditions[]?; .type == "Ready" and .status == "True"))]
+    | sort_by(.metadata.name) | .[0]
+    | select(. != null) | "\(.metadata.name) \([.spec.containers[].name] | join(","))"')"
+  [ -n "$line" ] || return 1
+  printf '%s %s' "${line%% *}" "$(preferred_container "$3" "${line#* }")"
+}
+
+# err_tail <file> — the tail of a captured stderr, safe to print: any scheme://user:pass@ in it is
+# reduced to scheme://***@, so an error that echoes a DSN cannot put a credential in the run log.
+err_tail() {
+  [ -s "$1" ] || { printf '(the pod wrote nothing to stderr)'; return 0; }
+  tail -4 "$1" | tr '\n' ' ' | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]*:[^@[:space:]]*@#\1***@#g'
+}
+
+# dump_postgres <ns> <sts> — pg_dumpall inside a Ready pod, gzipped, verified, published. On
+# success sets DUMP_TAKEN=1, DUMP_POD, DUMP_DBS and returns 0; after three failed attempts it
+# returns 1 with the last stderr in $WORK/pg-dump.err. A verification failure dies instead of
+# retrying: a dump that wrote a bad file is not going to fix itself in 20 seconds. The
+# credential stays inside the pod — the pod's own sh expands it, so nothing here sees it.
+dump_postgres() {
+  local ns="$1" sts="$2" target pod cont attempt=1 dump="$WORK/postgres-${STAMP}.sql.gz" \
+        err="$WORK/pg-dump.err" bytes
+  while :; do
+    : > "$err"
+    if target="$(ready_pod "$ns" "$sts" postgres)"; then
+      pod="${target%% *}"; cont="${target#* }"
+      # pg_isready first, in the same exec: "the server is rejecting connections" (startup or
+      # recovery) and "password authentication failed" look the same from the outside, and exit 3
+      # is this script saying which one it was.
+      if kubectl -n "$ns" exec "pod/$pod" -c "$cont" -- sh -c \
+           'pg_isready -q -U "${POSTGRES_USER:-flexprice}" || exit 3
+            PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dumpall -U "${POSTGRES_USER:-flexprice}" --no-password' \
+           2>"$err" | gzip > "$dump"; then
+        gzip -t "$dump" || die "the gzip is corrupt — refusing to clear anything"
+        bytes="$(wc -c <"$dump" | tr -d ' ')"
+        [ "${bytes:-0}" -gt 200 ] || die "the dump is ${bytes} bytes, which is not a billing DB"
+        # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
+        # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
+        gunzip -c "$dump" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
+          || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
+        DUMP_DBS="$(gunzip -c "$dump" | sed -n 's/^\\connect \([^ ]*\).*$/\1/p' | grep -v '^postgres$' | tr '\n' ' ')"
+        note "dump verified: ${bytes} bytes gzipped from pod $pod (container $cont), databases: ${DUMP_DBS:-none listed}"
+        publish "$dump"
+        DUMP_TAKEN=1
+        DUMP_POD="$pod"
+        return 0
+      fi
+    else
+      printf 'no Running+Ready pod of statefulset/%s in %s\n' "$sts" "$ns" > "$err"
+    fi
+    # Bounded (3 tries, 20s apart) so a database that is genuinely not coming back cannot hang a
+    # 45-minute CI job, and re-resolved every try because the pod that failed may no longer exist.
+    [ "$attempt" -ge 3 ] && return 1
+    note "dump attempt $attempt failed: $(err_tail "$err")"
+    note "  retrying in 20s"
+    attempt=$((attempt + 1))
+    sleep 20
+  done
+}
+
 say "Preconditions"
 kubectl get ns "$FP_NS" >/dev/null 2>&1 \
   || gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1 \
@@ -139,44 +231,136 @@ fi
 
 # ---------------------------------------------------------------------------
 say "2. Backup: the billing-metadata database"
-# Postgres is the one store a dump genuinely restores (it is relational and small — the
-# variables.tf note says billing metadata is a 5Gi volume). ClickHouse/Kafka state is
-# covered by the Retain PDs above, not by a dump, so this is best-effort belt-and-braces.
+# Postgres is the store a dump most cheaply restores (it is relational and small — the
+# variables.tf note says billing metadata is a 5Gi volume). Kafka and Redis are covered by the
+# Retain PDs above and by no dump: there is no logical export for a broker's offsets or a
+# keyspace's TTLs here. ClickHouse gets its own dump in step 2b, below.
 # The sts is the shared `fleet-postgres` in $PG_NS. The pre-shared-shape name
 # `flexprice-postgres` in $FP_NS is still tried, because a stack applied before this change
 # has both a chart-created database and an app pointed at it, and dumping the wrong one (or
 # none) is exactly the silent failure this script exists to avoid. Matching on a label here
 # would guess a selector key.
-PG_TARGET=""
-if kubectl -n "$PG_NS" get pods --no-headers 2>/dev/null | grep "^${PG_STS}-" | grep -q ' Running'; then
-  PG_TARGET="$PG_NS $PG_STS"
-elif kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep '^flexprice-postgres-' | grep -q ' Running'; then
-  PG_TARGET="$FP_NS flexprice-postgres"
-  note "WARNING: dumping the legacy in-namespace flexprice-postgres; the shared fleet-postgres is not running"
+# The shared fleet-postgres first, the legacy in-namespace one second: which of them is up decides
+# what the dump is a copy of, so the choice is reported rather than assumed.
+PG_NS_CHOICE=""; PG_STS_CHOICE=""; PG_TARGET=""
+if [ "$SKIP_BACKUP" = 1 ] || [ "$DRY_RUN" = 1 ]; then
+  :
+elif PG_TARGET="$(ready_pod "$PG_NS" "$PG_STS" postgres)"; then
+  PG_NS_CHOICE="$PG_NS"; PG_STS_CHOICE="$PG_STS"
+elif PG_TARGET="$(ready_pod "$FP_NS" flexprice-postgres postgres)"; then
+  PG_NS_CHOICE="$FP_NS"; PG_STS_CHOICE="flexprice-postgres"
+  note "WARNING: dumping the legacy in-namespace flexprice-postgres; the shared fleet-postgres is not serving"
 fi
+DUMP_TAKEN=0; DUMP_POD=""; DUMP_DBS=""
 if [ "$SKIP_BACKUP" = 1 ]; then
   note "--skip-backup: no dump will be taken (the Retain PDs are the recovery path)"
-elif [ -n "$PG_TARGET" ]; then
-  DUMP="$WORK/postgres-${STAMP}.sql.gz"
-  # Read the credential INSIDE the pod, so no password passes through this shell or the log.
-  if [ "$DRY_RUN" = 1 ]; then
-    note "would run pg_dumpall inside the postgres pod | gzip, verify it, upload it"
-  elif kubectl -n ${PG_TARGET%% *} exec "statefulset/${PG_TARGET##* }" -- \
-         sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dumpall -U "${POSTGRES_USER:-flexprice}" --no-password' 2>/dev/null | gzip > "$DUMP"; then
-    gzip -t "$DUMP" || die "the gzip is corrupt — refusing to clear anything"
-    BYTES=$(wc -c <"$DUMP" | tr -d ' ')
-    [ "${BYTES:-0}" -gt 200 ] || die "the dump is ${BYTES} bytes, which is not a billing DB"
-    # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
-    # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
-    gunzip -c "$DUMP" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
-      || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
-    note "dump verified: ${BYTES} bytes gzipped"
-    publish "$DUMP"
+elif [ "$DRY_RUN" = 1 ]; then
+  note "would resolve a Ready pod of statefulset/$PG_STS in $PG_NS (or the legacy flexprice-postgres), run pg_isready + pg_dumpall inside it, | gzip, verify it, upload it (3 attempts, stderr kept)"
+elif [ -n "$PG_NS_CHOICE" ]; then
+  dump_postgres "$PG_NS_CHOICE" "$PG_STS_CHOICE" \
+    || die "pg_dumpall failed after 3 attempts — nothing will be cleared. Last error from the pod: $(err_tail "$WORK/pg-dump.err") (or pass --skip-backup to rely on the Retain PDs)"
+else
+  note "skipped: no Ready postgres pod in $PG_NS or $FP_NS. The Retain PDs from step 1 are the only recovery path."
+fi
+
+# ---------------------------------------------------------------------------
+say "2b. Backup: the ClickHouse event store"
+# The header comment used to say ClickHouse state is covered by the Retain PDs and needs no dump.
+# That is true for a disk that comes back and false for every other way a ClickHouse dies: a
+# server that will not start on a restored disk (a merge interrupted mid-flight, a version that no
+# longer reads its own parts) has no path back but parts-by-hand. A per-table Native dump is
+# restorable with SQL alone, so it is taken here, next to the postgres dump, while the pool is
+# still up.
+#
+# Why not `BACKUP DATABASE … TO File(...)` / `Disk('backups', ...)`, which is ClickHouse's own
+# tool: both destinations require server config that the vendored chart does not ship
+# (flexprice/infrastructure/helm/flexprice/templates/infra/clickhouse.yaml renders the
+# StatefulSet, the headless Service, the data PVC and the syslogs ConfigMap, and nothing else —
+# no storage_configuration.<backups> disk and no backups.allowed_path. The emptyDir it does mount
+# at /backups is the version-migration init container's scratch space, not a ClickHouse disk, and
+# BACKUP to a path the server has not been told to allow fails outright). Making the native dump
+# work would be a chart change plus a rollout, in a script whose job is to leave the cluster
+# as it found it. So: clickhouse-client, which needs nothing on the server side.
+#   schema.sql                     SHOW CREATE TABLE for every user table and view
+#   data/<db>.<table>.native.gz    the rows, in ClickHouse's own columnar wire format
+#   tables.tsv                     db, table, engine, on-disk bytes
+# Restore: CREATE TABLE from schema.sql, then
+#   kubectl -n <ns> exec -i pod/<ch-pod> -c clickhouse -- clickhouse-client --query \
+#     "INSERT INTO \`<db>\`.\`<table>\` FORMAT Native" < data/<db>.<table>.native.gz
+CH_NS="${CH_NS:-$FP_NS}"
+CH_STS="${CH_STS:-flexprice-clickhouse}"
+CH_TAKEN=0; CH_TABLES=0; CH_BYTES=0; CH_POD=""
+ch_query() { # ch_query <sql> [format] — runs SQL inside the pod. The query travels as an
+             # environment variable, not as interpolated shell text, and the credential is read by
+             # the pod's own shell: nothing here sees it.
+  kubectl -n "$CH_NS" exec "pod/$CH_POD" -c "$CH_CONTAINER" -- \
+    env CHSQL="$1" CHFORMAT="${2:-TSVRaw}" sh -c \
+    'clickhouse-client --user "${CLICKHOUSE_USER:-flexprice}" --password "${CLICKHOUSE_PASSWORD:-}" \
+       --database "${CLICKHOUSE_DB:-flexprice}" --query "$CHSQL" --format "$CHFORMAT"'
+}
+if [ "$SKIP_BACKUP" = 1 ]; then
+  note "--skip-backup: no ClickHouse dump will be taken"
+elif [ "$DRY_RUN" = 1 ]; then
+  note "would resolve a Ready pod of statefulset/$CH_STS in $CH_NS and dump every user table (DDL + Native rows) into clickhouse-${STAMP}.tar.gz"
+elif CH_TARGET="$(ready_pod "$CH_NS" "$CH_STS" clickhouse)"; then
+  CH_POD="${CH_TARGET%% *}"; CH_CONTAINER="${CH_TARGET#* }"
+  CHWORK="$WORK/clickhouse"
+  mkdir -p "$CHWORK/data"
+  CHERR="$WORK/clickhouse.err"
+  # A server that answers SELECT 1 is the precondition; the alternative is three attempts that
+  # each fail on a table list and one error message that says nothing about why.
+  if ! ch_query "SELECT 1" >/dev/null 2>"$CHERR"; then
+    die "clickhouse-client in pod $CH_POD did not answer: $(err_tail "$CHERR") — nothing will be cleared"
+  fi
+  # Every non-system database, and inside it everything that is not an inner table: a
+  # MaterializedView's rows live in its target MergeTree, which this list already contains.
+  ch_query "SELECT database, name, engine, formatReadableSize(total_bytes) FROM system.tables
+            WHERE database NOT IN ('system','INFORMATION_SCHEMA','information_schema')
+              AND name NOT LIKE '.inner%' ORDER BY database, name" > "$CHWORK/tables.tsv" 2>>"$CHERR" \
+    || die "the ClickHouse table list could not be read: $(err_tail "$CHERR")"
+  : > "$CHWORK/schema.sql"
+  # Backtick-quoted identifiers, assembled rather than escaped: a backtick inside double quotes
+  # starts a command substitution, and the name is not something this shell should evaluate.
+  bt='`'
+  while IFS=$'\t' read -r ch_db ch_table ch_engine ch_size; do
+    [ -n "$ch_db" ] || continue
+    CH_TABLES=$((CH_TABLES + 1))
+    q="${bt}${ch_db}${bt}.${bt}${ch_table}${bt}"
+    # TSVRaw (ch_query's default) rather than TabSeparated: the plain format escapes the newlines
+    # inside the DDL, and a schema file of one long escaped line is not something a restore can read.
+    ch_query "SHOW CREATE TABLE $q" >> "$CHWORK/schema.sql" 2>>"$CHERR" \
+      || note "WARNING: DDL for $ch_db.$ch_table failed (continuing with the rest)"
+    printf ';\n' >> "$CHWORK/schema.sql"
+    case "$ch_engine" in
+      *MergeTree|Log|TinyLog|StripeLog|Buffer)
+        # Native in both places — the clause and the client flag — so the two cannot disagree about
+        # what is on the stream, and gzip on the near side so the exec moves fewer bytes.
+        if ch_query "SELECT * FROM $q FORMAT Native" Native | gzip -c > "$CHWORK/data/${ch_db}.${ch_table}.native.gz" 2>>"$CHERR"; then
+          printf '  %s.%s [%s] on-disk %s -> %s bytes gzipped\n' "$ch_db" "$ch_table" "$ch_engine" "$ch_size" \
+            "$(wc -c <"$CHWORK/data/${ch_db}.${ch_table}.native.gz" | tr -d ' ')"
+        else
+          die "the ClickHouse dump of $ch_db.$ch_table failed: $(err_tail "$CHERR") — nothing will be cleared"
+        fi ;;
+      *)
+        printf '  %s.%s [%s] schema only (its rows live in a target table, or it stores none)\n' "$ch_db" "$ch_table" "$ch_engine" ;;
+    esac
+  done < "$CHWORK/tables.tsv"
+  if [ "$CH_TABLES" = 0 ]; then
+    note "ClickHouse has no user tables in $CH_NS/$CH_STS — the store is empty, so there is nothing to dump"
+  elif ! grep -qE 'CREATE (TABLE|VIEW|MATERIALIZED VIEW)' "$CHWORK/schema.sql"; then
+    die "the ClickHouse schema file has $CH_TABLES tables and no CREATE statement in it — not a dump"
   else
-    die "pg_dumpall failed — nothing will be cleared (or pass --skip-backup to rely on the Retain PDs)"
+    tar -czf "$WORK/clickhouse-${STAMP}.tar.gz" -C "$CHWORK" tables.tsv schema.sql data \
+      || die "the ClickHouse archive could not be written — nothing will be cleared"
+    gzip -t "$WORK/clickhouse-${STAMP}.tar.gz" || die "the ClickHouse tar.gz is corrupt — refusing to clear anything"
+    CH_BYTES="$(wc -c <"$WORK/clickhouse-${STAMP}.tar.gz" | tr -d ' ')"
+    publish "$WORK/clickhouse-${STAMP}.tar.gz"
+    CH_TAKEN=1
+    note "ClickHouse dump verified: $CH_TABLES table(s), ${CH_BYTES} bytes gzipped from pod $CH_POD"
+    note "  restore: CREATE TABLE from schema.sql, then INSERT INTO <db>.<table> FORMAT Native < data/<db>.<table>.native.gz"
   fi
 else
-  note "skipped: no Running postgres pod in $PG_NS or $FP_NS. The Retain PD from step 1 is the only recovery path."
+  note "skipped: no Ready ClickHouse pod in $CH_NS. Its Retain PD from step 1 is the only recovery path."
 fi
 
 if [ "$DISK_SNAPSHOT" = 1 ]; then
@@ -242,12 +426,19 @@ jq -n --arg stamp "$STAMP" --arg project "$PROJECT" --arg cluster "$CLUSTER" --a
    --arg region "$REGION" --arg prefix "$PREFIX" --arg bucket "$BACKUP_BUCKET_URL" \
    --arg mode "$MODE" --arg pool "$POOL" --arg ns "$FP_NS" \
    --arg addr "${ADDR_LINE:-none}" --arg host "${HOST:-none}" \
+   --arg dump "$DUMP_TAKEN" --arg dumpsrc "${DUMP_POD:-none}" --arg dumpdbs "${DUMP_DBS:-}" \
+   --arg ch "$CH_TAKEN" --arg chns "$CH_NS" --arg chsts "$CH_STS" --arg chpod "${CH_POD:-none}" \
+   --argjson chtabs "$CH_TABLES" --argjson chbytes "$CH_BYTES" \
    --argjson files "$(printf '%s\n' "${FILES[@]:-}" | jq -R . | jq -s 'map(select(. != ""))')" \
    --argjson volumes "$(cat "$WORK/pv-inventory.json" 2>/dev/null || echo '[]')" \
    '{capturedAt: $stamp, project: $project, cluster: $cluster, zone: $zone, region: $region,
      backupUri: ($bucket + "/" + $prefix + "/"), files: $files, mode: $mode,
      pool: $pool, namespace: $ns, hostname: $host, staticAddress: $addr,
      volumes: $volumes,
+     postgresDump: { taken: ($dump == "1"), pod: $dumpsrc, databases: $dumpdbs },
+     clickhouseDump: { taken: ($ch == "1"), namespace: $chns, statefulset: $chsts, pod: $chpod,
+                       tables: $chtabs, tarGzBytes: $chbytes,
+                       restore: "CREATE TABLE from schema.sql, then INSERT INTO <db>.<table> FORMAT Native < data/<db>.<table>.native.gz" },
      secretsPolicy: "names and keys only; substrate-credentials and flexprice-secrets values never copied",
      restore: "flexprice-recreate.sh reads pools.json from this prefix; the workloads reattach their Retain PVs on their own",
      doNotDelete: "the Retain PDs named in volumes[] hold every plan, invoice and usage event — a pool teardown keeps them, a PVC delete does not"}' \
@@ -282,6 +473,12 @@ if [ "$DESTROY_PVC" = 1 ] && [ "$CONFIRMED" != 1 ]; then
 fi
 if [ "$MODE" = backup ] && [ "$DESTROY_PVC" = 1 ]; then
   die "--backup-only takes no teardown flag"
+fi
+# Same rule as litellm-cleanup.sh, with the ClickHouse half added: deleting the claims is only
+# acceptable without a dump when a dump was impossible to take at all. Two dumps skipped in a run
+# that then deletes every claim is a backup directory that is all config and no data.
+if [ "$DESTROY_PVC" = 1 ] && [ "$DRY_RUN" != 1 ] && [ "$DUMP_TAKEN" != 1 ] && [ "$CH_TAKEN" != 1 ]; then
+  die "--destroy-pvc would delete every claim in $FP_NS with neither a postgres dump nor a ClickHouse dump in this run. The Retain PDs survive orphaned and unreferenced — ClickHouse parts are not readable by any other tool. Run the backup first, or restore the PVs by hand."
 fi
 if [ "$SKIP_BACKUP" != 1 ] && [ "$DRY_RUN" != 1 ] && [ "${#FILES[@]}" -lt 3 ]; then
   die "the backup produced only ${#FILES[@]} files — not clearing anything"
@@ -336,4 +533,9 @@ if [ "$MODE" != park ]; then
   note "Restore capacity with: deploy/gcp/flexprice-recreate.sh --snapshot=${BACKUP_BUCKET_URL}/${PREFIX}"
   note "  (or --snapshot=latest once this run's prefix is the newest one in the bucket)"
   note "Or from CI: the 'FlexPrice node pool (cleanup / recreate)' workflow, action=recreate."
+  # An if-block, not `[ cond ] && note`: as the last statement of the script a false test would
+  # exit 1 and a green backup would read as a failed run.
+  if [ "$CH_TAKEN" = 1 ]; then
+    note "The event-store copy is clickhouse-${STAMP}.tar.gz in that prefix: schema.sql plus one Native stream per table, for the case where the Retain disk will not serve."
+  fi
 fi

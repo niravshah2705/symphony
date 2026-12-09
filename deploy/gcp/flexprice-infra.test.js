@@ -308,6 +308,46 @@ test('the teardown workflow serialises with its own Terraform owner, not the pow
     'joining the power group makes a pool the power workflow must never see a shared resource');
 });
 
+test('the teardown takes both logical dumps from a pod it proved is serving', () => {
+  // The failure this shape replaced is a backup step whose entire diagnosis was
+  // "pg_dumpall failed — nothing will be cleared": the pod was chosen by a phase grep, and
+  // `2>/dev/null` threw away the one line that said why. So the contract lives here, in the
+  // script, rather than in the run log of the next teardown.
+  assert.match(cleanupScript, /ready_pod/, 'the dump no longer resolves a Ready pod by name');
+  assert.match(cleanupScript, /pg_isready/, 'a database in crash recovery is not a dump target');
+  assert.match(cleanupScript, /2>"\$err" \| gzip/, 'the pod stderr must be kept, not discarded');
+  assert.match(cleanupScript, /err_tail/, 'and printed when an attempt fails');
+  assert.match(cleanupScript, /attempt" -ge 3/, 'with a bound number of retries, so CI cannot hang');
+  // ClickHouse gets a dump of its own. The chart ships no `backups` disk and no
+  // backups.allowed_path, so ClickHouse's own BACKUP command has nowhere legal to write in this
+  // cluster; a per-table Native dump through clickhouse-client needs nothing server-side. The
+  // prohibition is on the COMMAND, not the word — the script explains the omission by naming it.
+  assert.match(cleanupScript, /SHOW CREATE TABLE/, 'the event-store dump lost its schema half');
+  assert.match(cleanupScript, /FORMAT Native/, 'the event-store dump lost its data half');
+  assert.doesNotMatch(cleanupScript, /ch_query "BACKUP|clickhouse-client[^\n]*\sBACKUP\s/,
+    'BACKUP … TO File/Disk requires server config this chart does not render — the step would fail at teardown, not at review');
+  const chTpl = fs.readFileSync(
+    path.join(ROOT, 'flexprice', 'infrastructure', 'helm', 'flexprice', 'templates', 'infra', 'clickhouse.yaml'), 'utf8');
+  assert.match(chTpl, /name: \{\{ include "flexprice\.fullname" \. \}\}-clickhouse/,
+    'the StatefulSet the cleanup dumps by name is no longer the chart\'s');
+  assert.doesNotMatch(chTpl, /storage_configuration|allowed_path|allowed_disk/,
+    'the chart gained a ClickHouse backups disk: BACKUP TO Disk(...) is now available and this dump should say so');
+  // One spelling of the store's name across the script, the workflow, and the pod the chart makes.
+  assert.match(cleanupScript, /CH_STS="\$\{CH_STS:-flexprice-clickhouse\}"/);
+  assert.match(nodepoolWorkflow, /CH_STS: 'flexprice-clickhouse'/);
+  // The shared billing DB is a third spelling the workflow must not lose: the dump reads it, and
+  // the authorization table probes it.
+  assert.match(nodepoolWorkflow, /PG_NS: 'shared-stores'/);
+  assert.match(nodepoolWorkflow, /PG_STS: 'fleet-postgres'/);
+  assert.match(cleanupScript, /PG_STS="\$\{PG_STS:-fleet-postgres\}"/);
+  // And a restore must be able to find both copies from the manifest, not from memory.
+  assert.match(cleanupScript, /postgresDump: \{/);
+  assert.match(cleanupScript, /clickhouseDump: \{/);
+  assert.match(recreateScript, /clickhouse-<utc>\.tar\.gz/, 'the recreate never mentions the event-store copy');
+  // Deleting every claim with neither dump in the run is the one case the script refuses outright.
+  assert.match(cleanupScript, /with neither a postgres dump nor a ClickHouse dump in this run/);
+});
+
 test('the recreate defaults and cleanup abort-gates mirror the module design', () => {
   // The taint is what makes the pool dedicated rather than merely named; the module
   // spells it in HCL form and the script in the gcloud form. Equal values, or a restore

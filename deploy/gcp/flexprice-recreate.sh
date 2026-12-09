@@ -252,5 +252,8 @@ if [ "$fail" = 0 ]; then
   echo "Note: terraform still owns this pool; the next flexprice_reconcile refreshes and adopts it."
   echo "If pods CrashLoop after the reattach (Kafka cluster id, ClickHouse WAL), read the cleanup's"
   echo "pv-inventory.json from the same snapshot prefix and compare PD names before restoring a disk."
+  echo "A ClickHouse that will not open its own parts is what clickhouse-<utc>.tar.gz exists for:"
+  echo "  schema.sql (CREATE TABLE for every user table) plus one Native stream per table under data/,"
+  echo "  replayed with clickhouse-client --query 'INSERT INTO <db>.<table> FORMAT Native' < that file."
 fi
 [ "$fail" = 0 ] || exit 1

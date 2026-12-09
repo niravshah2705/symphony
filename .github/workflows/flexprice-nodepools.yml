@@ -12,8 +12,16 @@ name: FlexPrice node pool (cleanup / recreate)
 # scripts encode that: FlexPrice's databases live on zonal pd-ssd PersistentDisks under
 # the chart-owned Retain StorageClass, so a node-pool delete takes the compute and leaves
 # the data. cleanup therefore proves every bound PV is Retain BEFORE clearing (a Delete
-# PV is an unrecoverable ClickHouse WAL and aborts the run), and the pg_dump is
-# belt-and-braces rather than the precondition it is for the substrate control plane.
+# PV is an unrecoverable ClickHouse WAL and aborts the run), and the logical dumps — the
+# pg_dumpall of the shared billing DB and the per-table ClickHouse archive — are
+# belt-and-braces rather than the precondition they are for the substrate control plane.
+#
+# Both dumps resolve their pod the same way the other two cleanups do: Ready (not merely
+# Running), by name, into the database container, with the server's stderr kept and printed on
+# failure. The ClickHouse one exists because a Retain disk only helps a server that starts: a
+# ClickHouse that will not open its own parts after a version bump has no path back through the
+# PD, and `BACKUP … TO Disk('backups', …)` is unavailable because the vendored chart ships no
+# backups disk and no allowed_path. So it is a Native dump per table, restorable with SQL alone.
 #
 # This workflow deliberately does NOT join the substrate-cluster-power concurrency
 # group, and the pool is deliberately absent from that workflow's inputs
@@ -89,7 +97,7 @@ on:
         required: false
         default: false
       skip_backup:
-        description: "cleanup: skip the pg_dump (the Retain-PV proof is still mandatory; only the dump is skipped)"
+        description: "cleanup: skip the pg_dump AND the ClickHouse dump (the Retain-PV proof is still mandatory; only the logical copies are skipped)"
         type: boolean
         required: false
         default: false
@@ -126,6 +134,16 @@ jobs:
       # second spelling a rename forgets to update. flexprice-infra.test.js pins both.
       FP_NS: 'flexprice'
       POOL: 'flexprice-pool'
+      # The billing metadata database is not in $FP_NS: deploy/gcp/terraform-litellm creates fleet-postgres
+      # in shared-stores and the chart dials it (var.postgres_host). flexprice-cleanup.sh reads
+      # that namespace for the dump, so the authorization table below has to name it — a run that
+      # cannot `get pods` there silently reports "no Ready postgres pod" and tears down with only
+      # the ClickHouse copy. flexprice-infra.test.js pins these two against the module defaults.
+      PG_NS: 'shared-stores'
+      PG_STS: 'fleet-postgres'
+      # The event store, named the way the vendored chart names it: flexprice.fullname + "-clickhouse"
+      # (templates/infra/clickhouse.yaml), standalone mode. Same string the cleanup dumps by.
+      CH_STS: 'flexprice-clickhouse'
       ACTION: ${{ inputs.action }}
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
       CONFIRM: ${{ inputs.confirm }}
@@ -203,22 +221,31 @@ jobs:
           fi
 
           # In-cluster half of the same question: the cleanup reads every PV's
-          # reclaimPolicy (its abort-if-not-Retain gate) and the recreate waits on
-          # rollouts. Say so explicitly in case the cluster ever moves off
+          # reclaimPolicy (its abort-if-not-Retain gate), resolves a Ready pod of each database
+          # and execs into it (pg_isready + pg_dumpall, clickhouse-client), and the recreate waits
+          # on rollouts. Say so explicitly in case the cluster ever moves off
           # IAM-derived authorization.
           {
             echo ''
-            echo '| kubectl | Allowed |'
-            echo '|---|---|'
+            echo '| kubectl | Namespace | Needed for | Allowed |'
+            echo '|---|---|---|---|'
+            # $4 is a label for this table only. It must not ride into `kubectl auth can-i`:
+            # a value that is not a namespace still answers, and the answer then describes the
+            # wrong scope — which is worse than a missing row in a table meant to prevent surprises.
             k8s_probe() {
-              printf '| %s %s %s | %s |\n' "$1" "$2" "$3" \
+              printf '| %s %s | %s | %s | %s |\n' "$1" "$2" "$3" "$4" \
                 "$(kubectl auth can-i "$1" "$2" "$3" 2>/dev/null || echo no)"
             }
-            k8s_probe get  'persistentvolume'   ''
-            k8s_probe get  'pods'               "-n $FP_NS"
-            k8s_probe exec 'pods'               "-n $FP_NS"
+            k8s_probe get  'persistentvolume'   ''        ''
+            k8s_probe get  'pods'               "-n $FP_NS" '(workload + PVC inventory)'
+            k8s_probe exec 'pods'               "-n $FP_NS" "($CH_STS: clickhouse-client, the event-store dump)"
+            # The shared billing DB lives here, so both of these are dump prerequisites and not
+            # optional: without `get pods` the cleanup cannot tell Ready from absent, and without
+            # `exec` it cannot read the databases it is about to lose compute for.
+            k8s_probe get  'pods'               "-n $PG_NS" "($PG_STS: the pod the dump resolves)"
+            k8s_probe exec 'pods'               "-n $PG_NS" "($PG_STS: pg_dumpall, pg_isready)"
             if [ "$ACTION" = cleanup ] && [ "$DESTROY_PVC" = true ]; then
-              k8s_probe delete 'persistentvolumeclaim' "-n $FP_NS"
+              k8s_probe delete 'persistentvolumeclaim' "-n $FP_NS" ''
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -260,9 +287,11 @@ jobs:
           # cleanup script's mandatory Retain-PV proof is the real gate and it still
           # runs. But skip_backup + destroy_pvc deletes every PVC with no copy of the
           # DBs anywhere: with Retain the PDs survive orphaned (recoverable by hand),
-          # and that is still every invoice written to disk being unreachable, so refuse.
+          # and that is still every invoice written to disk being unreachable. The flag
+          # covers both dumps, so ClickHouse's event tables are in this refusal too:
+          # a Retain PD holding parts no other ClickHouse will open is not a backup.
           if [ "$SKIP_BACKUP" = true ] && [ "$DESTROY_PVC" = true ]; then
-            die "skip_backup + destroy_pvc deletes every claim with no dump taken. The Retain PDs survive but unreferenced; run the backup first or restore the PVs by hand."
+            die "skip_backup + destroy_pvc deletes every claim with no postgres dump and no ClickHouse dump taken. The Retain PDs survive but unreferenced; run the backup first or restore the PVs by hand."
           fi
 
           # The typed word. Strongest applicable requirement wins, so an operator who
@@ -320,6 +349,7 @@ jobs:
               echo "This was a rehearsal. Re-run with dry_run=false and confirm=\`${REQUIRED_WORD:-the word this run prints}\` to make it real."
             elif [ "$ACTION" = cleanup ]; then
               echo "Pool is gone; the Retain PDs and the namespace are waiting for it. Restore with this workflow (action=recreate, snapshot=latest)."
+              echo "The prefix holds two logical copies beside the config: postgres-*.sql.gz for the billing DB and clickhouse-*.tar.gz (schema.sql + one Native stream per table) for the event store. manifest.json says which were taken."
             else
               echo "The recreate step already proved every PVC Bound and every rollout converged on the pool."
             fi

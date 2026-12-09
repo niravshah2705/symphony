@@ -22,6 +22,13 @@ name: LiteLLM node pool (cleanup / recreate)
 # databases live on zonal pd-ssd PersistentDisks under the root-owned `fleet-retained`
 # StorageClass, so a node-pool delete takes the compute and leaves the data.
 #
+# How the dump is taken, in all three cleanups: resolve a pod that is Ready (not merely Running),
+# name it and its postgres container to `kubectl exec`, run pg_isready before pg_dumpall, keep the
+# server's stderr and print it when the attempt fails, retry three times, and record the outcome in
+# manifest.json (logicalDumpTaken, dumpSource, dumpDatabases). The run this shape replaced died with
+# "pg_dumpall failed — nothing will be cleared" five seconds in and no other information, because
+# the exec's stderr went to /dev/null and the pod was chosen by a phase grep.
+#
 # There is deliberately no --release-ip here, unlike substrate-nodepools.yml: this root creates
 # no address, no Ingress and no public front (ClusterIP only; deploy/gcp/litellm-infra.test.js
 # pins it), so unlike the substrate stack nothing survives the pool as a billable nameplate.
