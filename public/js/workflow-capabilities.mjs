@@ -234,8 +234,9 @@ export const EMPTY_CAPABILITIES = EMPTY;
 
 /**
  * The platform-wide component catalog (runtime images, model families, plugin
- * and skill bundles) is identical for every organization, so one session-level
- * read covers the whole designer. A failed read is remembered like a refused
+ * and skill bundles, the pre-stored harness templates and the sovereign origin
+ * projection) is identical for every organization, so one session-level read
+ * covers the whole designer. A failed read is remembered like a refused
  * capabilities read — the inspector re-renders on every keystroke and must
  * not turn a dead endpoint into a request loop — and `force` retries it.
  */
@@ -249,6 +250,7 @@ export function createCatalogReader({ read } = {}) {
     if (pending) return pending;
     const request = (async () => {
       const list = (payload, key) => (Array.isArray(payload && payload[key]) ? payload[key] : []);
+      const record = (payload, key) => (payload && payload[key] && typeof payload[key] === 'object' && !Array.isArray(payload[key]) ? payload[key] : {});
       try {
         const payload = await read();
         settled = {
@@ -258,8 +260,15 @@ export function createCatalogReader({ read } = {}) {
           modelFamilyProblems: list(payload, 'modelFamilyProblems'),
           plugins: list(payload, 'plugins'),
           skills: list(payload, 'skills'),
+          harnessTemplates: list(payload, 'harnessTemplates'),
+          harnessTemplateProblems: list(payload, 'harnessTemplateProblems'),
+          harnessTemplateGaps: list(payload, 'harnessTemplateGaps'),
+          sovereignProviders: record(payload, 'sovereignProviders'),
         };
       } catch (cause) {
+        // Every key is spelled out rather than spread from a shared empty, so a
+        // key added to the served catalog and forgotten here reads as
+        // `undefined` in a page instead of quietly passing for "none".
         settled = {
           ok: false,
           error: String((cause && cause.message) || cause),
@@ -268,6 +277,10 @@ export function createCatalogReader({ read } = {}) {
           modelFamilyProblems: [],
           plugins: [],
           skills: [],
+          harnessTemplates: [],
+          harnessTemplateProblems: [],
+          harnessTemplateGaps: [],
+          sovereignProviders: {},
         };
       } finally {
         pending = null;
