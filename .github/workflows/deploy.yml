@@ -3324,20 +3324,55 @@ jobs:
           # `iam.serviceAccounts.getAccessToken` denied, and the exact same object was Available nine
           # minutes later with nothing changed. A single read reports the propagation window as a
           # broken Workload Identity pair, and `atomic` then tears down a plane that was fine.
-          for kind in backupstoragelocation volumesnapshotlocation; do
-            PHASES=""
-            for _ in $(seq 1 40); do
-              PHASES="$(kubectl -n "$VELERO_NAMESPACE" get "$kind" -o json | jq -r '.items[] | "\(.metadata.name)=\(.status.phase // "Pending")"' | tr '\n' ' ')"
-              case "$PHASES" in *"=Available"*) break ;; esac
-              sleep 15
-            done
-            echo "$kind: ${PHASES:-NONE}" | tee -a "$GITHUB_STEP_SUMMARY"
-            [ -n "$PHASES" ] || { echo "::error::No $kind object exists in $VELERO_NAMESPACE. With snapshotsEnabled/backupsEnabled true the chart always renders one, so its absence means the release did not install the configuration block (check velero.tf's values merge for a list key restated in base.yaml — Helm REPLACES lists)."; exit 1; }
-            case "$PHASES" in
-              *"=Available"*) : ;;
-              *) echo "::error::$kind never reached Available within 10 minutes. For a BSL the two usual causes are a config key outside the GCP plugin's allowlist (a \`region\` key is rejected -> InvalidConfiguration -> every Backup reads ValidationFailed) or the Workload Identity pair being half-applied so the pod is using the NODE identity — check \`gcloud iam service-accounts get-iam-policy substrate-velero-sa@\$PROJECT_ID.iam.gserviceaccount.com\` names the KSA, and that the pod's serviceAccountName is the annotated one. APPLY.md §4."; exit 1 ;;
-            esac
+          #
+          # BSL only. This loop used to iterate volumesnapshotlocation too, and that half CAN NEVER
+          # PASS: velero 1.18.2 starts 17 controllers and not one of them reconciles a
+          # VolumeSnapshotLocation (`controllerKind=VolumeSnapshotLocation` appears 0 times in the
+          # server log), so `.status` is never written and `kubectl get vsl` reads `<none>` PHASE for
+          # good. The `// "Pending"` above is what made that silence look like a state, and the error
+          # text then blamed a Workload Identity pair that was fine — in the very same run whose
+          # Backup had just taken 10 snapshots through this exact VSL.
+          PHASES=""
+          for _ in $(seq 1 40); do
+            PHASES="$(kubectl -n "$VELERO_NAMESPACE" get backupstoragelocation -o json | jq -r '.items[] | "\(.metadata.name)=\(.status.phase // "Pending")"' | tr '\n' ' ')"
+            case "$PHASES" in *"=Available"*) break ;; esac
+            sleep 15
           done
+          echo "backupstoragelocation: ${PHASES:-NONE}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -n "$PHASES" ] || { echo "::error::No backupstoragelocation object exists in $VELERO_NAMESPACE. With snapshotsEnabled/backupsEnabled true the chart always renders one, so its absence means the release did not install the configuration block (check velero.tf's values merge for a list key restated in base.yaml — Helm REPLACES lists)."; exit 1; }
+          case "$PHASES" in
+            *"=Available"*) : ;;
+            *) echo "::error::The backupstoragelocation never reached Available within 10 minutes. The two usual causes are a config key outside the GCP plugin's allowlist (a \`region\` key is rejected -> InvalidConfiguration -> every Backup reads ValidationFailed) or the Workload Identity pair being half-applied so the pod is using the NODE identity — check \`gcloud iam service-accounts get-iam-policy substrate-velero-sa@\$PROJECT_ID.iam.gserviceaccount.com\` names the KSA, and that the pod's serviceAccountName is the annotated one. APPLY.md §4."; exit 1 ;;
+          esac
+
+          # The VSL gets the three checks that ARE observable, none of which is a phase:
+          #   1. it exists, and names the provider whose plugin this root installs;
+          #   2. the server REGISTERED a VolumeSnapshotter under that name — the initContainer that
+          #      copies the plugin binary into /plugins is the whole mechanism, and a bad image tag
+          #      fails here rather than in the Deployment's readiness, because a pod that has the
+          #      plugin is Ready with or without GCP credentials;
+          #   3. every config key is inside the GCP plugin's allowlist. The plugin rejects an unknown
+          #      key at BACKUP time, so it never appears on the object — this is the only place it can
+          #      be caught before a weekly window is spent discovering it.
+          VSL="$(kubectl -n "$VELERO_NAMESPACE" get volumesnapshotlocation -o json)"
+          # Captured once, and matched off a here-string instead of a pipe. Under `set -o pipefail`
+          # `kubectl logs | grep -q` exits 141 even when the line IS there: grep stops at the first
+          # match and kubectl dies on the resulting SIGPIPE, so the pipe form is a permanent false
+          # negative on a 6 MB log. (Verified against this pod: pipe+grep -q -> 141, here-string -> 0.)
+          SNAP_PLUGINS="$(kubectl -n "$VELERO_NAMESPACE" logs deploy/velero 2>/dev/null || true)"
+          {
+            echo ""
+            echo "volumesnapshotlocation: $(jq -r '.items[] | "\(.metadata.name) provider=\(.spec.provider) phase=\(.status.phase // "<none> (velero writes no VSL status)") config=\(.spec.config // {})"' <<<"$VSL" | tr '\n' '|')"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$(jq '.items | length' <<<"$VSL")" -ge 1 ] || { echo "::error::No volumesnapshotlocation exists in $VELERO_NAMESPACE, so no Backup can snapshot a volume: every disk would be skipped and the tarball would still read Completed. The chart renders one whenever snapshotsEnabled is true, so its absence means the release did not install the configuration block. APPLY.md §4."; exit 1; }
+          while read -r NAME PROVIDER; do
+            [ -n "$NAME" ] || continue
+            [ "$PROVIDER" = "velero.io/gcp" ] || { echo "::error::VolumeSnapshotLocation [$NAME] names provider=$PROVIDER, but this root installs velero-plugin-for-gcp — the allowlist and the registration check below are that plugin's. Update this step and APPLY.md §4 to the new plugin's keys, do not loosen the check."; exit 1; }
+            grep -q "kind=VolumeSnapshotter.*name=$PROVIDER" <<<"$SNAP_PLUGINS" || { echo "::error::The velero server registered no VolumeSnapshotter named $PROVIDER. Look for a \`registering plugin … kind=VolumeSnapshotter\` line in \`kubectl -n $VELERO_NAMESPACE logs deploy/velero\` and for the /plugins/velero-plugin-for-gcp initContainer in the pod spec: with no snapshotter, a native-PD volume is skipped silently and volumeSnapshotsAttempted reads 0 while every manifest still copies. APPLY.md §4."; exit 1; }
+            BAD_KEYS="$(jq -r --arg n "$NAME" '.items[] | select(.metadata.name == $n) | (.spec.config // {}) | keys[] | select(IN("snapshotLocation", "snapshotType", "project", "credentialsFile", "volumeProject") | not)' <<<"$VSL" | tr '\n' ' ')"
+            [ -z "${BAD_KEYS// /}" ] || { echo "::error::VolumeSnapshotLocation [$NAME] carries config keys outside the GCP plugin's allowlist: [$BAD_KEYS]. The plugin rejects them when a backup asks it for a snapshot, so nothing on the object or in the release shows it and every weekly Backup fails — allowed keys are snapshotLocation, snapshotType, project, credentialsFile, volumeProject (velero-plugin-for-gcp volume_snapshotter.go). APPLY.md §4."; exit 1; }
+            echo "volumesnapshotlocation: $NAME provider=$PROVIDER plugin-registered config-keys=valid" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.items[] | "\(.metadata.name) \(.spec.provider)"' <<<"$VSL")
 
           # The composed name. `velero schedule get weekly-full` prints nothing and reads as an
           # unconfigured namespace, which is the shape a missing Schedule pretends to be.

@@ -112,6 +112,20 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The preflight demanded a status velero never writes.** Its location loop covered
+  `volumesnapshotlocation` and failed the run when that object never read `Available` — but
+  velero 1.18.2 starts 17 controllers and none reconciles a `VolumeSnapshotLocation`, so the CRD's
+  single `status.phase` field is never written and `<none>` is the correct terminal state. The step's
+  own `// "Pending"` fallback rendered that absence as a phase, and the error text blamed the
+  Workload Identity pair of a plane that had just taken 10 compute snapshots through the same VSL
+  (both live runs). The loop now polls the BSL alone, where `Available` really is an async
+  validation, and checks the VSL for what is observable: the object exists, the server logged
+  `kind=VolumeSnapshotter … name=velero.io/gcp` (the `/plugins` initContainer is the whole mechanism
+  and a pod without it is still Ready), and every config key is inside the plugin's allowlist — the
+  one failure mode that surfaces nowhere but a failed backup. Replacing it also exposed a second
+  trap: under `set -o pipefail`, `kubectl logs | grep -q` exits **141** even on a match, because grep
+  stops at the first line and kubectl dies on the SIGPIPE, so the log stream is captured once and
+  matched off a here-string. `APPLY.md` §4 said "BOTH must read Available" and is corrected with it.
 - **Velero was backing up its own namespace.** `local.excluded_namespaces`
   (`main.tf`) now includes `var.namespace`, because that list is the only mechanism:
   a `Backup` with no `includedNamespaces` takes every namespace except the ones named

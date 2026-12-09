@@ -510,8 +510,8 @@ test('the preflight proves what the first live run could not', () => {
   //    job — and the same object was Available nine minutes later, unchanged.
   assert.match(
     job,
-    /for kind in backupstoragelocation volumesnapshotlocation; do\s*\n\s*PHASES=""/,
-    'the location check must poll, not read once',
+    /for _ in \$\(seq 1 40\); do\s*\n\s*PHASES="\$\(kubectl -n "\$VELERO_NAMESPACE" get backupstoragelocation -o json/,
+    'the BSL check must poll the phase, not read once — and must poll the BSL alone',
   );
   assert.match(job, /never reached Available within 10 minutes/);
 
@@ -542,6 +542,47 @@ test('the preflight proves what the first live run could not', () => {
   assert.match(preflightGate[1], /needs\.changes\.outputs\.velero_preflight == 'true'/, 'an explicit preflight request must run even with a clean plan');
 });
 
+test('the preflight does not gate on a status velero never writes', () => {
+  const start = deploy.indexOf('\n  velero_reconcile:');
+  const next = /\n {2}[a-z_]+:/.exec(deploy.slice(start + 1));
+  const job = deploy.slice(start, next ? start + 1 + next.index : undefined);
+
+  // Velero 1.18.2 starts 17 controllers and none of them reconciles a VolumeSnapshotLocation, so
+  // .status is never written: `kubectl get vsl` shows <none> PHASE forever. The gate used to demand
+  // Available for it, and its own `// "Pending"` fallback rendered that silence as a state — then the
+  // error text blamed the Workload Identity pair of a plane that had just snapshotted 10 disks.
+  assert.doesNotMatch(job, /for kind in [^\n]*volumesnapshotlocation/, 'a VSL has no phase to wait for');
+  assert.doesNotMatch(
+    job,
+    /get volumesnapshotlocation[\s\S]{0,200}status\.phase\s*\/\/\s*"Pending"/,
+    'the missing status must not be presented as a Pending state',
+  );
+
+  // What CAN be seen about a VSL: that it exists, that the server registered the snapshotter it
+  // names, and that its config keys are inside the plugin's allowlist. The third is the one that
+  // matters — the plugin rejects an unknown key at backup time, so no object or release ever shows it.
+  assert.match(job, /VSL="\$\(kubectl -n "\$VELERO_NAMESPACE" get volumesnapshotlocation -o json\)"/, 'the VSL must still be read and validated');
+  assert.match(job, /\.items \| length/, 'an absent VSL must fail the preflight');
+  assert.match(job, /kind=VolumeSnapshotter\.\*name=\$PROVIDER/, 'the plugin registration line is the snapshotter existence proof');
+  for (const key of ['snapshotLocation', 'snapshotType', 'project', 'credentialsFile', 'volumeProject']) {
+    assert.ok(job.includes(`"${key}"`), `the GCP VSL allowlist must name ${key}`);
+  }
+  assert.match(job, /provider=\$PROVIDER is not the gcp plugin|names provider=\$PROVIDER/, 'a provider that is not velero.io/gcp must be caught, not silently checked against GCP keys');
+
+  // And the registration grep must not be piped: under `set -o pipefail`, `kubectl logs | grep -q`
+  // exits 141 because grep stops at the match and kubectl dies on SIGPIPE — a false negative on a
+  // line that is present, measured against this very pod (pipe -> 141, here-string -> 0).
+  assert.doesNotMatch(job, /logs deploy\/velero[^\n]*\|\s*grep/, 'a piped grep -q reports SIGPIPE under pipefail');
+  assert.match(job, /SNAP_PLUGINS="\$\(kubectl -n "\$VELERO_NAMESPACE" logs deploy\/velero/, 'the log stream is captured once');
+  assert.match(job, /grep -q "kind=VolumeSnapshotter\.\*name=\$PROVIDER" <<<"\$SNAP_PLUGINS"/);
+
+  // The runbook wrote the sentence the gate implemented (*both must read Available*), so the
+  // correction belongs in APPLY.md as well — otherwise the next operator restores the gate.
+  assert.match(apply, /A VSL never reads `Available`, and that is not a fault/);
+  assert.doesNotMatch(apply, /BOTH must read Available/, 'the runbook must not demand a VSL phase');
+  assert.match(apply, /exits \*\*141\*\*/, 'the pipefail + grep -q trap is documented');
+});
+
 test('the runbook keeps the two claims the code actually makes', () => {
   // skipImmediately true means applying never snapshots the whole cluster; README and
   // APPLY must not promise a first run the module refuses to schedule.
@@ -555,7 +596,7 @@ test('the runbook keeps the two claims the code actually makes', () => {
   assert.doesNotMatch(code(dir('values/velero/base.yaml')), /EnableCSI/);
   // Helm cannot see an IAM failure; every verify step exists because of that.
   assert.match(deploy, /volumeSnapshotsAttempted/);
-  assert.match(deploy, /Available/, 'the reconcile job must check the location PHASE, not mere presence');
+  assert.match(deploy, /=Available/, 'the reconcile job must check the BSL PHASE, not mere presence');
   // The runbook's own commands must be runnable: same /velero path lesson as the CI step.
   assert.match(apply, /exec deploy\/velero -- \/velero backup create/, 'APPLY.md must use the in-image binary path');
   assert.doesNotMatch(apply, /kubectl [^\n]*exec deploy\/velero -- velero /, 'the runbook commands must use /velero');
