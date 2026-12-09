@@ -164,6 +164,11 @@
         -webkit-mask: url('/brand/archagentix-mark.svg') center / contain no-repeat;
                 mask: url('/brand/archagentix-mark.svg') center / contain no-repeat;
       }
+      .brand-badge {
+        margin-inline-start: 2px; padding: 1px 6px; border-radius: 99px;
+        background: var(--accent-soft); color: var(--accent);
+        font-size: 9px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; vertical-align: 2px;
+      }
       .topbar-context { justify-self: center; gap: 8px; color: var(--muted); font-size: 11px; }
       .topbar-context > span { color: var(--muted); font-size: 11px; font-weight: 600; }
       .topbar-context > span::after { content: '/'; margin-left: 8px; color: var(--border-strong); }
@@ -319,7 +324,7 @@
         </button>
         <a class="brand" href="#/agent" aria-label="Software Factory agent workspace" data-i18n-skip>
           <span class="brand-mark" aria-hidden="true"></span>
-          <span>Software Factory</span>
+          <span>Software Factory <span class="brand-badge" title="This product is in its alpha stage.">Alpha</span></span>
         </a>
       </div>
 
