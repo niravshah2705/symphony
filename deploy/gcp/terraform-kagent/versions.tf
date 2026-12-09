@@ -48,7 +48,7 @@
 # (../terraform-substrate-gke) through a data source, so destroying kagent can
 # never take the substrate control plane with it. It also does not live INSIDE
 # ../terraform-substrate-gke: that root's `gke_reconcile` job fails the whole run
-# if its plan contains a delete (deploy.yml:1402-1413), so a `count` flip here
+# if its plan contains a delete (deploy.yml:1464-1477), so a `count` flip here
 # would block the reconcile that owns the pools the actors run on.
 #
 # Initialize with a remote state bucket (never local state — same rule as
