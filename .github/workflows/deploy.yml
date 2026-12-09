@@ -2614,10 +2614,14 @@ jobs:
           # "failed to discover API for this object".
           # shellcheck disable=SC2086
           terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} -target=helm_release.kps
-          kubectl -n "$OBS_NAMESPACE" wait --for=condition=Established --timeout=300s \
-            crd/prometheusrules.monitoring.coreos.org \
-            crd/servicemonitors.monitoring.coreos.org \
-            crd/podmonitors.monitoring.coreos.org
+          # The CRD object names carry the API GROUP, which for this stack is
+          # monitoring.coreos.com (the -org spelling returns NotFound even with every
+          # CRD Established, because kubectl wait on a missing object is an immediate
+          # error, not a retry).
+          kubectl wait --for=condition=Established --timeout=300s \
+            crd/prometheusrules.monitoring.coreos.com \
+            crd/servicemonitors.monitoring.coreos.com \
+            crd/podmonitors.monitoring.coreos.com
 
       - name: Plan
         working-directory: ${{ env.OBS_TF_DIR }}
