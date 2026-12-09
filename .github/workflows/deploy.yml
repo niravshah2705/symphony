@@ -3372,12 +3372,17 @@ jobs:
           SNAP="$(jq -r '.status.volumeSnapshotsAttempted // 0' <<<"$BACKUP_JSON")"
           DONE="$(jq -r '.status.volumeSnapshotsCompleted // 0' <<<"$BACKUP_JSON")"
           ERRS="$(jq -c '(.status.validationErrors // []) + ((.status.warnings.errors // [])[0:5]) + ((.status.errors.errors // [])[0:5])' <<<"$BACKUP_JSON")"
-          # The snapshot NAMES, read before anything is deleted. The GCP plugin names a snapshot
-          # after the DISK it copied (pvc-<uid>-<snapshot-uuid>); the backup name appears only inside
-          # the snapshot's JSON description. So a --filter="name~<stamp>" orphan check matches
-          # nothing forever and reports a clean reclaim whether or not the GC chain works — the first
-          # live run proved it: 10 snapshots existed, `name~'preflight'` listed none of them.
-          SNAPS="$(jq -r '[.status.volumeSnapshots // {} | to_entries[].value | split("/")[-1]] | join(",")' <<<"$BACKUP_JSON")"
+          # The snapshot NAMES, read before anything is deleted. Two things rule out the obvious
+          # locators, both proven on the first live run. (1) The GCP plugin names a snapshot after the
+          # DISK it copied (pvc-<pv-uid>-<snapshot-uuid>); the backup name appears only inside the
+          # snapshot's JSON description, so `--filter="name~<stamp>"` matches nothing forever and a
+          # vacuumed orphan check would report a clean reclaim whether or not the GC chain works.
+          # (2) With snapshotsEnabled and no Data Mover features, the Backup records only the COUNTS
+          # (`volumeSnapshotsAttempted` / `Completed`) — there is no `status.volumeSnapshots` map, and
+          # `jq` on it fails the moment any disk is more than one move from the CLI's own bookkeeping.
+          # The description tag is the one join that exists on both sides.
+          SNAPS="$(gcloud compute snapshots list --project "$PROJECT_ID" \
+            --filter="description~'${STAMP}'" --format='value(name)' | tr -d '\r' | paste -sd, -)"
           {
             echo ""
             echo "### Preflight backup \`$STAMP\`"
@@ -3385,7 +3390,7 @@ jobs:
             echo "* phase: \`$PHASE\`"
             echo "* volumeSnapshotsAttempted: \`$SNAP\` · completed: \`$DONE\`"
             echo "* validation/warning errors: \`$ERRS\`"
-            echo "* snapshots tracked for reclaim: $(jq -nr --arg s "$SNAPS" '($s | split(",") | map(select(. != "")) | length)')"
+            echo "* snapshots found by description: $(jq -nr --arg s "$SNAPS" '($s | split(",") | map(select(. != "")) | length)') of \`$SNAP\` attempted"
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$PHASE" != "Completed" ] || [ "$SNAP" -lt 1 ]; then
             echo "::error::Preflight backup ended as phase=$PHASE with volumeSnapshotsAttempted=$SNAP. phase=Completed with attempted=0 is the silently-backing-up-nothing state this root exists to escape; check compute.storageAdmin on the GSA (iam.tf) and that the pod is not on the node identity. APPLY.md §5."
@@ -3395,7 +3400,7 @@ jobs:
             exit 1
           fi
           if [ -z "$SNAPS" ]; then
-            echo "::error::The Backup reports volumeSnapshotsAttempted=$SNAP but its status.volumeSnapshots map is empty, so there is no list to prove reclamation against. Do not treat the next check as passed — read the Backup's own snapshot IDs (APPLY.md §5)."
+            echo "::error::The Backup reports volumeSnapshotsAttempted=$SNAP but no compute snapshot carries \"$STAMP\" in its description, so there is no list to prove reclamation against. Either the snapshots were not actually taken, or the description join has changed — do not treat the next check as passed. Read `gcloud compute snapshots list --filter=\"description~'$STAMP'\"` and APPLY.md §5."
             exit 1
           fi
           # The delete is the second half of the test: ttl -> DeleteBackupRequest ->

@@ -145,11 +145,19 @@ cluster-scoped manifests into its own bucket. It is **installed and proven on th
 backup (APPLY.md §5) came back `Completed` with `volumeSnapshotsAttempted: 10` /
 `volumeSnapshotsCompleted: 10` / `failed: 0` — covering `ate-system/data-postgres-0`, the four
 FlexPrice stores, `shared-stores/fleet-postgres` and the telemetry DBs — after which deleting the
-backup reclaimed all 10 snapshots and emptied the bucket. The weekly copy has not yet fired on its
-own, and **§6's restore drill has not been run**, so this is a backed-up fleet, not yet a
-restorable one. The root's own `velero_enabled` still defaults false, so a plan from any
-deployment that has not read the variable would take the plane down.
-Two things the row above does not change.
+backup reclaimed all 10 snapshots and emptied the bucket. The weekly copy has not yet fired on its own.
+**§6's restore drill has now run, and the data came back**: the snapshot of
+`ate-system/data-postgres-0` was cloned into a new Compute disk, mounted through a static PV, and
+PostgreSQL 18 replayed WAL to `ready to accept connections` with all 23 `substrate` tables present —
+so this is a restorable fleet, not merely a backed-up one. Two costs came out of that drill and both
+are in the runbook now: the snapshot-to-disk step needs regional disk quota that `asia-south1` no
+longer has for `pd-balanced` (the drill disk was created as `pd-standard`), and **`velero restore` is
+a fresh-cluster operation while `features: ""`** — a namespace-mapped restore of a claim reports
+`Completed` and yields a `Pending` PVC bound by name to the live disk, because native Compute snapshots
+create no `VolumeSnapshot` CR for the CSI driver to clone from. The root's own `velero_enabled` still
+defaults false, so a plan from any deployment that has not read the variable would take the plane
+down.
+Two things the table row above does not change.
 `roles/compute.storageAdmin` in `iam.tf` binds to **`substrate-velero-sa`**, a separate
 identity, not to `gh-deployer` — so a cleanup run with `--with-disk-snapshot` still fails
 exactly as the table says, and the snapshot grants live with the component that needs them
