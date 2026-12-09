@@ -69,7 +69,7 @@ test('upsertActorTemplate requires a digest-pinned planner image', async () => {
 const PINNED_IMAGE = `planner@sha256:${'0'.repeat(64)}`;
 
 const JWT_ENV_NAMES = [
-  'SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_TRUST_DOMAIN',
+  'SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_ACTOR_JWT_ISSUER',
 ];
 
 function capturingTransport(box) {
@@ -165,7 +165,7 @@ test('upsertActorTemplate forwards the actor-JWT verification env into the conta
     assert.equal(env.SUBSTRATE_ACTOR_MODE, 'true');
     assert.equal(env.SUBSTRATE_JWKS_URL, 'https://idp.example.com/discovery/keys');
     assert.equal(env.SUBSTRATE_ACTOR_JWT_AUDIENCE, 'substrate-router');
-    assert.equal(env.SUBSTRATE_TRUST_DOMAIN, undefined, 'a name the operator never declared stays absent');
+    assert.equal(env.SUBSTRATE_ACTOR_JWT_ISSUER, undefined, 'a name the operator never declared stays absent');
     assert.equal(env.SUBSTRATE_ATESPACE, 'tenant-a', 'forwarding verification must not drop the tenant pin');
   });
 });

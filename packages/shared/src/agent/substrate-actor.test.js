@@ -7,9 +7,11 @@ const express = require('express');
 
 const { createSubstrateActorRouter } = require('./substrate-actor');
 
-// The audience is a declared deployment fact now — verifyActorJwt has no default to
-// fall back to — so every router built here states the name substrate.tf emits.
+// The audience and the issuer are declared deployment facts now — verifyActorJwt has
+// no default to fall back to for either — so every router built here states the names
+// and values substrate.tf emits.
 process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE = 'substrate-router';
+process.env.SUBSTRATE_ACTOR_JWT_ISSUER = 'https://idp.ate-system.svc';
 
 /** Build a base64url-signed RS256 JWT the way ate-idp-server would. */
 function signJwt({ claims, keypair, kid = 'test-key' }) {
@@ -37,7 +39,12 @@ function forgedActorToken() {
   const b64 = (x) => Buffer.from(x).toString('base64').replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
   const now = Math.floor(Date.now() / 1000);
   const h = b64(JSON.stringify({ alg: 'none', typ: 'JWT' }));
-  const p = b64(JSON.stringify({ sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1', aud: 'substrate-router', exp: now + 60 }));
+  const p = b64(JSON.stringify({
+    sub: 'actor/tenant-a/actor-1',
+    iss: 'https://idp.ate-system.svc',
+    aud: 'substrate-router',
+    exp: now + 60,
+  }));
   return `${h}.${p}.`;
 }
 
@@ -118,7 +125,7 @@ test('substrate-actor: 503 when JWKS is unconfigured', async () => {
 
 test('substrate-actor: 400 when prompt is missing', async () => {
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/x' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
     runner: async () => ({ finalText: 'unused' }),
     jwks: jwksUnused,
   });
@@ -137,7 +144,7 @@ test('substrate-actor: 400 when prompt is missing', async () => {
 test('substrate-actor: runs planning in-process and returns the result shape', async () => {
   let seen = null;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/ate-demo/sa/actor-1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/actor-1' } }),
     runner: async (opts) => { seen = opts; return { finalText: 'PLAN TEXT', messages: [{ role: 'assistant', content: 'PLAN TEXT' }] }; },
     jwks: jwksUnused,
   });
@@ -168,7 +175,7 @@ test('substrate-actor: runs planning in-process and returns the result shape', a
     assert.equal(seen.organizationId, 'org-1');
     assert.equal(seen.runtime, 'deepagent');
     assert.equal(seen.invokeConfig.actorVerified, true);
-    assert.equal(seen.invokeConfig.actorSub, 'spiffe://cluster.local/ns/ate-demo/sa/actor-1');
+    assert.equal(seen.invokeConfig.actorSub, 'actor/tenant-a/actor-1');
     assert.equal(seen.stage, 'planning');
   } finally { server.close(); }
 });
@@ -199,7 +206,7 @@ test('substrate-actor: a verified token cannot run another tenant organization',
   // the harness with that tenant's settings attached.
   let ran = false;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/actor-1' } }),
     runner: async () => { ran = true; return { finalText: 'never', messages: [] }; },
     jwks: jwksUnused,
     resolveAtespace: atespaceResolverFor('tenant-a'),
@@ -220,7 +227,7 @@ test('substrate-actor: a verified token cannot run another tenant organization',
 test('substrate-actor: an organization the operator never bound is refused too', async () => {
   let ran = false;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/actor-1' } }),
     runner: async () => { ran = true; return { finalText: 'never', messages: [] }; },
     jwks: jwksUnused,
     resolveAtespace: atespaceResolverFor('tenant-a'),
@@ -240,7 +247,7 @@ test('substrate-actor: an organization the operator never bound is refused too',
 test('substrate-actor: the actor serves its own organization', async () => {
   let seen = null;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/actor-1' } }),
     runner: async (opts) => { seen = opts; return { finalText: 'P', messages: [] }; },
     jwks: jwksUnused,
     resolveAtespace: atespaceResolverFor('tenant-a'),
@@ -261,7 +268,7 @@ test('substrate-actor: an actor that cannot name its own atespace serves nothing
   // Fail closed on the missing deployment fact rather than falling back to
   // "accept whatever org the body says".
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/actor-1' } }),
     runner: async () => ({ finalText: 'never', messages: [] }),
     jwks: jwksUnused,
     resolveAtespace: () => { throw new Error('no atespace configured for this deployment'); },
@@ -324,7 +331,7 @@ test('substrate-actor: binds the caller trace so actor logs and spans join the r
   const log = require('@software-factory/shared/logger');
   let seen = null;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/ate/sa/a1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
     runner: async () => { seen = log.currentContext(); return { finalText: 'ok', messages: [] }; },
     jwks: jwksUnused,
   });
@@ -347,7 +354,7 @@ test('substrate-actor: an unusable traceparent is dropped, not carried into the 
   const log = require('@software-factory/shared/logger');
   let seen = null;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/ate/sa/a1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
     runner: async () => { seen = log.currentContext(); return { finalText: 'ok', messages: [] }; },
     jwks: jwksUnused,
   });
@@ -371,7 +378,7 @@ test('substrate-actor: reports usage to the caller and never meters locally', as
   // what triggers metering in harnesses/contract.js).
   let seen = null;
   const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/ate/sa/a1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
     runner: async (opts) => {
       seen = opts;
       return {
@@ -401,7 +408,7 @@ test('substrate-actor: reports usage to the caller and never meters locally', as
 });
 
 test('substrate-actor: a run without usage reports null rather than fabricating a row', async () => {  const router = createSubstrateActorRouter({
-    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/ate/sa/a1' } }),
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
     runner: async () => ({ finalText: 'P', messages: [] }),
     jwks: jwksUnused,
   });
@@ -424,7 +431,8 @@ test('substrate-actor: real verifyActorJwt accepts a well-signed RS256 token', a
   const now = Math.floor(Date.now() / 1000);
   const token = signJwt({
     claims: {
-      sub: 'spiffe://cluster.local/ns/ate-demo/sa/actor-1',
+      sub: 'actor/tenant-a/actor-1',
+      iss: 'https://idp.ate-system.svc',
       aud: 'substrate-router',
       exp: now + 60,
       iat: now,
@@ -453,7 +461,7 @@ test('substrate-actor: real verifyActorJwt rejects a tampered signature', async 
   const { privateKey, jwk } = makeKeypair();
   const now = Math.floor(Date.now() / 1000);
   const token = signJwt({
-    claims: { sub: 'spiffe://cluster.local/x', aud: 'substrate-router', exp: now + 60 },
+    claims: { sub: 'actor/tenant-a/a1', iss: 'https://idp.ate-system.svc', aud: 'substrate-router', exp: now + 60 },
     keypair: { privateKey },
   });
   const [h, p] = token.split('.');
@@ -472,5 +480,113 @@ test('substrate-actor: real verifyActorJwt rejects a tampered signature', async 
     });
     assert.equal(res.status, 401);
     assert.match((await res.json()).error, /signature/);
+  } finally { server.close(); }
+});
+
+test('substrate-actor: an actor that cannot name its issuer serves nothing', async () => {
+  // SUBSTRATE_ACTOR_JWT_ISSUER has no code-side default, and the route must not
+  // invent one: a pod that does not know who signs its tokens cannot say who is calling.
+  const saved = process.env.SUBSTRATE_ACTOR_JWT_ISSUER;
+  delete process.env.SUBSTRATE_ACTOR_JWT_ISSUER;
+  try {
+    let ran = false;
+    const router = createSubstrateActorRouter({
+      verify: async () => { ran = true; return { valid: true, claims: { sub: 'actor/tenant-a/a1' } }; },
+      runner: async () => ({ finalText: 'never', messages: [] }),
+      jwks: jwksUnused,
+    });
+    const { server, url } = await startApp(router);
+    try {
+      const res = await fetch(`${url}/internal/plan/run`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'plan' }),
+      });
+      assert.equal(res.status, 503);
+      assert.equal((await res.json()).error, 'actor_issuer_unconfigured');
+      assert.equal(ran, false, 'an unconfigured issuer must not reach the verifier');
+    } finally { server.close(); }
+  } finally {
+    process.env.SUBSTRATE_ACTOR_JWT_ISSUER = saved;
+  }
+});
+
+test('substrate-actor: a token minted for another atespace is refused', async () => {
+  // The signature says the control plane minted this; only `sub` says whose space
+  // it was minted IN. Without the binding, a legitimately minted tenant-b actor
+  // runs against this pod's settings — the same defect the organizationId bind
+  // closes from the other side.
+  let ran = false;
+  const router = createSubstrateActorRouter({
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-b/actor-1' } }),
+    runner: async () => { ran = true; return { finalText: 'never', messages: [] }; },
+    jwks: jwksUnused,
+    resolveAtespace: atespaceResolverFor('tenant-a'),
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      body: authorizedOrgBody('org-a'),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error, 'actor_atespace_mismatch');
+    assert.equal(ran, false);
+  } finally { server.close(); }
+});
+
+test('substrate-actor: a subject that is not an actor subject is refused', async () => {
+  // The shape the retired trust-domain row used to accept as a matter of course
+  // (a SPIFFE ID) is now the shape that must fail: nothing mints it for an actor.
+  let ran = false;
+  const router = createSubstrateActorRouter({
+    verify: async () => ({ valid: true, claims: { sub: 'spiffe://cluster.local/ns/tenant-a/sa/actor-1' } }),
+    runner: async () => { ran = true; return { finalText: 'never', messages: [] }; },
+    jwks: jwksUnused,
+    resolveAtespace: atespaceResolverFor('tenant-a'),
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'plan' }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error, 'actor_subject_unexpected');
+    assert.equal(ran, false);
+  } finally { server.close(); }
+});
+
+test('substrate-actor: the real verifier rejects a well-signed token from another issuer', async () => {
+  // The key is this install's, so everything the signature can prove passes; the only
+  // thing separating this from an accepted run is which control plane signed it.
+  const { privateKey, jwk } = makeKeypair();
+  const now = Math.floor(Date.now() / 1000);
+  const token = signJwt({
+    claims: {
+      sub: 'actor/tenant-a/actor-1',
+      iss: 'https://idp.other-cluster.svc',
+      aud: 'substrate-router',
+      exp: now + 60,
+      iat: now,
+    },
+    keypair: { privateKey },
+  });
+  const router = createSubstrateActorRouter({
+    verify: require('@software-factory/shared/agent/substrate-runner').verifyActorJwt,
+    runner: async () => ({ finalText: 'never', messages: [] }),
+    jwks: async () => ({ keys: [jwk] }),
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'plan' }),
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error, 'issuer_mismatch');
   } finally { server.close(); }
 });

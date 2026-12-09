@@ -74,9 +74,13 @@ the credentials namespace. Two pieces do this:
    prefix) — the return value never contains a raw value. It throws if no
    `applyManifest` seam is injected (so a misconfigured deploy fails closed).
 
-Actor identity: `mintActorJwt` (audience-scoped, expiring), verified against the
-`ate-idp-server` JWKS in `verifyActorJwt` (malformed / expired /
-audience_mismatch / trust_domain_mismatch).
+Actor identity: `mintActorJwt` (audience-scoped, expiring), verified in
+`verifyActorJwt` against the `ate-idp-server` JWKS — the rejection names are
+malformed / expired / `audience_mismatch` / `issuer_mismatch` /
+`actor_subject_unexpected`. `sub` is what the control plane mints
+(`actor/<atespace>/<name>`, `cmd/ateapi/internal/controlapi/actor.go:592`), and the
+route binds that atespace to the space the ActorTemplate was created for, so a
+verified token from a neighbouring tenant cannot run here.
 
 ### 3.1 Two egress boundaries, and which one owns a key
 
@@ -657,8 +661,20 @@ by `packages/shared-core/src/agent/registry/agent-crset.js` and committed as
 |---|---|
 | `SUBSTRATE_ACTOR_MODE=true` | Mounts the `/internal/plan/run` route; a normal orchestrator deployment does not register it. |
 | `SUBSTRATE_JWKS_URL=https://<ate-idp-server>/jwks.json` | Required. Without it the route returns 503 and refuses every request. |
-| `SUBSTRATE_ACTOR_JWT_AUDIENCE` | Defaults to `substrate-router`; must match the `aud` the runner mints. |
-| `SUBSTRATE_TRUST_DOMAIN` | Defaults to `cluster.local`; the SPIFFE trust domain the router forwards under. |
+| `SUBSTRATE_ACTOR_JWT_AUDIENCE` | Terraform default `substrate-router`; must match the `aud` the runner mints. Required: there is no code-side fallback. |
+| `SUBSTRATE_ACTOR_JWT_ISSUER` | Terraform default `https://idp.ate-system.svc`, the `iss` claim ate-idp-server stamps (`installdefaults.ActorJWTIssuer`). Required, and the route answers `503 actor_issuer_unconfigured` without it. |
+
+`SUBSTRATE_ACTOR_JWT_ISSUER` replaced a name that used to be
+`SUBSTRATE_TRUST_DOMAIN`, described as the SPIFFE trust domain an actor token is
+checked against. No actor token carries a SPIFFE ID: `actor.go:592` mints
+`sub = actor/<atespace>/<name>`, `installdefaults.AteletTrustDomain`
+(`cluster.local`) is the domain of the **platform Pod** certificates — what
+`SUBSTRATE_INGRESS_SPIFFE_IDS` above legitimately names — and the actor
+**certificate** SAN domain is `substrate-actor.local`
+(`internal/resources/spiffe.go`). So the row was unfalsifiable, and a `cluster.local`
+default read as a chosen value. What the token does carry is `iss`, so the deployment
+declares that instead, and the atespace the retired row purported to bind comes from
+`sub`.
 
 ## 7. CI
 

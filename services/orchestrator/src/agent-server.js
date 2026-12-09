@@ -28,7 +28,8 @@ const {
 const app = express();
 
 // Substrate actor mode: mounted only when this process is running as an actor
-// (SUBSTRATE_ACTOR_MODE=true + SUBSTRATE_JWKS_URL + SUBSTRATE_ACTOR_JWT_AUDIENCE).
+// (SUBSTRATE_ACTOR_MODE=true + SUBSTRATE_JWKS_URL + SUBSTRATE_ACTOR_JWT_AUDIENCE +
+// SUBSTRATE_ACTOR_JWT_ISSUER).
 // The route owns its own actor-JWT check and JSON parser and bypasses gateway auth —
 // inside the actor there is no gateway; the atenet-router already forwarded by
 // `ate-target-actor`.

@@ -418,6 +418,36 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful
   install — the only moment the evidence is wanted — a clean plan skipped them
   unconditionally. They now also run when `velero_backup_preflight` is set.
+- **The actor run route could never accept an actor.** `verifyActorJwt` required
+  `sub` to start with `spiffe://<trustDomain>/`, with `trustDomain` defaulting to
+  `cluster.local` — a value `SUBSTRATE_TRUST_DOMAIN` / `substrate_trust_domain` asked
+  an operator to choose for a string no actor token ever carries. Upstream mints the
+  subject as `actor/<atespace>/<name>`
+  (`cmd/ateapi/internal/controlapi/actor.go:592`, identical at v1.0.0 and v1.0.1), and
+  `cluster.local` is the domain of the **platform** Pod certificates
+  (`installdefaults.AteletTrustDomain`, which is what
+  `atenet-router --ingress-allowed-spiffe-ids` legitimately names); the actor
+  *certificate* SAN domain is a third value (`internal/resources/spiffe.go` →
+  `substrate-actor.local`). So every real token was a `401`, the row was unfalsifiable
+  rather than strict, and the repo's own fixtures had encoded the fiction — 14 SPIFFE
+  subjects in `substrate-actor.test.js` standing in for a shape production never
+  produces. It is replaced by what the token actually says: `parseActorSubject`
+  requires the actor kind with a non-empty atespace and name, and the route binds that
+  atespace to the space the ActorTemplate was created for — so the check the retired
+  row pretended to make (which tenant is calling) is now genuinely made, from the
+  control plane's own words rather than the request body. Trust anchoring moves to
+  `iss`: `SUBSTRATE_ACTOR_JWT_ISSUER` / `substrate_actor_jwt_issuer` (Terraform default
+  `https://idp.ate-system.svc`, which both this fleet's clusters run today — measured
+  from the live `ate-idp-server --issuer` arg on GKE and kind). Neither name has a
+  code-side fallback any more, so the mount gate, `actorModeFault`, the ActorTemplate
+  forwarding and the route's 503 all speak the issuer alongside the audience: an
+  unset variable closes the route instead of accepting tokens from a control plane
+  nobody chose. Actor mode is currently dark in the fleet (`gh variable list` has no
+  `SUBSTRATE_ACTOR_MODE` / `SUBSTRATE_ACTOR_MEMBER`), so the rename ships with nothing
+  to migrate. `substrate-runner.test.js` (37) and `substrate-actor.test.js` (21) pin
+  the new grammar — including that the old SPIFFE shape and a sibling
+  `worker-for-actor/…` subject are both refused — and each of the four new behaviours
+  fails when its guard is removed.
 
 ### Changed
 

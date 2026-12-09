@@ -352,7 +352,7 @@ gh variable set SUBSTRATE_ACTOR_MEMBER       --body "serviceAccount:substrate-ac
 ```
 
 Names whose Terraform default is already a real value (`substrate_worker_pool`,
-`substrate_actor_jwt_audience`, `substrate_trust_domain`, `substrate_timeout_ms`,
+`substrate_actor_jwt_audience`, `substrate_actor_jwt_issuer`, `substrate_timeout_ms`,
 `substrate_actor_ttl_ms`) are appended only when the repo variable is set: an
 empty `-var` would override the default with `""`, which beats both Terraform and
 an operator's org settings — the same reason `substrate.tf` omits a key rather
