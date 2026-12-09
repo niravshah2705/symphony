@@ -203,6 +203,16 @@ outbound call.
 
   Never write a *fifth* place for a key: a credential that lives in both
   `substrate-credentials` and the vault has two rotation paths and one audit gap.
+- **The Substrate ingress front is public by design, and does not need to be:**
+  `substrate.tf:309-388` reserves `substrate-ip` as an EXTERNAL address and pins it
+  through `EnvoyProxy.substrate-proxy-config`, so `envoy-<ns>-<gateway>-<hash>` showing a
+  public `EXTERNAL-IP` is the intent, not drift. Nothing outside the VPC dials it — the
+  actor data plane has one call site (`dispatchActorPrompt`,
+  `packages/shared-core/src/agent/substrate-runner.js:159`), no browser and no actor
+  resolves it — while the ateapi route sharing that front is unauthenticated. The design,
+  the DNS-01 prerequisites and the two-apply sequence are in
+  [`docs/SUBSTRATE_INTERNAL_FRONT.md`](./docs/SUBSTRATE_INTERNAL_FRONT.md); the address
+  fields that would need changing are immutable, so it is never a one-apply edit.
 - **Egress decision records:** the sidecar writes exactly one structured decision
   per request — `{prefix, upstreamHost, orgId, decision, statusClass, latencyMs,
   method}` in `services/proxy/src/proxy.js` — and that line is what the
