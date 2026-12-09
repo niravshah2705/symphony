@@ -6,6 +6,19 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ## 2026-12-10
 
+### Fixed
+
+- **The kagent root's line-numbered `deploy.yml` cites pointed at the wrong lines, and CI caught it.**
+  Collapsing `gke_reconcile`'s three triplicated bounds blocks into one `read_bounds` function grew
+  `.github/workflows/deploy.yml` by 17 lines from line 1212 down, so every hardcoded cite below that
+  point moved with it — and `deploy/gcp/kagent-infra.test.js`'s drift test, which exists to catch
+  exactly that, failed on `deploy.yml:1393-1396`. Renumbered the two windows that test pins
+  (1393-1396 → 1410-1413, 1447-1460 → 1464-1477) and every prose cite naming them
+  (`terraform-kagent/APPLY.md`, `README.md`, `outputs.tf`, `variables.tf`,
+  `docs/KAGENT_LOCAL_TO_GKE.md`, and the `deploy.yml` operator summary itself), plus
+  `versions.tf`'s 1402-1413 → 1419-1430 and `outputs.tf`'s 2706-2707 → 2723-2724 — each new number
+  taken from a verbatim match of the old window's text, not from the +17 arithmetic. Also removed a
+  line cite in `substrate-pool-bounds.test.js` that had never pointed at the step it described.
 ### Added
 
 - **Per-project-key blocking in the wallet-block worker**

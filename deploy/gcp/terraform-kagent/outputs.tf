@@ -9,7 +9,7 @@
 # this repository, and that is the convention rather than an omission — the sibling
 # roots are wired by reading `terraform output -raw <name>` and setting a GitHub
 # repository variable (../terraform-litellm/outputs.tf:34-40 states the rule, and
-# .github/workflows/deploy.yml:2706-2707 states it for CI). APPLY.md §7 names the two
+# .github/workflows/deploy.yml:2723-2724 states it for CI). APPLY.md §7 names the two
 # values that hop that way for kagent.
 # ---------------------------------------------------------------------------
 

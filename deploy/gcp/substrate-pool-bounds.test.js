@@ -83,8 +83,8 @@ const NO_AUTOSCALER = { initialNodeCount: 1 };
 /**
  * Runs the deploy.yml bounds step with a gcloud shim that answers
  * `container node-pools describe <pool>` from a fixture map, and returns what it wrote to
- * $GITHUB_OUTPUT plus its stdout. `overrides` is the step env (deploy.yml:1119 style:
- * SUBSTRATE_NODE_POOL is unset unless SUBSTRATE_ENABLED names a pool).
+ * $GITHUB_OUTPUT plus its stdout. `overrides` replaces one entry of that env — pass
+ * `SUBSTRATE_NODE_POOL: ''` for the step's behaviour when the repository variable is unset.
  */
 function runBoundsStep(pools, overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'substrate-pool-bounds-'));
