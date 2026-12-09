@@ -4090,7 +4090,7 @@ jobs:
             echo "  the app's \`kagent-workflow-publisher\` Role. It binds per TENANT atespace"
             echo "  (\`local.tenants\`, plus \`var.kagent_publisher_namespaces\` — which this workflow"
             echo "  composes from SUBSTRATE_ATESPACE_BY_ORG and the repository variable"
-            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1393-1396). If the app publishes into"
+            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1410-1413). If the app publishes into"
             echo "  THIS namespace, add \`$KA_NAMESPACE\` to that REPOSITORY VARIABLE — never by a"
             echo "  hand apply in that root: the next untargeted merge then plans a delete of those"
             echo "  Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547)."

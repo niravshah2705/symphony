@@ -578,8 +578,8 @@ test('the line-numbered cites in other files still point where this root says th
   const gkeReadmeLines = lines(gkeReadme);
   assert.match(window(gkeReadmeLines, 203, 210), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:203-210 is the objection this root answers');
   const deployLines = lines(deploy);
-  assert.match(window(deployLines, 1393, 1396), /kagent_publisher_namespaces=\$KAGENT_SPACES/, 'deploy.yml:1393-1396 must stay the publisher-list composition');
-  assert.match(window(deployLines, 1447, 1460), /Block a destroying apply/, 'deploy.yml:1447-1460 must stay the gke_reconcile destroy gate');
+  assert.match(window(deployLines, 1410, 1413), /kagent_publisher_namespaces=\$KAGENT_SPACES/, 'deploy.yml:1410-1413 must stay the publisher-list composition');
+  assert.match(window(deployLines, 1464, 1477), /Block a destroying apply/, 'deploy.yml:1464-1477 must stay the gke_reconcile destroy gate');
   const obsLines = lines(obsVariables);
   assert.match(window(obsLines, 336, 340), /variable "kagent_namespace"/, 'terraform-observability/variables.tf:336-340 must stay that variable');
 });
