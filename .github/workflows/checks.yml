@@ -21,6 +21,11 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+          # Both workspace roots, because the job installs both: caching only the root
+          # lockfile means `npm ci --prefix fleet-local` downloads from scratch on every PR.
+          cache-dependency-path: |
+            package-lock.json
+            fleet-local/package-lock.json
       - run: npm ci
       # Pass explicit *.test.* globs, not bare source dirs: on Node 24 `node
       # --test <dir>` runs the directory as an entry module (globbing was the
@@ -39,6 +44,14 @@ jobs:
           "services/billing/src/**/*.test.js"
           "deploy/gcp/**/*.test.js"
           "secrets/*.test.mjs"
+      # fleet-local is a SEPARATE npm workspace root, so the `npm ci` above installs none
+      # of it and nothing on a PR compiles the TypeScript control plane. Its only compile
+      # was the `build fleet-bff` Docker job, which runs on push: main — PR #510 merged
+      # with an unimported symbol in src/server.ts and every required check stayed green.
+      # Steps here rather than a new job, because a new job is not a required check and
+      # would report a red light nobody has to answer.
+      - run: npm ci --prefix fleet-local
+      - run: npm --prefix fleet-local run build -w @fleet-local/control-plane
 
   e2e:
     name: Playwright E2E

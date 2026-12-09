@@ -183,6 +183,19 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The wallet gate's registration shipped without its imports**, so `main` did not
+  compile. PR #510 added `if (servesUsageGate(config.role)) await app.register(usageGateRoutes)`
+  to `fleet-local/apps/control-plane/src/server.ts` and imported neither symbol. The merge
+  was green: `node --test` strips TypeScript instead of checking it, no test imports
+  `server.ts` (it self-starts at module scope), and `fleet-local` is a separate npm workspace
+  root — so the `npm ci` in the PR checks installs none of it. The first thing that compiled
+  the file was the `build fleet-bff` Docker job, which runs on `push: main`. Two changes
+  close it from both ends: `usage-gate.test.ts` now asserts the two import lines exist, and
+  `Checks → Node unit tests` runs `npm ci --prefix fleet-local` plus
+  `npm run build -w @fleet-local/control-plane`, as steps in the existing required job rather
+  than a new one, because a new job is not a required check and would report a red light
+  nobody has to answer.
+
 - **The front's EnvoyProxy named its static address twice, and GKE spent nine minutes
   deciding which one to believe.** `substrate.tf`'s `envoyService` set
   `loadBalancerIP` (the address *value*) *and* `networking.gke.io/load-balancer-ip-addresses`

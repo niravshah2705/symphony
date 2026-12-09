@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import type { TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { config } from '../src/config.ts';
@@ -288,4 +289,21 @@ test('the unsplit role answers the wallet read and still refuses cluster-exec', 
     payload: { cmd: 'kubectl', args: ['get', 'pods'] },
   })).statusCode, 404, 'mounting the gate must not widen role=all to helm/kubectl');
   assert.ok(dialed.length, 'the read reached Flexprice, so the 200 is a verdict and not a stub');
+});
+
+test('the file that registers the gate also imports it', () => {
+  // The failure this pins shipped in #510 and was invisible to every check on the PR:
+  // server.ts called servesUsageGate(config.role) and registered usageGateRoutes while
+  // importing neither. `node --test` strips types rather than checking them, and nothing
+  // imports server.ts because it self-starts at module scope, so the first thing to notice
+  // was tsc inside the build fleet-bff Docker job — running on push to main, after merge.
+  const server = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
+  assert.match(
+    server,
+    /^import \{[^}]*\bservesUsageGate\b[^}]*\} from '\.\/roles\.ts';/m,
+    'the role predicate has to be imported, not merely assumed');
+  assert.match(
+    server,
+    /^import \{[^}]*\busageGateRoutes\b[^}]*\} from '\.\/routes\/internal\.ts';/m,
+    'and so does the plugin it registers');
 });
