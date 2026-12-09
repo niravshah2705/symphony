@@ -19,8 +19,25 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   `versions.tf`'s 1402-1413 → 1419-1430 and `outputs.tf`'s 2706-2707 → 2723-2724 — each new number
   taken from a verbatim match of the old window's text, not from the +17 arithmetic. Also removed a
   line cite in `substrate-pool-bounds.test.js` that had never pointed at the step it described.
+
 ### Added
 
+- **`fleet-local/scripts/onboard-sample-tenant.sh`** creates a sample tenant end to end and then
+  proves it answers. The SPA wizard already runs the same 10-step DAG, but nothing re-ran it after a
+  cluster rebuild, and a green run is not the same claim as a working harness: a tenant whose
+  ModelConfig points at a dead upstream has ten `done` rows and a failing first chat. So the script
+  preflights the workloads the tenant is about to depend on, mints a session cookie with the
+  cluster's own `FLEET_SESSION_SECRET` (the `app.fleet.dev` front is oauth2-proxy OIDC, which a script
+  cannot sit through), creates the org, drives `POST /onboard` while polling the durable step rows,
+  and verifies each system's own view — WorkerPool, tenant Secret, kagent `Agent` Ready, LiteLLM team,
+  Flexprice customer, BFF project row — with the load-bearing one being a `mock-gpt` chat **spent with
+  the tenant's LiteLLM key**, which must come back as `mock reply` from the `llm-mock` Deployment.
+  `--status <orgId>` is the read-only half (step table plus the same verify block, off the rows), and
+  two things it asserts were the reason the checks existed: `kubectl exec` has no `-e`, so the fleet
+  database is reached by resolving the `FLEET_DATABASE_URL` host through its ExternalName hop to a pod
+  that has `psql`, and every Flexprice `/v1` read needs `X-Environment-ID` alongside `x-api-key`
+  (`clients/flexprice.ts:5-6`) or it answers 403 *Invalid or inaccessible environment* for a customer
+  the `flexprice` step just created.
 - **Per-project-key blocking in the wallet-block worker**
   `services/flexprice-litellm-sync`: a stop now blocks **every active key of every project team**
   of the org, not only the team row, and lifts the ones it authored on a recharge. The team block was
