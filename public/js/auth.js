@@ -48,8 +48,8 @@ let authState = Object.freeze({
   // the gateway echoes `x-ai-fleet-deprecated: true` back on the request.
   deprecatedUiEnabled: false,
   // To-be-released pages opt-in (Call Recorder, Projects, Organization,
-  // Analytics, Cost, Usage, Troubleshooting, Settings). Off unless the gateway
-  // echoes `x-ai-fleet-to-bereleased: true` back on the request.
+  // Analytics, Cost, Usage, Troubleshooting, Settings, Fleet). Off unless the
+  // gateway echoes `x-ai-fleet-to-bereleased: true` back on the request.
   toBeReleasedUiEnabled: false,
 });
 

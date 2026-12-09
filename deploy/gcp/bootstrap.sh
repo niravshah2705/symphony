@@ -37,7 +37,14 @@
 #   STREAM_TOKEN_SECRET (auto-generated if unset),
 #   IDENTITY_HASH_PEPPER (auto-generated if unset),
 #   EMAIL_SMTP_USER, EMAIL_SMTP_PASSWORD, EMAIL_SMTP_HOST, EMAIL_SMTP_PORT,
-#   EMAIL_SMTP_SECURE, EMAIL_SMTP_REQUIRE_TLS, EMAIL_FROM, EMAIL_PUBLIC_APP_URL.
+#   EMAIL_SMTP_SECURE, EMAIL_SMTP_REQUIRE_TLS, EMAIL_FROM, EMAIL_PUBLIC_APP_URL,
+#   FLEET_BFF_SERVICE_NAME (fleet-bff) / FLEET_BFF_PUBLIC_ORIGIN (the edge's run.app URL,
+#   derived from the service name, project number and region) / FLEET_BFF_ALLOWED_ORIGINS
+#   (JSON array; derived from SPA_ORIGIN + FIREBASE_CUSTOM_DOMAIN) / FLEET_BFF_URLS /
+#   FLEET_BFF_AUTH_PROJECT_ID / FLEET_BFF_GOOGLE_CLIENT_ID / VPC_NETWORK (default) /
+#   VPC_SUBNET (substrate-subnet) / INTERNAL_FRONTS_ENABLED (false) / INTERNAL_DNS_ENABLED
+#   (false) — all for the hosted fleet edge, which stays dark (FLEET_BFF_ENABLED=false); see
+#   "Hosted fleet edge" in docs/GCP_DEPLOY.md.
 set -euo pipefail
 
 : "${PROJECT_ID:?set PROJECT_ID}"
@@ -71,6 +78,13 @@ if { [ -n "${EMAIL_SMTP_USER:-}" ] && [ -z "${EMAIL_SMTP_PASSWORD:-}" ]; } || \
 fi
 
 log() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
+
+# A CORS origin, in the one shape both the gateway and fleet_bff_allowed_origins accept:
+# scheme + host (+ port), no path. Firebase hands out custom domains bare, so accept both.
+fleet_origin_host() {
+  local host="${1#*://}"
+  printf 'https://%s' "${host%%/*}"
+}
 
 PROJNUM="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 [ -n "$PROJNUM" ] || { echo "Cannot read project $PROJECT_ID — does it exist and are you authenticated?"; exit 1; }
@@ -231,6 +245,33 @@ if [ "$EMAIL_SMTP_USER_READY" != "$EMAIL_SMTP_PASSWORD_READY" ]; then
 fi
 [ "$EMAIL_SMTP_USER_READY" = true ] && EMAIL_SMTP_AUTH_ENABLED=true
 
+# --- 6b. Hosted fleet edge (deploy/gcp/terraform/fleet_bff_service.tf) --------
+# Derive the edge's repo variables here so both branches of section 7 report the same
+# values. Dark by design: FLEET_BFF_ENABLED stays false, so every value below is
+# staged and unread until an operator flips it (docs/GCP_DEPLOY.md).
+FLEET_BFF_SERVICE_NAME="${FLEET_BFF_SERVICE_NAME:-fleet-bff}"
+FLEET_BFF_PUBLIC_ORIGIN="${FLEET_BFF_PUBLIC_ORIGIN:-https://${FLEET_BFF_SERVICE_NAME}-${PROJNUM}.${REGION}.run.app}"
+FLEET_BFF_PUBLIC_ORIGIN="${FLEET_BFF_PUBLIC_ORIGIN%/}"
+if ! [[ "$FLEET_BFF_PUBLIC_ORIGIN" =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+  echo "ERROR: FLEET_BFF_PUBLIC_ORIGIN must be an HTTPS origin with no path (fleet_bff_public_origin validation): $FLEET_BFF_PUBLIC_ORIGIN" >&2
+  exit 1
+fi
+edge_origins="\"$(fleet_origin_host "$SPA_ORIGIN")\""
+[ -n "${FIREBASE_CUSTOM_DOMAIN:-}" ] && edge_origins="${edge_origins},\"$(fleet_origin_host "$FIREBASE_CUSTOM_DOMAIN")\""
+FLEET_BFF_ALLOWED_ORIGINS="${FLEET_BFF_ALLOWED_ORIGINS:-[${edge_origins}]}"
+# FLEET_BFF_URLS has no default here on purpose: every value is an address this script cannot
+# observe (the delegate the edge dials is the Cloud Run provisioner on one stack and the
+# internal front http://provisioner.fleet.internal:8080 on another), and fleet_bff_service.tf
+# refuses to plan an enabled edge with FLEET_PROVISIONER_URL empty. Forwarded only if named.
+FLEET_BFF_AUTH_PROJECT_ID="${FLEET_BFF_AUTH_PROJECT_ID:-$PROJECT_ID}"
+VPC_NETWORK="${VPC_NETWORK:-default}"
+VPC_SUBNET="${VPC_SUBNET:-substrate-subnet}"
+# Staged false and left false: each front is an L4 internal load balancer plus a reserved VIP,
+# and the DNS switch is a private zone on the VPC. Both match the roots' own defaults, so
+# writing them makes the switch visible in the repo instead of absent from it.
+INTERNAL_FRONTS_ENABLED="${INTERNAL_FRONTS_ENABLED:-false}"
+INTERNAL_DNS_ENABLED="${INTERNAL_DNS_ENABLED:-false}"
+
 # --- 7. GitHub repo secrets + variables -------------------------------------
 if command -v gh >/dev/null 2>&1; then
   log "GitHub repo secrets + variables (${REPO})"
@@ -260,6 +301,20 @@ if command -v gh >/dev/null 2>&1; then
   [ -n "${FIREBASE_ALLOWED_DOMAIN:-}" ] && gh variable set FIREBASE_ALLOWED_DOMAIN --repo "$REPO" --body "$FIREBASE_ALLOWED_DOMAIN" || true
   [ -n "${FIREBASE_CUSTOM_DOMAIN:-}" ] && gh variable set FIREBASE_CUSTOM_DOMAIN --repo "$REPO" --body "$FIREBASE_CUSTOM_DOMAIN" || true
   [ -n "${MARKETING_CUSTOM_DOMAIN:-}" ] && gh variable set MARKETING_CUSTOM_DOMAIN --repo "$REPO" --body "$MARKETING_CUSTOM_DOMAIN" || true
+
+  log "GitHub repo variables — hosted fleet edge (dark)"
+  gh variable set FLEET_BFF_ENABLED           --repo "$REPO" --body "false"
+  gh variable set FLEET_BFF_SERVICE_NAME      --repo "$REPO" --body "$FLEET_BFF_SERVICE_NAME"
+  gh variable set FLEET_BFF_PUBLIC_ORIGIN     --repo "$REPO" --body "$FLEET_BFF_PUBLIC_ORIGIN"
+  gh variable set FLEET_BFF_ALLOWED_ORIGINS   --repo "$REPO" --body "$FLEET_BFF_ALLOWED_ORIGINS"
+  gh variable set FLEET_BFF_AUTH_PROJECT_ID   --repo "$REPO" --body "$FLEET_BFF_AUTH_PROJECT_ID"
+  [ -n "${FLEET_BFF_URLS:-}" ] && gh variable set FLEET_BFF_URLS --repo "$REPO" --body "$FLEET_BFF_URLS" || true
+  gh variable set VPC_NETWORK                 --repo "$REPO" --body "$VPC_NETWORK"
+  gh variable set VPC_SUBNET                  --repo "$REPO" --body "$VPC_SUBNET"
+  [ -n "${FLEET_BFF_GOOGLE_CLIENT_ID:-}" ] && gh variable set FLEET_BFF_GOOGLE_CLIENT_ID --repo "$REPO" --body "$FLEET_BFF_GOOGLE_CLIENT_ID" || true
+  gh variable set INTERNAL_FRONTS_ENABLED     --repo "$REPO" --body "$INTERNAL_FRONTS_ENABLED"
+  gh variable set INTERNAL_DNS_ENABLED        --repo "$REPO" --body "$INTERNAL_DNS_ENABLED"
+  echo "  edge origin: $FLEET_BFF_PUBLIC_ORIGIN (enable with gh variable set FLEET_BFF_ENABLED --repo $REPO --body true)"
   echo "  set (FIREBASE_API_KEY is NOT needed — Terraform derives it from the web app)"
 else
   log "gh CLI not found — set these repo secrets/variables manually"
@@ -269,6 +324,11 @@ else
   echo "        TF_STATE_BUCKET=$TF_STATE_BUCKET FIRESTORE_LOCATION=$FIRESTORE_LOCATION SPA_ORIGIN=$SPA_ORIGIN FIREBASE_CUSTOM_DOMAIN=$FIREBASE_CUSTOM_DOMAIN MARKETING_CUSTOM_DOMAIN=$MARKETING_CUSTOM_DOMAIN"
   [ -n "$GOOGLE_ANALYTICS_MEASUREMENT_ID" ] && echo "        GOOGLE_ANALYTICS_MEASUREMENT_ID=$GOOGLE_ANALYTICS_MEASUREMENT_ID"
   echo "        EMAIL_SMTP_AUTH_ENABLED=$EMAIL_SMTP_AUTH_ENABLED EMAIL_PUBLIC_APP_URL=$EMAIL_PUBLIC_APP_URL"
+  echo "        FLEET_BFF_ENABLED=false FLEET_BFF_SERVICE_NAME=$FLEET_BFF_SERVICE_NAME FLEET_BFF_PUBLIC_ORIGIN=$FLEET_BFF_PUBLIC_ORIGIN"
+  echo "        FLEET_BFF_ALLOWED_ORIGINS=$FLEET_BFF_ALLOWED_ORIGINS FLEET_BFF_AUTH_PROJECT_ID=$FLEET_BFF_AUTH_PROJECT_ID"
+  [ -n "${FLEET_BFF_URLS:-}" ] && echo "        FLEET_BFF_URLS=$FLEET_BFF_URLS"
+  echo "        VPC_NETWORK=$VPC_NETWORK VPC_SUBNET=$VPC_SUBNET"
+  echo "        INTERNAL_FRONTS_ENABLED=$INTERNAL_FRONTS_ENABLED INTERNAL_DNS_ENABLED=$INTERNAL_DNS_ENABLED"
 fi
 
 # --- 8. Import seeded secrets into TF state (so first `git push` applies clean)
@@ -320,5 +380,10 @@ THREE manual steps remain:
 
 Then deploy: push to main. For the FIRST run, trigger it with all images built:
   gh workflow run deploy.yml -f deploy_all=true --repo ${REPO}
+
+The hosted fleet edge is staged but DARK (FLEET_BFF_ENABLED=false, plus
+INTERNAL_FRONTS_ENABLED=false / INTERNAL_DNS_ENABLED=false, origin
+${FLEET_BFF_PUBLIC_ORIGIN}); enabling it is an operator decision with its own
+preconditions — see "Hosted fleet edge" in docs/GCP_DEPLOY.md.
 ────────────────────────────────────────────────────────────────────────────
 EOF
