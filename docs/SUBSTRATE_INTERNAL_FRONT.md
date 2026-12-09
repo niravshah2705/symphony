@@ -39,7 +39,7 @@ repo: the annotation takes the address **name** while the deprecated `loadBalanc
 validates against an address-name regex. An IP literal there produces a green apply, no forwarding rule,
 `EXTERNAL-IP <pending>`, and a Gateway that says `AddressNotAssigned` while DNS, the certificate and every
 pod read healthy. That whole failure mode is pinned by
-`deploy/gcp/substrate-ingress-config.test.js:5-25`, and any edit here must keep both halves of that test
+`deploy/gcp/substrate-ingress-config.test.js` (the header and the two `FRONTS` assertions), and any edit here must keep both halves of that test
 green.
 
 ## Who dials it — and who does not
@@ -354,7 +354,7 @@ DNS-01 issuer**, and Step 0's probe reaches it by name over TLS:
    `curl -sS -X POST https://substrate.archagentix.com/internal/plan/run` → an application 401/400, not a
    connection error (proves TLS + `substrate-actors` route + `atenet-router:8444` backend resolution); and a
    gRPC `ListActors` to `/substrate.ateapi.v1.Control/ListActors` with the minted bearer
-   (`audience api.ate-system.svc`, see `substrate-ingress-config.test.js:118-129`) reaching `api:443`.
+   (`audience api.ate-system.svc`, see the "one value in three files" test in `substrate-ingress-config.test.js`) reaching `api:443`.
    Expect item 7's control-plane half to **still fail** until the `BackendTLSPolicy` gap in pending 2 is
    closed — a failure there is the known separate blocker, not a regression from this change.
 8. **Contract tests**: `node --test deploy/gcp/substrate-ingress-config.test.js

@@ -152,7 +152,9 @@ resource "kubectl_manifest" "fleet_envoy_proxy" {
               # the Service sits at EXTERNAL-IP <pending>, and the Gateway reports
               # Programmed=False / AddressNotAssigned while DNS, the certificate
               # and the pods all read healthy. Pinned by
-              # ../substrate-ingress-config.test.js:61-75.
+              # ../fleet-gke-infra.test.js; the same assertion for the substrate,
+              # agentgateway and flexprice fronts lives in
+              # ../substrate-ingress-config.test.js's FRONTS table.
               "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.fleet_ip[0].name
             }
           }

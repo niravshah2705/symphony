@@ -142,7 +142,15 @@ resource "kubectl_manifest" "flexprice_envoy_proxy" {
             loadBalancerIP        = google_compute_address.flexprice_ip[0].address
             externalTrafficPolicy = "Local"
             annotations = {
-              "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.flexprice_ip[0].address
+              # The address NAME, never its value. The two adjacent fields want
+              # DIFFERENT forms of the same address: GKE passes this string into
+              # the forwarding rule's `address` field, which validates against an
+              # address-name regex, so an IP literal is a 400 — no forwarding rule,
+              # the Service sits at `EXTERNAL-IP <pending>`, and the Gateway reports
+              # Programmed=False / AddressNotAssigned while the apply, DNS, the
+              # certificate and every pod read healthy. Pinned by
+              # ../substrate-ingress-config.test.js for all three public fronts.
+              "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.flexprice_ip[0].name
             }
           }
         }

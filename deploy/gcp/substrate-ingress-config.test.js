@@ -1,6 +1,7 @@
 'use strict';
 
-// Contract test for the substrate / agentgateway public fronts.
+// Contract test for every public front in the repo: substrate, agentgateway,
+// flexprice.
 //
 // Two bugs lived here at once, and no existing check could see either one.
 //
@@ -23,6 +24,14 @@
 // `${service}.ate-system.svc`, so the Terraform default, ConfigMap
 // ate-api-authentication and the rotator's `--audience` are one value written
 // in three files. A half-change here trades a 404 for a 16 UNAUTHENTICATED.
+//
+// The reason a third front is in this list rather than in its own root's test:
+// `terraform-flexprice/front.tf` copied the substrate shape including this
+// annotation, and copied it wrong — `.address` where the field wants `.name`.
+// Nothing noticed, because the flexprice root's own test pinned the Issuer, the
+// listeners and the sectionNames but not the bind, and the two fields look
+// interchangeable. A per-root test is a fresh chance to miss it; one table over
+// every front is the check that cannot.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -35,6 +44,7 @@ const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
 
 const substrateTf = read(GKE_DIR, 'substrate.tf');
 const agentgwTf = read(GKE_DIR, 'agentgateway.tf');
+const flexpriceFrontTf = read('deploy', 'gcp', 'terraform-flexprice', 'front.tf');
 const gkeVars = read(GKE_DIR, 'variables.tf');
 const rootTokenTf = read('deploy', 'gcp', 'terraform', 'substrate_token.tf');
 const rotateYml = read('.github', 'workflows', 'substrate-token-rotate.yml');
@@ -53,9 +63,14 @@ function tfDefault(name) {
 }
 
 // Each front, the address resource behind it, and the file that renders it.
+// New public fronts join this table; the two assertions below are written
+// against it precisely so a fourth root cannot repeat the first one's mistake.
+// An internal front is NOT a member here — it binds through a kubernetes_service
+// spec, and internal-fronts.test.js holds that pair.
 const FRONTS = [
   { label: 'substrate-ingress', source: substrateTf, address: 'substrate_ip' },
   { label: 'agentgateway front', source: agentgwTf, address: 'agentgateway_ip' },
+  { label: 'flexprice front', source: flexpriceFrontTf, address: 'flexprice_ip' },
 ];
 
 test('the static IP annotation is fed the address NAME, not its value', () => {
