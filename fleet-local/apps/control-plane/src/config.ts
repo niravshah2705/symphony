@@ -5,7 +5,6 @@
 import { BYO_RUNTIMES, byoDialsTenantLitellm, DIGEST_PIN, parseModelCatalog, withByoCatalog, withClaudeHitlCatalog, type ByoRuntime } from '@fleet-local/shared';
 import { MAX_MODEL_ID_LENGTH, SHARED_NAMESPACE } from './onboarding/names.ts';
 import type { ByoRuntimeSpec } from './onboarding/tenant-values.ts';
-import { parseRole, parseSweepMode } from './roles.ts';
 
 function req(name: string): string {
   const v = process.env[name];
@@ -109,26 +108,18 @@ export const config = {
   publicOrigin: opt('PUBLIC_ORIGIN', 'https://app.fleet.dev'),
   spaRoot: opt('SPA_ROOT', ''),
 
-  // Which of the three shapes this process is (see roles.ts). `all` is today's behaviour,
-  // so an unset variable leaves a running deployment byte-identical to before.
-  role: parseRole(opt('FLEET_ROLE', 'all')),
-  // The in-cluster provisioner an `edge` delegates helm/kubectl to. Both default empty
-  // because only role=edge reads them, and it refuses to boot without them (bottom of this
-  // file) — discovering a missing delegate halfway through a tenant onboarding leaves a
-  // half-rendered release behind.
-  provisionerUrl: opt('FLEET_PROVISIONER_URL', ''),
-  provisionerToken: opt('FLEET_PROVISIONER_TOKEN', ''),
   // The wallet-allowance route's own bearer, read by the LiteLLM usage guardrail on every
-  // model call. It is a DIFFERENT secret on purpose: FLEET_PROVISIONER_TOKEN also opens
-  // /internal/cluster/exec, which runs kubectl and helm, and the caller here is a pod that
-  // model-generated code can reach — reusing it would hand every agent in the fleet the
-  // cluster-admin verbs that token carries. Empty is a valid, inert state: the route then
-  // refuses every caller rather than falling back to the provisioner token.
-  usageGateToken: opt('FLEET_USAGE_GATE_TOKEN', ''),
-  // A delegated call must outlast the `kubectl wait --timeout` it carries, or the edge
-  // aborts a helm upgrade that the provisioner goes on to succeed at — which is worse than
-  // a failure, because the release exists and the onboarding step reports that it does not.
-  provisionerTimeoutMs: Number(opt('FLEET_PROVISIONER_TIMEOUT_MS', '300000')),
+  // model call. Empty is a valid, inert state: the route then refuses every caller rather
+  // than falling back to anything else. It used to also be named for how it differed from
+  // FLEET_PROVISIONER_TOKEN, which opened the kubectl/helm exec route the retired fleet edge
+  // delegated to; the reason survives the caller — the guardrail pod is one model-generated
+  // code can reach, so this token must never gain cluster-admin verbs.
+  // `.trim()` because this value crosses a Secret and every path that writes one can add a
+  // trailing newline: `openssl rand -hex 32 | base64` encodes openssl's own, and the guardrail
+  // strips the file it reads (`open(...).read().strip()`). A 65-byte expectation against a
+  // 64-byte presentation is a 401 on every read, which fail_mode=open renders as a healthy
+  // fleet with no gate at all.
+  usageGateToken: opt('FLEET_USAGE_GATE_TOKEN', '').trim(),
 
   // fleet_control lives on the shared flexprice postgres (db created in P0).
   databaseUrl: req('FLEET_DATABASE_URL'),
@@ -136,16 +127,16 @@ export const config = {
   // Google ID-token verification (the Web client reused from the frontend).
   googleClientId: req('GOOGLE_CLIENT_ID'),
   googleIssuer: 'https://accounts.google.com',
-  // The GCP/Firebase project whose ID tokens the edge ALSO accepts. The platform
+  // The GCP/Firebase project whose ID tokens this service ALSO accepts. The platform
   // workspace (platform.archagentix.com) authenticates via Firebase and sends
-  // `Authorization: Bearer <firebase id token>`; a hosted edge surfaced as a platform
-  // page must accept it, not only a raw Google ID token. Empty keeps the whole Firebase
-  // verification path dead code, so role=all / kind is byte-identical to before.
+  // `Authorization: Bearer <firebase id token>`, so a page served from that project must be
+  // accepted here and not only a raw Google ID token. Empty keeps the whole Firebase
+  // verification path dead code, which is what kind runs.
   // It is an STS project id (issuer https://securetoken.google.com/<id>, audience <id>),
   // never the Firebase web config — hence FLEET_AUTH_PROJECT_ID, not a FIREBASE_* name.
   authProjectId: opt('FLEET_AUTH_PROJECT_ID', ''),
-  // Browser origins allowed to call this API cross-origin (the platform page dialing the
-  // edge on *.run.app). Empty ⇒ strictly same-origin, exactly as before: no CORS layer.
+  // Browser origins allowed to call this API cross-origin (a platform page on another host
+  // dialing it). Empty ⇒ strictly same-origin: no CORS layer.
   // This is a PUBLIC audience list, not a credential, so it is a plain env like
   // googleClientId rather than a mounted Secret.
   allowedOrigins: splitList(opt('FLEET_ALLOWED_ORIGINS', '')),
@@ -236,12 +227,6 @@ export const config = {
   // unitless on purpose so nobody reads it as a budget figure.
   budgetDuration: opt('DEFAULT_BUDGET_DURATION', '30d'),
   sweeperIntervalSeconds: Number(opt('SWEEPER_INTERVAL_SECONDS', '60')),
-  // Where the three sweeps live. `interval` (the default) keeps them as timers in this process,
-  // which is right for one instance; `job` moves them to Cloud Run Jobs started by Scheduler, and
-  // this process starts none. The switch is derived from a single Terraform variable — the
-  // schedule map — so interval and job cannot both be on, and an unset name here means today's
-  // behaviour rather than a silent mode change on a redeploy.
-  sweepMode: parseSweepMode(opt('FLEET_SWEEP_MODE', 'interval')),
   // P6 model catalog (id/label/litellm model per chat-selectable model).
   // Each BYO runtime appends itself only when its runtime image is configured.
   byo: byoRuntimes,
@@ -351,20 +336,6 @@ for (const model of config.modelCatalog) {
   }
 }
 
-// An edge with no delegate is a BFF that creates an org row and then cannot render it. Boot
-// refusal is the only honest failure: without it the first helm call throws mid-onboarding,
-// after the namespace and the tenant Secret already exist.
-if (config.role === 'edge' && (!config.provisionerUrl || config.provisionerToken.length < 32)) {
-  throw new Error(
-    'role=edge needs FLEET_PROVISIONER_URL and FLEET_PROVISIONER_TOKEN (at least 32 characters) — ' +
-      'without a delegate every cluster mutation fails halfway through onboarding, after the namespace exists',
-  );
-}
-// A delegated wait shorter than the kubectl --timeout it forwards is a step that reports
-// failure on work that then succeeds, so the floor is checked rather than assumed.
-if (config.role === 'edge' && config.provisionerTimeoutMs <= 150_000) {
-  throw new Error(`FLEET_PROVISIONER_TIMEOUT_MS must exceed 150000 — waitForGone waits up to ${120_000}s by default`);
-}
 // The Firebase project id is interpolated into the jwtVerify issuer and audience, so it must be
 // a DNS-safe project id — an attacker-influenced value would otherwise forge the issuer string.
 if (config.authProjectId && !/^[a-z0-9-]{6,30}$/.test(config.authProjectId)) {

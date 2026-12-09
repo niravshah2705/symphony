@@ -24,13 +24,19 @@ if kubectl -n "$NS" get secret fleet-bff-env >/dev/null 2>&1; then
     echo "secret fleet-bff-env: empty FLEXPRICE_API_KEY refilled from litellm-fleet-secrets"
   fi
   # One bearer, two readers, minted here because this Deployment is the one that SERVES
-  # /internal/usage-gate: kind runs fleet-bff in role=all, and the LiteLLM proxy's
-  # USAGE_GUARDRAIL_API_URL dials it (deploy/litellm/values-base.yaml). Keeping the existing
-  # value matters for the same reason as FLEET_PROVISIONER_TOKEN in step 55 — rotating it
-  # strands the proxy at 401, and the failure is quiet: the gate reports `unknown` and, in
-  # shadow mode with fail_mode=open, every call passes.
-  if [ -z "$(kubectl -n "$NS" get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' | base64 -d 2>/dev/null)" ]; then
-    kubectl -n "$NS" patch secret fleet-bff-env --type merge -p "{\"data\":{\"FLEET_USAGE_GATE_TOKEN\":\"$(openssl rand -hex 32 | base64 | tr -d '\n')\"}}" >/dev/null
+  # /internal/usage-gate: the LiteLLM proxy's USAGE_GUARDRAIL_API_URL dials it
+  # (deploy/litellm/values-base.yaml). Keeping the existing value matters more than the mint does —
+  # rotating it strands the proxy at 401, and the failure is quiet: the gate reports `unknown`
+  # and, in shadow mode with fail_mode=open, every call passes.
+  if [ -z "$(kubectl -n "$NS" get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' | base64 -d 2>/dev/null | tr -d '[:space:]')" ]; then
+    # printf '%s', not a bare pipe: `openssl rand -hex 32` ends in a newline, and base64 ENCODES
+    # it — `tr -d '\n'` afterwards only removes base64's own line wrapping, so the secret stores
+    # 65 bytes whose last one is invisible. The guardrail strips the file it reads, so the server
+    # then expected a bearer nobody could present: 401 on every gate read, and fail_mode=open
+    # turned that into a fleet that looks gated and is not. Same shape as the create branch's
+    # --from-literal (command substitution there also drops the trailing newline).
+    UGT=$(openssl rand -hex 32)
+    kubectl -n "$NS" patch secret fleet-bff-env --type merge -p "{\"data\":{\"FLEET_USAGE_GATE_TOKEN\":\"$(printf '%s' "$UGT" | base64 | tr -d '\n')\"}}" >/dev/null
     echo "secret fleet-bff-env: FLEET_USAGE_GATE_TOKEN minted"
   else
     echo "secret fleet-bff-env: FLEET_USAGE_GATE_TOKEN exists — keeping it"

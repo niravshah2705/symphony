@@ -168,6 +168,18 @@ the settings revision, and `get_kms()` therefore falls back to `InMemoryKms`, wh
 marker prefix rather than encryption. Neither is a Velero defect; both mean the backup covers the
 substrate's *disks* while the credential store underneath it remains the unrecovered part of this
 fleet.
+
+The same reconciliation found the other reason that namespace is empty: the sync that fills it
+reported success while writing nothing. `PUT /api/agent/substrate/secrets/sync` answered
+`200 { ok: true, sync: { pending: true } }` to the throw that means *"this workload has no k8s
+client"*, and `syncSubstrateSecrets` handed its applier a fabricated
+`CredentialProviderReadGrant` object that no cluster can apply — so the credential-provider's own
+gate (`k8s-credential-provider-namespace-policy`, live as `policies: []` because the upstream
+installer owns it and a re-install resets it) was reported as granted while naming no atespace. The
+route now answers `503 credential_sync_incomplete` and the module reports the entry instead of
+applying a fiction. What still has to land out of band: the policy entry, the credential Secrets,
+and a per-tenant namespace, because the three Secret names are the gateway's and cannot carry an org
+token. Shape and reasoning in [`SUBSTRATE_INTEGRATION.md`](./SUBSTRATE_INTEGRATION.md) §11.
 Two things the table row above does not change.
 `roles/compute.storageAdmin` in `iam.tf` binds to **`substrate-velero-sa`**, a separate
 identity, not to `gh-deployer` — so a cleanup run with `--with-disk-snapshot` still fails
@@ -264,17 +276,22 @@ from asking it to, which is why it is the one still open.
    > half: switching it on gives the gateway a *route onto* the VPC and changes its
    > source IPs to the subnetwork's primary range. It does **not** create anything to
    > dial, because `Service api` in `ate-system` is **headless** (`ClusterIP: None`),
-   > so its 443 is per-pod and not answerable from outside the cluster. The claim that
-   > follows — that nothing in this repo provisions an internal LB — is stale:
-   > `internal_fronts.tf`, `terraform-flexprice/internal_fronts.tf` and
-   > `terraform-observability/front.tf` all provision internal L4 fronts. What is true
-   > is that none is enabled on this deployment and none fronts `api:443`, and that
-   > wording mattered: "the capability does not exist" is how a dark module stays dark.
-   > The remaining work, in order:
-   > an internal L4 front for `api:443`; a firewall/NetworkPolicy rule that admits the
-   > subnet's primary range; and the client's `ca` + TLS server-name, since the
-   > listener serves a cluster-issued certificate rather than the public hostname.
-   > Do not enable the switch expecting a working control plane before those three.
+   > so its 443 is per-pod and not answerable from outside the cluster. The remaining
+   > work, in order: an internal L4 front for `api:443`; a firewall/NetworkPolicy rule
+   > that admits the subnet's primary range; and the client's `ca` + TLS server-name,
+   > since the listener serves a cluster-issued certificate rather than the public
+   > hostname. Do not enable the switch expecting a working control plane before those
+   > three.
+   >
+   > The claim that follows — that nothing in this repo provisions an internal LB — is
+   > stale: `terraform-observability/front.tf` provisions one (the OTLP push front,
+   > internal L4 on the same subnet). The two `internal_fronts.tf` files this section
+   > used to point at — `terraform-substrate-gke/internal_fronts.tf` and
+   > `terraform-flexprice/internal_fronts.tf`, with the `fleet.internal.` private zone
+   > they wrote into — were deleted with the hosted fleet edge they existed for, so what
+   > is true now is that no front for `api:443` exists and the substrate control plane
+   > has no VPC-reachable endpoint. Wording mattered here: "the capability does not
+   > exist" is how a dark module stays dark.
    >
    > Separate from the above, and **implemented (awaiting apply)**: the public Substrate
    > ingress front is now a fixed internal VIP. Nothing outside the VPC dials it

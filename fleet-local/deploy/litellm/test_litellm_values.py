@@ -75,6 +75,32 @@ def callback_chain(text):
     return None
 
 
+def top_level_block(text, key):
+    """The indented body of a top-level `key:` list, or None when the file has no such key.
+
+    Enough of a YAML reader for this one job: the tests below compare list MEMBERSHIP between
+    the two values files, and PyYAML is not in this toolchain.
+    """
+    body, inside = [], False
+    for line in text.splitlines():
+        if re.match(r"^" + key + r":\s*(#.*)?$", line):
+            inside = True
+            continue
+        if inside:
+            if line.strip() and not line.startswith((" ", "\t")):
+                break
+            body.append(line)
+    return body if inside else None
+
+
+def list_items(lines):
+    """Every entry a Helm list-merge would keep: `- name: X`, `- X`, and each mountPath."""
+    text = "\n".join(lines)
+    return (set(re.findall(r"^\s*-\s+name:\s*(\S+)", text, re.M))
+            | set(re.findall(r"^\s*-\s+(\S+)\s*$", text, re.M))
+            | set(re.findall(r"mountPath:\s*(\S+)", text)))
+
+
 class TestFlagParity(unittest.TestCase):
     def test_both_values_files_declare_the_same_flags_with_the_same_values(self):
         base, patch = env_flags(read(BASE)), env_flags(read(PATCH))
@@ -113,9 +139,9 @@ class TestFlagParity(unittest.TestCase):
         self.assertIn("mountPath: /callbacks", base)
 
     def test_wallet_gate_address_resolves_on_this_stack(self):
-        # The URL named `fleet-provisioner`: a Deployment this stack installs only when
-        # scripts/55-provisioner.sh is run on purpose, and that no terraform root applies at
-        # all. The proxy would dial a name with no Service behind it, the guardrail would
+        # Not `fleet-provisioner`: that was the delegated half of the hosted fleet edge, and its
+        # manifests (deploy/bff/provisioner-deployment.yaml, scripts/55-provisioner.sh) are gone
+        # with Phase 3, so the name now has nothing behind it on any stack. The proxy would
         # report `unknown`, and in shadow mode a gate that cannot reach its API is
         # indistinguishable from a fleet whose every org still has credit.
         flags = env_flags(read(BASE))
@@ -126,17 +152,17 @@ class TestFlagParity(unittest.TestCase):
                          "only exists in the base is a URL a re-upgrade silently reverts")
         # The name has to be a Service the installer applies, not a claim in a comment.
         self.assertIn("name: fleet-bff", read(os.path.join(HERE, "..", "bff", "deployment.yaml")))
-        # And the process behind it has to mount the route: fleet-bff runs FLEET_ROLE=all.
-        roles = read(os.path.join(
-            HERE, "..", "..", "apps", "control-plane", "src", "roles.ts"))
-        self.assertRegex(
-            roles,
-            r"servesUsageGate\(role: FleetRole\): boolean \{\s*return role !== 'edge';",
-            "role=all must answer /internal/usage-gate or this URL points at a 404")
-        server = read(os.path.join(
-            HERE, "..", "..", "apps", "control-plane", "src", "server.ts"))
-        self.assertRegex(server, r"servesUsageGate\(config\.role\)[\s\S]{0,400}usageGateRoutes",
-                         "the predicate has to be wired into the build or it guards nothing")
+        # And the process behind it has to answer the route. Phase 3 deleted the role split, so
+        # what is left to check is the stronger shape: the gate is registered on server.ts's
+        # unconditional path, which is the half that used to be "for role all" and is now "always".
+        cp = os.path.join(HERE, "..", "..", "apps", "control-plane", "src")
+        server = read(os.path.join(cp, "server.ts"))
+        self.assertRegex(server, r"\n\s*await app\.register\(usageGateRoutes\);",
+                         "an unmounted route makes this URL a 404 the shadow mode cannot see")
+        self.assertNotIn("servesUsageGate", server,
+                         "and no role predicate may gate it again — roles.ts is deleted")
+        self.assertTrue(os.path.exists(os.path.join(cp, "routes", "usage-gate.ts")),
+                        "the import target has to exist")
 
     def test_wallet_gate_bearer_is_a_file_on_an_optional_volume(self):
         # A FILE, because this pod runs code the agent wrote; optional, because a required
@@ -153,6 +179,44 @@ class TestFlagParity(unittest.TestCase):
         script = read(os.path.join(HERE, "..", "..", "scripts", "30-litellm.sh"))
         self.assertIn("create secret generic litellm-usage-gate", script)
         self.assertIn("--from-literal=token=", script)
+
+
+    def test_the_patch_repeats_every_list_the_base_declares(self):
+        # envVars and proxy_config are MAPS, so Helm merges them and the patch only has to add
+        # keys. volumes / volumeMounts / environmentSecrets are LISTS, so a merge REPLACES them:
+        # under `--reuse-values -f values-patch.yaml` the release keeps only what the PATCH names,
+        # and values-base is never read. The wallet gate shipped into exactly this trap — its
+        # bearer flag was in the patch, its volume was not — and it was silent: the Deployment
+        # reported USAGE_GUARDRAIL_API_TOKEN_FILE, nothing was mounted at that path, the hook
+        # sent no bearer, every gate read answered 401, and fail_mode=open let the call through.
+        base, patch = read(BASE), read(PATCH)
+        for key in ("volumes", "volumeMounts", "environmentSecrets"):
+            self.assertIsNotNone(top_level_block(base, key),
+                                 f"{key} is not a top-level list in values-base.yaml")
+            block = top_level_block(patch, key)
+            self.assertIsNotNone(
+                block,
+                f"{key} is declared in values-base.yaml only, so an upgrade through the patch "
+                f"drops the release's whole {key} list back to whatever the chart defaults to")
+            missing = list_items(top_level_block(base, key)) - list_items(block)
+            self.assertEqual(
+                sorted(missing), [],
+                f"{key}: {sorted(missing)} exist in the base but not the patch, so --reuse-values "
+                f"removes them from the running release")
+
+
+    def test_the_bearer_mint_strips_nothing_and_adds_nothing(self):
+        # The other half of the 401 this chain can hide. `openssl rand -hex 32 | base64` encodes
+        # openssl's own trailing newline (`tr -d '\n'` afterwards only unwraps base64's line
+        # folding), so the Secret holds 65 bytes while the guardrail presents the stripped 64 it
+        # reads from its file. Both installer branches must produce the same shape.
+        script = read(os.path.join(HERE, "..", "..", "scripts", "50-bff-spa.sh"))
+        mints = [ln.strip() for ln in script.splitlines()
+                 if "FLEET_USAGE_GATE_TOKEN" in ln and "base64" in ln and "jsonpath" not in ln]
+        self.assertTrue(mints, "scripts/50-bff-spa.sh no longer mints the gate bearer")
+        for line in mints:
+            self.assertIn("printf '%s'", line,
+                          f"this mint stores a trailing newline: {line}")
 
 
 class TestHarnessVocabulary(unittest.TestCase):

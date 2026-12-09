@@ -7,8 +7,9 @@ import { OnboardBusyError, withOnboardLease, type OnboardLease } from '../queue/
 // One run per organisation per process — the cheap local mirror of the database lease below.
 // It is what makes a double-click on the same instance a refusal instead of a connection, and
 // it is the staleness oracle `resetStaleOnboardStates` relies on: a 'running' row may only be
-// rewritten by the process that believes it is writing it. With the edge at 2-3 instances the
-// Set alone is no longer the mutex it was when the control plane was one in-cluster replica.
+// rewritten by the process that believes it is writing it. One Deployment replica is the normal
+// shape, but a rolling update overlaps two pods and a hand-run process is a second writer, so the
+// Set alone is not the mutex — the database lease is what makes either case safe.
 const activeOnboards = new Set<string>();
 
 export function isOnboarding(orgId: string): boolean {

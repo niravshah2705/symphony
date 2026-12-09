@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import type { TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { config } from '../src/config.ts';
-import { internalRoutes, usageGateRoutes } from '../src/routes/internal.ts';
+import { usageGateRoutes } from '../src/routes/usage-gate.ts';
 
 // /internal/usage-gate/:orgId is the read side of the wallet gate: usage_guardrail.py asks it,
 // on every model call, whether the org that owns the virtual key may still spend. Two things make
@@ -16,12 +16,15 @@ import { internalRoutes, usageGateRoutes } from '../src/routes/internal.ts';
 
 const ORG = '36ed6f95-dd95-4f6d-a97a-52fcb8b09953';
 const GATE_TOKEN = 'usage-gate-token-not-a-real-secret-0123456789-ab';
-const PROVISIONER_TOKEN = 'provisioner-token-not-a-real-secret-0123456789-abcd';
+// Some other bearer an attacker might guess is wired in: the gate must not accept anything but
+// its own token, and it used to have a sibling secret (FLEET_PROVISIONER_TOKEN) whose routes
+// Phase 3 retired.
+const OTHER_TOKEN = 'some-other-internal-token-not-a-real-secret-0123';
 
-const cfg = config as { usageGateToken: string; provisionerToken: string; flexpriceApiUrl: string };
+const cfg = config as { usageGateToken: string; flexpriceApiUrl: string };
 
 function withConfig(t: TestContext, next: Partial<typeof cfg>): void {
-  const prev = { usageGateToken: cfg.usageGateToken, provisionerToken: cfg.provisionerToken, flexpriceApiUrl: cfg.flexpriceApiUrl };
+  const prev = { usageGateToken: cfg.usageGateToken, flexpriceApiUrl: cfg.flexpriceApiUrl };
   Object.assign(cfg, next);
   t.after(() => Object.assign(cfg, prev));
 }
@@ -59,14 +62,12 @@ function stubFlexprice(t: TestContext, stub: FlexStub): string[] {
 }
 
 async function gate(t: TestContext, stub: FlexStub, tokens: Partial<typeof cfg> = {}) {
-  withConfig(t, { usageGateToken: GATE_TOKEN, provisionerToken: PROVISIONER_TOKEN, flexpriceApiUrl: 'http://flexprice.test', ...tokens });
+  withConfig(t, { usageGateToken: GATE_TOKEN, flexpriceApiUrl: 'http://flexprice.test', ...tokens });
   const dialed = stubFlexprice(t, stub);
   const app = Fastify({ logger: false });
-  // The cluster leg's composition, exactly as server.ts builds it: the gate is its own
-  // plugin and the exec/relay routes are another, so a test of one cannot accidentally
-  // be a test of the other.
+  // The gate is a plugin of its own, exactly as server.ts mounts it: after Phase 3 there is
+  // no sibling /internal route left to compose with.
   await app.register(usageGateRoutes);
-  await app.register(internalRoutes);
   t.after(() => app.close());
   const ask = (orgId: string, bearer = GATE_TOKEN) => app.inject({
     method: 'GET',
@@ -86,12 +87,12 @@ const OWN = { id: 'wallet_own', customer_id: CUST, currency: 'inr' };
 // The credential
 // ---------------------------------------------------------------------------
 
-test('the wallet route answers no bearer, a wrong bearer, and the provisioner bearer alike', async (t) => {
+test('the wallet route answers no bearer, a wrong bearer, and another secret alike', async (t) => {
   const { ask, dialed } = await gate(t, { customers: [{ id: CUST, external_id: ORG }], wallets: [OWN], balance: { real_time_credit_balance: '9' } });
-  for (const [label, bearer] of [['none', ''], ['wrong', 'not-the-token'], ['the cluster-admin one', PROVISIONER_TOKEN]] as const) {
+  for (const [label, bearer] of [['none', ''], ['wrong', 'not-the-token'], ['another internal token', OTHER_TOKEN]] as const) {
     const res = await ask(ORG, bearer);
     assert.equal(res.statusCode, 401, label);
-    assert.equal(res.json().error, 'usage_gate_unauthorized', `${label}: its own reason, not the relay's or exec's`);
+    assert.equal(res.json().error, 'usage_gate_unauthorized', `${label}: the gate's own reason string, so a 401 in a log says which route refused`);
   }
   assert.deepEqual(dialed, [], 'a refused request must not spend a Flexprice read');
 });
@@ -101,28 +102,35 @@ test('an unset gate token refuses rather than falling back to the provisioner cr
   // assumes the sidecar is covered, while the pod is in fact handing out the kube-mutating bearer to
   // the busiest reachable process.
   const { ask, dialed } = await gate(t, { balance: { real_time_credit_balance: '9' } }, { usageGateToken: '' });
-  assert.equal((await ask(ORG, PROVISIONER_TOKEN)).statusCode, 401, 'the provisioner token does not substitute');
+  assert.equal((await ask(ORG, OTHER_TOKEN)).statusCode, 401, 'no other bearer substitutes');
   assert.equal((await ask(ORG)).statusCode, 401);
   assert.deepEqual(dialed, []);
 });
 
-test('the gate credential cannot buy the cluster-exec route', async (t) => {
-  withConfig(t, { usageGateToken: GATE_TOKEN, provisionerToken: PROVISIONER_TOKEN, flexpriceApiUrl: 'http://flexprice.test' });
+test('the cluster-exec route is gone, and the gate credential buys nothing else', async (t) => {
+  // Phase 3's negative half, as an assertion rather than a deletion: /internal/cluster/exec was
+  // the only way a caller of this process could reach kubectl or helm, and it existed so a
+  // hosted edge holding no kube credential could ask the in-cluster provisioner to act for it.
+  // With one process on GKE there is nobody to delegate to. A bearer that IS valid for the gate
+  // must therefore find nothing: 401 would mean the route is still mounted and merely
+  // authenticated, which is the failure mode this guards.
+  withConfig(t, { usageGateToken: GATE_TOKEN, flexpriceApiUrl: 'http://flexprice.test' });
   stubFlexprice(t, {});
   const app = Fastify({ logger: false });
   await app.register(usageGateRoutes);
-  await app.register(internalRoutes);
   t.after(() => app.close());
-  const res = await app.inject({
+  assert.equal((await app.inject({
     method: 'POST',
     url: '/internal/cluster/exec',
     headers: { authorization: `Bearer ${GATE_TOKEN}` },
     payload: { cmd: 'kubectl', args: ['get', 'pods'] },
-  });
-  assert.equal(res.statusCode, 401);
-  assert.equal(res.json().error, 'unauthorized', 'exec answers its own reason, so the two 401s read differently in a log');
-  // The pair, not either half alone: a single bearer shared by both routes would pass both tests
-  // above and still mean a model call that reaches the usage API can delete tenant objects.
+  })).statusCode, 404, 'the gate does not carry an exec route with it');
+  assert.equal((await app.inject({
+    method: 'POST',
+    url: '/internal/cluster/a2a',
+    headers: { authorization: `Bearer ${GATE_TOKEN}` },
+    payload: {},
+  })).statusCode, 404, 'and the a2a relay went with it');
 });
 
 // ---------------------------------------------------------------------------
@@ -259,13 +267,14 @@ test('the body is exactly the envelope the guardrail parses', async (t) => {
   // a rename on this side surfaces as `unknown` there rather than as a silent allow.
 });
 
-test('the unsplit role answers the wallet read and still refuses cluster-exec', async (t) => {
-  // Why the route is its own plugin: kind's fleet-bff and terraform-fleet's in-cluster control
-  // plane both run role=all, and that Deployment is what USAGE_GUARDRAIL_API_URL dials. Under
-  // servesClusterApi alone, the name in the values file would resolve to a Deployment no
-  // installer applies: the read would 404, the guardrail would report `unknown`, and in shadow
-  // mode — where nothing is blocked — a gate that never answers is invisible.
-  withConfig(t, { usageGateToken: GATE_TOKEN, provisionerToken: PROVISIONER_TOKEN, flexpriceApiUrl: 'http://flexprice.test' });
+test('the gate answers the wallet read on its own, with no cluster API behind it', async (t) => {
+  // Why the route is its own plugin, which outlives the role split it was written for: kind's
+  // single Deployment and terraform-fleet's in-cluster control plane are what
+  // USAGE_GUARDRAIL_API_URL dials, and if the gate were part of a larger mount the name in the
+  // values file could resolve to a Deployment no installer applies — the read would 404, the
+  // guardrail would report `unknown`, and in shadow mode, where nothing is blocked, a gate that
+  // never answers is invisible.
+  withConfig(t, { usageGateToken: GATE_TOKEN, flexpriceApiUrl: 'http://flexprice.test' });
   const dialed = stubFlexprice(t, {
     customers: [{ id: CUST, external_id: ORG }],
     wallets: [OWN],
@@ -280,30 +289,28 @@ test('the unsplit role answers the wallet read and still refuses cluster-exec', 
     url: `/internal/usage-gate/${ORG}`,
     headers: { authorization: `Bearer ${GATE_TOKEN}` },
   });
-  assert.equal(res.statusCode, 200, 'the gate is mounted on its own, without the cluster API');
+  assert.equal(res.statusCode, 200, 'the gate is mounted on its own, with nothing else registered');
   assert.equal(res.json().state, 'exhausted', 'a zero wallet is `exhausted`, which blocks in enforce mode');
-  assert.equal((await app.inject({
-    method: 'POST',
-    url: '/internal/cluster/exec',
-    headers: { authorization: `Bearer ${PROVISIONER_TOKEN}` },
-    payload: { cmd: 'kubectl', args: ['get', 'pods'] },
-  })).statusCode, 404, 'mounting the gate must not widen role=all to helm/kubectl');
   assert.ok(dialed.length, 'the read reached Flexprice, so the 200 is a verdict and not a stub');
 });
 
-test('the file that registers the gate also imports it', () => {
-  // The failure this pins shipped in #510 and was invisible to every check on the PR:
-  // server.ts called servesUsageGate(config.role) and registered usageGateRoutes while
-  // importing neither. `node --test` strips types rather than checking them, and nothing
-  // imports server.ts because it self-starts at module scope, so the first thing to notice
-  // was tsc inside the build fleet-bff Docker job — running on push to main, after merge.
+test('the file that registers the gate also imports it, and imports nothing back', () => {
+  // The failure this pins shipped in #510 and was invisible to every check on the PR: server.ts
+  // called servesUsageGate(config.role) and registered usageGateRoutes while importing neither.
+  // `node --test` strips types rather than checking them, and nothing imports server.ts because
+  // it self-starts at module scope, so the first thing to notice was tsc inside the build job —
+  // running on push to main, after merge. The shape changed in Phase 3 (no roles.ts, the gate in
+  // its own file) and the check is now one-sided for the same reason: a registration that names a
+  // symbol server.ts does not import is a runtime ReferenceError, not a test failure.
   const server = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
   assert.match(
     server,
-    /^import \{[^}]*\bservesUsageGate\b[^}]*\} from '\.\/roles\.ts';/m,
-    'the role predicate has to be imported, not merely assumed');
-  assert.match(
-    server,
-    /^import \{[^}]*\busageGateRoutes\b[^}]*\} from '\.\/routes\/internal\.ts';/m,
-    'and so does the plugin it registers');
+    /^import \{[^}]*\busageGateRoutes\b[^}]*\} from '\.\/routes\/usage-gate\.ts';/m,
+    'the plugin has to be imported, not merely assumed');
+  assert.match(server, /await app\.register\(usageGateRoutes\)/, 'and registered');
+  // Phase 3, in source form: the edge\'s transport must stay deleted rather than merely
+  // unmounted, because a routes file that still defines /internal/cluster/exec is a file some
+  // later server.ts can import back.
+  assert.doesNotMatch(server, /\binternalRoutes\b/, 'no cluster-exec routes left to mount');
+  assert.doesNotMatch(server, /from '\.\/roles\.ts'/, 'and no role predicates left to read');
 });

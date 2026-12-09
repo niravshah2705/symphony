@@ -228,16 +228,22 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   project's retention, users and alerts stay vendor-managed either way.
 * **The shared databases have no Langfuse schema until first boot.** Neither `../terraform-litellm` nor
   `../terraform-flexprice` creates a `langfuse` database or role: `fleet-postgres` boots with
-  `POSTGRES_DB=flexprice` and the `flexprice` role, and ClickHouse's only user is the `default` one the
-  bitnaml chart makes. So the release would migrate into a database that does not exist, and a
-  `langfuse` user that cannot `CREATE`. `langfuse.tf` closes this with two `kubectl_manifest` Jobs —
+  `POSTGRES_DB=flexprice` and the `flexprice` role, and ClickHouse's only user carrying a password is
+  the `flexprice` one that same root's values file names (`SHOW USERS` on the live server answers one
+  row; `default` exists implicitly with no password and *rejects* a client that sends one). So the
+  release would migrate into a database that does not exist, and as a user that cannot `CREATE`.
+  `langfuse.tf` closes this with two `kubectl_manifest` Jobs —
   `CREATE DATABASE IF NOT EXISTS` and `GRANT`/`CREATE USER` as the store's own admin, read from the same
   mirrored Secret — because Helm has no hook ordering that puts them before the release's migration
   container. They are `create_before_destroy` and named by the content hash of their manifest, so changing
   the credentials or the namespace replaces a Job instead of skipping a no-op one: a Job whose spec changed
   but whose name did not never runs again, and the release silently migrates into nothing.
-* **A self-hosted install is not reachable from Cloud Run.** `langfuse_url` is a ClusterIP address, so
-  the fleet edge on Cloud Run still dials the hosted `LANGFUSE_HOST`; only an in-cluster consumer
-  (`deploy/gcp/terraform-fleet`, the LiteLLM/observability workloads) can use the in-cluster value.
-  Phase 3 of the fleet-BFF move — deleting the Cloud Run edge — is what closes this, and until then
-  turning the flag on self-hosts the agents' traces and leaves the edge's on the hosted project.
+* **A self-hosted install is reachable from the fleet control plane, and from nothing else on Cloud
+  Run.** `langfuse_url` is a ClusterIP address, so the consumers it can serve are the in-cluster ones:
+  `deploy/gcp/terraform-fleet` (the BFF's OTLP sink and Analytics reads) and the LiteLLM/observability
+  workloads. A Cloud Run workload has no path to a ClusterIP at all, which is why the hosted
+  `LANGFUSE_HOST` stays the default for the platform stack and for any agent that runs there. With the
+  Cloud Run fleet edge retired there is no longer a fleet half stranded on the hosted project: turning
+  the flag on plus `var.langfuse_host` in `terraform-fleet` moves the platform's traces and its
+  Analytics reads together, and anything still on Cloud Run keeps dialing hosted — which is the split
+  §5 warns about, and it is now a per-workload fact rather than an architectural one.

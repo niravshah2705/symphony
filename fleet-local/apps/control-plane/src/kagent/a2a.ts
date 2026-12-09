@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { fleetIdentityHeaders } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { fetchJson } from '../clients/http.ts';
-import { a2aFetch } from './relay.ts';
 
 // kagent serves A2A over HTTP JSON-RPC at POST /agents/{namespace}/{name} with the
 // PascalCase gRPC method names (SendMessage / SendStreamingMessage / GetTask /
@@ -87,9 +86,8 @@ export function makeTraceparent(): string {
 
 const agentUrl = (namespace: string, name: string) => `${config.kagentControllerUrl}/agents/${namespace}/${name}`;
 
-// Every dial in this file goes through a2aFetch: this process reaches the controller directly
-// when it holds cluster access, and the hosted edge hands the request to the provisioner's
-// /internal/cluster/a2a relay instead (kagent/relay.ts explains why the policy forces that).
+// Every dial in this file targets the controller's own address: kagent's :8083 is reachable from
+// this pod, and deploy/networkpolicy/kagent-controller.yaml is what admits it.
 
 function envelope(method: string, params: Record<string, unknown>) {
   return { jsonrpc: '2.0', id: 1, method, params };
@@ -135,7 +133,6 @@ export async function sendMessage(namespace: string, name: string, headers: Reco
     headers,
     body: envelope('SendMessage', { message }),
     timeoutMs: 120000,
-    fetch: a2aFetch,
   });
   if (res.error) throw new Error(`a2a SendMessage error: ${JSON.stringify(res.error)}`);
   return res.result?.task;
@@ -152,7 +149,7 @@ export function streamMessage(
   message: A2AMessage,
   signal?: AbortSignal,
 ): Promise<Response> {
-  return a2aFetch(agentUrl(namespace, name), {
+  return fetch(agentUrl(namespace, name), {
     method: 'POST',
     headers: { ...headers, Accept: 'text/event-stream' },
     body: JSON.stringify(envelope('SendStreamingMessage', { message })),
@@ -165,7 +162,6 @@ export async function getTask(namespace: string, name: string, headers: Record<s
     method: 'POST',
     headers,
     body: envelope('GetTask', { id: taskId }),
-    fetch: a2aFetch,
   });
   return res.result;
 }
@@ -177,7 +173,6 @@ export async function listTasks(namespace: string, name: string, headers: Record
     method: 'POST',
     headers,
     body: envelope('ListTasks', params),
-    fetch: a2aFetch,
   });
   return res.result?.tasks ?? [];
 }
@@ -187,7 +182,6 @@ export async function listTasks(namespace: string, name: string, headers: Record
 export async function agentCard(namespace: string, name: string, headers: Record<string, string> = {}) {
   return fetchJson(`${agentUrl(namespace, name)}/.well-known/agent-card.json`, {
     headers: { 'A2A-Version': '1.0', ...headers },
-    fetch: a2aFetch,
   });
 }
 
@@ -212,7 +206,7 @@ export async function rpcEnvelope(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await a2aFetch(agentUrl(namespace, name), {
+    const res = await fetch(agentUrl(namespace, name), {
       method: 'POST',
       headers: { ...headers, Accept: 'application/json' },
       body: JSON.stringify(envelope(method, params)),
@@ -240,7 +234,7 @@ export function cancelTask(namespace: string, name: string, headers: Record<stri
 
 // Long-running like streamMessage: no client timeout, body piped through as SSE.
 export function subscribeTask(namespace: string, name: string, headers: Record<string, string>, taskId: string): Promise<Response> {
-  return a2aFetch(agentUrl(namespace, name), {
+  return fetch(agentUrl(namespace, name), {
     method: 'POST',
     headers: { ...headers, Accept: 'text/event-stream' },
     body: JSON.stringify(envelope('SubscribeToTask', { id: taskId })),

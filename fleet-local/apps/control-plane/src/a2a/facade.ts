@@ -71,7 +71,7 @@ export interface FacadeContext {
   projectId: string;
   userId: string;
   email: string;
-  /** The BFF's own session token, minted at the edge — never the browser's. */
+  /** The BFF's own session token, minted by the request's auth — never the browser's. */
   bearer: string;
   /** Absolute base of this project's facade, used to rewrite the agent card. */
   facadeBase: string;

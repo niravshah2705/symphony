@@ -16,7 +16,7 @@ const store = require('@software-factory/shared/store');
  * Replace the ateapi client with a fake so the route can be exercised without a
  * cluster. Returns a restore fn.
  */
-function stubSubstrate({ connected, actors, token = 'sa-projected-token', runCapture, exists = true }) {
+function stubSubstrate({ connected, actors, token = 'sa-projected-token', runCapture, exists = true, settings = {}, syncImpl, credentialSync }) {
   const real = require(SUBSTRATE_PATH);
   const calls = { listActors: 0, tokenResolutions: 0 };
   require.cache[SUBSTRATE_PATH] = {
@@ -62,26 +62,36 @@ function stubSubstrate({ connected, actors, token = 'sa-projected-token', runCap
       },
     },
   };
-  if (runCapture) {
+  if (runCapture || syncImpl) {
     const realRunner = require(RUNNER_PATH);
+    const runnerStub = { ...realRunner };
+    if (runCapture) {
+      runnerStub.runPlanningOnSubstrate = async (args) => {
+        runCapture(args);
+        return {
+          finalText: 'PLAN',
+          substrate: {
+            atespace: 'tenant-a',
+            actorName: 'plan-x',
+            credentialSync: credentialSync || { state: 'synced' },
+          },
+        };
+      };
+    }
+    if (syncImpl) runnerStub.syncSubstrateSecrets = syncImpl;
     require.cache[RUNNER_PATH] = {
       id: RUNNER_PATH,
       filename: RUNNER_PATH,
       loaded: true,
-      exports: {
-        ...realRunner,
-        runPlanningOnSubstrate: async (args) => {
-          runCapture(args);
-          return {
-            finalText: 'PLAN',
-            substrate: { atespace: 'tenant-a', actorName: 'plan-x', credentialSync: { state: 'synced' } },
-          };
-        },
-      },
+      exports: runnerStub,
     };
   }
   const originalGet = store.getSettings;
-  store.getSettings = () => ({ agentPattern: 'substrate', substrateUrl: 'https://ateapi.ate-system.svc:8443' });
+  store.getSettings = () => ({
+    agentPattern: 'substrate',
+    substrateUrl: 'https://ateapi.ate-system.svc:8443',
+    ...settings,
+  });
   delete require.cache[SUBSTRATE_ACCESS_PATH];
   delete require.cache[ROUTER_PATH];
   return {
@@ -385,4 +395,85 @@ test('the project filter narrows the list by the name token and echoes what it m
   const prefix = `plan-${require(SUBSTRATE_PATH).actorProjectToken('p 1')}-`;
   assert.equal(body.projectFilter.namePrefix, prefix);
   assert.deepEqual(body.actors.map((a) => a.name), ['plan-p-1-aabb']);
+});
+
+// PUT /substrate/secrets/sync is the one place an operator is told whether the managed
+// credential actually landed. It used to answer 200 `{ ok: true, sync: { pending: true } }`
+// for a thrown "no applier wired", which reads as queued-but-coming; the Secret never
+// arrives, and the failure surfaces as an origin-side auth error two steps away.
+test('the credential sync reports a refused apply as 503, not as a pending success', async (t) => {
+  const stub = stubSubstrate({
+    settings: { githubToken: 'ghp_secretvalue', openrouterApiKey: 'sk-or-secret' },
+    syncImpl: async () => {
+      throw new Error('no applyManifest seam is wired');
+    },
+  });
+  t.after(stub.restore);
+  const { status, body } = await invokeRes(handlerFor(stub.router, 'put', '/substrate/secrets/sync'));
+  assert.equal(status, 503);
+  assert.equal(body.ok, false, 'the response must not claim success');
+  assert.match(body.error, /applyManifest/);
+  assert.equal(body.code, 'credential_sync_incomplete');
+  const rendered = JSON.stringify(body);
+  assert.ok(!rendered.includes('ghp_secretvalue'), 'the failure payload carried a raw token');
+  assert.equal(body.state.github.present, true, 'the fingerprints still tell which credential is stuck');
+});
+
+// A credential the guardrail spec never grants is a policy answer, not a failed sync:
+// it has to read as withheld on a 200, or every tenant that turned GitHub off would
+// page on the route that correctly did nothing.
+test('a withheld credential answers 200 with nothing applied and no grant pending', async (t) => {
+  const stub = stubSubstrate({
+    settings: {
+      githubToken: 'ghp_secretvalue',
+      openrouterApiKey: 'sk-or-secret',
+      guardrailSpec: { credentials: { scopes: ['image-registry'] } },
+    },
+  });
+  t.after(stub.restore);
+  const { status, body } = await invokeRes(
+    handlerFor(stub.router, 'put', '/substrate/secrets/sync'),
+    fakeReq({ body: { projectId: 'p1' } }),
+  );
+  assert.equal(status, 200);
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.sync.withheld, ['github', 'openrouter']);
+  assert.equal(body.sync.applied, false, 'a Cloud Run planner has no k8s client, so nothing was written');
+  assert.equal(body.sync.grant, null, 'nothing in scope means nothing for the provider to serve');
+  assert.equal(body.sync.grantApplied, false);
+});
+
+// A run that spent model tokens on an actor whose credential the provider will not
+// serve is the silent case: everything upstream of the origin looks fine. The route
+// already echoes `credentialWithheld` for a policy answer, so it echoes the missing
+// namespace-policy entry for the infrastructure one, and stays null for a tenant that
+// has nothing outstanding.
+test('the run response names a credential grant the provider was never given', async (t) => {
+  const grant = {
+    helmValue: 'credentialProvider.namespacePolicies',
+    configMap: 'k8s-credential-provider-namespace-policy',
+    key: 'namespace-policy.yaml',
+    entry: { atespace: 'tenant-a', allowedNamespaces: ['substrate-credentials'] },
+  };
+  const pending = stubSubstrate({
+    runCapture: () => {},
+    credentialSync: { state: 'synced', withheld: [], grant, grantApplied: false },
+  });
+  t.after(pending.restore);
+  const body = await invoke(
+    handlerFor(pending.router, 'post', '/substrate/run'),
+    fakeReq({ body: { prompt: 'plan it' } }),
+  );
+  assert.deepEqual(body.substrate.credentialGrantPending, grant.entry);
+
+  const done = stubSubstrate({
+    runCapture: () => {},
+    credentialSync: { state: 'synced', withheld: [], grant: null, grantApplied: false },
+  });
+  t.after(done.restore);
+  const clean = await invoke(
+    handlerFor(done.router, 'post', '/substrate/run'),
+    fakeReq({ body: { prompt: 'plan it' } }),
+  );
+  assert.equal(clean.substrate.credentialGrantPending, null);
 });

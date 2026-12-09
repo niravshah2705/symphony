@@ -2,19 +2,13 @@ import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { config } from '../config.ts';
-import { holdsClusterAccess } from '../roles.ts';
-import { fetchJson } from './http.ts';
 
 // Thin, injection-safe wrappers around the helm/kubectl binaries bundled in the
 // BFF image. Arguments are passed as an array (no shell), so tenant-derived names
 // never become shell metacharacters. Manifests go in over stdin.
 //
-// Under role=edge these same wrappers cross the network instead of the process boundary. The
-// chokepoint is the point: `run()` is the only place a binary is invoked, so the twelve modules
-// importing this file keep their exact call sites when the BFF moves to Cloud Run. A
-// per-function delegation shim would have to be written, reviewed and kept in sync sixteen
-// times, and the drift would surface as the one onboarding step that still tried to exec.
+// The chokepoint is the point: `run()` is the only place a binary is invoked, so the modules
+// importing this file share one argv-handling path instead of each re-deriving it.
 
 export interface RunResult {
   stdout: string;
@@ -26,13 +20,12 @@ export interface RunOptions {
   // Bytes that must reach the binary as a FILE rather than as an argument: `kubectl patch` has
   // no stdin form, and run() echoes argv on failure, so a credential passed as an argument is a
   // credential in a log line. Keys are names the args refer to as `@file:<name>`; each value is
-  // written 0600 next to the invocation and the placeholder replaced with its real path — on the
-  // provisioner's filesystem when the call is delegated, which is why it cannot be a path here.
+  // written 0600 into a temp dir for the duration of the invocation and removed afterwards.
   files?: Record<string, string>;
 }
 
 const FILE_ARG = '@file:';
-// A name, not a path: `/` and `..` would let a delegated request write outside the temp dir.
+// A name, not a path: `/` and `..` would let a placeholder write outside the temp dir.
 const FILE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 function assertFileNames(files: Record<string, string>): void {
@@ -45,16 +38,15 @@ function resolveArgs(args: string[], dir: string): string[] {
   return args.map((arg) => (arg.startsWith(FILE_ARG) ? join(dir, arg.slice(FILE_ARG.length)) : arg));
 }
 
-// The failure text is built here, on both paths, in one shape: `waitForGone` sniffs "timed out"
-// and `helmUninstall` sniffs "release: not found" out of the message. Wrapping a delegated
-// failure in an HttpError turns those sniffs into silent misclassifications — a release that is
-// gone reads as an uninstall failure, and a namespace that finished deleting reads as a
-// namespace that did not — so the provisioner answers 200 and carries this string instead.
+// One failure shape, carrying the command and its stderr verbatim: `waitForGone` sniffs "timed
+// out" and `helmUninstall` sniffs "release: not found" out of this message, so anything that
+// rewrote it into a transport error would turn "gone" into "failed".
 function execFailure(cmd: string, args: string[], stderr: string, cause?: string): Error {
   return new Error(`${cmd} ${args.join(' ')} failed: ${stderr || cause || 'unknown error'}`);
 }
 
-async function execLocal(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
+/** The one place a binary is invoked; every helper above and below routes through it. */
+async function run(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
   let dir: string | undefined;
   if (opts.files) {
     assertFileNames(opts.files);
@@ -81,29 +73,6 @@ async function execLocal(cmd: string, args: string[], opts: RunOptions): Promise
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
-}
-
-interface ExecResponse {
-  stdout?: string;
-  stderr?: string;
-  failure?: string;
-}
-
-async function execRemote(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
-  if (opts.files) assertFileNames(opts.files);
-  const url = `${config.provisionerUrl.replace(/\/+$/, '')}/internal/cluster/exec`;
-  const res = await fetchJson<ExecResponse>(url, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${config.provisionerToken}` },
-    body: { cmd, args, stdin: opts.stdin, files: opts.files },
-    timeoutMs: config.provisionerTimeoutMs,
-  });
-  if (res.failure) throw new Error(res.failure);
-  return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
-}
-
-export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
-  return holdsClusterAccess(config.role) ? execLocal(cmd, args, opts) : execRemote(cmd, args, opts);
 }
 
 export const kubectl = (args: string[], stdin?: string, files?: Record<string, string>) =>

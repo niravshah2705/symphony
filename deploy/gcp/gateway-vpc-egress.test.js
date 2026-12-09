@@ -165,16 +165,13 @@ test('only the reviewed services join the VPC, and each flag answers for its own
   // Every service in the root, not just cloud_run.tf's: the others live in their own files, and
   // a block copied into one of them would not show up in the check above. The legal set is
   // exactly the services the flags name, and each has a reason written where it is declared
-  // — the gateway for the substrate control-plane addresses, fleet_bff_service.tf because every
-  // internal front (P2) lives in the subnet's primary range and a Cloud Run instance is off-node,
-  // billing and the orchestrator for the plane's ILB front, and provisioner / admin for the
-  // Substrate front once it is an ILB too (they are the other two workloads that render
-  // SUBSTRATE_URL). flexprice_sync_service.tf is the seventh, and its destination is the same
-  // internal LiteLLM front plus the shared-stores Postgres the fleet BFF reaches: a Job task with
-  // no vpc_access fails every call, and this service's failure mode is an inert pass that blocks
-  // nobody rather than a crash — so the VPC is what turns its silence into evidence. An eighth
-  // file joining the VPC means someone found a destination; it should arrive with that sentence,
-  // not as a copy-paste.
+  // — the gateway for the substrate control-plane addresses, billing and the orchestrator for the
+  // plane's ILB front, provisioner / admin for the Substrate front now that it is an ILB too (they
+  // are the other two workloads that render SUBSTRATE_URL), and flexprice_sync_service.tf for the
+  // same internal LiteLLM front the retired fleet BFF used to dial: a Job task with no vpc_access
+  // fails every call, and this service's failure mode is an inert pass that blocks nobody rather
+  // than a crash — so the VPC is what turns its silence into evidence. A seventh file joining the
+  // VPC means someone found a destination; it should arrive with that sentence, not as a copy-paste.
   const all = fs.readdirSync(TF).filter((f) => f.endsWith('.tf'));
   const joinsVpc = all.filter((f) => /network_interfaces\s*\{/.test(tfFile(f))).sort();
   assert.deepEqual(
@@ -183,7 +180,6 @@ test('only the reviewed services join the VPC, and each flag answers for its own
       'admin_service.tf',
       'billing_service.tf',
       'cloud_run.tf',
-      'fleet_bff_service.tf',
       'flexprice_sync_service.tf',
       'pipeline.tf',
       'provisioner.tf',

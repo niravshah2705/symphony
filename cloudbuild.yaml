@@ -300,7 +300,8 @@ steps:
         PROJECT_NUMBER="$$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
         GATEWAY_URL="https://${_GATEWAY_SERVICE}-$${PROJECT_NUMBER}.${_REGION}.run.app"
         echo "Gateway URL: $${GATEWAY_URL}"
-        # Cloud Build never enables the hosted fleet edge, so __FLEET_BFF__ stays empty and the
+        # Cloud Build has no fleet front host to name (terraform-fleet is applied by an
+        # operator), so __FLEET_BFF__ stays empty and the
         # platform Fleet page renders "not configured". Same config.js shape as the other paths.
         FLEET_BFF_URL=""
         if [[ -n "$${GOOGLE_ANALYTICS_MEASUREMENT_ID}" && ! "$${GOOGLE_ANALYTICS_MEASUREMENT_ID}" =~ ^G-[A-Z0-9]+$$ ]]; then

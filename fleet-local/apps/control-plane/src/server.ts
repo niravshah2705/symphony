@@ -7,10 +7,9 @@ import { orgRoutes } from './routes/orgs.ts';
 import { chatRoutes } from './routes/chat.ts';
 import { a2aRoutes } from './routes/a2a.ts';
 import { aguiRoutes } from './routes/agui.ts';
-import { internalRoutes, usageGateRoutes } from './routes/internal.ts';
+import { usageGateRoutes } from './routes/usage-gate.ts';
 import { copilotKitMount } from './copilot/mount.ts';
 import { registerCors } from './http/cors.ts';
-import { runsTimers, servesBrowser, servesClusterApi, servesUsageGate } from './roles.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
 import { startApprovalTimeoutSweep } from './hitl/timeout.ts';
@@ -28,25 +27,16 @@ async function build() {
   });
 
   await app.register(authPlugin);
-  // Cross-origin transport (a no-op unless FLEET_ALLOWED_ORIGINS is set) so the platform
-  // workspace page can call the edge on *.run.app. Browser roles only — the in-cluster
-  // provisioner must never answer a browser. Registered before /healthz so the unauthenticated
-  // probe still sits ahead of the auth-guarded routes.
-  if (servesBrowser(config.role)) registerCors(app);
+  // Cross-origin transport (a no-op unless FLEET_ALLOWED_ORIGINS is set), for the case where the
+  // SPA is served from an origin other than this API's. Registered before /healthz so the
+  // unauthenticated probe still sits ahead of the auth-guarded routes.
+  registerCors(app);
   app.get('/healthz', async () => ({ ok: true }));
-  if (servesUsageGate(config.role)) {
-    // The wallet gate the LiteLLM proxy dials. Before the cluster branch and before the SPA
-    // fallback for the same reason internalRoutes is: a machine caller must never be answered
-    // with index.html and a 200.
-    await app.register(usageGateRoutes);
-  }
-  if (servesClusterApi(config.role)) {
-    // The provisioner answers only this. It is registered before the browser block so a
-    // mis-typed /internal path cannot fall through to the SPA fallback below, which would
-    // answer a machine caller with index.html and a 200.
-    await app.register(internalRoutes);
-    return app;
-  }
+  // The wallet gate the LiteLLM proxy dials. Registered before the browser block for the
+  // reason the deleted /internal routes were: a machine caller must never be answered with
+  // index.html and a 200. With the edge gone there is one process and no role gate to put it
+  // behind, so this is unconditional — an unset FLEET_USAGE_GATE_TOKEN refuses at the route.
+  await app.register(usageGateRoutes);
   await app.register(authRoutes);
   await app.register(orgRoutes);
   await app.register(chatRoutes);
@@ -64,10 +54,10 @@ async function build() {
   // parser that no other route should inherit.
   await app.register(copilotKitMount);
 
-  if (config.spaRoot && servesBrowser(config.role)) {
+  if (config.spaRoot) {
     await app.register(fastifyStatic, { root: config.spaRoot, prefix: '/' });
     app.setNotFoundHandler((request, reply) => {
-      if (request.method === 'GET' && !request.url.startsWith('/api') && !request.url.startsWith('/internal')) {
+      if (request.method === 'GET' && !request.url.startsWith('/api')) {
         return reply.sendFile('index.html');
       }
       reply.code(404).send({ error: 'not found' });
@@ -78,16 +68,12 @@ async function build() {
 }
 
 async function main() {
-  // The provisioner owns no schema and no timers. Two processes calling migrate() on boot is a
-  // race on the same DDL, and the edge is the one that owns fleet_control.
-  if (servesBrowser(config.role)) await migrate();
+  await migrate();
   const app = await build();
   // Same interval as the metering sweep, separate timer: an approval that never gets
   // answered is a stuck task, not a billing problem, and the two must not share an error
   // boundary.
-  const timers = runsTimers(config.role, config.sweepMode)
-    ? [startSweeper(), startApprovalTimeoutSweep(), startQoderTokenLoop()]
-    : [];
+  const timers = [startSweeper(), startApprovalTimeoutSweep(), startQoderTokenLoop()];
   await app.listen({ port: config.port, host: config.host });
 
   const shutdown = async () => {

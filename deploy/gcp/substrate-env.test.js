@@ -782,3 +782,57 @@ test('rewriting the postgres claim also re-migrates the database', () => {
   assert.match(restart[1], /rollout status deploy ate-api-server/,
     'the step must wait for the restarted replicas, or the WorkerPool check below races the rollout');
 });
+
+// The credential-provider's read gate is spelled in four places that never meet at
+// compile time: the entry shape fleet-local merges through Helm, the values key the
+// kind install feeds it, the namespace Terraform mounts the reader Role on, and the
+// entry syncSubstrateSecrets reports to an operator. Rename it on one side and nothing
+// errors — the provider keeps serving an empty policy list and every actor turn fails as
+// a missing credential on the origin, three hops from the cause.
+test('the credential namespace policy has one vocabulary across the code and the installs', () => {
+  const runner = read('packages', 'shared-core', 'src', 'agent', 'substrate-runner.js');
+  const policyClient = read('fleet-local', 'apps', 'control-plane', 'src', 'clients', 'substratePolicy.ts');
+  const kindValues = read('fleet-local', 'deploy', 'substrate', 'values-kind.yaml');
+
+  assert.match(runner, /const CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP = 'k8s-credential-provider-namespace-policy'/,
+    'the gate the provider mounts changed name, so the reported operator step points at nothing');
+  assert.match(runner, /const CREDENTIAL_NAMESPACE_POLICY_KEY = 'namespace-policy\.yaml'/,
+    'the ConfigMap key must be the file the provider mounts via --namespace-policy-file');
+
+  // The entry keys are the chart's, not ours: NamespacePolicy in substratePolicy.ts is
+  // the type that gets written back, so a divergence means the merge produces a policy
+  // the provider ignores.
+  const iface = /interface NamespacePolicy \{([\s\S]*?)\n\}/.exec(policyClient);
+  assert.ok(iface, 'substratePolicy.ts no longer declares the NamespacePolicy entry shape');
+  for (const key of ['atespace', 'allowedNamespaces']) {
+    assert.match(iface[1], new RegExp(`\\b${key}\\b`), `NamespacePolicy dropped ${key}`);
+    assert.ok(runner.includes(`${key}:`), `syncSubstrateSecrets no longer spells the ${key} entry key`);
+  }
+  assert.match(runner, /helmValue: 'credentialProvider\.namespacePolicies'/,
+    'the grant must name the Helm value fleet-local owns, not only the rendered ConfigMap');
+  assert.match(kindValues, /credentialProvider:[\s\S]*namespacePolicies:/,
+    'the kind values file no longer feeds the Helm value the grant names');
+  assert.match(policyClient, /namespacePolicies/,
+    'the control-plane client no longer writes the Helm value the grant names');
+
+  // The default namespace is the same string in the module and the mount the Role
+  // protects; a Terraform-only rename puts the Secrets where nothing may read them.
+  const vars = read('deploy', 'gcp', 'terraform-substrate-gke', 'variables.tf');
+  const namespaces = read('deploy', 'gcp', 'terraform-substrate-gke', 'namespaces.tf');
+  const tfNs = /variable "substrate_credentials_namespace" \{[\s\S]*?default\s*=\s*"([^"]+)"/.exec(vars);
+  const jsNs = /namespace = '([^']+)',\n\} = \{\}\) \{/.exec(runner);
+  assert.ok(tfNs, 'variables.tf no longer carries substrate_credentials_namespace');
+  assert.match(namespaces, /name = var\.substrate_credentials_namespace/,
+    'the credential namespace is no longer created from the variable, so the name has two owners');
+  assert.ok(jsNs, 'syncSubstrateSecrets no longer defaults its namespace inline');
+  assert.equal(jsNs[1], tfNs[1],
+    'the credential namespace default differs between the module and the root that grants read access to it');
+
+  // The policy builder and the Secret writer each default the namespace separately, and
+  // a divergence is invisible: the grant would list a namespace the Secrets never entered.
+  const consumers = read('packages', 'shared-core', 'src', 'guardrails', 'consumers.js');
+  const policyNs = /\{ namespace = '([^']+)' \}/.exec(consumers);
+  assert.ok(policyNs, 'buildCredentialProviderPolicy no longer defaults its namespace inline');
+  assert.equal(policyNs[1], jsNs[1],
+    'the credential-policy default and the Secret-sync default name different namespaces');
+});

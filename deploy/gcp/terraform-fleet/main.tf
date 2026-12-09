@@ -47,7 +47,8 @@ locals {
 
   # The in-cluster addresses the BFF dials. Each one is a variable rather than a
   # literal because the repo bans a `remote_state` edge between these roots
-  # (docs/FLEET_BFF_HOSTED_EDGE.md), so the value is passed, never read — and the
+  # (../terraform-observability/variables.tf:422-428 states it), so the value is
+  # passed, never read — and the
   # default is what the owning root renders today. The two observability entries
   # are the ones that are easy to get wrong: config.ts's own defaults
   # (`prometheus.otel-system`, `opentelemetry-collector.otel-system`) are the KIND
@@ -81,11 +82,6 @@ locals {
   #   * PUBLIC_ORIGIN — config.ts defaults to https://app.fleet.dev, which is the
   #     kind/dev origin. It is the BFF's own origin, so it must equal the
   #     hostname this root's Gateway serves.
-  #   * FLEET_ROLE = "all" — stated rather than left to the default so a plan
-  #     shows which of the three shapes this is. Under `all` the process serves
-  #     the browser API, holds cluster access and runs the sweeps; the
-  #     role-conditional boot refusals in config.ts are both `role === 'edge'`,
-  #     so none of them fire.
   #   * LANGFUSE_HOST / LANGFUSE_PUBLIC_KEY — the hosted service is what GKE
   #     defaults to, and `deploy/gcp/terraform-observability` can self-host one with
   #     `langfuse_enabled`; either way the kind ClusterDNS default and the kind
@@ -100,16 +96,13 @@ locals {
   #     BFF. Empty means src/http/cors.ts registers no CORS layer at all and every
   #     browser call fails preflight, which reads as a broken page rather than a
   #     misconfiguration.
-  #   * SECRETS_FIRESTORE_PROJECT — emitted even when empty, for the reason
-  #     ../terraform/fleet_bff_service.tf:299-301 recorded: the fallback is
-  #     GOOGLE_CLOUD_PROJECT, which Cloud Run injects and GKE does not, so
-  #     omitting the name silently points the Credentials tab at an ungranted
-  #     collection.
+  #   * SECRETS_FIRESTORE_PROJECT — emitted even when empty: the code's fallback is
+  #     GOOGLE_CLOUD_PROJECT, which Cloud Run injects and a GKE pod does not, so an
+  #     absent name silently points the Credentials tab at an ungranted collection.
   fleet_config_overrides = merge(
     {
       SPA_ROOT                    = ""
       PUBLIC_ORIGIN               = "https://${var.ingress_hostname}"
-      FLEET_ROLE                  = "all"
       FLEET_ALLOWED_ORIGINS       = var.allowed_origins
       FLEET_AUTH_PROJECT_ID       = var.auth_project_id
       GOOGLE_CLIENT_ID            = var.google_client_id

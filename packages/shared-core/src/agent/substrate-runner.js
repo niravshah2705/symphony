@@ -23,6 +23,11 @@ const { createActorMetrics } = require('../otel/actor-metrics');
 const log = require('../logger');
 
 const REDACTED = '***REDACTED***';
+// The credential-provider's read gate. `--namespace-policy-file` in the provider's
+// args names this ConfigMap's single key, so the two constants travel together: an
+// install that renames one has to rename the other.
+const CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP = 'k8s-credential-provider-namespace-policy';
+const CREDENTIAL_NAMESPACE_POLICY_KEY = 'namespace-policy.yaml';
 // Actor JWTs live ~120s, so the drift allowance is a fraction of that: enough for
 // pod/idp clock skew, small enough that it never stands in for a missing exp.
 const CLOCK_SKEW_S = 30;
@@ -39,16 +44,40 @@ function fingerprintOnly(secrets = {}) {
 }
 
 /**
- * Push org secrets into the substrate-credentials namespace as k8s Secrets and
- * grant the atespace read of that namespace. Secret CRUD is NOT an ateapi RPC, so
- * the caller injects `applyManifest` (a k8s client seam); without it we resolve the
- * intended manifests but fail closed rather than silently skipping the grant.
+ * Push org secrets into the substrate-credentials namespace as k8s Secrets and report
+ * the atespace grant that lets the credential-provider serve them. Secret CRUD is NOT
+ * an ateapi RPC, so the caller injects `applyManifest` (a k8s client seam); without it
+ * we resolve the intended manifests but fail closed rather than silently skipping.
+ *
+ * The Secret names are the contract the upstream gateway dials (`ghcr-pull-and-clone`,
+ * `openrouter-api-key`, `image-registry-creds` — see guardrails/consumers.js), so they
+ * cannot carry a tenant token. Isolation is therefore the `namespace` argument: two
+ * orgs syncing into one namespace overwrite each other's credential, last writer
+ * serving both atespaces. fleet-local avoids that by provisioning one namespace per
+ * tenant and naming the atespace after it (onboarding/steps/namespace.ts); a shared
+ * `substrate-credentials` is a single-tenant namespace, and passing the tenant's own
+ * here is what the per-tenant grant entry then describes.
  *
  * "Fail closed" means the scopes the guardrail spec actually grants. A credential
  * the tenant was never given a read of is not injected and is not an error either:
  * demanding an applier for it would make this module the owner of a grant that
  * belongs to `spec.credentials.scopes`. Only a *scoped* secret with no applier is
  * the misconfiguration, and that one has to be loud.
+ *
+ * A Secret is only the first half of the path. `k8s-credential-provider` serves a
+ * namespace to an atespace named in ITS OWN gate, the
+ * `k8s-credential-provider-namespace-policy` ConfigMap, and a correct Secret in a
+ * namespace the provider does not serve injects nothing. That gate is a read-modify-
+ * write of one shared list and is owned by the installer (Helm value
+ * `credentialProvider.namespacePolicies` on fleet-local, `ate-setup` on GKE), so this
+ * module never merges it: pass `grantCredentialRead` when a caller really owns it, and
+ * otherwise the return names the exact entry an operator still has to add
+ * (`grant`, `grantApplied: false`).
+ *
+ * One requirement on `applyManifest`, from the same lesson fleet-local records in
+ * onboarding/steps/key.ts: a Secret manifest here carries only the keys it owns, so an
+ * applier that PUTs this object verbatim deletes any data key the credential-provider
+ * put alongside it. Merge (server-side apply, or a patch of the listed keys), do not replace.
  *
  * Returns fingerprint-only state — never raw values.
  */
@@ -58,6 +87,7 @@ async function syncSubstrateSecrets({
   secrets = {},
   guardrailSpec,
   applyManifest,
+  grantCredentialRead,
   namespace = 'substrate-credentials',
 } = {}) {
   const resolvedAtespace = atespace || substrate.resolveSubstrateAtespace({ organizationId });
@@ -125,15 +155,24 @@ async function syncSubstrateSecrets({
       await applyManifest(manifest);
       synced.push(manifest.metadata.name);
     }
-    // Grant the atespace read access to the credentials namespace (default-deny
-    // otherwise injects nothing). RbacBinding is rendered by the workspace chart /
-    // infra; here we signal the intended grant to the injected client.
-    await applyManifest({
-      kind: 'CredentialProviderReadGrant',
-      atespace: resolvedAtespace,
-      namespace,
-      allowedSecrets: policy.allowedSecrets.map((s) => s.secretName),
-    });
+  }
+
+  // The provider's own gate, listed as data rather than applied: an entry in the
+  // credential-provider namespace-policy ConfigMap, keyed by atespace. Whoever owns
+  // the install owns this list, and a per-run apply that rewrites it would race every
+  // other tenant for the same object.
+  const grant = scoped.length > 0
+    ? {
+      helmValue: 'credentialProvider.namespacePolicies',
+      configMap: CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP,
+      key: CREDENTIAL_NAMESPACE_POLICY_KEY,
+      entry: { atespace: resolvedAtespace, allowedNamespaces: [namespace] },
+    }
+    : null;
+  let grantApplied = false;
+  if (grant && typeof grantCredentialRead === 'function') {
+    await grantCredentialRead(grant);
+    grantApplied = true;
   }
 
   return {
@@ -141,6 +180,8 @@ async function syncSubstrateSecrets({
     namespace,
     credentialProvider: policy.credentialProvider,
     syncedSecrets: synced,
+    grant,
+    grantApplied,
     // Present in settings, not granted by the spec: named so a caller can say why
     // an actor has no GitHub token rather than leaving that to be inferred.
     withheld: withheldScopes,
@@ -504,5 +545,7 @@ module.exports = {
   verifyActorJwt,
   runPlanningOnSubstrate,
   fingerprintOnly,
+  CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP,
+  CREDENTIAL_NAMESPACE_POLICY_KEY,
   REDACTED,
 };

@@ -18,7 +18,7 @@ const flexprice = require('./flexprice');
 // claim of which wallet crossed zero.
 //
 // Everything here is reachable only with FLSYNC_ADMIN_TOKEN, and the checks are the control
-// plane's, for the control plane's reasons (fleet-local/apps/control-plane/src/routes/internal.ts:59-79):
+// plane's, for the control plane's reasons (fleet-local/apps/control-plane/src/routes/usage-gate.ts:26-40):
 // hash both sides before timingSafeEqual, because comparing lengths leaks the token length; and an
 // UNSET token refuses rather than falling back to anything, because a fallback would silently
 // widen whatever credential it landed on.

@@ -700,6 +700,14 @@ router.post(
         // that the actor cannot read is a policy answer, not a bug, and the UI
         // has to say which one it is looking at.
         credentialWithheld: result.substrate?.credentialSync?.withheld || [],
+        // Secrets alone inject nothing: until the credential-provider's own namespace
+        // policy names this atespace, every scoped credential stays unreadable in-cluster
+        // while the run looks healthy end to end. Null when nothing was in scope or the
+        // caller owns the merge, so a tenant with nothing outstanding reads as clean.
+        credentialGrantPending: result.substrate?.credentialSync?.grant
+          && !result.substrate?.credentialSync?.grantApplied
+          ? result.substrate.credentialSync.grant.entry
+          : null,
       },
     });
   })
@@ -803,14 +811,32 @@ router.put(
     // No applyManifest seam is wired in a Cloud Run planner (no in-cluster k8s
     // client). So this resolves the intended credential-provider state and either
     // reports it fingerprint-only (nothing in scope) or throws naming the granted
-    // scope it could not apply. Both are surfaced: what it must never do is skip a
-    // grant and look applied. The actor still never receives raw values.
-    const sync = await substrateRunner.syncSubstrateSecrets({
-      organizationId,
-      atespace,
-      secrets: creds,
-      guardrailSpec: guardrailSpec.normalizeGuardrailSpec(settings.guardrailSpec),
-    }).catch((err) => ({ pending: true, reason: err?.message || String(err), state: substrateRunner.fingerprintOnly(creds) }));
+    // scope it could not apply. What it must never do is skip a grant and look
+    // applied: `{ ok: true, sync: { pending: true } }` read as "queued" to a caller
+    // while the Secret would never arrive, and the actor run that followed failed on
+    // the origin side with an auth error naming neither the scope nor the Secret.
+    // The credential-sync half is therefore a 503 that says what is missing.
+    let sync;
+    try {
+      sync = await substrateRunner.syncSubstrateSecrets({
+        organizationId,
+        atespace,
+        secrets: creds,
+        guardrailSpec: guardrailSpec.normalizeGuardrailSpec(settings.guardrailSpec),
+      });
+    } catch (err) {
+      return res.status(503).json({
+        ok: false,
+        code: 'credential_sync_incomplete',
+        error: err?.message || String(err),
+        atespace,
+        // Fingerprint-only, so the response stays safe to log and to render.
+        state: substrateRunner.fingerprintOnly(creds),
+      });
+    }
+    // The Secrets applied (or there were none to apply) still leaves the
+    // credential-provider's own gate: `grant` is the namespace-policy entry an
+    // operator has to merge for the provider to serve this atespace at all.
     res.json({ ok: true, atespace, sync });
   })
 );

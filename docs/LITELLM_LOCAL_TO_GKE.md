@@ -217,11 +217,18 @@ design, which is the same failure mode FlexPrice's bulk-metering zero had.
   `litellm-usage-gate` with key `token` from the same container. Until then the read answers 401,
   the state degrades to `unknown`, and the default fail mode is `open`, so the call proceeds —
   visible as `"cache": "error"` in the decision record, but not enforcement. That is why the gate
-  ships `ENABLED: "false"` on both stacks. `fleet-local/scripts/verify-usage-gate.sh` is the
-  read-back for the kind half: it names which of the four hops (code, flags, bearer, route) is
-  dark, and it also reports the *pre-deploy* state — a cluster whose step 30 and step 50 have not
-  run since the gate merged fails sections 1–3, which is the check to run before concluding the
-  gate itself is broken.
+  ships `ENABLED: "false"` on both stacks.
+* **Both of the failure modes above are quiet, which is the shape to watch for.** The local
+  install carried two such defects for a merge before a cluster read-back found them: the patch
+  wrote the ten flags but not the `volumes`/`volumeMounts` lists, and Helm replaces a list on
+  merge, so `USAGE_GUARDRAIL_API_TOKEN_FILE` named a path nothing mounted; and step 5 minted the
+  bearer through `openssl rand -hex 32 | base64`, which encodes openssl's own newline, so the
+  server expected 65 bytes against the client's 64. Either one is a 401, and a 401 under
+  `fail_mode=open` with `MODE: shadow` is indistinguishable from a gate that is simply off. So the
+  list duplication is now held by a test that compares every top-level list between the two values
+  files, the mint is `printf '%s' … | base64` (and the read is `.trim()`ed), and the read-back that
+  found them — `scripts/verify-usage-gate.sh`, which the same investigation produced — checks the
+  mount, both byte lengths, and a live route read rather than the rendered YAML.
 * **No per-org OpenRouter workspace minting on cloud.** Without
   `litellm-fleet-admin` the control plane cannot mint/revoke tenant inference keys
   from GKE; BYOK (a key the owner pasted, sealed into LiteLLM's credential store)

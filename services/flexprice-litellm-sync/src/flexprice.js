@@ -3,9 +3,9 @@
 const { fetchJson, isUnreachable } = require('./http');
 
 // This service's OWN Flexprice client. It is a second implementation of the read that
-// fleet-local/apps/control-plane/src/routes/internal.ts:110 already performs, and that
+// fleet-local/apps/control-plane/src/routes/usage-gate.ts:68 already performs, and that
 // duplication is the explicit cost of a dedicated service rather than a control-plane sweep:
-// internal.ts:96-103 warns that "a second implementation is a second answer to 'which
+// usage-gate.ts:57-60 warns that "a second implementation is a second answer to 'which
 // wallet'". Two things keep that cost bounded, and both are load-bearing rather than
 // stylistic:
 //
