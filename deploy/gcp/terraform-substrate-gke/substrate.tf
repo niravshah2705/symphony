@@ -13,10 +13,11 @@
 #   * the credential-provider read grant (raw Secrets live only in the
 #     substrate-credentials namespace; the egress gateway reads them, the actor
 #     never does),
-#   * a public actor data-plane ingress (Gateway + HTTPRoute) fronting
-#     atenet-router, reusing the same Envoy Gateway + cert-manager stack, on its
-#     OWN Envoy data plane bound to the substrate-ip static address. The
-#     per-Gateway infra override is the rule now, not an exception: the
+#   * an actor data-plane ingress (Gateway + HTTPRoute) fronting atenet-router,
+#     reusing the same Envoy Gateway + cert-manager stack, on its OWN Envoy data
+#     plane bound to a reserved address — the internal VIP from the front carve
+#     (var.substrate_front_internal, the default) or the EXTERNAL substrate-ip.
+#     The per-Gateway infra override is the rule now, not an exception: the
 #     GatewayClass carries no EnvoyProxy, so a Gateway that forgets its own
 #     parametersRef gets a default ephemeral-IP Service instead of silently
 #     claiming another plane's address (see gateway_class in helm_components.tf).
@@ -35,8 +36,14 @@
 
 locals {
   substrate_enabled = var.substrate_enabled
-  # The public front exists only with a hostname to serve.
+  # The front exists only with a hostname to serve.
   substrate_front_enabled = local.substrate_enabled && var.substrate_ingress_hostname != ""
+  # One front, one mode. substrate_front_internal is the cutover switch: when it is
+  # on the EXTERNAL address resource is not created at all, so substrate_ip is
+  # RELEASED rather than converted — address_type, subnetwork and purpose are
+  # immutable on google_compute_address, so editing one resource in place would be
+  # a destroy-then-create on a live front either way.
+  substrate_front_internal_enabled = local.substrate_front_enabled && var.substrate_front_internal
   # cert-manager presents HTTP-01 by creating one HTTPRoute carrying every one of
   # these parentRefs, so the challenge answers on whichever front the hostname's
   # A record resolves to — an unprogrammed parent still Accepts the route.
@@ -48,12 +55,21 @@ locals {
   # and the failure is silent — the Certificate just never becomes Ready, and
   # the only symptom is a hostname that keeps serving the old expiry.
   #
+  # substrate-ingress drops out when the front is internal, and that is the one
+  # edit here with teeth: this list feeds BOTH letsencrypt-staging and
+  # letsencrypt-prod (helm_components.tf), and agentgateway.tf still issues
+  # against letsencrypt-prod. With the port-80 listener gone, cert-manager would
+  # keep creating one HTTPRoute whose parentRef matches no listener — the route
+  # is rejected and retried forever, and the collateral damage is the AGENTGATEWAY
+  # certificate, not the substrate one. letsencrypt-prod itself stays HTTP-01; the
+  # substrate Certificate moves to letsencrypt-dns01 (dns01.tf).
+  #
   # With no front enabled the list is empty and that is correct: nothing here
   # requests a certificate, so the solver has no challenge to place. Do not
   # "help" by leaving a stale Gateway in the list; an HTTPRoute attached to a
   # parent that does not exist is rejected, and cert-manager retries forever.
   acme_solver_parent_refs = concat(
-    local.substrate_front_enabled ? [
+    local.substrate_front_enabled && !local.substrate_front_internal_enabled ? [
       { name = "substrate-ingress", namespace = "ate-system", kind = "Gateway" },
     ] : [],
     local.agentgateway_front ? [
@@ -306,14 +322,101 @@ resource "kubernetes_namespace_v1" "substrate_system" {
   depends_on = [google_container_node_pool.primary_nodes]
 }
 
+# The two addresses are mutually exclusive, not alternatives on one resource.
+# `address_type`, `subnetwork` and `purpose` are immutable, so an EXTERNAL ->
+# INTERNAL edit would be a destroy-then-create on the same name anyway; making the
+# external one conditional states the intent instead of leaving a plan that reads
+# like an in-place update.
 resource "google_compute_address" "substrate_ip" {
-  count = local.substrate_front_enabled ? 1 : 0
+  count = local.substrate_front_enabled && !local.substrate_front_internal_enabled ? 1 : 0
 
   name    = "substrate-ip"
   project = var.project_id
   region  = var.region
 
   depends_on = [google_project_service.required_apis]
+}
+
+resource "google_compute_address" "substrate_ip_internal" {
+  count = local.substrate_front_internal_enabled ? 1 : 0
+
+  name    = "substrate-ip-internal"
+  project = var.project_id
+  region  = var.region
+
+  subnetwork = google_compute_subnetwork.subnet.name
+  # SHARED_LOADBALANCER_VIP because that is what an L4 ILB's forwarding rule
+  # requires of a reserved internal address: a plain internal address is refused by
+  # the rule create. It also means the address is a VIP rather than an interface, so
+  # nothing may bind it — which is the point: the only consumer is the Service's
+  # `loadBalancerIP`.
+  address_type = "INTERNAL"
+  purpose      = "SHARED_LOADBALANCER_VIP"
+  address      = cidrhost(local.front_ip_carve, var.substrate_front_host)
+
+  lifecycle {
+    precondition {
+      # The carve's first usable host is .16: GCP keeps .0-.1, the network, the
+      # gateway and the broadcast, and reserves .2-.15 for the internal LB's own
+      # machinery.
+      condition     = var.substrate_front_host >= 16 && var.substrate_front_host <= 254
+      error_message = "substrate_front_host=${var.substrate_front_host} of ${local.front_ip_carve}; internal front VIPs must be allocated from .16 upward."
+    }
+    precondition {
+      # Two fronts on one address is a plan that succeeds and a Service that 400s.
+      # var.internal_fronts owns 16/17/19/20, so this fires the day someone adds 21
+      # there — or adds this root's host to that map.
+      condition     = !contains(values(local.internal_front_addresses), cidrhost(local.front_ip_carve, var.substrate_front_host))
+      error_message = "substrate_front_host=${var.substrate_front_host} collides with an internal_fronts entry in ${local.front_ip_carve}; two fronts on one VIP is a Service that never gets a forwarding rule."
+    }
+    precondition {
+      # The interlock. Terraform cannot read the parent zone's NS records, so this
+      # is the only thing standing between a green apply and a front with no
+      # certificate: with the delegation missing, DNS-01 cannot validate, the
+      # Gateway has no TLS Secret, and the external address is already gone.
+      condition     = var.substrate_acme_delegated
+      error_message = "substrate_front_internal=true destroys the external front, so the DNS-01 challenge must already be answerable: delegate _acme-challenge.${var.substrate_ingress_hostname} at the DNS host to the ${var.substrate_acme_zone} zone, confirm with `dig +short NS _acme-challenge.${var.substrate_ingress_hostname}`, then set substrate_acme_delegated=true."
+    }
+    # No guard against a host outside the carve, because none is reachable: cidrhost
+    # FAILS the plan on an out-of-range host ("prefix of 24 does not accommodate a
+    # numbered host 300"), which is louder and earlier than any precondition here.
+  }
+
+  depends_on = [google_compute_subnetwork.subnet, google_project_service.required_apis]
+}
+
+locals {
+  # The asymmetry is load-bearing and pinned by substrate-ingress-config.test.js: the
+  # annotation takes the address NAME (GKE feeds that string into the forwarding
+  # rule's `address` field, which validates against an address-name regex, so an IP
+  # literal is a 400 and no forwarding rule is ever created) while the deprecated
+  # `loadBalancerIP` field takes the VALUE. Two fields, two forms of the same
+  # address — which is why they are not one interpolated local.
+  #
+  # Both branches index a counted resource. Terraform's conditional does not
+  # evaluate the branch it does not take, so the `[0]` on the count=0 side is never
+  # reached; if a future provider change makes it eager, wrap each side in
+  # try(..., null) rather than collapsing the two fields back into one.
+  substrate_front_address_name = local.substrate_front_internal_enabled ? google_compute_address.substrate_ip_internal[0].name : google_compute_address.substrate_ip[0].name
+  substrate_front_address_ip   = local.substrate_front_internal_enabled ? google_compute_address.substrate_ip_internal[0].address : google_compute_address.substrate_ip[0].address
+
+  # Merge, not "set to null": a null attribute is rendered, and an annotation the
+  # GKE controller does not know is silently ignored — which reads as a decision
+  # nobody made rather than as an absence.
+  substrate_front_lb_annotations = merge(
+    { "networking.gke.io/load-balancer-ip-addresses" = local.substrate_front_address_name },
+    local.substrate_front_internal_enabled ? {
+      "cloud.google.com/load-balancer-type"  = "Internal"
+      "networking.gke.io/load-balancer-mode" = "Regional"
+    } : {},
+  )
+
+  # Deliberately NO networking.gke.io/internal-load-balancer-allow-global-access,
+  # not even `= "false"`. Global access would advertise the ateapi route — which
+  # carries no caller authentication — to every network peered or attached to this
+  # VPC, and the only callers that need this VIP reach it from inside it.
+
+  substrate_front_cert_issuer = local.substrate_front_internal_enabled ? "letsencrypt-dns01" : "letsencrypt-prod"
 }
 
 resource "kubectl_manifest" "substrate_certificate" {
@@ -328,27 +431,36 @@ resource "kubectl_manifest" "substrate_certificate" {
     spec:
       secretName: substrate-server-external-tls
       issuerRef:
-        name: letsencrypt-prod
+        name: ${local.substrate_front_cert_issuer}
         kind: ClusterIssuer
         group: cert-manager.io
       dnsNames:
         - "${var.substrate_ingress_hostname}"
   YAML
 
+  # The Secret name stays `substrate-server-external-tls` even though there is no
+  # external front any more: the Gateway's certificateRefs names it, and renaming
+  # mid-cutover forces a re-issue into a new Secret with a window where the Gateway
+  # references a Secret that does not exist. The misnomer is follow-up work, not
+  # this change.
   depends_on = [
     helm_release.cert_manager,
     kubernetes_namespace_v1.substrate_system,
+    kubectl_manifest.letsencrypt_dns01,
   ]
 }
 
 resource "kubectl_manifest" "substrate_envoy_proxy" {
   count = local.substrate_front_enabled ? 1 : 0
 
-  # Per-Gateway infra override, bound to the substrate static IP. The GatewayClass
+  # Per-Gateway infra override, bound to the front's reserved address. The GatewayClass
   # carries no EnvoyProxy any more, so this is what pins the front to its own
   # address; without it Envoy Gateway would create a default LoadBalancer Service
   # with an ephemeral IP and the substrate_ingress_ip output would be a lie.
   # Lives in ate-system so parametersRef needs no cross-namespace ReferenceGrant.
+  #
+  # The annotations are a rendered map, so an internal front's extra two appear and
+  # the external front's absence of them is an absence rather than a null.
   yaml_body = <<-YAML
     apiVersion: gateway.envoyproxy.io/v1alpha1
     kind: EnvoyProxy
@@ -365,26 +477,50 @@ resource "kubectl_manifest" "substrate_envoy_proxy" {
                 "cloud.google.com/gke-nodepool": "${var.system_node_pool_name}"
           envoyService:
             type: LoadBalancer
-            loadBalancerIP: "${google_compute_address.substrate_ip[0].address}"
+            loadBalancerIP: "${local.substrate_front_address_ip}"
             externalTrafficPolicy: Local
             annotations:
-              # The address NAME, never its value. GKE passes this string into the
-              # forwarding rule's `address` field, which validates against an
-              # address-name regex — an IP literal is a 400, so no forwarding rule is
-              # created, the Service sits at EXTERNAL-IP <pending>, and the Gateway
-              # reports Programmed=False / AddressNotAssigned while every other signal
-              # (DNS, the issued certificate, the control-plane pods) reads healthy.
-              # `loadBalancerIP` above is the deprecated field and does take the value;
-              # the two fields want DIFFERENT forms of the same address, which is why
-              # they are not one interpolated local.
-              networking.gke.io/load-balancer-ip-addresses: "${google_compute_address.substrate_ip[0].name}"
+              ${indent(10, yamlencode(local.substrate_front_lb_annotations))}
   YAML
 
+  # externalTrafficPolicy stays Local: this Service is Envoy-owned, not a clone of a
+  # ClusterIP the way internal_fronts.tf's fronts are, and Local is what preserves the
+  # caller's real address. "Fixing" it to Cluster to match that file would drop the
+  # source IP and, on a later NEG/BackendConfig move, silently drop packets.
   depends_on = [
     helm_release.envoy_gateway,
     google_compute_address.substrate_ip,
+    google_compute_address.substrate_ip_internal,
     kubernetes_namespace_v1.substrate_system,
   ]
+}
+
+locals {
+  # The port-80 listener existed ONLY so HTTP-01 could reach the front: with an
+  # HTTPS listener alone the missing certificate Secret means no data plane at all
+  # (Programmed=False, reason=AddressNotAssigned), and HTTP-01 connects to port 80
+  # of whatever the A record resolves to. On an internal front there is no
+  # reachable port 80 and no HTTP-01, so the listener goes rather than lingering as
+  # a cleartext path whose stated reason has disappeared. Every real route already
+  # pins sectionName: https.
+  substrate_front_listeners = concat(
+    [{
+      name     = "https"
+      port     = 443
+      protocol = "HTTPS"
+      tls = {
+        mode            = "Terminate"
+        certificateRefs = [{ name = "substrate-server-external-tls" }]
+      }
+      allowedRoutes = { namespaces = { from = "Same" } }
+    }],
+    local.substrate_front_internal_enabled ? [] : [{
+      name          = "http"
+      port          = 80
+      protocol      = "HTTP"
+      allowedRoutes = { namespaces = { from = "Same" } }
+    }],
+  )
 }
 
 resource "kubectl_manifest" "substrate_ingress_gateway" {
@@ -404,29 +540,7 @@ resource "kubectl_manifest" "substrate_ingress_gateway" {
           kind: EnvoyProxy
           name: substrate-proxy-config
       listeners:
-        - name: https
-          port: 443
-          protocol: HTTPS
-          tls:
-            mode: Terminate
-            certificateRefs:
-              - name: substrate-server-external-tls
-          allowedRoutes:
-            namespaces:
-              from: Same
-        # The front has to have at least one listener Envoy Gateway can build.
-        # With only the HTTPS listener, the missing certificate Secret means no
-        # data plane at all (Programmed=False, reason=AddressNotAssigned) and
-        # HTTP-01 — which connects to port 80 of whatever the A record resolves
-        # to — can never reach it. This listener answers the challenge, and 443
-        # joins the Service the moment the certificate is issued.
-        # substrate_http_redirect below keeps it from being a cleartext path.
-        - name: http
-          port: 80
-          protocol: HTTP
-          allowedRoutes:
-            namespaces:
-              from: Same
+        ${indent(4, yamlencode(local.substrate_front_listeners))}
   YAML
 
   depends_on = [
@@ -437,7 +551,7 @@ resource "kubectl_manifest" "substrate_ingress_gateway" {
 }
 
 resource "kubectl_manifest" "substrate_http_redirect" {
-  count = local.substrate_front_enabled ? 1 : 0
+  count = local.substrate_front_enabled && !local.substrate_front_internal_enabled ? 1 : 0
 
   # sectionName pins this to the port-80 listener; the actor and control-plane
   # routes below attach to every listener they match, so without it actor
@@ -633,9 +747,19 @@ resource "kubectl_manifest" "substrate_control_plane_traffic" {
 # ---------------------------------------------------------------------------
 
 locals {
-  # The condition the control-plane route above spells inline, named once here
-  # because the two RBAC objects below need it too.
-  substrate_control_plane_public_enabled = local.substrate_front_enabled && var.substrate_control_plane_public
+  # Gated on the FRONT, not on the control-plane route. The Role grants `create` on
+  # `serviceaccounts/token` for `ate-client` only, to one User; it publishes no hop
+  # and reaches nothing, and substrate-token-rotate.yml needs it whether or not the
+  # ateapi route is published on the front. Gating it on
+  # var.substrate_control_plane_public coupled a CI permission to a routing decision
+  # for no reason: flipping the route off would have deleted the mint grant and
+  # broken the rotator, even though the orchestrator still needs that bearer however
+  # it reaches the control plane.
+  #
+  # The route itself still spells its own gate inline — substrate-workflow-config.test.js
+  # asserts exactly that, because that is the switch that decides whether ateapi is
+  # reachable from outside the cluster.
+  substrate_token_minter_enabled = local.substrate_front_enabled
 
   # A GCP service account that reaches GKE through Workload Identity Federation
   # is presented by the auth webhook with its email as the Kubernetes USERNAME,
@@ -646,7 +770,7 @@ locals {
 }
 
 resource "kubectl_manifest" "substrate_ate_client_token_role" {
-  count = local.substrate_control_plane_public_enabled ? 1 : 0
+  count = local.substrate_token_minter_enabled ? 1 : 0
 
   # Pinned to ate-client by resourceNames: without them this would let the job
   # mint tokens for every service account in ate-system, including the
@@ -668,7 +792,7 @@ resource "kubectl_manifest" "substrate_ate_client_token_role" {
 }
 
 resource "kubectl_manifest" "substrate_ate_client_token_role_binding" {
-  count = local.substrate_control_plane_public_enabled ? 1 : 0
+  count = local.substrate_token_minter_enabled ? 1 : 0
 
   yaml_body = <<-YAML
     apiVersion: rbac.authorization.k8s.io/v1

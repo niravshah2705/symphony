@@ -50,9 +50,12 @@ for what the pattern is and what this module deliberately does *not* install.
    atenet-egress service account read Secrets **only** in
    `substrate-credentials`, and (when `substrate_ingress_hostname` is set) a
    cert-manager Certificate + Envoy Gateway + HTTPRoute fronting the
-   atenet-router actor data plane. The `ate-system` control plane itself
-   (`ateapi`, `atelet`, `atecontroller`, `ate-idp-server`, `atenet-*`, CRDs) is
-   installed by the upstream substrate installer, **not** here.
+   atenet-router actor data plane. That front is an **internal** L4 load balancer
+   by default (`substrate_front_internal`): a reserved VIP from the front carve, a
+   one-label private DNS zone answering the hostname inside the VPC, and a DNS-01
+   issuer — see `docs/SUBSTRATE_INTERNAL_FRONT.md`. The `ate-system` control plane
+   itself (`ateapi`, `atelet`, `atecontroller`, `ate-idp-server`, `atenet-*`, CRDs)
+   is installed by the upstream substrate installer, **not** here.
 6. **agentgateway (`agentgateway.tf`)** — the in-cluster L7 front for LLM
    traffic and the `/a2a` seam: two pinned OCI charts, its own static address
    and Certificate when published, a per-Gateway `AgentgatewayParameters`

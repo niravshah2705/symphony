@@ -85,6 +85,11 @@ jobs:
       SUBSTRATE_WORKER_NODE_POOL: ${{ vars.SUBSTRATE_WORKER_NODE_POOL || 'substrate-worker-pool' }}
       SUBSTRATE_WORKER_POOL: ${{ vars.SUBSTRATE_WORKER_POOL || 'planner-pool' }}
       SUBSTRATE_ATEAPI_SERVICE: ${{ vars.SUBSTRATE_ATEAPI_SERVICE }}
+      # No fallback on either: the front's default lives in the Terraform variable
+      # (substrate_front_internal = true), and re-spelling it here would let the
+      # preflight report a branch the apply does not take. Blank means "default".
+      SUBSTRATE_FRONT_INTERNAL: ${{ vars.SUBSTRATE_FRONT_INTERNAL }}
+      SUBSTRATE_INGRESS_HOSTNAME: ${{ vars.SUBSTRATE_INGRESS_HOSTNAME }}
     steps:
       - uses: actions/checkout@v6
 
@@ -500,10 +505,60 @@ jobs:
               esac
             done
             if [ -n "$missing" ]; then
-              echo "the CI identity is missing:${missing} — gke_reconcile will 403 on substrate-ip (deploy/gcp/bootstrap.sh grants the substrateStaticIpAdmin custom role)"
+              echo "the CI identity is missing:${missing} — gke_reconcile will 403 on the front's static address (deploy/gcp/bootstrap.sh grants the substrateStaticIpAdmin custom role)"
               exit 1
             fi
-            echo "the CI identity may create and label substrate-ip"
+            echo "the CI identity may create and label the substrate front address"
+          '
+          # The internal front (substrate_front_internal, the default) is resolved by
+          # a private shadow zone and renewed through a delegated DNS-01 challenge
+          # zone, both owned by terraform-substrate-gke. Two things stand in front of
+          # it that no plan can check for itself, and both fail LOUD but LATE:
+          #   - dns.* permissions: bootstrap.sh grants roles/dns.admin, and without it
+          #     the apply 403s on the zone create — in the same plan that releases the
+          #     external address, so the failure lands mid-cutover.
+          #   - the NS delegation: Terraform creates the challenge zone, but Let's
+          #     Encrypt only asks the nameservers the public chain points at. The
+          #     substrate_acme_delegated precondition asserts an operator did this; it
+          #     cannot verify it, and a wrong assertion issues nothing three months
+          #     later when renewal comes due.
+          check "internal front DNS" bash -c '
+            front_internal="${SUBSTRATE_FRONT_INTERNAL:-true}"
+            if [ "$front_internal" != "true" ]; then
+              echo "skipped — substrate_front_internal=$front_internal, the front still issues by HTTP-01 through its own port-80 listener"
+              exit 0
+            fi
+            host="${SUBSTRATE_INGRESS_HOSTNAME:-}"
+            if [ -z "$host" ]; then
+              echo "skipped — no SUBSTRATE_INGRESS_HOSTNAME, so there is no front to give a certificate"
+              exit 0
+            fi
+            token="$(gcloud auth print-access-token 2>/dev/null)" \
+              || { echo "no access token for the CI identity"; exit 1; }
+            perms="dns.managedZones.create dns.resourceRecordSets.create dns.managedZones.setIamPolicy"
+            got="$(curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              -d "{\"permissions\":[\"dns.managedZones.create\",\"dns.resourceRecordSets.create\",\"dns.managedZones.setIamPolicy\"]}" \
+              "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions")" \
+              || { echo "testIamPermissions call failed"; exit 1; }
+            missing=""
+            for p in $perms; do
+              case "$got" in
+                *"$p"*) ;;
+                *) missing="${missing} ${p##*.}" ;;
+              esac
+            done
+            if [ -n "$missing" ]; then
+              echo "the CI identity is missing:${missing} — the internal-front apply 403s on the zone create, mid-cutover (deploy/gcp/bootstrap.sh grants roles/dns.admin)"
+              exit 1
+            fi
+            command -v dig >/dev/null 2>&1 \
+              || { echo "permissions ok, but dig is unavailable on this runner — verify the delegation by hand before setting substrate_acme_delegated"; exit 0; }
+            delegated="$(dig +short NS "_acme-challenge.${host}" @8.8.8.8 2>/dev/null | tr -d "[:space:]")"
+            if [ -z "$delegated" ]; then
+              echo "permissions ok, but _acme-challenge.${host} has no NS delegation — DNS-01 cannot answer, so substrate_acme_delegated must stay false until whoever runs ${host%%.*} delegates it to the challenge zone"
+              exit 1
+            fi
+            echo "may write Cloud DNS, and _acme-challenge.${host} is delegated to $(echo "$delegated" | cut -d, -f1)"
           '
 
           {

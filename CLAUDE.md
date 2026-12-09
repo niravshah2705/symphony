@@ -203,16 +203,25 @@ outbound call.
 
   Never write a *fifth* place for a key: a credential that lives in both
   `substrate-credentials` and the vault has two rotation paths and one audit gap.
-- **The Substrate ingress front is public by design, and does not need to be:**
-  `substrate.tf:309-388` reserves `substrate-ip` as an EXTERNAL address and pins it
-  through `EnvoyProxy.substrate-proxy-config`, so `envoy-<ns>-<gateway>-<hash>` showing a
-  public `EXTERNAL-IP` is the intent, not drift. Nothing outside the VPC dials it — the
-  actor data plane has one call site (`dispatchActorPrompt`,
-  `packages/shared-core/src/agent/substrate-runner.js:159`), no browser and no actor
-  resolves it — while the ateapi route sharing that front is unauthenticated. The design,
-  the DNS-01 prerequisites and the two-apply sequence are in
-  [`docs/SUBSTRATE_INTERNAL_FRONT.md`](./docs/SUBSTRATE_INTERNAL_FRONT.md); the address
-  fields that would need changing are immutable, so it is never a one-apply edit.
+- **The Substrate ingress front is an internal VIP, not a public IP:**
+  `substrate.tf:326-386` reserves `substrate-ip-internal`
+  (`address_type = "INTERNAL"`, `SHARED_LOADBALANCER_VIP`, host 21 of the front carve) and pins it
+  through `EnvoyProxy.substrate-proxy-config` (`substrate.tf:453-524`), so
+  `envoy-<ns>-<gateway>-<hash>` showing a `10.10.0.21`-style `INTERNAL-IP` is the intent, not drift;
+  `substrate_front_internal` (default **true**) selects it, and `substrate-ip` — the old EXTERNAL
+  address — is only its rollback branch. Nothing outside the VPC dials it: the actor data plane has
+  one call site (`dispatchActorPrompt`,
+  `packages/shared-core/src/agent/substrate-runner.js:159`), no browser and no actor resolves it.
+  Two consequences of moving it inside, both load-bearing: the certificate can no longer be HTTP-01
+  (the port-80 listener is gone, and with it the parentRef that would otherwise break the
+  *agentgateway* cert — `local.acme_solver_parent_refs`), so DNS-01 through the delegated
+  `_acme-challenge` zone and Workload Identity on the cert-manager KSA is the only issuer that can
+  renew (`dns01.tf`); and every Cloud Run caller of `SUBSTRATE_URL` must join the VPC to reach it
+  (orchestrator, provisioner, admin — `substrate_vpc_egress_enabled` in the app root). The design,
+  the two out-of-repo prerequisites, and the rollback are in
+  [`docs/SUBSTRATE_INTERNAL_FRONT.md`](./docs/SUBSTRATE_INTERNAL_FRONT.md). The address fields that
+  would need changing are immutable, so converting back is a destroy-and-create, never an in-place
+  edit.
 - **Egress decision records:** the sidecar writes exactly one structured decision
   per request — `{prefix, upstreamHost, orgId, decision, statusClass, latencyMs,
   method}` in `services/proxy/src/proxy.js` — and that line is what the

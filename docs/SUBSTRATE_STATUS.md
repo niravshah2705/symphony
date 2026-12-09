@@ -188,7 +188,7 @@ from asking it to, which is why it is the one still open.
 | 7 | The substrate GKE apply was gated behind a `terraform fmt` drift. | plan never ran, so no error surfaced | fixed by #268 |
 | 8 | #270 gave the worker pool a `pd-balanced` boot disk, and **N4 supports no Persistent Disk type at all** — the pool could not provision a node. | `terraform apply` planned clean, GKE accepted the pool config, and only the MIG's instance creation failed: `[UNSUPPORTED_OPERATION] pd-balanced disk type cannot be used by n4-standard-4 machine type`. The pool stayed on its old template, so capacity kept working and nothing looked broken | fixed: `boot_disk { disk_type = "hyperdisk-balanced" }` |
 | 9 | The public ateapi route sends to `Service ate-system/ateapi:8443`, but `ate-setup` v1.0.0 creates that Service as **`api` on port 443 (`grpc`)** — the backend the control-plane front routes to has never existed, so `substrateUrl` cannot be that host. | Every signal the old check read is green: Gateway `Programmed=True`, Route `Accepted=True`, DNS resolves, certificate issued. Only `ResolvedRefs=False / BackendNotFound` says otherwise, and nothing looked at that condition until #272 | **defaults corrected** — `substrate_ingress_gateway` also terminates TLS on 443 (`tls.mode: Terminate`, cert `substrate-server-external-tls`), so the hostname is a real HTTPS front once cause 10 is applied. Routing is fixed; reachability is not: `api` serves TLS from `/run/servicedns.podcert.ate.dev/credential-bundle.pem` and no `BackendTLSPolicy` exists in this repo, so the corrected route resolves and then fails the cleartext dial. See pending 2 for what still has to land before the front is usable *and* authenticated. |
-| 10 | The Envoy `Service` annotation `networking.gke.io/load-balancer-ip-addresses` was fed the static address's **value**. GKE forwards that string into the forwarding rule's `address` field, which validates against an address-*name* regex, so the rule create 400s and no front ever gets its IP. | `Service envoy-ate-system-substrate-ingress-…` in `envoy-gateway-system` at `EXTERNAL-IP <pending>` since the day it was created; Gateway `Programmed=False / AddressNotAssigned` with `status.addresses` empty; and every *other* signal read healthy — DNS pointed at `34.14.188.214`, the certificate was Ready, both Envoy pods were up — which is why the earlier diagnosis was "no free regional IP". The address is EXTERNAL and `status=RESERVED` in `asia-south1` (unbound, because nothing could bind it; capacity was never the problem), and the A record already points at it, so the fix needs no DNS step. `gcloud compute addresses describe substrate-ip --region=asia-south1` answers it in one call. | fixed: the annotation takes `google_compute_address.*.name`, `loadBalancerIP` keeps `.address` (the two fields want different forms), and `agentgateway.tf` — same latent bug, still dark — with it. Pinned by `deploy/gcp/substrate-ingress-config.test.js` |
+| 10 | The Envoy `Service` annotation `networking.gke.io/load-balancer-ip-addresses` was fed the static address's **value**. GKE forwards that string into the forwarding rule's `address` field, which validates against an address-*name* regex, so the rule create 400s and no front ever gets its IP. | `Service envoy-ate-system-substrate-ingress-…` in `envoy-gateway-system` at `EXTERNAL-IP <pending>` since the day it was created; Gateway `Programmed=False / AddressNotAssigned` with `status.addresses` empty; and every *other* signal read healthy — DNS pointed at `34.14.188.214`, the certificate was Ready, both Envoy pods were up — which is why the earlier diagnosis was "no free regional IP". The address is EXTERNAL and `status=RESERVED` in `asia-south1` (unbound, because nothing could bind it; capacity was never the problem), and the A record already points at it, so the fix needs no DNS step. `gcloud compute addresses describe substrate-ip --region=asia-south1` answers it in one call. **Update from the internal-front cutover:** the same name/value rule now binds `substrate-ip-internal`, and there the DNS step exists — a one-label private shadow zone instead of the public A record. | fixed: the annotation takes `google_compute_address.*.name`, `loadBalancerIP` keeps `.address` (the two fields want different forms), and `agentgateway.tf` — same latent bug, still dark — with it. Pinned by `deploy/gcp/substrate-ingress-config.test.js` |
 
 ## Still pending
 
@@ -265,12 +265,22 @@ from asking it to, which is why it is the one still open.
    > listener serves a cluster-issued certificate rather than the public hostname.
    > Do not enable the switch expecting a working control plane before those three.
    >
-   > Separate from the above, and recorded but **not applied**: the public Substrate
-   > ingress front itself does not need to be public. Nothing outside the VPC dials it
-   > (the actor data plane has exactly one call site, from the orchestrator), and the
-   > ateapi route it carries is unauthenticated while `SUBSTRATE_CONTROL_PLANE_PUBLIC`
-   > is true here. Design, prerequisites and the two-apply sequence for moving it to a
-   > fixed internal IP: [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md).
+   > Separate from the above, and **implemented (awaiting apply)**: the public Substrate
+   > ingress front is now a fixed internal VIP. Nothing outside the VPC dials it
+   > (the actor data plane has exactly one call site, from the orchestrator).
+   > `substrate_front_internal` (default **true**) selects `substrate-ip-internal` +
+   > the `Internal`/`Regional` annotations + a one-label private shadow zone + the
+   > DNS-01 issuer; `substrate_vpc_egress_enabled` in the app root puts the three
+   > `SUBSTRATE_URL` callers (orchestrator, provisioner, admin) on that VPC. It ships as
+   > **one** cutover apply rather than the doc's two, guarded by the
+   > `substrate_acme_delegated` precondition, because the NS delegation at bmctech.in and
+   > the DVE probe are the two prerequisites no plan can satisfy.
+   > `SUBSTRATE_CONTROL_PLANE_PUBLIC` **stays true** — flipping it removes the only
+   > working path, since `Service api` is headless and Cloud Run cannot dial a ClusterIP
+   > (the three items above) — but the coupling this note suspected underneath it was
+   > real and is fixed independently: the token-minting Role/RoleBinding no longer follow
+   > that flag. Design, prerequisites, rollback:
+   > [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md).
 3. **Phase 3b**: move the system and substrate node pools off E2 too. That tears down
    `ate-system`, so it needs `gke_allow_destroy=true` and a re-run of the install
    afterwards. Separate PR, deliberate.
@@ -412,7 +422,9 @@ Note the guide's own caveat: requests sent from a laptop are refused by the ingr
 router, which admits only clients with a Pod certificate whose SPIFFE ID is on its
 allowlist. `kubectl ate get actors` talks to the control plane, not the data plane, so
 it works; sending traffic *to* an actor does not, unless it comes from an allowlisted
-workload (or through the public `substrate.archagentix.com` front with its own auth).
+workload. The `substrate.archagentix.com` front no longer qualifies from a laptop either: it
+is an internal VIP since [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md), so
+reaching it needs a path onto the VPC (or a tunnel) in front of the auth it does carry.
 
 ## Deviations from the guide, and why
 

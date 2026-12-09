@@ -814,6 +814,46 @@ gh variable set TELEMETRY_OTLP_METRICS_ENDPOINT   --body "<the output above>"
 [OBSERVABILITY_LOCAL_TO_GKE.md](OBSERVABILITY_LOCAL_TO_GKE.md) records what the plane does
 and does not yet cover.
 
+## The substrate callers on the same VPC (`pipeline.tf`, `provisioner.tf`, `admin_service.tf`)
+
+Three services render `SUBSTRATE_URL` and dial it: the orchestrator (both planes), the
+provisioner (its `substrate.atespace` step) and admin (the per-org actor roster). While the
+front was a public IP they needed nothing. Once it is an internal VIP
+(`substrate_front_internal`, the default in `terraform-substrate-gke`) the address lives inside
+the VPC, and a Cloud Run instance only reaches it over Direct VPC egress — so the same three
+`VPC_NETWORK`/`VPC_SUBNET` names gain a third switch:
+
+```bash
+# 1. in deploy/gcp/terraform-substrate-gke — the front's address, and its DNS prerequisite
+gh variable set SUBSTRATE_FRONT_INTERNAL --body "true"      # module default; set it so a reconcile cannot forget it
+gh variable set SUBSTRATE_ACME_DELEGATED --body "true"      # ONLY after the NS delegation below answers
+#    dig +short NS _acme-challenge.$(gh variable get SUBSTRATE_INGRESS_HOSTNAME)
+# 2. the route to it, in the root stack:
+gh variable set SUBSTRATE_VPC_EGRESS_ENABLED --body "true"  # default: unset = false
+```
+
+- **Both halves or neither**, and they are in different roots, so nothing in a plan links them.
+  `SUBSTRATE_VPC_EGRESS_ENABLED=true` with the front still public is a harmless extra
+  attachment. The reverse — front internal, egress off — is the trap: the name resolves (to the
+  private shadow zone's answer) and the connection never completes. The orchestrator's actor
+  dispatch fails closed, which reads as an application bug rather than a missing route.
+- **It is not the telemetry switch.** `TELEMETRY_VPC_EGRESS_ENABLED` meters actor sessions; this
+  one dispatches actors. The orchestrator needs either or both and joins the VPC once
+  (`local.orchestrator_vpc_access` is the union); billing stays keyed on telemetry alone, so
+  turning off the metrics plane cannot unroute a run.
+- **`SUBSTRATE_ACME_DELEGATED` is an assertion, not a feature flag.** Terraform cannot read the
+  parent zone's NS records, so it refuses the internal address until an operator states the
+  delegation exists — and the same plan releases `substrate-ip`, which is not recoverable. It
+  stays `true` afterwards: the fact does not un-happen between reconciles.
+- **A wrong `VPC_NETWORK`/`VPC_SUBNET` fails the plan** on each of the three services
+  (`substrate-internal-front.test.js` and `gateway-vpc-egress.test.js`), because an empty pair
+  with the flag on otherwise deploys a service that keeps its old routing and reads as switched
+  on.
+
+[SUBSTRATE_INTERNAL_FRONT.md](SUBSTRATE_INTERNAL_FRONT.md) is the record of the cutover: what the
+two zones are for, why the credential is Workload Identity, and what `deploy/gcp/bootstrap.sh`
+must grant before the first internal-front apply.
+
 ## Observability and alerting (`observability.tf`)
 
 OFF by default. `observability_enabled = true` creates one GCS log bucket

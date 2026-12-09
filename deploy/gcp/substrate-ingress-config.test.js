@@ -65,39 +65,80 @@ function tfDefault(name) {
 // Each front, the address resource behind it, and the file that renders it.
 // New public fronts join this table; the two assertions below are written
 // against it precisely so a fourth root cannot repeat the first one's mistake.
-// An internal front is NOT a member here — it binds through a kubernetes_service
-// spec, and internal-fronts.test.js holds that pair.
+// A front that binds through a `kubernetes_service` spec is NOT a member here —
+// `internal-fronts.test.js` holds that pair.
+//
+// `substrate-ingress` is the one entry that can be either: `substrate_front_internal`
+// (the default) selects between the public EXTERNAL `substrate_ip` and the carved
+// `substrate_ip_internal`, so both of its fields render through a local. The invariant
+// is about the branches of that local, not about a single line, and it survives the
+// indirection unchanged — which is what `nameLocal` / `ipLocal` below let the checks see.
 const FRONTS = [
-  { label: 'substrate-ingress', source: substrateTf, address: 'substrate_ip' },
+  {
+    label: 'substrate-ingress',
+    source: substrateTf,
+    address: 'substrate_ip',
+    nameLocal: 'substrate_front_address_name',
+    ipLocal: 'substrate_front_address_ip',
+  },
   { label: 'agentgateway front', source: agentgwTf, address: 'agentgateway_ip' },
   { label: 'flexprice front', source: flexpriceFrontTf, address: 'flexprice_ip' },
 ];
 
+/** The RHS of a single-line `name = expr` local, so the checks can follow it. */
+function localRhs(source, name) {
+  const m = source.match(new RegExp(`^\\s*${name}\\s*=\\s*([^\\n]+)$`, 'm'));
+  assert.ok(m, `${name} is not a single-line local; the annotation/value checks cannot follow it`);
+  return m[1];
+}
+
+/** Every `google_compute_address.<address>*[0].<attr>` reference in `text`. */
+function addressRefs(text, address) {
+  const re = new RegExp(`google_compute_address\\.${address}[a-z_]*(?:\\[0\\])?\\.(\\w+)`, 'g');
+  return [...text.matchAll(re)].map((m) => m[1]);
+}
+
 test('the static IP annotation is fed the address NAME, not its value', () => {
-  for (const { label, source, address } of FRONTS) {
+  for (const { label, source, address, nameLocal } of FRONTS) {
     const found = lines(source, 'load-balancer-ip-addresses');
     assert.equal(found.length, 1, `${label}: render exactly one bind annotation, not two that can disagree`);
-    const ref = new RegExp(`google_compute_address\\.${address}(?:\\[0\\])?\\.(\\w+)`);
-    const attr = found[0].match(ref);
-    assert.ok(attr, `${label}: the annotation must resolve to a ${address} attribute`);
-    assert.equal(
-      attr[1],
-      'name',
-      `${label}: ${ANNOTATION} takes the address name — an IP literal is rejected by `
-        + 'the forwarding-rule create, which leaves the Gateway AddressNotAssigned with a green apply',
-    );
+    // The rendered line must read the local, and the local must resolve to a NAME
+    // on every branch — a line that hardcodes one branch instead would silently
+    // unpin the other front.
+    const subject = nameLocal ? localRhs(source, nameLocal) : found[0];
+    if (nameLocal) {
+      assert.ok(found[0].includes(nameLocal), `${label}: the annotation no longer binds through ${nameLocal}`);
+    }
+    const attrs = addressRefs(subject, address);
+    assert.ok(attrs.length >= 1, `${label}: the annotation must resolve to a ${address} attribute`);
+    for (const attr of attrs) {
+      assert.equal(
+        attr,
+        'name',
+        `${label}: ${ANNOTATION} takes the address name — an IP literal is rejected by `
+          + 'the forwarding-rule create, which leaves the Gateway AddressNotAssigned with a green apply',
+      );
+    }
   }
 });
 
 test('the deprecated loadBalancerIP field keeps the address VALUE, deliberately unlike the annotation', () => {
-  for (const { label, source, address } of FRONTS) {
-    const found = lines(source, 'loadBalancerIP').filter((line) => line.includes('google_compute_address'));
+  for (const { label, source, address, ipLocal } of FRONTS) {
+    // Prose about the field is common here (both spellings are surprising enough
+    // to warrant a paragraph); only the assignment lines carry the contract.
+    const found = lines(source, 'loadBalancerIP').filter((line) => /loadBalancerIP\s*[:=]/.test(line));
     assert.ok(found.length >= 1, `${label}: the front must still pin loadBalancerIP while the field exists`);
     for (const line of found) {
-      assert.match(line, new RegExp(`google_compute_address\\.${address}(?:\\[0\\])?\\.address`),
-        `${label}: loadBalancerIP wants the IP, so this is not a place to "fix" to .name`);
-      assert.doesNotMatch(line, new RegExp(`google_compute_address\\.${address}(?:\\[0\\])?\\.name\\b`),
-        `${label}: an address NAME here is the mirror-image mistake`);
+      const subject = ipLocal && line.includes(ipLocal) ? localRhs(source, ipLocal) : line;
+      const attrs = addressRefs(subject, address);
+      if (ipLocal) {
+        assert.ok(line.includes(ipLocal), `${label}: loadBalancerIP must bind through ${ipLocal}, not a hardcoded branch`);
+      }
+      assert.ok(attrs.length >= 1, `${label}: loadBalancerIP must resolve to a ${address} attribute`);
+      for (const attr of attrs) {
+        assert.equal(attr, 'address',
+          `${label}: loadBalancerIP wants the IP, so this is not a place to "fix" to .name`);
+      }
     }
   }
 });

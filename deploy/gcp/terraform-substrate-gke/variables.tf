@@ -375,7 +375,7 @@ variable "substrate_worker_disk_provisioned_throughput" {
 }
 
 variable "substrate_ingress_hostname" {
-  description = "Public hostname fronting the atenet-router actor data plane (substrateIngressUrl). Empty provisions no ingress; a hostname gets its own Envoy data plane bound to the substrate-ip static address."
+  description = "Hostname fronting the atenet-router actor data plane (substrateIngressUrl). Empty provisions no ingress; a hostname gets its own Envoy data plane bound to the front's reserved address — the internal VIP when substrate_front_internal is true, the EXTERNAL substrate-ip otherwise. The hostname is the same either way; only what it resolves to inside the VPC moves."
   type        = string
   default     = ""
 }
@@ -415,6 +415,87 @@ variable "substrate_control_plane_public" {
     and deletes actors and mints actor JWTs, and this config adds no caller
     authentication in front of it. Leave false until the orchestrator reaches ateapi
     over VPC egress or an authN policy is attached to that route.
+EOT
+  type        = bool
+  default     = false
+}
+
+variable "substrate_front_internal" {
+  description = <<EOT
+    Put the Substrate front on an internal LoadBalancer VIP carved from
+    local.front_ip_carve instead of a regional EXTERNAL static address, so nothing
+    outside the VPC can reach the actor plane or the ateapi route.
+
+    DEFAULT TRUE, which means the next apply IS the cutover: address_type,
+    subnetwork and purpose are immutable on google_compute_address, so
+    google_compute_address.substrate_ip is destroyed and substrate_ip_internal is
+    created — there is no alongside phase in this configuration, and the external
+    IP is not recoverable afterwards. Read docs/SUBSTRATE_INTERNAL_FRONT.md first.
+
+    It also switches the Certificate to the DNS-01 issuer and removes the port-80
+    listener: HTTP-01 connects to port 80 of whatever the A record resolves to, so
+    on a VPC-only front it could never renew and the certificate would silently
+    expire. Two prerequisites are OUTSIDE this repo and must be true first, or the
+    front serves nothing:
+      * an NS delegation at the DNS host (bmctech.in) of
+        _acme-challenge.<substrate_ingress_hostname> to the public zone dns01.tf
+        creates. Asserted through substrate_acme_delegated, which refuses the plan.
+      * Workload Identity on the cluster. gke.tf already declares it and the live
+        cluster already runs it, so this is a check, not a migration.
+
+    Set false to hold the public front; that is the rollback, and it is a
+    maintenance window, not a variable flip (see the doc's Rollback section).
+EOT
+  type        = bool
+  default     = true
+}
+
+variable "substrate_front_host" {
+  description = <<EOT
+    Host number inside local.front_ip_carve for the internal front VIP, so
+    cidrhost(carve, host) is 10.10.0.<host>. STATED, never derived from a map
+    index, for the reason var.internal_fronts states it: an index that moves
+    changes a live front's address, and the DNS record plus every connection pool
+    pointed at the old IP move with it.
+
+    var.internal_fronts claims 16/17/19/20 and 18 is unclaimed, so 21 is the next
+    free host. The address resource refuses a value below 16 (GCP keeps .0-.1, the
+    gateway, the broadcast and .2-.15 for the internal LB's own machinery) and one
+    that collides with an entry of var.internal_fronts.
+EOT
+  type        = number
+  default     = 21
+}
+
+variable "substrate_acme_zone" {
+  description = <<EOT
+    NAME of the PUBLIC Cloud DNS zone dns01.tf creates to hold the DNS-01 challenge
+    TXT record. Its dns_name is computed as
+    _acme-challenge.<substrate_ingress_hostname>. — one label wide on purpose, so
+    the delegation at the DNS host is for a name nothing else uses and the parent
+    zone keeps answering everything else.
+
+    This is the zone's name, which is what the issuer's `hostedZoneName` takes,
+    NOT its DNS name. Passing the DNS name there finds no zone, writes no TXT
+    record, and the Certificate stays Pending with no event saying why.
+EOT
+  type        = string
+  default     = "substrate-acme-challenge"
+}
+
+variable "substrate_acme_delegated" {
+  description = <<EOT
+    The operator's assertion that _acme-challenge.<substrate_ingress_hostname> is
+    delegated at the DNS host to the public zone this root creates. Terraform
+    cannot read a parent zone's NS records, so this is the interlock that stops
+    substrate_front_internal=true from destroying the public front before Let's
+    Encrypt can validate: without the delegation the Certificate never becomes
+    Ready, the Gateway has no TLS Secret, and every in-flight run's data-plane POST
+    fails with no rollback window.
+
+    Default false. Set it true only after
+    `dig +short NS _acme-challenge.<hostname>` returns the zone's four Cloud DNS
+    name servers.
 EOT
   type        = bool
   default     = false

@@ -113,6 +113,10 @@ resource "google_cloud_run_v2_service" "orchestrator" {
       condition     = !var.telemetry_vpc_egress_enabled || var.telemetry_otlp_metrics_endpoint != ""
       error_message = "telemetry_otlp_metrics_endpoint is required when telemetry_vpc_egress_enabled is true — the route without the destination meters nothing on either service that carries it."
     }
+    precondition {
+      condition     = !var.substrate_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
+      error_message = "vpc_network and vpc_subnet are required when substrate_vpc_egress_enabled is true; the orchestrator dials the Substrate front's internal VIP, which is an ILB on that subnet, and an empty pair leaves the service with no route while reading as switched on."
+    }
   }
 
   template {
@@ -246,13 +250,15 @@ resource "google_cloud_run_v2_service" "orchestrator" {
       }
     }
 
-    # The orchestrator pushes actor-session metrics through the same module billing does
-    # (createActorMetrics in packages/shared-core/src/agent/substrate-runner.js:22), so the
-    # service that carries the env must carry the route with it. The sidecar container above
-    # shares this pod's network namespace, so a VPC-attached instance reaches the front once
-    # and not twice — and the block is the whole service's, not per container.
+    # The orchestrator joins the VPC for two destinations now, and one physical
+    # attachment serves both: it pushes actor-session metrics through the same module
+    # billing does (createActorMetrics in
+    # packages/shared-core/src/agent/substrate-runner.js:22), and it dials the Substrate
+    # front's internal VIP for both planes. The sidecar container above shares this pod's
+    # network namespace, so a VPC-attached instance reaches the front once and not twice —
+    # and the block is the whole service's, not per container.
     dynamic "vpc_access" {
-      for_each = local.telemetry_vpc_access
+      for_each = local.orchestrator_vpc_access
       content {
         egress = var.vpc_egress_mode
 

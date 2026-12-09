@@ -168,6 +168,19 @@ The preflight reports this as the `GKE 1.37+ control plane and nodes` row.
 
 ### 5.1 Serving it on a public hostname (`substrate.archagentix.com`)
 
+> **The hostname is public; the front is not.** `substrate_front_internal` defaults **true**
+> (2026-12), so this address resolves — inside the VPC only — to a fixed internal L4 VIP
+> (`substrate-ip-internal`, host 21 of the front carve) rather than a public static IP. Two of the
+> mechanics below are therefore the *rollback* branch, not the live one: the **A record at
+> bmctech.in** is replaced by a one-label private Cloud DNS shadow zone that Terraform owns, and the
+> **HTTP-01 / port-80** dance this section is mostly about is replaced by **DNS-01** through a
+> delegated `_acme-challenge` zone, because a VPC VIP is unreachable to Let's Encrypt. The name/value
+> asymmetry of the two Service fields (cause 10 in the status doc) is unchanged and now binds through
+> `local.substrate_front_address_name` / `_address_ip`. Everything below is kept as written because it
+> is the reason the rollback branch is shaped the way it is; the cutover, the two out-of-repo
+> prerequisites, and the issuer/parentRef coupling are in
+> [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md).
+
 `SUBSTRATE_INGRESS_HOSTNAME` turns on the data-plane front: a dedicated static IP
 (`substrate-ip`), a cert-manager certificate, an Envoy `Gateway` + `HTTPRoute` in
 `ate-system`, and `BackendTrafficPolicy`s that lift Envoy's default request timeout
@@ -184,11 +197,14 @@ Two things make the hostname usable rather than decorative:
 - **A control-plane route.** The orchestrator reaches ateapi over gRPC, and ateapi only
   listens in-cluster. Set `SUBSTRATE_CONTROL_PLANE_PUBLIC=true` to also publish a
   path-prefixed route for `/substrate.ateapi.v1.Control` →
-  `${SUBSTRATE_ATEAPI_SERVICE}:${SUBSTRATE_ATEAPI_PORT}` (defaults `ateapi:8443`) on
-  the same hostname. **This is the only way `substrateUrl` can be a public URL, and
-  it is off by default**: ateapi creates/deletes actors and mints actor JWTs, and
-  this config adds **no caller authentication** in front of it. Prefer a private
-  path (VPC connector / IAP / service mesh) for anything but a smoke test.
+  `${SUBSTRATE_ATEAPI_SERVICE}:${SUBSTRATE_ATEAPI_PORT}` (defaults corrected to `api:443`) on
+  the same hostname. **This is the only way `substrateUrl` can be a URL at all** — the
+  hostname now resolves inside the VPC, so the flag name is stale and the exposure is
+  in-VPC rather than internet-wide — **and it adds no caller authentication**. The
+  remaining risk after the cutover is therefore anything that can reach the subnet, not the
+  whole internet; a fully private alternative is still blocked on three things (§4.3 and
+  pending 2 of the status doc): `Service api` is headless, it serves TLS, and no
+  `BackendTLSPolicy` exists in this repo.
 
 The route matches on path prefix because that is exactly what the client puts on the
 wire — `substrate.js` sends `:path = /substrate.ateapi.v1.Control/<Method>` over HTTP/2,
@@ -201,13 +217,24 @@ Then:
 ```bash
 gh variable set SUBSTRATE_INGRESS_HOSTNAME      --body "substrate.archagentix.com"
 gh variable set SUBSTRATE_CONTROL_PLANE_PUBLIC  --body "true"   # only if you accept the caveat above
+gh variable set SUBSTRATE_ACME_DELEGATED        --body "true"   # AFTER the NS delegation exists, not before
 ```
 
-Apply, read the IP back from the `substrate_ingress_ip` output (the
-`substrate_ingress_dns` output prints the record for you) and create the **A
-record**. `archagentix.com` is not served by Cloud DNS in this project — its
-nameservers are `ns1/ns2.bmctech.in` — so the record is an operator step, and with
-no record there is nothing to reach the front and nothing to validate.
+`SUBSTRATE_ACME_DELEGATED` is an assertion, not a feature flag: the internal front's address
+resource refuses to plan without it, because retiring the port-80 listener while the challenge
+still has to be solved is exactly how a front ends up with an expired certificate in three months.
+Set it only once `dig +short NS _acme-challenge.substrate.archagentix.com @8.8.8.8` returns the
+Cloud DNS nameservers of the zone Terraform creates. The token-minting Role and RoleBinding in
+`substrate.tf` are gated on the front alone (`local.substrate_token_minter_enabled`), not on
+`SUBSTRATE_CONTROL_PLANE_PUBLIC`: the `substrate-access` Job mints through the *data-plane* front,
+so a flag that only removes the control-plane route must not delete the grant underneath it.
+
+Apply, read the IP back from the `substrate_ingress_ip` output. On the internal branch
+`substrate_ingress_dns` then prints **"no record to create"**: Terraform already publishes the
+answer in the private shadow zone, and `archagentix.com` is not served by Cloud DNS in this project
+anyway — its nameservers are `ns1/ns2.bmctech.in`, so the only operator step left is the
+`_acme-challenge` NS delegation, not an A record. On the public rollback branch the record stays an
+operator step, and with no record there is nothing to reach the front and nothing to validate.
 
 #### The certificate is the chicken, the front is the egg
 
@@ -262,6 +289,14 @@ Watch it with `kubectl -n ate-system get gateway substrate-ingress -o wide`
 (`PROGRAMMED=True` + an address) and `kubectl -n ate-system get certificate`; the
 Service gains `443` in the same minute the Secret lands.
 
+On the internal branch that paragraph is the rollback branch's sequence. The live one is:
+delegate `_acme-challenge.<hostname>` at bmctech.in → set `SUBSTRATE_ACME_DELEGATED` → apply →
+`kubectl -n cert-manager get clusterissuer letsencrypt-dns01` and
+`kubectl -n ate-system get certificate substrate-server-external-tls -o wide`. Nothing waits on a
+listener for the challenge any more, which is the point of the exchange: the front no longer has to be
+reachable from the internet to keep its certificate. The `secretName` keeps the word `external`
+because renaming it during a cutover forces a re-issue window on top of a re-address; rename it later.
+
 Because every one of those manifests lives in `ate-system` and the apply runs
 **before** the installer, `substrate.tf` creates that namespace itself whenever a
 hostname is requested (`kubernetes_namespace_v1.substrate_system`). Without it the
@@ -304,7 +339,7 @@ the clone is pinned to the same revision the images carry.
 
 | Mode | What it does | Mutates? |
 |---|---|---|
-| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** `substrate-ip`, and whether the release images actually exist at the pinned tag, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
+| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** the front's static address, whether it may write Cloud DNS and whether `_acme-challenge.<host>` is actually delegated (the two internal-front prerequisites, skipped when `substrate_front_internal` is off), and whether the release images actually exist at the pinned tag, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
 | `install` | After the same report: provisions the GCS snapshot bucket + IAM through substrate-gke's `setup-gcp`, clones substrate at the pinned tag, and runs `deploy ate-system` | Yes (creates `ate-system`) |
 
 Before the first install, three rows read FAIL by design — the snapshot bucket,
@@ -654,27 +689,35 @@ nobody exposed.
   streamed result; **inside the actor** `curl 169.254.169.254` is DENIED and
   OpenRouter:443 ALLOWED with a gateway-injected credential while actor env has
   **no** key; actor SUSPENDED+DELETED after TTL.
-- Public hostname (§5.1), before touching the Settings card:
+- The hostname (§5.1), before touching the Settings card. Run these **from inside the VPC** —
+  a `gke-debug-pod`, or a Cloud Run job on Direct VPC egress — because the address is an internal
+  VIP and a laptop `dig`/`curl` now proves nothing either way:
   ```bash
-  kubectl -n ate-system get gateways substrate-ingress -o wide   # Programmed + address = substrate-ip
+  kubectl -n ate-system get gateways substrate-ingress -o wide   # Programmed + address = the front's IP
   kubectl -n ate-system get envoyproxies substrate-proxy-config
   kubectl -n ate-system get httproutes substrate-actors substrate-control-plane
   kubectl get svc -A -l gateway.envoyproxy.io/owning-gateway-name=substrate-ingress
-  dig +short A substrate.<your-domain>                           # must equal substrate_ingress_ip
-  curl -sI https://substrate.<your-domain>/                      # reply from atenet-router, not a TLS error
+  kubectl -n ate-system get certificate substrate-server-external-tls -o wide   # READY=True, DNS-01 issuer
+  dig +short A substrate.<your-domain>       # inside the VPC: the shadow zone's VIP, not a public IP
+  curl -sI https://substrate.<your-domain>/  # reply from atenet-router, not a TLS error
   ```
   Envoy names the front `envoy-<namespace>-<gateway>-<hash>` and stamps the owning
   Gateway on it; the agentgateway front lives in its own namespace, so expect the
   substrate one beside its own
   `EnvoyProxy` in `ate-system`. A `Gateway` stuck on `Programmed=False` with no
-  address means the Envoy Service could not bind `substrate-ip`. Two causes, in
-  the order worth checking: the `parametersRef` name/namespace pair, then the
+  address means the Envoy Service could not bind its reserved address
+  (`substrate-ip-internal`, or `substrate-ip` on the rollback branch). Three causes, in
+  the order worth checking: the `parametersRef` name/namespace pair; then the
   `networking.gke.io/load-balancer-ip-addresses` annotation — it must hold the
   address *name*, and an IP literal there fails the forwarding-rule create
   (`SyncExternalLoadBalancerFailed … Invalid value for field 'address'`) while
-  DNS, the certificate and the pods all still read healthy. `kubectl describe
+  DNS, the certificate and the pods all still read healthy; then, for an internal
+  front, whether the address exists at all — `substrate_acme_delegated=false` fails the
+  *plan* rather than the front, so a `Programmed=False` with `substrate-ip-internal`
+  showing `RESERVED` is a binding problem, and one showing *nothing* is the apply never
+  having run. `kubectl describe
   svc` on that Envoy Service shows the event; `gcloud compute addresses describe
-  substrate-ip --region=asia-south1` shows `RESERVED` for "held, never bound".
+  substrate-ip-internal --region=asia-south1` shows `RESERVED` for "held, never bound".
 
 ### 8.1 Substrate can create a sandbox — end-to-end check
 
@@ -790,14 +833,18 @@ as an error rather than a silent no-op:
 - `SUBSTRATE_ENABLED=true` and `SUBSTRATE_NODE_POOL=substrate-worker-pool` are set, and
   the pool exists (tainted, and labelled `ate.dev/worker-pool=planner-pool` by
   `substrate.tf` since the label is what the selector matches) — so `substrate.tf` is in plan.
-- The front is applied but **not yet serving** `substrate.archagentix.com`:
-  `substrate-ip` is allocated (34.14.188.214), `substrate-ingress` is Programmed and its
-  Envoy LoadBalancer is up on port 80, but the hostname's A record still resolves to the
-  previous box's address (34.14.137.62), so HTTP-01 answers nothing,
-  `substrate-server-external-tls` has never been issued and the `https` listener is still
-  invalid (§5.1). The record lives at the domain's nameservers (`ns1/ns2.bmctech.in`, not
-  Cloud DNS), so repointing `substrate` → 34.14.188.214 is an operator step; until it
-  lands the two URL fields have nowhere public to point.
+- The front **is** serving `substrate.archagentix.com`, and after this cutover it serves it from
+  inside the VPC. The earlier note here — that the A record still resolved to the previous box's
+  address (34.14.137.62), so HTTP-01 answered nothing and `substrate-server-external-tls` had never
+  been issued — was stale as of 2026-12-08: the operator repointed the record at bmctech.in, the
+  certificate is `READY=True` with a Let's Encrypt chain valid to 2027-02-07, and the `https`
+  listener resolves (§5.1, and the same correction in
+  [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md)). Worth recording because the stale
+  paragraph invited someone to "fix" a DNS record that was already correct — and because that
+  nameserver fact (`ns1/ns2.bmctech.in`, not Cloud DNS) is exactly why DNS-01 needs the
+  `_acme-challenge` delegation instead of an apply that can just write the answer. The public
+  `substrate-ip` (34.14.188.214) is released by the cutover apply; the name now resolves to the
+  private shadow zone's internal VIP, and no public record should point at it.
 - `SUBSTRATE_VERSION` is pinned to `v1.0.0` (checkout + image tag together, §5.2).
 - The `ate-system` control plane is never installed by Terraform; it lands when the
   **Substrate control plane (preflight / install)** workflow runs with `mode=install`

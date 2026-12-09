@@ -207,6 +207,13 @@ resource "google_cloud_run_v2_service" "provisioner" {
   labels              = merge(local.common_labels, { component = "provisioner" })
   deletion_protection = false
 
+  lifecycle {
+    precondition {
+      condition     = !var.substrate_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
+      error_message = "vpc_network and vpc_subnet are required when substrate_vpc_egress_enabled is true; the provisioner dials the Substrate front's internal VIP for its atespace step, and an empty pair leaves the service with no route while reading as switched on."
+    }
+  }
+
   template {
     service_account                  = google_service_account.provisioner[0].email
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
@@ -292,6 +299,21 @@ resource "google_cloud_run_v2_service" "provisioner" {
       resources {
         limits   = { cpu = var.cloud_run_service_cpu, memory = "512Mi" }
         cpu_idle = true
+      }
+    }
+
+    # The provisioner's atespace step POSTs to SUBSTRATE_URL. Once the front is
+    # an internal VIP that address lives inside the VPC, so without this block the
+    # step fails to connect and every environment init parks at RUNNING.
+    dynamic "vpc_access" {
+      for_each = local.substrate_vpc_access
+      content {
+        egress = var.vpc_egress_mode
+
+        network_interfaces {
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet
+        }
       }
     }
   }

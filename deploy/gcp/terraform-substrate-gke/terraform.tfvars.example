@@ -95,19 +95,62 @@ substrate_worker_disk_type       = "hyperdisk-balanced"
 substrate_snapshot_storage_class = "substrate-snapshot-pd"
 substrate_credentials_namespace  = "substrate-credentials"
 
-# Public hostname fronting the actor data plane (substrateIngressUrl). Empty
-# skips the whole front; a hostname creates the static address, its own Envoy
-# data plane, a cert-manager Certificate and the HTTPRoutes. Terraform prints
-# substrate_ingress_dns — create that A record or the certificate never issues.
+# Hostname fronting the actor data plane (substrateIngressUrl). Empty skips the
+# whole front; a hostname creates its reserved address, its own Envoy data plane, a
+# cert-manager Certificate and the HTTPRoutes. What the name resolves to depends on
+# substrate_front_internal below, and Terraform prints substrate_ingress_dns to say
+# which of the two the operator owes.
 substrate_ingress_hostname = ""
+
+# --- the front's address: internal VIP (default) or public EXTERNAL ------------
+#
+# Default true, so the FIRST apply with a hostname is the cutover, not a rehearsal:
+# the front sits on an internal L4 VIP carved from the subnet's primary range and
+# nothing outside the VPC can reach it. google_compute_address cannot convert
+# address_type in place, so substrate-ip is destroyed and substrate-ip-internal
+# created — the old public IP is gone and is not recoverable.
+#
+# TWO PREREQUISITES LIVE OUTSIDE THIS REPO, and applying without them leaves the
+# front with no certificate and no rollback window:
+#   1. NS delegation at the DNS host of
+#        _acme-challenge.<substrate_ingress_hostname>
+#      to the four name servers of the substrate_acme_zone below. HTTP-01 is gone
+#      with the port-80 listener, so DNS-01 is the only renewal path, and it cannot
+#      answer a challenge the public chain does not route here.
+#      Verify:  dig +short NS _acme-challenge.<hostname>
+#   2. Workload Identity on the cluster, which is what authenticates the solver
+#      (dns01.tf). gke.tf declares it and the live cluster runs it; check rather
+#      than assume:
+#      gcloud container clusters describe <cluster> --zone <zone> \
+#        --format 'value(config.workloadIdentityConfig.workloadPool)'
+#
+# substrate_acme_delegated is the interlock for (1). Terraform cannot read a parent
+# zone's NS records, so it refuses the plan until an operator asserts it.
+substrate_front_internal   = true
+substrate_front_host       = 21 # 16/17/19/20 belong to var.internal_fronts
+substrate_acme_zone        = "substrate-acme-challenge"
+substrate_acme_delegated   = false
+
+# Set substrate_front_internal = false to hold a public front instead: substrate-ip
+# (EXTERNAL), the port-80 listener, and letsencrypt-prod / HTTP-01. The hostname is
+# the same either way; only the address and the DNS obligation change.
+# substrate_front_internal = false
 
 # The ateapi gRPC control plane on that SAME hostname (path prefix
 # /substrate.ateapi.v1.Control). Off by default and stays off until the route
 # has caller authentication in front of it: ateapi creates and deletes actors
-# and mints actor JWTs.
+# and mints actor JWTs. With substrate_front_internal=true the route stops being
+# internet-reachable, which narrows the exposure but does not authenticate the
+# route — anything with a path into the VPC still reaches it.
 substrate_control_plane_public = false
-substrate_ateapi_service       = "ateapi"
-substrate_ateapi_port          = 8443
+
+# The control-plane Service `ate-setup deploy ate-system` actually creates is
+# `api` on 443 (it also serves 8445 `exchange`). `ateapi` is the proto package in
+# the route's path match, and there is no 8443 anywhere in ate-system — an earlier
+# revision of this example named both wrongly, and the route then reads
+# Accepted=True while resolving to nothing.
+substrate_ateapi_service = "api"
+substrate_ateapi_port    = 443
 
 # ---------------------------------------------------------------------------
 # agentgateway — the in-cluster L7 front for LLM traffic and the /a2a seam.

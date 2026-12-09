@@ -182,10 +182,15 @@ test('the static-IP grant lists the addresses the module owns', () => {
 
 // --- the ateapi control plane stays inside the cluster -----------------------------
 // substrate_control_plane_public is the one switch that puts CreateActor, DeleteActor
-// and actor-JWT minting behind the public hostname, and the route it renders carries no
-// caller authentication (substrate.tf:544 — the variable's own doc says so). Neither
-// graph indexes YAML or HCL well enough to catch a flip, and a plan with the route added
-// is green, so the gate is this file.
+// and actor-JWT minting behind the front's hostname, and the route it renders carries no
+// caller authentication (substrate.tf — the variable's own doc says so). Since
+// substrate_front_internal became the default, "behind the hostname" means behind an
+// internal VIP: nothing outside the VPC dials it, which narrows the blast radius but
+// authenticates nobody to a caller that has a path in. That is exactly why the gate
+// stays: the cutover is a network boundary, not a credential, and the assertions below
+// hold regardless of which side of it the deployment sits on. Neither graph indexes
+// YAML or HCL well enough to catch a flip, and a plan with the route added is green, so
+// the gate is this file. See substrate-internal-front.test.js for the front's address.
 
 test('the public control-plane route is opt-in and nothing opts in for the operator', () => {
   assert.equal(tfDefault('substrate_control_plane_public'), 'false',
@@ -349,9 +354,14 @@ test('the mint permission is one verb on one service account', () => {
     'an unpinned mint grants the job tokens for every SA in ate-system');
   // A Workload-Identity-Federated GCP SA arrives as a User, not a ServiceAccount.
   assert.match(substrateTf, /kind: User\n\s+name: \$\{local\.substrate_token_creator_user\}/);
-  // Gated with the public front it serves, so nothing renders into ate-system
-  // on a deployment that publishes no control-plane route.
-  assert.match(substrateTf, /resource "kubectl_manifest" "substrate_ate_client_token_role" \{\n\s*count = local\.substrate_control_plane_public_enabled \? 1 : 0/);
+  // Gated on the FRONT, not on var.substrate_control_plane_public. The rotator mints
+  // the bearer that authenticates to ate-system, and the internal-VIP cutover keeps
+  // that path live while the control-plane ROUTE is off — the two were one local, so
+  // flipping SUBSTRATE_CONTROL_PLANE_PUBLIC=false deleted the Role underneath a Job
+  // that still ran, and the rotation failed as a 403 that read like a missing grant.
+  assert.match(substrateTf, /resource "kubectl_manifest" "substrate_ate_client_token_role" \{\n\s*count = local\.substrate_token_minter_enabled \? 1 : 0/);
+  assert.match(substrateTf, /resource "kubectl_manifest" "substrate_ate_client_token_role_binding" \{\n\s*count = local\.substrate_token_minter_enabled \? 1 : 0/);
+  assert.match(substrateTf, /substrate_token_minter_enabled = local\.substrate_front_enabled/);
   // The role that actually applied. secretVersionAdd binds only to a *version*,
   // which a publisher cannot name before it exists, so it may appear in prose
   // here but never as a bound role.

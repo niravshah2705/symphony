@@ -973,6 +973,18 @@ jobs:
             # renders no vpc_access block and no OTEL_EXPORTER_OTLP_METRICS_ENDPOINT.
             -var="telemetry_vpc_egress_enabled=${{ vars.TELEMETRY_VPC_EGRESS_ENABLED || 'false' }}"
             -var="telemetry_otlp_metrics_endpoint=${{ vars.TELEMETRY_OTLP_METRICS_ENDPOINT }}"
+            # The third reason a workload joins the VPC: the Substrate front's
+            # internal VIP (substrate_front_internal in terraform-substrate-gke).
+            # Deliberately its OWN switch rather than a reuse of
+            # TELEMETRY_VPC_EGRESS_ENABLED — a deployment can push OTLP without
+            # running actors, and one flag deciding both means an operator
+            # switching off the metrics plane silently unroutes the orchestrator's
+            # actor dispatches. It REUSES VPC_NETWORK/VPC_SUBNET above for the same
+            # reason telemetry does: the VIP is carved from that subnet's primary
+            # range, so a route onto any other network is one the front's firewall
+            # does not admit. Set both this and SUBSTRATE_FRONT_INTERNAL=true (or
+            # neither); one alone is a plan that applies green and then cannot dial.
+            -var="substrate_vpc_egress_enabled=${{ vars.SUBSTRATE_VPC_EGRESS_ENABLED || 'false' }}"
             # Agent Substrate is the only execution pattern (#283 retired the Cloud
             # Run planner/coder harnesses), so these names are how a deployed agent
             # reaches a control plane at all. None of them had a CI path before:
@@ -1329,6 +1341,21 @@ jobs:
           SUBSTRATE_ATEAPI_SERVICE: ${{ vars.SUBSTRATE_ATEAPI_SERVICE }}
           SUBSTRATE_ATEAPI_PORT: ${{ vars.SUBSTRATE_ATEAPI_PORT }}
           SUBSTRATE_CONTROL_PLANE_PUBLIC: ${{ vars.SUBSTRATE_CONTROL_PLANE_PUBLIC }}
+          # The front's address: internal L4 VIP (default) versus the retired public
+          # EXTERNAL substrate-ip. Forwarded rather than left at the module default so a
+          # reconcile can never plan the cutover away by forgetting a hand-applied -var,
+          # and so the rollback (false) is a repo variable instead of an edit here.
+          SUBSTRATE_FRONT_INTERNAL: ${{ vars.SUBSTRATE_FRONT_INTERNAL }}
+          SUBSTRATE_FRONT_HOST: ${{ vars.SUBSTRATE_FRONT_HOST }}
+          SUBSTRATE_ACME_ZONE: ${{ vars.SUBSTRATE_ACME_ZONE }}
+          # The DNS-01 interlock. Terraform cannot read a parent zone's NS records, so
+          # substrate.tf refuses the internal front's address until an operator asserts
+          # the delegation of _acme-challenge.<substrate_ingress_hostname>. Unset here
+          # keeps it at false, which is right for a stack that has not cut over; once it
+          # has, this stays set to true, because the assertion is a fact about the DNS
+          # host rather than a one-time input. It is forwarded from a repo variable so a
+          # reconcile cannot flip a cut-over front back to refusing its own plan.
+          SUBSTRATE_ACME_DELEGATED: ${{ vars.SUBSTRATE_ACME_DELEGATED }}
           SUBSTRATE_LIVE_MIN: ${{ steps.bounds.outputs.smin }}
           SUBSTRATE_LIVE_MAX: ${{ steps.bounds.outputs.smax }}
           # Workflow publishing is opt-in the same way, and it needs a CI path for
@@ -1364,6 +1391,10 @@ jobs:
           [ -n "$SUBSTRATE_ATEAPI_SERVICE" ]   && substrate_args+=(-var="substrate_ateapi_service=$SUBSTRATE_ATEAPI_SERVICE")
           [ -n "$SUBSTRATE_ATEAPI_PORT" ]      && substrate_args+=(-var="substrate_ateapi_port=$SUBSTRATE_ATEAPI_PORT")
           [ -n "$SUBSTRATE_CONTROL_PLANE_PUBLIC" ] && substrate_args+=(-var="substrate_control_plane_public=$SUBSTRATE_CONTROL_PLANE_PUBLIC")
+          [ -n "$SUBSTRATE_FRONT_INTERNAL" ]   && substrate_args+=(-var="substrate_front_internal=$SUBSTRATE_FRONT_INTERNAL")
+          [ -n "$SUBSTRATE_FRONT_HOST" ]       && substrate_args+=(-var="substrate_front_host=$SUBSTRATE_FRONT_HOST")
+          [ -n "$SUBSTRATE_ACME_ZONE" ]        && substrate_args+=(-var="substrate_acme_zone=$SUBSTRATE_ACME_ZONE")
+          [ -n "$SUBSTRATE_ACME_DELEGATED" ]   && substrate_args+=(-var="substrate_acme_delegated=$SUBSTRATE_ACME_DELEGATED")
           [ -n "$SUBSTRATE_LIVE_MIN" ]         && substrate_args+=(-var="substrate_min_nodes=$SUBSTRATE_LIVE_MIN")
           [ -n "$SUBSTRATE_LIVE_MAX" ]         && substrate_args+=(-var="substrate_max_nodes=$SUBSTRATE_LIVE_MAX")
           # Empty leaves both fronts switches at the module default (false), which is what
