@@ -828,6 +828,34 @@ test('Tempo meters no ballast and keeps its blocks on a retained volume', () => 
   assert.equal(tempo.tempo.retention, asText(varDefault('trace_retention')));
 });
 
+test('every OCI chart reference is a container path plus the chart, never the chart twice', () => {
+  // The live failure this pins: the helm provider composes an OCI reference as
+  // `${repository}/${chart}`, so a `repository` that already names the chart asks the
+  // registry for `open-telemetry/opentelemetry-helm-charts/opentelemetry-collector/
+  // opentelemetry-collector`. An anonymous pull of a path that does not exist is refused at
+  // the TOKEN endpoint, which surfaces as `could not download chart: failed to authorize:
+  // unexpected status from GET request to https://ghcr.io/token…: 403 Forbidden` — a wrong URL
+  // wearing an credentials error, and the one release this root had wrong was the one
+  // component it reuses from fleet-local.
+  const pairs = [];
+  for (const rel of tfFiles()) {
+    const src = readTf(rel);
+    const repos = [...src.matchAll(/^[ \t]*repository[ \t]*=[ \t]*"(oci:\/\/[^"]+)"[ \t]*$/gm)];
+    const charts = [...src.matchAll(/^[ \t]*chart[ \t]*=[ \t]*"([^"]+)"[ \t]*$/gm)];
+    assert.equal(repos.length, charts.length, `${rel}: every oci:// repository needs exactly one chart name beside it`);
+    repos.forEach((r, i) => pairs.push({ rel, repo: r[1], chart: charts[i][1] }));
+  }
+  assert.ok(pairs.length >= 5, `found ${pairs.length} OCI release(s); the five plane components must all be declared this way`);
+  for (const { rel, repo, chart } of pairs) {
+    assert.ok(!repo.endsWith('/' + chart),
+      `${rel}: repository ${repo} already ends in the chart name, so the composed reference doubles it and GHCR answers 403 at the token endpoint`);
+    assert.match(repo, /^oci:\/\/ghcr\.io\/[^/]+\/[^/]+(\/[^/]+)*$/, `${rel}: ${repo} is not a ghcr.io org/repo path`);
+  }
+  const composed = pairs.map((p) => `${p.repo}/${p.chart}`);
+  assert.ok(composed.includes('oci://ghcr.io/open-telemetry/opentelemetry-helm-charts/opentelemetry-collector'),
+    'the collector chart must still resolve to the path the OpenTelemetry project publishes');
+});
+
 // --- 6. the scrape contract and the metric vocabulary -------------------------
 
 test('the monitors are three objects inside the release that reads them', () => {
