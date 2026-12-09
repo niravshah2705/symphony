@@ -82,8 +82,52 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   deleted. Teardown re-proved the GC chain: the drill snapshot was reclaimed within
   ~10 s of `/velero backup delete` and the project's snapshot list went empty.
 
+- **APPLY.md §2's credential reconciliation ran, and the exclusion list was the
+  interesting half.** Reading `kubectl -n velero get schedule velero-weekly-full -o
+  jsonpath=.spec.template.excludedNamespaces` returned
+  `[kube-node-lease, substrate-snapshots, substrate-credentials]` — the release's own
+  namespace was **not** excluded, so the weekly tarball was taking the plane's own
+  BSL/VSL/Schedule objects, this root's Helm release Secret (which holds its rendered
+  values) and `velero-repo-credentials`: the exact double-GC shape `namespaces.tf`
+  calls unacceptable. That section's "outside the scope by construction" claim was
+  wrong, and the invariant test asserted the wrong thing — it forbade
+  `var.namespace` from the list as "drift". See *Fixed*.
+  The namespace being protected came out clean, but not for the documented reason:
+  `substrate-credentials` holds **no Secrets at all** today, no root in `deploy/gcp/`
+  declares a `kubernetes_secret` (the only grep hit is an assertion that none is
+  written), and the three names that ever appear there
+  (`ghcr-pull-and-clone`, `openrouter-api-key`, `image-registry-creds`) are written at
+  dispatch by `syncSubstrateSecrets` out of the settings service — derived copies,
+  rebuilt on the next run. So the exclusion costs nothing. What §2 had wrong was the
+  counterpart: it is a **Firestore** document
+  (`organizations/{org_id}/secrets/vault`, via
+  `services/settings/app/core/firestore.py`), not a Secret Manager mirror, and
+  Firestore is not a Kubernetes object, so no Velero setting can back it up — and the
+  `(default)` database reports
+  `POINT_IN_TIME_RECOVERY_DISABLED`, `DELETE_PROTECTION_DISABLED`, 0 backups. The
+  vault's seal is nominal on this plane too: `gcloud kms keyrings list` is empty in
+  every location, so `kms_key_name` is unset and `get_kms()` falls back to
+  `InMemoryKms`, whose `encrypt()` is base64 with a prefix. Both belong to `settings`,
+  not to this root; §2 now records them because the backup's value depends on them.
+
 ### Fixed
 
+- **Velero was backing up its own namespace.** `local.excluded_namespaces`
+  (`main.tf`) now includes `var.namespace`, because that list is the only mechanism:
+  a `Backup` with no `includedNamespaces` takes every namespace except the ones named
+  there, and nothing about the install removes the controller's own. Restoring a
+  tarball that contains the live `BackupStorageLocation`, `VolumeSnapshotLocation` and
+  `Schedule` puts a second copy of the schedule over the one driving the restore.
+  `namespaces.tf`'s header now says the guarantee is a rule rather than a construction,
+  and the test that used to forbid the entry ("a re-addition here is drift", from the
+  same mistaken reading) requires it instead — a regex pin cannot substitute for
+  reading the object off the cluster.
+- **APPLY.md §2's own command leaked every credential it listed.** It read
+  `custom-columns=…KEYS:.data`, and `.data` is the base64 of the values, not their
+  names — so the runbook for "make sure no secret is unique to this namespace" wrote a
+  copy of every secret to `/tmp/live.txt` while doing it. The command now selects
+  `NAME` and `TYPE` only, and §2 cites `litellm-cleanup.sh`'s secretsPolicy (names and
+  keys only; values never copied) as the rule it broke.
 - **The Velero cron precondition aborted the plan instead of refusing it.**
   `velero.tf`'s window check read field index 2 as the hour, but in a 5-field
   cron field 3 (`[2]`) is day-of-month — a `*` for every legal value of

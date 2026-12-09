@@ -208,9 +208,19 @@ test('the excluded namespaces are spelled as terraform-substrate-gke spells them
   // The exclusion list itself: credentials is conditional, the other two are not.
   assert.match(mainTf, /var\.exclude_credentials_namespace \? \[var\.credentials_namespace\] : \[\]/);
   assert.match(veleroTf, /excludedNamespaces = local\.excluded_namespaces/);
-  // And the namespace this root runs in must NOT be restated in the list: it is out of
-  // scope by construction (namespaces.tf's header), so a re-addition here is drift.
-  assert.doesNotMatch(code(mainTf), new RegExp(`excluded_namespaces[\\s\\S]{0,400}"\\$\\{var\\.namespace\\}"`));
+  // And the namespace this root runs in must be IN the list. An earlier version of this
+  // assertion pinned the opposite ("out of scope by construction") and APPLY.md §2's live read
+  // disproved it: `excludedNamespaces` was [kube-node-lease, substrate-snapshots,
+  // substrate-credentials], and a Backup with no includedNamespaces takes everything else —
+  // including the live BSL/VSL/Schedule, this release's own Helm Secret, and
+  // velero-repo-credentials. There is no construction that excludes the controller's own
+  // namespace; only this entry does.
+  assert.match(
+    mainTf,
+    /excluded_namespaces = concat\(\s*\["kube-node-lease", var\.namespace, var\.actor_snapshot_namespace\]/,
+    'the release namespace must be excluded from its own backup scope',
+  );
+  assert.doesNotMatch(veleroTf, /excludedNamespaces\s*=\s*\[\s*"kube-node-lease",\s*"substrate/, 'the Schedule must not hand-roll a list that drops var.namespace');
 });
 
 test('the pod never reaches a dedicated pool', () => {
@@ -557,6 +567,25 @@ test('the runbook keeps the two claims the code actually makes', () => {
   // explaining why it is absent, so pin the runnable form, as with the bad filter above).
   assert.doesNotMatch(apply, /\.status\.volumeSnapshots[ |]/, 'a native Backup records counts, never an iterable snapshot map');
   assert.match(apply, /--filter="description~/, 'the runbook must join a Backup to its snapshots by description');
+});
+
+test('the credentials reconciliation reads keys, and names the store that actually holds the data', () => {
+  // APPLY.md §2 ran on the plane. Two things it must never go back to.
+  // (1) Its own command used `KEYS:.data`, which prints the base64 of every Secret value into a
+  //     temp file — a copy of every org credential, made by the command that claims to list keys.
+  //     The repo's rule (litellm-cleanup.sh's secretsPolicy) is names and keys only.
+  assert.doesNotMatch(apply, /custom-columns=[^\n]*\.data\b/, '§2 must not read Secret .data');
+  assert.doesNotMatch(apply, /kubectl get secrets[^\n]*-o yaml/, 'nor a full-object dump');
+  // (2) It used to say the counterpart is Secret Manager. It is a Firestore document, which no
+  //     Velero configuration can back up — so the section has to point at the store instead of
+  //     at a bucket that does not exist, and at the KMS fallback that makes "encrypted" nominal.
+  assert.match(apply, /organizations\/\{org_id\}\/secrets\/vault/, 'names the vault doc');
+  assert.match(apply, /Firestore/, 'names the store that actually holds the credentials');
+  assert.match(apply, /InMemoryKms/, 'records that no Cloud KMS key exists on this plane');
+  assert.match(apply, /POINT_IN_TIME_RECOVERY_DISABLED/, 'records the observed Firestore recovery state');
+  // The defect §2 caught is fixed in code and named in the doc, so it cannot be re-lost.
+  assert.match(apply, /excludedNamespaces/, 'the section reads the live exclusion list');
+  assert.match(apply, /velero-repo-credentials|the release|own namespace/, 'names what the self-backup would have taken');
 });
 
 test('the restore drill documents the path that actually restores data', () => {

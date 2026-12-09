@@ -10,9 +10,11 @@
 # controller: the namespace it runs in must not be one it backs up. A Velero
 # install inside a backed-up namespace restores its own BackupStorageLocation and
 # Schedule objects on top of the live ones mid-restore, and the resulting
-# double-GC deletes backups the operator still wants. The weekly Schedule does not
-# list `velero` in excludedNamespaces because the namespace is outside the scope by
-# construction rather than by a rule that can be edited away.
+# double-GC deletes backups the operator still wants. That guarantee is a RULE, not
+# a construction: `local.excluded_namespaces` (main.tf) names this namespace, because
+# a Backup with no includedNamespaces takes everything else. APPLY.md §2 read the live
+# Schedule and found the entry missing — the first weekly copy would have backed the
+# plane up against itself — and `velero-infra.test.js` now fails if it is dropped.
 # ---------------------------------------------------------------------------
 
 resource "kubernetes_namespace_v1" "velero" {
