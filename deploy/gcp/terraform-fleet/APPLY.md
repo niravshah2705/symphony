@@ -49,7 +49,9 @@ terraform init -input=false -reconfigure \
   -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="prefix=substrate/fleet"
 terraform plan -input=false -var="fleet_enabled=false" \
   -var="project_id=$PROJECT_ID" -var="region=$REGION"
-# → No changes.
+# → Plan: 0 to add, 0 to change, 0 to destroy. On an EMPTY state Terraform also
+# prints "Changes to Outputs" for this root's six outputs, all of them empty;
+# that is not the root being live. What must be absent is any resource line.
 ```
 
 ### 2. Full apply
@@ -194,6 +196,20 @@ identical `config.js` lines), and on `platform.archagentix.com`:
 
 ## Notes on the shape, so a future edit doesn't undo an invariant
 
+- **Do not enable the Cloud Run `edge` (`FLEET_BFF_ENABLED=true`) while this root is
+  applied.** The two roots both declare `fleet-session-secret` and
+  `fleet-database-url`, and `fleet_bff_service.tf:135` mints the session key at
+  `length = 48` where this root uses `64`. Whichever applies second either fails on
+  the existing container or writes a fresh version into it — and a new
+  `fleet-session-secret` version invalidates every signed cookie the other half
+  issued. The platform root additionally creates `fleet-litellm-master-key`,
+  `fleet-flexprice-api-key` and `fleet-langfuse-secret-key`: three second homes for
+  credentials that already live in `litellm-masterkey`, `litellm-fleet-secrets` and
+  `langfuse-secret-key`, which is why this root READS those three
+  (`var.shared_secret_ids`) rather than minting its own. This is dead today —
+  `gcloud secrets list` shows none of the six exist, because the edge was never
+  applied — but it makes Phase 3 (removing the split) an ordering constraint, not
+  housekeeping.
 - **`fleet_enabled = false` renders zero resources** — the same dark-by-default
   posture every other root holds.
 - **Terraform owns two Secret Manager containers, values for one of them.**
