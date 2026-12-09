@@ -1420,6 +1420,58 @@ test('the mirror step writes into the keys secrets.tf declares, and fails loud o
   assert.ok(mirror.includes('0600') || mirror.includes('umask 077'), 'the value must land in a file no other user can read');
 });
 
+// The one place in this root where CI is allowed to CREATE a credential, so it is pinned hard.
+// `langfuse_enabled = true` used to be unreachable from CI for the second half of the same reason
+// the first half was: the four install-time containers arrive empty (secrets.tf declares names), the
+// mirror step refuses an empty container, and nothing mints a value — so a greenfield enable died in
+// the mirror with a message telling the operator to seed four values by hand. These four have no
+// issuer: no external system holds them, and no workload outside this install ever presents them, so
+// unlike every mirrored key they may be generated here. That is the entire justification, and it is
+// why the step mints EXACTLY this set and nothing the mirrors table names.
+test('CI mints the four ownerless Langfuse credentials, absent-only, and never a mirror', () => {
+  const mintStart = obsJob.indexOf('- name: Mint the install-time Langfuse credentials');
+  const mirrorStart = obsJob.indexOf('- name: Mirror the Secret Manager values');
+  const containersStart = obsJob.indexOf('- name: Create the pool, namespaces and Secret containers');
+  assert.ok(mintStart > 0, 'the reconcile job must mint the langfuse-stores values it is about to mirror, or enabling the instance from CI is impossible');
+  assert.ok(containersStart < mintStart && mintStart < mirrorStart,
+    'the mint runs between the container pass and the mirror: before the containers exist there is nothing to write a version to, and after the mirror the Secret it fills is already built from empty values');
+  const mint = obsJob.slice(mintStart, mirrorStart);
+
+  assert.ok(mint.includes("if: env.STACK_ENABLED == 'true' && env.LANGFUSE_ENABLED == 'true'"),
+    'a fleet that does not run the instance must not mint four credentials it never reads');
+
+  // The mintable set is derived from secrets.tf, not restated here: a fifth key added to
+  // `langfuse_secret_keys` must arrive with a mint, and a key moved to the shared map must leave one.
+  const ownedBlock = secretsTf.slice(secretsTf.indexOf('langfuse_secret_keys = var.langfuse_enabled'),
+    secretsTf.indexOf('langfuse_shared_secret_keys = var.langfuse_enabled'));
+  const owned = [...ownedBlock.matchAll(/=\s*"([a-z0-9-]+)"/g)].map((m) => m[1]);
+  assert.equal(owned.length, 4, `the owned set must stay the four install-time values, found: ${owned.join(', ')}`);
+  for (const container of owned) {
+    assert.ok(mint.includes(`mint_if_absent ${container} `), `${container} is owned by this root but nothing seeds it`);
+  }
+  for (const mirror of ['fleet-postgres-password', 'flexprice-clickhouse-password', 'langfuse-public-key', 'langfuse-secret-key', 'grafana-admin-user', 'grafana-admin-password', 'agentevals-judge-openai-api-key']) {
+    assert.ok(!mint.includes(mirror), `${mirror} is issued by another root or another system: minting it here creates a credential its real owner has never heard of, and the workload that dials it fails as an unreachable host, not as a bad password`);
+  }
+
+  // Absent-only, forever. Langfuse derives stored payloads with the salt and encrypts with the
+  // encryption key on first boot, so a re-mint does not rotate anything — it makes existing data
+  // unreadable while every probe keeps passing.
+  assert.ok(/gcloud secrets versions access latest --secret="\$name"/.test(mint),
+    'the guard must read the container before it writes a version; an unconditional mint silently destroys the trace store on the second reconcile');
+  assert.ok(/printf '%s' "\$\("\$@"\)"/.test(mint) && mint.includes('--data-file=/dev/stdin'),
+    'the value goes from the generator straight into the API: no variable that a later echo could print');
+  assert.equal((mint.match(/gcloud secrets versions add/g) || []).length, 1,
+    'one write site only — a second path is a second set of shapes to keep aligned with fleet-local');
+  // The shapes are fleet-local's, so kind and GKE hold the same formats (20-langfuse.sh:17-20).
+  assert.ok(/mint_if_absent langfuse-encryption-key openssl rand -hex 32/.test(mint),
+    'the encryption key must be -hex 32 like the local installer\'s, not -base64: Langfuse derives an AES key from its length');
+  for (const [container, shape] of [['langfuse-salt', 'openssl rand -base64 32'], ['langfuse-nextauth-secret', 'openssl rand -base64 32'], ['langfuse-admin-password', 'openssl rand -base64 24']]) {
+    assert.ok(mint.includes(`mint_if_absent ${container} ${shape}`), `${container} must mint ${shape}, the shape fleet-local/scripts/20-langfuse.sh uses`);
+  }
+  assert.ok(/Mint the install-time Langfuse\s+credentials/.test(applyMd),
+    'APPLY.md §11 must name the step, or a hand-operator applies the root and waits forever for the Secret to fill itself');
+});
+
 test('the job verifies the plane rather than reporting a green apply', () => {
   const verify = obsJob.slice(obsJob.indexOf('- name: Verify the plane answers'));
   assert.ok(verify.includes('deploy/fleet-kps-operator'), 'the operator Deployment is <fullnameOverride>-operator, and the fullnameOverride is fleet-kps');

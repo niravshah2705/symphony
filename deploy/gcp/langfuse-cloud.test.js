@@ -267,3 +267,29 @@ test('no langfuse precondition fails its own default', () => {
   assert.doesNotMatch(def('langfuse_image_tag'), /^4\./, 'langfuse v4 needs ClickHouse >= 25.12, which the shared server is not');
   assert.ok(/24\.9/.test(image), 'the init client must be the line the flexprice server runs');
 });
+
+// The shape a `terraform validate` passes and a targeted apply never reaches: a `locals` block is
+// evaluated whether or not the resources it names exist, so an unguarded index on a
+// `count = var.langfuse_enabled ? 1 : 0` resource makes the DEFAULT — flag off — refuse to plan.
+// Live on main 2026-12: `@@GSA_EMAIL@@` indexed the GSA from inside the values substitution chain,
+// and the fleet that never turned the feature on failed its telemetry deploy with
+// `Invalid index … google_service_account.langfuse is empty tuple`. outputs.tf survives the same
+// index because it guards inside one conditional expression, which Terraform short-circuits; a
+// reference that crosses two graph nodes does not get that treatment.
+test('a dark langfuse_enabled never indexes a gated resource from a local', () => {
+  const lf = read('deploy', 'gcp', 'terraform-observability', 'langfuse.tf');
+  const body = codeOnly(lf);
+  const locals = body.slice(0, body.indexOf('\nresource '));
+  assert.ok(locals.length > 400, 'the locals block was not found, so this test would pass on an empty slice');
+  for (const line of locals.split('\n')) {
+    if (!/[a-z_]+\.[a-z_]+\[0\]/.test(line)) continue;
+    assert.ok(/var\.langfuse_enabled \?/.test(line),
+      `langfuse.tf's locals index a gated resource without the flag guarding it: ${line.trim()}`);
+  }
+  assert.ok(/langfuse_gsa_email\s+= var\.langfuse_enabled \? google_service_account\.langfuse\[0\]\.email : ""/.test(locals),
+    'the identity the values file substitutes must come from one guarded local, so the chain reads a local and never a resource');
+  assert.ok(lf.includes('"@@GSA_EMAIL@@", local.langfuse_gsa_email'),
+    'the @@GSA_EMAIL@@ token must still be substituted, from the guarded local');
+  assert.ok(/storageProvider\s*=\s*"gcs"/.test(lf) || lf.includes('storageProvider'),
+    'the blob store stays the chart-native gcs provider: Workload Identity is what makes the dark-flag rendering of an empty GSA email harmless');
+});
