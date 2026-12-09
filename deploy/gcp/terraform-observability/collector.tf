@@ -19,8 +19,16 @@
 resource "helm_release" "collector" {
   count = var.stack_enabled ? 1 : 0
 
-  name       = local.collector_service
-  repository = "oci://ghcr.io/open-telemetry/opentelemetry-helm-charts/opentelemetry-collector"
+  name = local.collector_service
+  # An OCI chart reference is composed by the helm provider as `${repository}/${chart}`, so
+  # `repository` is the CONTAINER path and the chart name appears exactly once. Naming the
+  # chart here as well asked GHCR for
+  # open-telemetry/opentelemetry-helm-charts/opentelemetry-collector/opentelemetry-collector,
+  # and a nonexistent path on an anonymous pull answers 403 at the token endpoint rather than
+  # 404 at the manifest — so the failure reads as missing registry credentials. The other four
+  # releases in this root follow the container-path form (kps.tf, tempo.tf, loki.tf,
+  # agentevals.tf); this one is the same rule.
+  repository = "oci://ghcr.io/open-telemetry/opentelemetry-helm-charts"
   chart      = "opentelemetry-collector"
   version    = var.collector_chart_version
   namespace  = var.namespace

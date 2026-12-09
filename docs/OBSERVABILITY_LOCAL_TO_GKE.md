@@ -172,6 +172,11 @@ the `fleet-agentic`-style rule set. Rejected or corrected:
   fails to parse at start: the pod crash-loops and helm sits in `pending-install`, which
   reads as a slow install rather than a bad key. The 3.x key is
   `limits_config.retention_period`, applied by `compactor.retention_enabled`.
+- An `oci://` `repository` that already names the chart — the helm provider composes the
+  reference as `${repository}/${chart}`, so `…/opentelemetry-helm-charts/opentelemetry-collector`
+  plus `chart = "opentelemetry-collector"` asks GHCR for the name twice. A nonexistent path on
+  an anonymous pull is refused at the token endpoint (`403 Forbidden`), so the mistake looks
+  like missing registry credentials rather than a URL. `repository` is the container path.
 - The `kubectl get secret … | kubectl create secret` judge-key copy — a provider key
   through a terminal, and a second home for a credential that already has one.
 - The blog's node target labels (`prometheus.dev/<pool>` for scraping) — this plane

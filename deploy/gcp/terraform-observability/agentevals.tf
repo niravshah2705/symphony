@@ -31,8 +31,12 @@
 resource "helm_release" "agentevals" {
   count = var.agentevals_enabled ? 1 : 0
 
-  name       = local.agentevals_service
-  repository = "oci://ghcr.io/agentevals-dev/agentevals/helm/agentevals"
+  name = local.agentevals_service
+  # Container path, not the full chart ref: the provider appends `chart`, and repeating the
+  # name here is the same doubled path that makes collector.tf fail with a 403 at the token
+  # endpoint. var.agentevals_enabled defaults to false, so this release has never been pulled
+  # and the mistake was invisible.
+  repository = "oci://ghcr.io/agentevals-dev/agentevals/helm"
   chart      = "agentevals"
   version    = var.agentevals_chart_version
   namespace  = var.agentevals_namespace
