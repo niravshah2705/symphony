@@ -63,18 +63,17 @@ if [ -z "$POD" ]; then
   bad "no Running proxy pod to probe — nothing below can be observed"
   echo; echo "RESULT  pass=$PASS fail=$FAIL manual=$MAN"; exit 1
 fi
-# phase=Running is true of a pod that is Terminating, so during a rollout the resolver can hand
-# back the OLD pod — which then reports the pre-upgrade config as "absent" and the pre-upgrade
-# mounts as "missing". Prefer a container that passed its startup probe, i.e. the pod actually
-# serving.
-if [ "$(k -n litellm get pod "$POD" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" != "true" ]; then
-  ALT=$(k -n litellm get pods -l app.kubernetes.io/name=litellm --field-selector=status.phase=Running \
-        --sort-by=.metadata.creationTimestamp \
-        -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)][?(@.metadata.ownerReferences[0].kind=="ReplicaSet")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | tail -1)
-  if [ -n "$ALT" ]; then
-    echo "      note: $POD is Running but not Ready (a rollout is in progress); probing $ALT"
-    POD="$ALT"
-  fi
+# phase=Running is true of a pod that is Terminating, and its containerStatuses stay ready=true
+# until the container actually stops, so neither alone excludes it mid-rollout — require the
+# absence of a deletionTimestamp as well and take the NEWEST such pod, which is the one the last
+# upgrade made. Probing the dying pod instead reports the pre-upgrade config chain as "absent"
+# and the pre-upgrade mounts as "missing", which reads as a broken gate when it is a stale view.
+LIVE=$(k -n litellm get pods -l app.kubernetes.io/name=litellm --sort-by=.metadata.creationTimestamp \
+      -o go-template='{{range .items}}{{if and (not .metadata.deletionTimestamp) (eq (index .metadata.ownerReferences 0).kind "ReplicaSet") (index .status.containerStatuses 0).ready}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' \
+      2>/dev/null | tail -1)
+if [ -n "$LIVE" ] && [ "$LIVE" != "$POD" ]; then
+  echo "      note: $POD is deleted or not Ready; probing the live proxy pod $LIVE"
+  POD="$LIVE"
 fi
 echo "      proxy pod: $POD"
 
@@ -129,9 +128,13 @@ fi
 
 # --- 3. the bearer, both ends ---------------------------------------------------
 echo "=== 3. the gate's own credential ==="
-if k -n litellm exec "$POD" -c litellm -- sh -c "test -s '${TOKEN_FILE:-/nonexistent}'" 2>/dev/null; then
+if k -n litellm exec "$POD" -c litellm -- sh -c "test -s '${TOKEN_FILE}'" 2>/dev/null; then
   POD_SHA=$(k -n litellm exec "$POD" -c litellm -- sh -c "sha256sum '${TOKEN_FILE}' | cut -c1-16" 2>/dev/null)
-  ok "the token file is present and non-empty in the proxy pod (sha256 ${POD_SHA}…)"
+  # The byte count rides along because the one real mismatch this found was invisible in a hash:
+  # a mint that base64s openssl's trailing newline stores a 65-byte secret next to a 64-byte file,
+  # and "the two halves differ" alone sends an operator to compare random hex.
+  POD_LEN=$(k -n litellm exec "$POD" -c litellm -- sh -c "wc -c < '${TOKEN_FILE}'" 2>/dev/null | tr -d ' ')
+  ok "the bearer file is present in the proxy pod (${POD_LEN} bytes, sha256 ${POD_SHA})"
 else
   bad "no bearer file at ${TOKEN_FILE:-<USAGE_GUARDRAIL_API_TOKEN_FILE unset>} in the pod — the hook sends no bearer, so every gate read answers 401 and the org fails open"
   hint "bash scripts/50-bff-spa.sh   # mints FLEET_USAGE_GATE_TOKEN, then scripts/30-litellm.sh copies it"
@@ -139,12 +142,17 @@ fi
 GATE_TOKEN_B64=$(k -n fleet-system get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' 2>/dev/null)
 if [ -n "$GATE_TOKEN_B64" ]; then
   BFF_SHA=$(printf '%s' "$GATE_TOKEN_B64" | base64 -d | sha256sum | cut -c1-16)
-  ok "Secret/fleet-bff-env carries FLEET_USAGE_GATE_TOKEN (sha256 ${BFF_SHA}…)"
+  BFF_LEN=$(printf '%s' "$GATE_TOKEN_B64" | base64 -d | wc -c | tr -d ' ')
+  ok "Secret/fleet-bff-env carries FLEET_USAGE_GATE_TOKEN (${BFF_LEN} bytes, sha256 ${BFF_SHA})"
   if [ -n "${POD_SHA:-}" ] && [ "$POD_SHA" != "$BFF_SHA" ]; then
-    bad "the two halves of the bearer differ — one side was rotated alone, so every read answers 401"
-    hint "bash scripts/30-litellm.sh   # re-copies the control plane's value into Secret/litellm-usage-gate"
+    bad "the two halves of the bearer differ (pod ${POD_LEN} bytes vs server ${BFF_LEN}) — every read answers 401"
+    if [ "${POD_LEN:-0}" != "${BFF_LEN:-1}" ]; then
+      hint "the lengths differ, so this is whitespace, not a rotation: the mint must be printf '%s' \$TOKEN | base64 (a bare pipe encodes openssl's newline), and the route must trim what it reads"
+    else
+      hint "bash scripts/30-litellm.sh   # re-copies the control plane's value into Secret/litellm-usage-gate"
+    fi
   elif [ -n "${POD_SHA:-}" ]; then
-    ok "server and client agree on the bearer (same sha256 prefix, value never printed)"
+    ok "server and client agree on the bearer (same sha256, value never printed)"
   fi
 else
   bad "FLEET_USAGE_GATE_TOKEN is absent from Secret/fleet-bff-env — the route refuses every caller by construction"

@@ -625,16 +625,17 @@ class VerifyScript(unittest.TestCase):
                             f"hint tells the operator to run {ref}, which is not in the repo")
 
     def test_the_bearer_value_is_never_printed(self):
-        # A presence test and a hash are the only two places the fetched secret may be expanded.
-        # Everything else (echo, ok/bad/man, a command line) would put the token in the terminal
-        # or in whatever captures the verifier's stdout.
+        # A presence test, a hash, and a byte count are the only three places the fetched secret may
+        # be expanded; all three yield something other than the value. Everything else (echo,
+        # ok/bad/man, a command line) would put the token in the terminal or in whatever captures
+        # the verifier's stdout.
         for i, line in enumerate(self.text().splitlines(), 1):
             if "GATE_TOKEN_B64" not in line.replace("GATE_TOKEN_B64=", ""):
                 continue
             guarded = bool(re.search(r'-[nz]\s+"?\$\{?GATE_TOKEN_B64', line))
-            hashed = "base64 -d" in line and "sha256sum" in line
-            self.assertTrue(guarded or hashed,
-                            f"line {i} expands the raw bearer outside a presence test or a hash: {line.strip()}")
+            digested = "base64 -d" in line and ("sha256sum" in line or "wc -c" in line)
+            self.assertTrue(guarded or digested,
+                            f"line {i} expands the raw bearer outside a presence test, a hash or a length: {line.strip()}")
 
     def test_no_expansion_runs_into_a_non_ascii_character(self):
         # macOS ships bash 3.2, where `$POD_SHA…` is one name — the trailing UTF-8 ellipsis joins
@@ -652,9 +653,11 @@ class VerifyScript(unittest.TestCase):
         self.assertIn("FORCE_CONTEXT", self.text())
 
     def test_a_terminating_proxy_pod_is_not_probed(self):
-        # phase=Running is true of a pod being deleted, so mid-rollout the resolver can hand back
-        # the OLD pod and report yesterday's config as "absent".
-        self.assertIn("containerStatuses[0].ready", self.text())
+        # phase=Running is true of a pod being deleted, and its containerStatuses stay ready=true
+        # until the container stops, so the only reliable exclusions are a deletionTimestamp test
+        # plus a readiness test on the newest candidate.
+        self.assertIn("not .metadata.deletionTimestamp", self.text())
+        self.assertIn(".status.containerStatuses 0).ready", self.text())
 
 
 if __name__ == "__main__":
