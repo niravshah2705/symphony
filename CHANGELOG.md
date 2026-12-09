@@ -183,6 +183,30 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The wallet gate shipped a bearer flag and no place to put the bearer.**
+  `values-patch.yaml` repeated the ten `USAGE_GUARDRAIL_*` flags — the file's own header says
+  `--reuse-values` never re-reads `values-base.yaml` — but not the `volumes`/`volumeMounts`
+  entries, and Helm **replaces lists** on merge. So on kind the `Deployment` carried
+  `USAGE_GUARDRAIL_API_TOKEN_FILE=/var/run/fleet/usage-gate/token` while the pod template's
+  volumes stayed `litellm-config callbacks`: nothing was mounted at the path the hook reads, it
+  sent no bearer, every gate answered 401, and `fail_mode=open` turned that into a fleet that
+  looks gated and is not. Same class as the `environmentSecrets` comment in the file, caught by
+  the cluster read-back rather than by review, because every existing test read the base. The
+  patch now names both lists in full and
+  `test_the_patch_repeats_every_list_the_base_declares` fails for any list the base declares and
+  the patch omits.
+- **The gate's bearer was minted with an invisible byte on the end.** `50-bff-spa.sh` wrote
+  `openssl rand -hex 32 | base64 | tr -d '\n'`, and `tr` strips base64's own line wrapping *after*
+  base64 has already encoded openssl's trailing newline — so `Secret/fleet-bff-env` held 65 bytes
+  whose last was `\n` while the proxy's file held 64. The server hashed what it was given and
+  refused: 401, `unknown`, open. The create branch was already correct by accident (`$()` drops
+  the newline), so the two shapes of one secret disagreed depending on which branch a cluster
+  took. The mint is now `printf '%s'` before `base64` in both branches, and `config.usageGateToken`
+  is `.trim()`ed at the read — the value crosses a Secret, and `--from-file`, a console paste, or a
+  hand-written manifest can each add whitespace the guardrail strips. Pinned by
+  `usage-gate-token.test.ts` (a padded env value authenticates the stripped bearer; a
+  whitespace-only one stays inert) and by a static check that no mint in step 50 pipes a
+  generator into `base64` unquoted.
 - **The credential sync said `ok` about work it could not do, and applied a grant object
   that does not exist.** Two halves of one path were fiction.
   `PUT /api/agent/substrate/secrets/sync` caught the `no applyManifest seam is wired` throw

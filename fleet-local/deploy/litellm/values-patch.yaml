@@ -57,3 +57,25 @@ environmentSecrets:
   # Keep this list = values-base's list + the langfuse one.
   - litellm-fleet-secrets
   - litellm-langfuse-keys
+volumes:
+  # Same list-replacement rule as environmentSecrets, and the reason this block exists at all:
+  # a release patched through this file keeps only the volumes named HERE, so the usage gate's
+  # bearer never mounts even when USAGE_GUARDRAIL_API_TOKEN_FILE is set on the Deployment. The
+  # symptom is a silent 401 — the hook sends no bearer, the gate reports unknown, fail_mode=open
+  # lets the call through — and verify-usage-gate.sh section 3 is what names it.
+  # Keep this list = values-base's list, every entry of it.
+  - name: callbacks
+    configMap:
+      name: litellm-callback
+  - name: usage-gate-token
+    secret:
+      secretName: litellm-usage-gate
+      optional: true
+      defaultMode: 0444
+volumeMounts:
+  - name: callbacks
+    mountPath: /callbacks
+    readOnly: true
+  - name: usage-gate-token
+    mountPath: /var/run/fleet/usage-gate
+    readOnly: true
