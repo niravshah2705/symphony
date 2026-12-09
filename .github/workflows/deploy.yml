@@ -2746,12 +2746,14 @@ jobs:
           # "no data" (APPLY.md §6). The plane failing loudly here is the difference between
           # an install and an install that meters nothing.
           helm -n "$OBS_NAMESPACE" list
-          # The operator Deployment is <fullnameOverride>-operator and the Prometheus
-          # StatefulSet is <fullnameOverride>-prometheus (values/kps/base.yaml's
-          # fullnameOverride = local.kps_release_name), which is why both names are read from
-          # that one local rather than spelled from the release name here.
+          # The operator Deployment is <fullnameOverride>-operator, but the Prometheus
+          # StatefulSet is NOT <fullnameOverride>-prometheus: that name is the Prometheus CR and
+          # its Service, while the operator names the StatefulSet it builds after the CR —
+          # `prometheus-<cr-name>`, i.e. prometheus-fleet-kps-prometheus. Asking rollout status
+          # for the Service shape fails with NotFound while every pod in the plane is Running,
+          # which is the worst kind of red step: it points at the install rather than at itself.
           kubectl -n "$OBS_NAMESPACE" rollout status deploy/fleet-kps-operator --timeout=300s
-          kubectl -n "$OBS_NAMESPACE" rollout status statefulset/fleet-kps-prometheus --timeout=600s
+          kubectl -n "$OBS_NAMESPACE" rollout status statefulset/prometheus-fleet-kps-prometheus --timeout=600s
           kubectl -n "$OBS_NAMESPACE" rollout status deploy/otel-collector --timeout=300s
           # The pager is the one component Helm cannot see failing: the release waits on the
           # Alertmanager CR, and the OPERATOR builds its StatefulSet afterwards, so a config the
