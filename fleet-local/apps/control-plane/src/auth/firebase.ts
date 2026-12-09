@@ -9,7 +9,7 @@ import { remoteJwks, type GoogleIdentity, type VerifyKey } from './google.ts';
 // The signing keys are the same Google STS JWKS auth/google.ts already caches, so this needs
 // no extra dependency.
 //
-// Only reachable when config.authProjectId is set; empty leaves the edge Google-only, exactly
+// Only reachable when config.authProjectId is set; empty leaves the BFF Google-only, exactly
 // as before. A phone-anonymous Firebase session has no email, so it is rejected here — the
 // fleet identity model is keyed on email (db/users.ts upserts by email), and a token with no
 // email would either create a headerless user or collapse unrelated people onto one row.

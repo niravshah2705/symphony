@@ -1,16 +1,15 @@
 # Deploying the fleet control plane on GKE
 
 Operator runbook for `deploy/gcp/terraform-fleet`: the fleet BFF running
-in-cluster on the substrate cluster as a single `FLEET_ROLE=all` process,
-fronted by the cluster's existing Envoy Gateway, authenticating Google and
-Firebase ID tokens itself, on the shared Postgres.
+in-cluster on the substrate cluster as a single process, fronted by the cluster's
+existing Envoy Gateway, authenticating Google and Firebase ID tokens itself, on
+the shared Postgres.
 
-It replaces the Cloud Run `edge` + in-cluster `provisioner` split
-(docs/FLEET_BFF_HOSTED_EDGE.md). The split existed because putting
-authentication in front of an in-cluster BFF looked hard; the BFF has since
-learned to verify both token types itself (`src/auth/plugin.ts`), so there is
-no longer a reason to keep the browser-facing half away from the cluster or to
-send helm/kubectl through an `/internal` hop.
+It replaces the Cloud Run `edge` + in-cluster `provisioner` split. The split
+existed because putting authentication in front of an in-cluster BFF looked hard;
+the BFF has since learned to verify both token types itself
+(`src/auth/plugin.ts`), so there is no longer a reason to keep the browser-facing
+half away from the cluster or to send helm/kubectl through an `/internal` hop.
 
 ## Sequence
 
@@ -194,22 +193,83 @@ identical `config.js` lines), and on `platform.archagentix.com`:
   statically: an omission here is a turn that dies at Envoy's default timeout
   mid-stream, which reads as "the agent stopped", not as a proxy problem.
 
+## Retiring the Cloud Run edge
+
+The edge is no longer declared anywhere: `../terraform/fleet_bff_service.tf`,
+its `fleet_bff_*` variables, both `internal_fronts.tf` roots and the
+`FLEET_ROLE` switch are deleted. On a stack that never applied them this section
+is a no-op (`terraform plan` in `../terraform` shows no fleet lines). On a stack
+that did, the objects are still in that root's state with no configuration, so
+the next plan proposes to destroy them — which is the intent, and it has to run
+*before* anything else in this migration, because a live edge plus a live
+in-cluster BFF is two writers of the same tenant renders and two sweepers
+racing over the same queue.
+
+```bash
+cd deploy/gcp/terraform
+terraform init -reconfigure
+terraform state list | grep -E 'fleet_bff'          # what the plan is about to delete
+```
+
+Read that list before applying. Everything on it should fall into one of three
+groups:
+
+- **Destroy outright** — `google_cloud_run_v2_service.fleet_bff`, its
+  `google_cloud_run_v2_service_iam_member.public_reaches_fleet_bff` (the
+  unauthenticated `allUsers` invoker), the two `google_cloud_run_v2_job.fleet_bff_sweep`
+  Job, `google_service_account.fleet_bff_scheduler` and its
+  `google_cloud_run_v2_job_iam_member` / `google_cloud_scheduler_job` pair, and
+  the two minted secret chains (`random_password` +
+  `google_secret_manager_secret` + `_version` for `fleet_bff_session_secret` and
+  `fleet_bff_provisioner_token`). A surviving sweep Job is not idle weight: it
+  runs the same `pending → ready` transitions as this root's in-pod timers, and
+  the split's whole reason for an `interval|job` switch was that both cannot run
+  at once. `fleet-provisioner-token` has no consumer any more — `/internal/cluster`
+  is deleted — so a container that keeps accruing versions is a credential
+  nothing rotates down.
+- **Destroy because a second home is worse** — `fleet_bff_seeded` and its
+  accessor bindings, the three containers `fleet-litellm-master-key`,
+  `fleet-flexprice-api-key` and `fleet-langfuse-secret-key`. Those duplicate
+  `litellm-masterkey`, `litellm-fleet-secrets` and `langfuse-secret-key`, and
+  two copies of one credential means two rotation paths and one audit gap.
+  Check what CI mirrors before deleting: if a tenant stack was ever pointed at
+  the duplicate, repoint it first.
+- **Decide, because this root names the same object** — `fleet_bff`'s
+  `google_service_account` (`account_id = "fleet-bff-sa"`) and
+  `google_project_iam_member.fleet_bff_firestore_user`. Terraform cannot own one
+  object twice, and a second `create` on an existing service account fails with
+  `Service account already exists`.
+
+| Situation | Do |
+|---|---|
+| This root is not live yet | Let the platform root destroy both, then apply here — this root recreates the SA and the grant. One owner, no import. |
+| This root is live and its pod authenticates through that SA | `terraform state rm` the two addresses in the platform root *before* its apply, then adopt them here (both are `count`-indexed resources, so the import address carries `[0]`): `terraform import 'google_service_account.fleet_bff[0]' projects/<p>/serviceAccounts/fleet-bff-sa@<p>.iam.gserviceaccount.com` and `terraform import 'google_project_iam_member.fleet_bff_firestore_user[0]' <p>/roles/datastore.user/serviceAccount:fleet-bff-sa@<p>.iam.gserviceaccount.com`. Skip the `datastore` half when `secrets_firestore_project` is empty or names another project — this root's resource is `count = 0` in both cases. |
+
+Do **not** `terraform destroy` the platform root itself: the fleet BFF is one
+part of a stack that also owns the gateway, the orchestrator, and every
+`*-shadow` service.
+
+Sessions are the one unavoidable cost. `fleet-session-secret` is a
+`random_password` in both roots and the platform's copy is 48 bytes against this
+root's 64, so letting it be destroyed mints a fresh value and invalidates every
+signed cookie issued up to that point. Browsers sign in again; no data moves.
+Importing the platform's container instead
+(`google_secret_manager_secret.fleet_owned["FLEET_SESSION_SECRET"]`, then its
+`_version`) preserves them, at the price of this root holding a
+`random_password` whose value no longer matches the secret — a shape that
+re-rotates on the next `apply` and so only defers the same logout.
+
+Finally the fronts, in `../terraform-substrate-gke` and `../terraform-flexprice`:
+both are now deleted from configuration, so each plan destroys its internal L4
+addresses, Services and the `fleet-internal` Cloud DNS zone. That is only safe
+once nothing dials `*.fleet.internal`, so check before applying —
+`kubectl get cm -n fleet-system fleet-bff-config -o jsonpath='{.data}' | tr ',' '\n' | grep fleet.internal`
+and the same grep across the tenant `credentialProviders` must come back empty.
+An in-cluster BFF dials ClusterIP names, never a front, so on this architecture
+the fronts have no consumer at all: let them go.
+
 ## Notes on the shape, so a future edit doesn't undo an invariant
 
-- **Do not enable the Cloud Run `edge` (`FLEET_BFF_ENABLED=true`) while this root is
-  applied.** The two roots both declare `fleet-session-secret` and
-  `fleet-database-url`, and `fleet_bff_service.tf:135` mints the session key at
-  `length = 48` where this root uses `64`. Whichever applies second either fails on
-  the existing container or writes a fresh version into it — and a new
-  `fleet-session-secret` version invalidates every signed cookie the other half
-  issued. The platform root additionally creates `fleet-litellm-master-key`,
-  `fleet-flexprice-api-key` and `fleet-langfuse-secret-key`: three second homes for
-  credentials that already live in `litellm-masterkey`, `litellm-fleet-secrets` and
-  `langfuse-secret-key`, which is why this root READS those three
-  (`var.shared_secret_ids`) rather than minting its own. This is dead today —
-  `gcloud secrets list` shows none of the six exist, because the edge was never
-  applied — but it makes Phase 3 (removing the split) an ordering constraint, not
-  housekeeping.
 - **`fleet_enabled = false` renders zero resources** — the same dark-by-default
   posture every other root holds.
 - **Terraform owns two Secret Manager containers, values for one of them.**

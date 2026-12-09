@@ -24,11 +24,10 @@ if kubectl -n "$NS" get secret fleet-bff-env >/dev/null 2>&1; then
     echo "secret fleet-bff-env: empty FLEXPRICE_API_KEY refilled from litellm-fleet-secrets"
   fi
   # One bearer, two readers, minted here because this Deployment is the one that SERVES
-  # /internal/usage-gate: kind runs fleet-bff in role=all, and the LiteLLM proxy's
-  # USAGE_GUARDRAIL_API_URL dials it (deploy/litellm/values-base.yaml). Keeping the existing
-  # value matters for the same reason as FLEET_PROVISIONER_TOKEN in step 55 — rotating it
-  # strands the proxy at 401, and the failure is quiet: the gate reports `unknown` and, in
-  # shadow mode with fail_mode=open, every call passes.
+  # /internal/usage-gate: the LiteLLM proxy's USAGE_GUARDRAIL_API_URL dials it
+  # (deploy/litellm/values-base.yaml). Keeping the existing value matters more than the mint does —
+  # rotating it strands the proxy at 401, and the failure is quiet: the gate reports `unknown`
+  # and, in shadow mode with fail_mode=open, every call passes.
   if [ -z "$(kubectl -n "$NS" get secret fleet-bff-env -o jsonpath='{.data.FLEET_USAGE_GATE_TOKEN}' | base64 -d 2>/dev/null)" ]; then
     kubectl -n "$NS" patch secret fleet-bff-env --type merge -p "{\"data\":{\"FLEET_USAGE_GATE_TOKEN\":\"$(openssl rand -hex 32 | base64 | tr -d '\n')\"}}" >/dev/null
     echo "secret fleet-bff-env: FLEET_USAGE_GATE_TOKEN minted"

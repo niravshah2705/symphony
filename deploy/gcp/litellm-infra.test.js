@@ -250,15 +250,24 @@ test('the usage gate dials a control plane that exists and reads its bearer from
     'terraform-fleet must install the Service the values file names');
   assert.match(read('fleet-local', 'deploy', 'bff', 'deployment.yaml'), new RegExp(`name: ${serviceName}`),
     'fleet-local must install the same name, or the parity claim is one stack deep');
-  // Role, not just name: fleet-bff runs FLEET_ROLE=all, and /internal/usage-gate is mounted for
-  // that role by servesUsageGate. A URL that points at a process which does not serve the route
-  // fails exactly like a URL that points at nothing.
-  assert.match(read('fleet-local', 'apps', 'control-plane', 'src', 'roles.ts'),
-    /export function servesUsageGate\(role: FleetRole\): boolean \{\n\s*return role !== 'edge';/,
-    'the gate must be served by role=all, which is what both deployments run');
+  // Not a role question any more, and the assertion is stronger for it: Phase 3 retired the
+  // hosted fleet edge, so the Deployment this URL names is one process that registers the gate
+  // unconditionally. Under the old split a correct Service name could still point at a shape
+  // that did not serve the route (role=edge); with no split there is no such shape to miss, and
+  // what is left to verify is that the registration is not hiding behind a predicate again.
   assert.match(read('fleet-local', 'apps', 'control-plane', 'src', 'server.ts'),
-    /if \(servesUsageGate\(config\.role\)\) \{[\s\S]*?usageGateRoutes/,
-    'and server.ts must actually register it');
+    /^\s*await app\.register\(usageGateRoutes\);/m,
+    'server.ts must register the gate on the unconditional path, not inside an if');
+  assert.ok(!/servesUsageGate|from '\.\/roles\.ts'/.test(read('fleet-local', 'apps', 'control-plane', 'src', 'server.ts')),
+    'and no role predicate may come back to gate it — that file is deleted');
+  // Neither deployment sets FLEET_ROLE, which is how a stale values file would resurrect the
+  // 404 the name check above is for.
+  for (const [where, body] of [
+    ['terraform-fleet', read('deploy', 'gcp', 'terraform-fleet', 'workload.tf')],
+    ['fleet-local', read('fleet-local', 'deploy', 'bff', 'deployment.yaml')],
+  ]) {
+    assert.ok(!/FLEET_ROLE/.test(body), `${where} must not pin a role for a process that has none`);
+  }
 
   // The bearer is a file, its own secret, and its mount is optional: an unminted token must
   // read as "gate not configured", never as a pod that cannot schedule.

@@ -124,7 +124,7 @@ substrate_ingress_hostname = ""
 # cannot observe a DNS answer or a Secret it does not own, so it refuses the plan until
 # an operator states it — flipping it true is part of the manual step, never ahead of it.
 substrate_front_internal      = true
-substrate_front_host          = 21 # 16/17/19/20 belong to var.internal_fronts
+substrate_front_host          = 21 # the documented host: the address field is immutable, so it does not move
 substrate_front_dns_tls_ready = false
 
 # Set substrate_front_internal = false to hold a public front instead: substrate-ip

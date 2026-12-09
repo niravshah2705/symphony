@@ -367,13 +367,13 @@ resource "google_compute_address" "substrate_ip_internal" {
       condition     = var.substrate_front_host >= 16 && var.substrate_front_host <= 254
       error_message = "substrate_front_host=${var.substrate_front_host} of ${local.front_ip_carve}; internal front VIPs must be allocated from .16 upward."
     }
-    precondition {
-      # Two fronts on one address is a plan that succeeds and a Service that 400s.
-      # var.internal_fronts owns 16/17/19/20, so this fires the day someone adds 21
-      # there — or adds this root's host to that map.
-      condition     = !contains(values(local.internal_front_addresses), cidrhost(local.front_ip_carve, var.substrate_front_host))
-      error_message = "substrate_front_host=${var.substrate_front_host} collides with an internal_fronts entry in ${local.front_ip_carve}; two fronts on one VIP is a Service that never gets a forwarding rule."
-    }
+    # No in-root collision check, because there is nothing left to collide with: the
+    # fleet-edge fronts that used to claim hosts in this carve were deleted with the
+    # Cloud Run edge, and this is the only address the root pins. The residual risk is
+    # cross-root and therefore not computable here (the repo bans a remote_state edge):
+    # ../terraform-observability/front.tf allocates its OTLP ILB from this same primary
+    # range, and unless an operator pins `telemetry_ilb_ip` GCP may hand out 10.x.0.21.
+    # That is a documented operator choice, not something this plan can assert.
     precondition {
       # The interlock. This root creates no Cloud DNS record and no Certificate on
       # the internal branch, so it cannot observe whether the name answers with this
@@ -511,9 +511,9 @@ resource "kubectl_manifest" "substrate_envoy_proxy" {
   YAML
 
   # externalTrafficPolicy stays Local: this Service is Envoy-owned, not a clone of a
-  # ClusterIP the way internal_fronts.tf's fronts are, and Local is what preserves the
-  # caller's real address. "Fixing" it to Cluster to match that file would drop the
-  # source IP and, on a later NEG/BackendConfig move, silently drop packets.
+  # ClusterIP the way ../terraform-observability/front.tf's front is, and Local is what
+  # preserves the caller's real address. "Fixing" it to Cluster to match that file would
+  # drop the source IP and, on a later NEG/BackendConfig move, silently drop packets.
   depends_on = [
     helm_release.envoy_gateway,
     google_compute_address.substrate_ip,

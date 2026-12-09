@@ -236,8 +236,12 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   container. They are `create_before_destroy` and named by the content hash of their manifest, so changing
   the credentials or the namespace replaces a Job instead of skipping a no-op one: a Job whose spec changed
   but whose name did not never runs again, and the release silently migrates into nothing.
-* **A self-hosted install is not reachable from Cloud Run.** `langfuse_url` is a ClusterIP address, so
-  the fleet edge on Cloud Run still dials the hosted `LANGFUSE_HOST`; only an in-cluster consumer
-  (`deploy/gcp/terraform-fleet`, the LiteLLM/observability workloads) can use the in-cluster value.
-  Phase 3 of the fleet-BFF move — deleting the Cloud Run edge — is what closes this, and until then
-  turning the flag on self-hosts the agents' traces and leaves the edge's on the hosted project.
+* **A self-hosted install is reachable from the fleet control plane, and from nothing else on Cloud
+  Run.** `langfuse_url` is a ClusterIP address, so the consumers it can serve are the in-cluster ones:
+  `deploy/gcp/terraform-fleet` (the BFF's OTLP sink and Analytics reads) and the LiteLLM/observability
+  workloads. A Cloud Run workload has no path to a ClusterIP at all, which is why the hosted
+  `LANGFUSE_HOST` stays the default for the platform stack and for any agent that runs there. With the
+  Cloud Run fleet edge retired there is no longer a fleet half stranded on the hosted project: turning
+  the flag on plus `var.langfuse_host` in `terraform-fleet` moves the platform's traces and its
+  Analytics reads together, and anything still on Cloud Run keeps dialing hosted — which is the split
+  §5 warns about, and it is now a per-workload fact rather than an architectural one.

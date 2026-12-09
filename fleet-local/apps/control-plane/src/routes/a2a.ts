@@ -99,7 +99,7 @@ export async function a2aRoutes(app: FastifyInstance): Promise<void> {
       // start a turn, but it must still be able to read, follow and cancel the turn
       // it already has running. Cancelling is how a user stops being billed.
       await assertFacadeCallAllowed(orgId, call.kind);
-      // The controller authenticates the BFF's own minted token (the edge hands
+      // The controller authenticates the BFF's own minted token (the BFF hands
       // the browser an ID token, which kagent would not accept); the browser's
       // Authorization header is deliberately never forwarded. A cross-origin
       // caller (the platform page) cannot round-trip the `_fleet_sess` cookie, so

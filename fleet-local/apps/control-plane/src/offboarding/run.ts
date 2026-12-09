@@ -5,8 +5,9 @@ import { loadOffboardStates, resetStaleOffboardStates, saveOffboardState } from 
 import { offboardExecutors } from './steps.ts';
 
 // One teardown per organisation per process. A Set is the whole mutex only while the control
-// plane is one replica; the hosted edge scales past that, which is why onboarding moved its
-// guard into the database (queue/onboard-lease.ts) and a teardown lease is still owed here.
+// plane is one process; a rollout overlaps two pods and a hand-run process is a second writer,
+// which is why onboarding moved its guard into the database (queue/onboard-lease.ts) and a
+// teardown lease is still owed here.
 // What the Set still answers is which 'running' row is stale (the process died inside a step)
 // and which one this process is actively writing.
 const activeOffboards = new Set<string>();

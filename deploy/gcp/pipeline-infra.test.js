@@ -40,17 +40,17 @@ test('all Cloud Run services use the gen2 execution environment', () => {
     ['provisioner.tf', ['provisioner']],
     ['stream_token_service.tf', ['stream_token_broker']],
     ['admin_service.tf', ['admin']],
-    ['fleet_bff_service.tf', ['fleet_bff']],
-    // The fleet Cloud Run LiteLLM gateway was removed (2026-12); the in-cluster
-    // (GKE) LiteLLM of the substrate root is the surviving deployment.
+    // Removed 2026-12, each with its own in-cluster replacement: the fleet Cloud Run
+    // LiteLLM gateway (the substrate root's LiteLLM), and the fleet BFF edge, which is now
+    // deploy/gcp/terraform-fleet — a Deployment on the substrate cluster, not a Cloud Run service.
   ]);
   const expectedInventory = [...servicesByFile]
     .flatMap(([file, services]) => services.map((service) => [file, service]))
     .sort(([fileA, serviceA], [fileB, serviceB]) => `${fileA}:${serviceA}`.localeCompare(`${fileB}:${serviceB}`));
-  // Eleven, including the fleet BFF edge. The inventory below is built from the directory, so a
-  // twelfth service that nobody listed fails this assertion by existing — which is the point:
-  // every new Cloud Run workload must be reviewed for gen2 + PORT before it can be applied.
-  assert.equal(expectedInventory.length, 11);
+  // Ten. The inventory below is built from the directory, so an eleventh service that nobody
+  // listed fails this assertion by existing — which is the point: every new Cloud Run workload
+  // must be reviewed for gen2 + PORT before it can be applied.
+  assert.equal(expectedInventory.length, 10);
 
   const terraformDir = path.join(ROOT, 'deploy/gcp/terraform');
   const actualInventory = fs.readdirSync(terraformDir)

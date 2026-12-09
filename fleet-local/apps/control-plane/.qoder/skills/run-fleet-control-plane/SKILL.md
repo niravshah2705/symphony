@@ -189,10 +189,13 @@ drives its `watchOnboard` → `readSSE` against the frames this server produced.
   `@copilotkit/runtime`; from a partial install the whole entry dies with `ERR_MODULE_NOT_FOUND`
   before it listens. `serve.mts` is that same entrypoint (what `npm run dev` runs) plus the env and
   the readiness gate; `driver.mts` registers the route scopes itself, so it works either way.
-- **`FLEET_ROLE=edge` refuses to boot without a delegate** — `FLEET_PROVISIONER_URL` plus a
-  `FLEET_PROVISIONER_TOKEN` of ≥32 chars. Deliberate ("an edge with no delegate is a BFF that creates
-  an org row and then cannot render it"). `env.mts` sets `all`.
-- **`FLEET_SWEEP_MODE` is `interval|job`, not `timer`.** A typo is a boot refusal, by design.
+- **One process, no roles.** The BFF serves the browser API, holds cluster access and runs the
+  sweeps as timers in the same process; there is no delegate URL to point at and no sweep-mode
+  switch to get wrong. That was the Cloud Run `edge` + in-cluster `provisioner` split, and it is
+  gone (`src/roles.ts`, `src/routes/internal.ts` and `src/kagent/relay.ts` were deleted with it).
+  What survived the file is `src/routes/usage-gate.ts`: `/internal/usage-gate/:orgId` is the wallet
+  read the LiteLLM guardrail dials, it holds no cluster credential, and its caller is not the retired
+  edge — so it stayed and is now registered unconditionally.
 - **TCP accept is not Postgres readiness.** `docker run -p` binds the port before `initdb` finishes,
   and `src/server.ts` calls `migrate()` on boot — so a cold container gives
   `fatal: Error: Connection terminated unexpectedly` at `src/db/client.ts:28`. A fixed sleep is not a
@@ -239,7 +242,5 @@ database at `FLEET_DATABASE_URL` (default `127.0.0.1:5432`, not the harness's `5
 | `no postgres on 127.0.0.1:55432` | `docker run` the container above, or set `FLEET_DATABASE_URL` |
 | `Connection terminated unexpectedly` on boot | the harness polled `SELECT 1` and the database never answered — the container is gone or `FLEET_DATABASE_URL` points elsewhere |
 | `Cannot find package '@copilotkit/runtime'` | `npm install` in `fleet-local/` (it hoists to `apps/control-plane/node_modules`), or use `driver.mts` |
-| `FLEET_SWEEP_MODE must be one of interval\|job` | env typo; see Gotchas |
-| `role=edge needs FLEET_PROVISIONER_URL and FLEET_PROVISIONER_TOKEN` | use `FLEET_ROLE=all` |
 | `EADDRINUSE 127.0.0.1:8099` | `serve.mts` and `driver.mts` share the port — stop one, or set `SMOKE_PORT` |
 | a check hangs ~6 s and the run still passes | intended: those are SSE reads bounded by `maxMs`, since an in-flight run has no terminal frame |

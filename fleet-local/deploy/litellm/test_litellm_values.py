@@ -113,9 +113,9 @@ class TestFlagParity(unittest.TestCase):
         self.assertIn("mountPath: /callbacks", base)
 
     def test_wallet_gate_address_resolves_on_this_stack(self):
-        # The URL named `fleet-provisioner`: a Deployment this stack installs only when
-        # scripts/55-provisioner.sh is run on purpose, and that no terraform root applies at
-        # all. The proxy would dial a name with no Service behind it, the guardrail would
+        # Not `fleet-provisioner`: that was the delegated half of the hosted fleet edge, and its
+        # manifests (deploy/bff/provisioner-deployment.yaml, scripts/55-provisioner.sh) are gone
+        # with Phase 3, so the name now has nothing behind it on any stack. The proxy would
         # report `unknown`, and in shadow mode a gate that cannot reach its API is
         # indistinguishable from a fleet whose every org still has credit.
         flags = env_flags(read(BASE))
@@ -126,17 +126,17 @@ class TestFlagParity(unittest.TestCase):
                          "only exists in the base is a URL a re-upgrade silently reverts")
         # The name has to be a Service the installer applies, not a claim in a comment.
         self.assertIn("name: fleet-bff", read(os.path.join(HERE, "..", "bff", "deployment.yaml")))
-        # And the process behind it has to mount the route: fleet-bff runs FLEET_ROLE=all.
-        roles = read(os.path.join(
-            HERE, "..", "..", "apps", "control-plane", "src", "roles.ts"))
-        self.assertRegex(
-            roles,
-            r"servesUsageGate\(role: FleetRole\): boolean \{\s*return role !== 'edge';",
-            "role=all must answer /internal/usage-gate or this URL points at a 404")
-        server = read(os.path.join(
-            HERE, "..", "..", "apps", "control-plane", "src", "server.ts"))
-        self.assertRegex(server, r"servesUsageGate\(config\.role\)[\s\S]{0,400}usageGateRoutes",
-                         "the predicate has to be wired into the build or it guards nothing")
+        # And the process behind it has to answer the route. Phase 3 deleted the role split, so
+        # what is left to check is the stronger shape: the gate is registered on server.ts's
+        # unconditional path, which is the half that used to be "for role all" and is now "always".
+        cp = os.path.join(HERE, "..", "..", "apps", "control-plane", "src")
+        server = read(os.path.join(cp, "server.ts"))
+        self.assertRegex(server, r"\n\s*await app\.register\(usageGateRoutes\);",
+                         "an unmounted route makes this URL a 404 the shadow mode cannot see")
+        self.assertNotIn("servesUsageGate", server,
+                         "and no role predicate may gate it again — roles.ts is deleted")
+        self.assertTrue(os.path.exists(os.path.join(cp, "routes", "usage-gate.ts")),
+                        "the import target has to exist")
 
     def test_wallet_gate_bearer_is_a_file_on_an_optional_volume(self):
         # A FILE, because this pod runs code the agent wrote; optional, because a required

@@ -81,7 +81,7 @@ kubectl apply -f deploy/flexprice-litellm-sync/configmap.yaml
 kubectl apply -f deploy/networkpolicy/flexprice-litellm-sync.yaml
 kubectl apply -f deploy/flexprice-litellm-sync/deployment.yaml
 # Mutable tag + unchanged manifest = `apply` rolls nothing, so a rebuilt image keeps running from the
-# old pod (the same trap 50-bff-spa and 55-provisioner restart around).
+# old pod (the same trap 50-bff-spa restarts around).
 kubectl -n "$NS" rollout restart deploy/flexprice-litellm-sync
 kubectl -n "$NS" rollout status deploy/flexprice-litellm-sync --timeout=180s
 

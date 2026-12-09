@@ -19,13 +19,14 @@ declare module 'fastify' {
   }
 }
 
-// Resolve the caller from the edge contract: oauth2-proxy forwards the Google ID
+// Resolve the caller from the browser contract: oauth2-proxy forwards the Google ID
 // token as `Authorization: Bearer` (verified here with JWKS), or — for a browser
 // already signed into the platform workspace — a Firebase ID token. Client-supplied
 // x-auth-request-* / x-fleet-* headers are NEVER trusted (nginx strips them too).
 async function resolveVerifiedIdentity(token: string): Promise<GoogleIdentity> {
-  // Firebase first when the edge is configured to accept it (the hosted platform page);
-  // otherwise Google only, so kind / role=all is byte-identical to before this feature.
+  // Firebase first when the auth project is configured (the hosted platform page);
+  // otherwise Google only, so a deployment with no auth project id is byte-identical
+  // to before this feature.
   if (config.authProjectId) {
     try {
       return await verifyFirebaseIdToken(token);

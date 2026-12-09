@@ -369,10 +369,12 @@ fi
 log "Publishing SPA to gs://${SPA_BUCKET}"
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 GATEWAY_URL="https://gateway-${PROJECT_NUMBER}.${REGION}.run.app"
-# This manual single-project deploy never runs the hosted fleet edge, so __FLEET_BFF__ stays
-# empty: the platform Fleet page reads it and renders "not configured" instead of dialing a host
-# that does not exist. Kept in the runtime-config set so every deploy path emits the same config.js.
+# The in-cluster control plane's front host (deploy/gcp/terraform-fleet's var.ingress_hostname,
+# the same name the workflow reads). Unset keeps __FLEET_BFF__ empty: the platform Fleet page then
+# renders "not configured" instead of dialing a host that does not exist. The line stays in the
+# runtime-config set so every deploy path emits the same config.js.
 FLEET_BFF_URL=""
+[ -n "${FLEET_INGRESS_HOSTNAME:-}" ] && FLEET_BFF_URL="https://${FLEET_INGRESS_HOSTNAME}"
 printf '%s\n' \
   "window.__API_BASE__='$GATEWAY_URL';" \
   "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \

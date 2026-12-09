@@ -1,17 +1,17 @@
-// Client for the HOSTED fleet control-plane edge (fleet-bff, role=edge) running on its own
-// Cloud Run origin (window.__FLEET_BFF__). The platform workspace page calls it CROSS-ORIGIN.
+// Client for the fleet control plane (fleet-bff) running in-cluster on the substrate cluster and
+// served at its own hostname by that cluster's Envoy Gateway (window.__FLEET_BFF__). The platform
+// workspace page calls it CROSS-ORIGIN.
 //
 // Two facts shape this module, and neither is true of the same-origin api.js:
-//   1. Auth is the signed-in user's Firebase ID token, sent as `Authorization: Bearer`. The
-//      edge verifies it against the Google STS JWKS (auth/firebase.ts) and merges the identity
+//   1. Auth is the signed-in user's Firebase ID token, sent as `Authorization: Bearer`. The BFF
+//      verifies it against the Google STS JWKS (auth/firebase.ts) and merges the identity
 //      by email, so it is the same person the gateway already knows.
-//   2. credentials is ALWAYS 'omit'. The edge also mints a sameSite=lax session cookie, but
-//      *.run.app is on the public-suffix list, so that cookie is third-party from this site and
-//      the browser would neither store nor send it. The edge therefore falls back to the
-//      in-request session token it minted from the Bearer (request.fleetSessionToken) for the
-//      routes that dial kagent — a Bearer-only request works end to end.
+//   2. credentials is ALWAYS 'omit'. The BFF mints a sameSite=lax session cookie for its own
+//      same-origin UI, but the cross-origin transport here is Bearer-only and src/http/cors.ts
+//      deliberately sends no Access-Control-Allow-Credentials, so a cookie could never be part of
+//      this call even if the browser offered one.
 //
-// An empty base (__FLEET_BFF__ unset) means "no hosted edge here": every call rejects with a
+// An empty base (__FLEET_BFF__ unset) means "no fleet control plane here": every call rejects with a
 // configured=false error the view renders as a hint, and NO request is issued.
 
 import { getFirebaseIdToken } from './auth.js';
@@ -25,7 +25,7 @@ export class FleetApiError extends Error {
   }
 }
 
-/** Absolute base URL of the hosted fleet edge. Empty = the feature is not deployed here. */
+/** Absolute base URL of the fleet control plane. Empty = the feature is not deployed here. */
 export function getFleetBase() {
   const base = (typeof window !== 'undefined' && window.__FLEET_BFF__) ? String(window.__FLEET_BFF__) : '';
   return base.replace(/\/+$/, '');
@@ -38,7 +38,7 @@ async function authedHeaders(extra = {}) {
   return headers;
 }
 
-// The edge's error body is { error: "msg" } (orgs.ts refused()) or, on an auth miss, a thrown
+// The BFF's error body is { error: "msg" } (orgs.ts refused()) or, on an auth miss, a thrown
 // 'unauthenticated' surfaced by the Fastify error handler as { error: "unauthenticated" }.
 function messageFrom(status, data, text) {
   const err = data && data.error;

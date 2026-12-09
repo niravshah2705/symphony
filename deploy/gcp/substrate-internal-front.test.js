@@ -142,9 +142,15 @@ test('the internal address is shaped the way an L4 ILB requires', () => {
   // .16 is the first host an internal LB may take: GCP keeps .0-.1 plus the network,
   // gateway and broadcast, and reserves .2-.15.
   assert.match(block[1], /var\.substrate_front_host >= 16 && var\.substrate_front_host <= 254/);
-  // And the carve is shared with the fleet edge's fronts, so a collision is a plan-time
-  // refusal rather than a Service that never gets a forwarding rule.
-  assert.match(block[1], /contains\(values\(local\.internal_front_addresses\)/);
+  // The carve survives for this one address. It used to be shared with the hosted fleet
+  // edge's fronts, and went with them: no in-root map remains to collide with, so a
+  // reference to one is stale rather than defensive.
+  assert.doesNotMatch(block[1], /internal_front_addresses|var\.internal_fronts/,
+    'the address still guards a front map this root no longer declares');
+  // The collision that IS real is cross-root (the observability OTLP ILB allocates from the
+  // same primary range) and the repo bans a remote_state edge, so it is written down instead
+  // of asserted — a comment that names the switch an operator must pin.
+  assert.match(block[0], /telemetry_ilb_ip/);
   assert.match(networkTf, /front_ip_carve = "\$\{cidrhost\(var\.subnet_primary_cidr, 0\)\}\/24"/);
 });
 
@@ -242,13 +248,16 @@ test('the root creates no Cloud DNS resource, solver identity, or DNS-01 issuer 
   // And the chart's ServiceAccount carries no annotation, so the Helm release is
   // byte-identical to the one that predates this change.
   assert.doesNotMatch(helmTf, /serviceAccount = \{/);
-  // Cloud DNS stays gated on the zone that needs it. Widening that disjunction to the
-  // front would be a project-wide API enablement for a resource nothing creates.
-  assert.match(networkTf, /\], var\.internal_dns_enabled \? \["dns\.googleapis\.com"\] : \[\]\)/);
+  // Cloud DNS belongs to no resource this root creates any more. The front takes no zone
+  // (the operator resolves the name), and the private `fleet.internal` zone went with the
+  // hosted fleet edge it was published for, so the API is not enabled at all — carrying the
+  // old `var.internal_dns_enabled ? [...] : []` disjunction would keep a switch nobody reads.
+  assert.doesNotMatch(networkTf, /dns\.googleapis\.com/, 'network.tf still enables Cloud DNS for a root that has no zone');
   assert.doesNotMatch(networkTf, /substrate_front_internal_enabled/);
+  assert.doesNotMatch(networkTf, /internal_dns_enabled/, 'the removed zone switch still gates something');
   assert.equal(
-    (networkTf.match(/^resource "google_dns_managed_zone"/gm) || []).length, 1,
-    'exactly one zone belongs in this root: the opt-in fleet_internal one',
+    (networkTf.match(/^resource "google_dns_managed_zone"/gm) || []).length, 0,
+    'this root owns no Cloud DNS zone: the front is resolved by the operator and the private zone went with the fleet edge',
   );
   // No DNS grant arrives with the front, either.
   assert.doesNotMatch(bootstrap, /roles\/dns\.admin/, 'bootstrap.sh grants Cloud DNS for a root that uses none');
@@ -435,7 +444,7 @@ test('the operator-facing docs describe the internal front, not the public one',
 // passes (it never parses the string), and the failure appears as an invalid manifest
 // at apply time — mid-cutover, on the resource that carries the front.
 test('indent() inside a heredoc matches the stripped column of its own line', () => {
-  const files = ['substrate.tf', 'helm_components.tf', 'agentgateway.tf', 'internal_fronts.tf', 'network.tf'];
+  const files = ['substrate.tf', 'helm_components.tf', 'agentgateway.tf', 'network.tf'];
   let checked = 0;
   for (const name of files) {
     const file = path.join(ROOT, GKE_DIR, name);
