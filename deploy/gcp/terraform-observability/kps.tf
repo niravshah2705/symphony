@@ -222,5 +222,14 @@ resource "helm_release" "kps" {
       condition     = !var.stack_enabled || var.scrape_interval != ""
       error_message = "scrape_interval must be a Prometheus duration (e.g. 15s); it is substituted into the global and into every monitor endpoint, and an empty value is an invalid Prometheus CR."
     }
+
+    precondition {
+      # The CRD's own pattern, quoted in variables.tf. A percentage (the older operator's
+      # "fraction of the volume" spelling) parses fine in YAML and is refused only when the API
+      # server validates the Prometheus object — by which time helm has rendered everything, so
+      # `atomic = true` uninstalls the whole release and the plan step never runs. Fail here.
+      condition     = !var.stack_enabled || can(regex("^((0)|([0-9]*[.])?[0-9]+((K|M|G|T|E|P)i?)?B)$", var.prometheus_retention_size))
+      error_message = "prometheus_retention_size must be a byte quantity with a trailing B (e.g. 40GiB, 2TB, 0) — the Prometheus CRD refuses a percentage like 80% and the Kubernetes form 40Gi alike, and with atomic=true that refusal uninstalls the fleet-kps release rather than leaving it partially applied."
+    }
   }
 }

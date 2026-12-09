@@ -167,6 +167,8 @@ spec:
             description: >-
               Which claim is in the labels. Shorten the matching retention
               (var.trace_retention, var.loki_retention, var.prometheus_retention) or
-              grow the matching PVC size — a Prometheus whose retentionSize is a
-              fraction of a too-small volume truncates history rather than failing, but
-              Tempo and Loki simply stop taking writes.
+              grow the matching PVC size — a Prometheus that hits
+              var.prometheus_retention_size truncates history rather than failing, and since
+              that ceiling is an absolute byte size rather than a share of the volume, growing
+              the PVC without raising it changes nothing. Tempo and Loki have no size ceiling:
+              they simply stop taking writes.

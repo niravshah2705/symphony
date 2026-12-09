@@ -169,7 +169,10 @@ prometheus:
     podMonitorSelectorNilUsesHelmValues: true
     retention: @@PROMETHEUS_RETENTION@@
     # A size ceiling as well as a time window: without it a cardinality spike fills the
-    # volume and Prometheus restart-loops instead of truncating history.
+    # volume and Prometheus restart-loops instead of truncating history. The token substitutes a
+    # byte quantity ("40GiB"), NOT a fraction of the volume — the CRD pattern in variables.tf
+    # refuses a percentage, and kps.tf refuses it at plan so this render never reaches the API
+    # server with a value that would uninstall the release.
     retentionSize: @@PROMETHEUS_RETENTION_SIZE@@
     ruleNamespaceSelector: {}
     ruleSelector: {}
