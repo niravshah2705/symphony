@@ -164,13 +164,20 @@ clean_pool() { # clean_pool <slot> <name>
   if [ "$DRY_RUN" = 1 ]; then printf '{}\n' > "$WORK/pool-$slot.clean.json"; return 0; fi
   if gcloud container node-pools describe "$name" --cluster "$CLUSTER" --zone "$ZONE" \
        --project "$PROJECT" --format="json(name,config,autoscaling)" >"$out" 2>/dev/null; then
+    # A parked pool reports NO minNodeCount/maxNodeCount: GKE's JSON omits a
+    # zero-valued scalar. Reading the field straight gives null, which
+    # substrate-recreate.sh treats as "the snapshot did not say" and replaces with its
+    # own default — so a pool stopped at 0/0 would be restored at min 1 and the parking
+    # undone by the restore. An enabled autoscaler means an omitted bound is zero; only a
+    # pool with no autoscaler has no bounds to record, and null is the honest value there.
     jq '{name: .name, machineType: .config.machineType,
          diskType:  (.config.bootDisk.diskType // .config.diskType),
          diskSizeGb: (.config.bootDisk.sizeGb  // .config.diskSizeGb),
          provisionedIops:       .config.bootDisk.provisionedIops,
          provisionedThroughput: .config.bootDisk.provisionedThroughput,
          imageType: .config.imageType,
-         minNodes: .autoscaling.minNodeCount, maxNodes: .autoscaling.maxNodeCount,
+         minNodes: (if (.autoscaling.enabled // false) then (.autoscaling.minNodeCount // 0) else null end),
+         maxNodes: (if (.autoscaling.enabled // false) then (.autoscaling.maxNodeCount // 0) else null end),
          taints: [(.config.taints // [])[] | {key, value, effect}],
          labels: (.config.labels // {})}' "$out" > "$WORK/pool-$slot.clean.json"
     note "pool $slot: $(jq -r '"\(.machineType) \(.diskSizeGb)GB \(.diskType) \(.imageType) min\(.minNodes)/max\(.maxNodes)"' "$WORK/pool-$slot.clean.json")"
@@ -182,10 +189,24 @@ clean_pool() { # clean_pool <slot> <name>
 clean_pool worker "$WORKER_POOL"
 clean_pool primary "$PRIMARY_POOL"
 clean_pool system "$SYSTEM_POOL"
+# The WorkerPool's three numbers are the contract a restore has to reproduce: its NAME is
+# what ate-controller stamps as ate.dev/worker-pool and what every actor's workerSelector
+# asks for, and its image and replica count are what actually runs. substrate-recreate.sh
+# reads them out of pools.json (.workerPool.name / .replicas / .workerImage) and until now
+# NOTHING wrote them, so a restore used the script's baked planner-pool / 2 / pinned tag
+# instead of the pool that was running. Read here, while the object still exists; a
+# cluster with no WorkerPool yet writes null, which is the same fallback the reader
+# already documents.
+WP_FACTS='null'
+if [ "$DRY_RUN" != 1 ]; then
+  WP_FACTS="$(kubectl -n "$POOL_NS" get workerpool.ate.dev "$WORKER_CR" -o json 2>/dev/null \
+    | jq -c '{name: .metadata.name, replicas: .spec.replicas, workerImage: .spec.workerImage}' 2>/dev/null)"
+  [ -n "$WP_FACTS" ] || WP_FACTS='null'
+fi
 jq -n --slurpfile w "$WORK/pool-worker.clean.json" --slurpfile p "$WORK/pool-primary.clean.json" \
-      --slurpfile s "$WORK/pool-system.clean.json" \
+      --slurpfile s "$WORK/pool-system.clean.json" --argjson wp "$WP_FACTS" \
    '{capturedAt: "'"$STAMP"'", cluster: "'"$CLUSTER"'", zone: "'"$ZONE"'",
-     pools: {worker: $w[0], primary: $p[0], system: $s[0]}}' > "$WORK/pools.json"
+     pools: {worker: $w[0], primary: $p[0], system: $s[0]}, workerPool: $wp}' > "$WORK/pools.json"
 publish "$WORK/pools.json"
 
 run "capture the WorkerPool CR" bash -c \

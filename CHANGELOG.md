@@ -418,6 +418,56 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful
   install — the only moment the evidence is wanted — a clean plan skipped them
   unconditionally. They now also run when `velero_backup_preflight` is set.
+- **A parked Substrate pool could be read back as running, in both the
+  reconcile and the restore.** Audit row (e) of the substrate GKE-versus-kind
+  parity review. GKE's JSON omits a zero-valued scalar, so a pool stopped with
+  `--min-nodes 0 --max-nodes 0` answers
+  `{"autoscaling":{"enabled":true,"locationPolicy":"BALANCED"}` with neither
+  bound present, and three consumers each answered that gap with a number that
+  should not have been there. `deploy.yml`'s `gke_reconcile` bounds step used
+  `minNodeCount // .initialNodeCount // 0` (and `// 1` on the ceiling) — and
+  `initialNodeCount` is the size a pool was *created* at: both
+  `substrate-system-node-pool` and `substrate-worker-pool` report `1`, so a stop
+  followed by any deploy re-planned the add-on node the stop had removed, and the
+  tenant pool (created autoscaled, so no `initialNodeCount` at all) came home
+  capped at **1 node instead of 8**. `substrate-cleanup.sh` wrote the same field
+  straight into `pools.json`, so a parked pool recorded `null` bounds, which
+  `substrate-recreate.sh` reads as "the snapshot did not say" and fills with its
+  default — a stop, a cleanup and a restore **un-parked the pool**. And the
+  restore read `.workerPool.name` / `.replicas` / `.workerImage` from a document
+  whose jq only ever wrote `pools.{worker,primary,system}`: three reads with no
+  writer, so every restore reproduced the baked `planner-pool` / `2` / pinned
+  image instead of the pool that had been running. The bounds step is now one
+  `read_bounds` function called three times (enabled autoscaler ⇒ an omitted
+  bound is `0`; `initialNodeCount` is consulted only for a pool with no
+  autoscaler, and that case prints a `::warning::` because this module always
+  writes an autoscaling block); the snapshot writes `0` and keeps `null` for a
+  genuinely unbounded pool; and the cleanup captures the `WorkerPool` CR into
+  `pools.json` while the object still exists. Two more halves of the same row:
+  `WORKER_IMAGE_TAG_DEFAULT` is composed from
+  `${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_VERSION}` the way
+  `substrate-control-plane.yml` composes the installer's image — the literal
+  `v1.0.0` there was a second, frozen answer to "which version is this cluster
+  on", so bumping `SUBSTRATE_VERSION` and restoring the pools produced a `v1.0.1`
+  control plane supervising a `v1.0.0` ate worker with nothing printing the
+  mismatch — with `substrate-nodepools.yml` now passing both variables into the
+  job, and the recreate's `--with-primary` skip branch probing `gcloud describe`
+  instead of asserting that a terraform apply would re-create the tenant pool
+  (nothing runs on it: measured 2026-12-09 it has 0 nodes and 0 pods while the
+  module still declares `primary_nodes` at 2/8). New
+  `deploy/gcp/substrate-pool-bounds.test.js`, 20 tests, and the first test in
+  this directory that **executes** rather than matching text: the bounds step is
+  parsed out of `deploy.yml`, run against a `gcloud` shim over describe
+  fixtures, and its `$GITHUB_OUTPUT` asserted, because `// .initialNodeCount // 0`
+  is a perfectly legible chain that is wrong; the cleanup's pool filter and its
+  `pools.json` assembly command are run the same way and all 28 of the restore's
+  read paths are walked on the document that comes out. The rest of the file is
+  the parity table (module `variables.tf` ⇒ restore defaults ⇒ power-workflow
+  fallbacks, 12 rows) and the version/registry single-answer assertions.
+  `docs/SUBSTRATE_INTEGRATION.md` §5.3 records the measured state, the elision
+  rule, and the correction that this row's original claim (state-versus-API pool
+  drift) was measured against a cluster that does not exist — the bounds were
+  never divergent; the *reads* were.
 
 ### Changed
 
