@@ -4572,9 +4572,26 @@ jobs:
             -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: GET" \
             | tr -d '\r' | grep -qi "^access-control-allow-origin: $ORIGIN" \
             || { echo "::error::The preflight answered 204 without echoing $ORIGIN in access-control-allow-origin, which the browser treats as a refusal."; exit 1; }
+          # The chat surface is the preflight a green apply cannot prove by itself. The
+          # CopilotKit mount registers a route of its own, and find-my-way prefers it over the
+          # CORS wildcard — so a mount that answers OPTIONS sends a preflight (which carries no
+          # Authorization) into requireAuth and gets a 401, which the browser reports as
+          # "Failed to fetch" on every chat turn with nothing in the BFF log. x-fleet-model is
+          # the same failure from the other side: the mount READS it, so a caller that sends it
+          # without the grant is refused at preflight exactly as silently.
+          CK_PATH="/api/copilotkit/orgs/probe/projects/probe/agent/fleet/run"
+          CK="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$EDGE$CK_PATH" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: POST" \
+            -H "Access-Control-Request-Headers: authorization,x-fleet-model")"
+          [ "$CK" = "204" ] || { echo "::error::The CopilotKit preflight answered $CK, not 204. The mount must not answer OPTIONS — src/http/cors.ts owns preflight, and an auth-gated one refuses every cross-origin chat turn with nothing in the BFF log."; exit 1; }
+          curl -s -D- -o /dev/null -X OPTIONS "$EDGE$CK_PATH" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: POST" \
+            -H "Access-Control-Request-Headers: authorization,x-fleet-model" \
+            | tr -d '\r' | grep -qi "^access-control-allow-headers:.*x-fleet-model" \
+            || { echo "::error::The CopilotKit preflight did not grant x-fleet-model. The mount reads that header on every proxied request, so a caller that sends it loses every chat turn at preflight."; exit 1; }
           UNAUTH="$(curl -s -o /dev/null -w '%{http_code}' "$EDGE/api/orgs")"
           [ "$UNAUTH" = "401" ] || { echo "::error::Unauthenticated GET /api/orgs answered $UNAUTH, not 401. Either the front is answering before the app's auth, or the app stopped requiring one — both are worse than a failed deploy."; exit 1; }
-          echo "front verified: /healthz 200, preflight 204 for $ORIGIN, /api/orgs 401 without a token"
+          echo "front verified: /healthz 200, preflight 204 for $ORIGIN (api + copilotkit, x-fleet-model granted), /api/orgs 401 without a token"
 
       - name: Dump why the cluster is unhappy
         if: failure()
