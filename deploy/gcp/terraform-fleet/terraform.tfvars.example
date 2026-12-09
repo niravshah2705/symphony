@@ -1,0 +1,76 @@
+# =============================================================================
+# Example inputs — copy to fleet.tfvars and fill in the REQUIRED fields.
+# =============================================================================
+# Everything here is a decision you make per stack, not a default to accept.
+# Apply once with fleet_enabled = false to prove the plan is dark, then with
+# true. See APPLY.md for the sequence and the out-of-band seeding steps.
+# =============================================================================
+
+fleet_enabled = true
+project_id    = "ai-fleet"
+region        = "asia-south1"
+zone          = "asia-south1-a"
+
+# --- REQUIRED: the image ----------------------------------------------------
+# CI builds and pushes this image (.github/workflows/deploy.yml:258), tagged
+# with the full commit SHA. Prefer a digest for this workload: it is the one
+# that holds cluster-admin, and a tag is mutable.
+image_repository = "asia-south1-docker.pkg.dev/ai-fleet/ai-fleet"
+image_digest     = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# image_tag      = "0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c"   # fallback if no digest
+
+# --- REQUIRED: the front ----------------------------------------------------
+# ingress_hostname is PUBLIC_ORIGIN, the certificate's dnsName, and the
+# HTTPRoute's hostnames — one value, three uses.
+ingress_hostname = "fleet.archagentix.com"
+cert_email       = "ops@archagentix.com"
+static_ip_name   = "fleet-bff-ip"
+
+# --- REQUIRED: platform identity --------------------------------------------
+# google_client_id: the OAuth Web client whose ID tokens the BFF verifies.
+# A public audience string, not a credential.
+google_client_id = "xxxx.apps.googleusercontent.com"
+
+# auth_project_id: the platform's Firebase projectId. The SPA sends a Firebase
+# ID token, and src/auth/plugin.ts only tries the Firebase verifier when this
+# is set. Empty silently reduces the stack to Google-only auth.
+auth_project_id = "adlc-9e72f"
+
+# allowed_origins: the SPA's origin (it is cross-origin from this BFF).
+# An empty list means src/http/cors.ts registers no CORS layer at all and
+# every browser call fails preflight.
+allowed_origins = "https://platform.archagentix.com"
+
+# --- REQUIRED: Langfuse (hosted; GKE installs none) --------------------------
+langfuse_host       = "https://cloud.langfuse.com"
+langfuse_public_key = "pk-lf-xxxxxxxx"
+
+# --- Optional, but check ----------------------------------------------------
+# The FlexPrice environment this stack bills into. Read it from the platform
+# root's flexprice_environment_id input, or from the litellm-fleet-secrets
+# blob that CI already mirrors.
+flexprice_environment_id = "00000000-0000-0000-0000-000000000000"
+
+# "" = the Credentials tab reports "not configured" (a real state, not a
+# permission error). If this names a project OTHER than project_id, grant
+# fleet-bff-sa roles/datastore.user THERE by hand — google_project_iam_member
+# cannot cross projects (iam.tf).
+secrets_firestore_project = ""
+
+# The shared Postgres and the in-cluster services are passed, not read — the
+# repo bans a remote_state edge between roots. The defaults below are what the
+# owning roots render today; change a name over there and this is the file
+# that has to agree.
+# postgres_name               = "fleet-postgres"
+# shared_stores_namespace     = "shared-stores"
+# litellm_url                 = "http://litellm.litellm.svc.cluster.local:4000"
+# flexprice_api_url           = "http://flexprice-api.flexprice.svc.cluster.local"
+# otlp_endpoint               = "http://otel-collector.telemetry.svc.cluster.local:4318"
+# prometheus_url              = "http://fleet-kps-prometheus.telemetry.svc.cluster.local:9090"
+
+# Anything the plan cannot know, as a last escape hatch. Applied over both
+# fleet-local's ConfigMap and this root's overrides, so `terraform plan` shows
+# every rendered value. Do NOT put a credential here — that is the Secret.
+# fleet_config_extra = {
+#   DEFAULT_ORG_TOPUP_CREDITS = "50"
+# }
