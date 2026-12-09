@@ -56,10 +56,10 @@ resource "helm_release" "loki" {
       # The chart's own templates/validate.yaml refuses more than one singleBinary replica
       # when storage is `filesystem`, and values/loki/base.yaml sets replicas: 1 there. What
       # Terraform can check is the pairing an operator CAN get wrong: a retention window
-      # longer than nothing. An empty max_look_back_period means the compactor never deletes
+      # longer than nothing. An empty retention_period means the compactor never deletes
       # and the PVC in var.loki_pvc_size fills at the first busy week.
       condition     = var.loki_retention != ""
-      error_message = "loki_retention must be a duration (e.g. 15d): it is the single source for limit_config.max_look_back_period and the compactor window, and an empty value is a log store that never deletes."
+      error_message = "loki_retention must be a duration (e.g. 15d): it is the single source for limits_config.retention_period, which compactor.retention_enabled acts on, and an empty value is a log store that never deletes."
     }
   }
 }
