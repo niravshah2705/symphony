@@ -458,6 +458,73 @@ test('the root is wired into CI as a path-filtered reconcile, not a schedule', (
   assert.match(deploy, /VELERO_TF_DIR: deploy\/gcp\/terraform-velero/);
 });
 
+test('the plan-only input can stop an apply, in every root that offers it', () => {
+  // GitHub evaluates `inputs.foo != 'true'` by coercing BOTH sides to numbers when one is a
+  // boolean, and Number('true') is NaN — so the comparison is true even when the operator ticked
+  // plan-only. The first velero run was dispatched with velero_plan_only=true (the step env shows
+  // PLAN_ONLY: true, and the shell branch took "plan only") and applied 11 resources anyway. The
+  // gate has to read a step output, which arrives as a genuine string.
+  for (const root of ['flexprice', 'litellm', 'observability', 'velero']) {
+    assert.doesNotMatch(
+      deploy,
+      new RegExp(`if:[^\\n]*inputs\\.${root}_plan_only\\s*(!=|==)\\s*'true'`),
+      `${root}_plan_only must not be string-compared in an if: — a boolean input never equals 'true' there`,
+    );
+  }
+  // And the output it reads must exist. Without an `id:` on the step that writes it, the
+  // `apply=` line is silently discarded and every downstream gate sees an empty string.
+  for (const job of ['flexprice_reconcile', 'litellm_reconcile', 'observability_reconcile', 'velero_reconcile']) {
+    const start = deploy.indexOf(`\n  ${job}:`);
+    assert.ok(start > deploy.indexOf('\njobs:'), `${job} is not a job in deploy.yml`);
+    const next = /\n {2}[a-z_]+:/.exec(deploy.slice(start + 1));
+    const body = deploy.slice(start, next ? start + 1 + next.index : undefined);
+    assert.match(body, /^ {8}id: mode$/m, `${job} needs an "id: mode" step`);
+    assert.match(body, /echo "apply=(false|true)" >> "\$GITHUB_OUTPUT"/, `${job}'s mode step must emit apply=`);
+    assert.match(body, /steps\.mode\.outputs\.apply == 'true'/, `${job} must gate its apply on the step output`);
+  }
+});
+
+test('the preflight proves what the first live run could not', () => {
+  const start = deploy.indexOf('\n  velero_reconcile:');
+  const next = /\n {2}[a-z_]+:/.exec(deploy.slice(start + 1));
+  const job = deploy.slice(start, next ? start + 1 + next.index : undefined);
+
+  // 1. The velero image is distroless: the binary is /velero and is NOT on PATH. `exec
+  //    deploy/velero -- velero ...` fails with "executable file not found in $PATH", so the proof
+  //    step never takes a backup.
+  assert.match(job, /exec deploy\/velero -- \/velero backup create/, 'the CLI must be invoked as /velero');
+  assert.doesNotMatch(job, /kubectl [^\n]*exec deploy\/velero -- velero /, 'bare `velero` is not on PATH in the server image');
+
+  // 2. Workload Identity needs ~minutes to propagate after the apply that creates the binding.
+  //    The first run read the BSL phase once, saw Unavailable (getAccessToken 403), failed the
+  //    job — and the same object was Available nine minutes later, unchanged.
+  assert.match(
+    job,
+    /for kind in backupstoragelocation volumesnapshotlocation; do\s*\n\s*PHASES=""/,
+    'the location check must poll, not read once',
+  );
+  assert.match(job, /never reached Available within 10 minutes/);
+
+  // 3. The GCP plugin names a snapshot after the DISK (pvc-<uid>-<uuid>); the backup name only
+  //    appears inside the snapshot's description JSON. `--filter="name~<stamp>"` therefore matches
+  //    nothing forever, so the orphan assertion passed while it was blind. The names must come from
+  //    the Backup's own volumeSnapshots map, read before the delete.
+  assert.doesNotMatch(job, /name~'\$\{STAMP\}'/, 'snapshot names never contain the backup name');
+  assert.match(job, /\.status\.volumeSnapshots \/\/ \{\}/, 'reclaim must be checked against the snapshot IDs the Backup reports');
+  assert.match(job, /but its status\.volumeSnapshots map is empty/);
+
+  // 4. `kubectl delete backup` removes the CR and LEAVES the snapshots and the tarball — only the
+  //    CLI creates the DeleteBackupRequest that drives DeleteSnapshot.
+  assert.doesNotMatch(job, /kubectl -n "\$VELERO_NAMESPACE" delete backup/, 'deletion must go through the velero CLI');
+  assert.match(job, /\/velero backup delete "\$STAMP" --confirm/);
+
+  // 5. A gate on changed != 0 alone means the proof backup can never be taken again once the
+  //    plane converges — which is exactly when the evidence is needed.
+  const preflightGate = /- name: Preflight the plane[\s\S]*?\n {8}if: ([\s\S]*?)\n {8}\w/.exec(job);
+  assert.ok(preflightGate, 'the preflight step has no if: gate');
+  assert.match(preflightGate[1], /needs\.changes\.outputs\.velero_preflight == 'true'/, 'an explicit preflight request must run even with a clean plan');
+});
+
 test('the runbook keeps the two claims the code actually makes', () => {
   // skipImmediately true means applying never snapshots the whole cluster; README and
   // APPLY must not promise a first run the module refuses to schedule.
@@ -472,4 +539,12 @@ test('the runbook keeps the two claims the code actually makes', () => {
   // Helm cannot see an IAM failure; every verify step exists because of that.
   assert.match(deploy, /volumeSnapshotsAttempted/);
   assert.match(deploy, /Available/, 'the reconcile job must check the location PHASE, not mere presence');
+  // The runbook's own commands must be runnable: same /velero path lesson as the CI step.
+  assert.match(apply, /exec deploy\/velero -- \/velero backup create/, 'APPLY.md must use the in-image binary path');
+  assert.doesNotMatch(apply, /kubectl [^\n]*exec deploy\/velero -- velero /, 'the runbook commands must use /velero');
+  assert.doesNotMatch(apply, /kubectl -n "\$NAMESPACE" velero /, 'kubectl has no velero plugin here');
+  // The doc must not teach the blind orphan check the first live run disproved (it may NAME the
+  // bad filter while explaining why it is wrong, so pin the command form, not the substring).
+  assert.doesNotMatch(apply, /snapshots list --filter="name~/, 'snapshot names never contain the backup name');
+  assert.match(apply, /\.status\.volumeSnapshots/, 'the reclaim check must use the Backup\'s snapshot IDs');
 });

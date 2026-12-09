@@ -76,6 +76,39 @@ install a weekly snapshotter. Weekly backups themselves fire from the in-cluster
 at a backup hour, and Velero does not backfill a missed window. See
 `deploy/gcp/terraform-velero/{README,APPLY}.md`.
 
+### A `type: boolean` input cannot be compared to `'true'` in an `if:`
+
+GitHub coerces **both** operands of `==`/`!=` to numbers when one side is not a
+string, and `Number('true')` is `NaN`, so `if: inputs.foo_plan_only != 'true'` is
+**always true** — the step runs exactly when the operator asked it not to. Every
+`*_plan_only` gate in this workflow was written that way, and a dispatch of
+`velero_reconcile` + `velero_plan_only=true` applied 11 resources anyway. The
+pattern the same file already used correctly is a step output, which arrives as a
+genuine string:
+
+```yaml
+  - name: Plan
+    id: mode                                  # without this, $GITHUB_OUTPUT is discarded
+    env:
+      PLAN_ONLY: ${{ inputs.foo_plan_only }}  # env coerces to a string: the shell check is sound
+    run: |
+      if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; …
+  - name: Apply
+    if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
+```
+
+All five reconcile roots now use that shape. `deploy/gcp/velero-infra.test.js`
+holds it: it refuses `inputs.<root>_plan_only (!=|==) 'true'` in any `if:` and
+requires each job to have an `id: mode` step that emits `apply=`. The same
+coercion is why `inputs.X_allow_destroy` is read through an `env:` line and a
+shell `[ … ]`, never inline in an expression.
+
+The Velero preflight is the one post-apply step that does **not** require a
+non-empty plan: it also runs when `velero_backup_preflight` is set on an
+already-converged plane, because "a `Completed` backup with at least one volume
+snapshot" is evidence an operator may want to produce or re-produce without
+needing a Terraform diff to justify the run.
+
 ## SPA obfuscation (release-time)
 
 The SPA ships to browsers as raw ES modules, so the `deploy-spa` job

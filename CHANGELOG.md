@@ -26,19 +26,36 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   a missed window. Whole-cluster scope including cluster-scoped objects;
   `substrate-credentials` and the actor snapshot namespace are excluded, and
   metrics ride the telemetry plane's `fleet.dev/telemetry` selector with three
-  `PrometheusRule` alerts. **Dark by default** — `velero_enabled` is false,
+  `PrometheusRule` alerts. **Dark by default** — `velero_enabled` is false in the
+  module, so a root that has never heard of this fleet plans nothing (the fleet
+  itself turns it on with a repository variable; see *Changed*).
   Workload Identity only (no key file anywhere), `rbac.tf` replaces the chart's
   cluster-admin binding, and the bucket CMEK path ships off because
   `roles/cloudkms.admin` is held by no deployer identity. CI reaches it through a
   new path-filtered `velero_reconcile` job in
   `.github/workflows/deploy.yml` — which `deploy_all` deliberately does not imply,
   because this is the root whose apply changes what the cluster does on a timer.
-  Pinned by the new `deploy/gcp/velero-infra.test.js` (19 tests); the rendered
+  Pinned by the new `deploy/gcp/velero-infra.test.js` (21 tests); the rendered
   values were validated against the chart itself with `helm template`.
   [`README.md`](deploy/gcp/terraform-velero/README.md) is the design record and
-  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; no
-  backup has been observed `Completed` yet, so §5 and §6 are steps and not
-  results.
+  [`APPLY.md`](deploy/gcp/terraform-velero/APPLY.md) the operator sequence; §5 has
+  since been observed on the live plane (see *Changed*), §6 has not.
+
+### Changed
+
+- **The backup plane is live and its backup is proven.** `VELERO_ENABLED=true`
+  is set, `velero_reconcile` has applied the root, and both locations read
+  `Available`. The APPLY.md §5 drill ran: `phase=Completed`,
+  `volumeSnapshotsAttempted: 10`, `volumeSnapshotsCompleted: 10`, `failed: 0`,
+  no validation errors or warnings — including `ate-system/data-postgres-0`, the
+  `dynamic-rwo` PVC whose PV is `reclaimPolicy: Delete` and which
+  `substrate-cleanup.sh` names as unrebuildable, plus the FlexPrice,
+  `shared-stores` and telemetry stores. Deleting the backup reclaimed all 10
+  compute snapshots and emptied the bucket, so the
+  `ttl → DeleteBackupRequest → DeleteSnapshot` chain works and the 60-day
+  retention is real. **§6's restore drill is still open**, so this is a
+  backed-up fleet rather than a restorable one; `docs/SUBSTRATE_STATUS.md` and
+  the root's README now say which of the two they are describing.
 
 ### Fixed
 
@@ -54,6 +71,43 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   `velero-infra.test.js` pins the hour index and forbids the `can(tonumber(…))`
   shape it replaces. Caught by the first live plan-only run after #490 merged,
   against a recreated cluster — the sequence APPLY.md §3 exists for.
+- **`*_plan_only` never stopped an apply, in four of the five GKE reconcile
+  roots.** `deploy.yml` gated `Apply` on `if: inputs.X_plan_only != 'true'`,
+  but GitHub evaluates that comparison by coercing both operands to numbers
+  (`Number('true')` is `NaN`), so a `type: boolean` input of `true` is never
+  equal to the string `'true'` and the gate is always open. The same run also
+  showed the second half: the `Plan` steps in `flexprice`, `observability` and
+  `velero` wrote `apply=` to `$GITHUB_OUTPUT` with **no `id:` on the step**, so
+  the output was discarded and nothing could read it. `velero_reconcile` was
+  dispatched with `velero_plan_only=true` and applied 11 resources — bucket,
+  GSA, IAM, namespace, Helm release, Schedule. All four roots now carry
+  `id: mode` and gate on `steps.mode.outputs.apply == 'true'`, which is the
+  shape the substrate `gke_reconcile` job already used and the only one where
+  the value is a real string. `velero-infra.test.js` refuses the
+  string-comparison form for any root and requires each job to have both the
+  `id: mode` step and the output gate.
+- **The Velero preflight checked three things that could not be true.**
+  (1) It read the `BackupStorageLocation`/`VolumeSnapshotLocation` phase once,
+  immediately after apply — but the `workloadIdentityUser` binding is created by
+  that same apply and GCP's IAM needs minutes to agree, so the first run failed
+  a healthy plane with a 403 `iam.serviceAccounts.getAccessToken` that cleared
+  itself in ~9 minutes; both checks now poll for 10. (2) It invoked the CLI as
+  `exec deploy/velero -- velero …`, and the distroless server image keeps the
+  binary at `/velero`, off `PATH`, so the proof backup could never be created at
+  all. (3) Its snapshot-reclaim assertion used
+  `gcloud compute snapshots list --filter="name~'<stamp>'"`, but the GCP plugin
+  names a snapshot after the *disk* (`pvc-<uid>-<uuid>`) and records the backup
+  name only in the description JSON — the filter matched nothing forever, so
+  "snapshots were reclaimed" passed while blind. It now reads the Backup's own
+  `status.volumeSnapshots` IDs before deleting, fails loudly if that map is
+  empty, and deletes through the CLI (which creates the `DeleteBackupRequest`)
+  rather than `kubectl delete backup` (which leaves the snapshots and the
+  tarball behind). APPLY.md §4–§6 carry the same corrections.
+- **The Velero proof backup could not be taken from CI once the plane
+  converged.** Both `Preflight the plane` and `What is still the operator's
+  job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful
+  install — the only moment the evidence is wanted — a clean plan skipped them
+  unconditionally. They now also run when `velero_backup_preflight` is set.
 
 ## 2026-11-20
 

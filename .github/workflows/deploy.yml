@@ -1869,6 +1869,7 @@ jobs:
           fi
 
       - name: Plan
+        id: mode
         working-directory: ${{ env.FP_TF_DIR }}
         env:
           PLAN_ONLY: ${{ inputs.flexprice_plan_only }}
@@ -1947,7 +1948,7 @@ jobs:
           fi
 
       - name: Block a destroying apply
-        if: inputs.flexprice_plan_only != 'true'
+        if: steps.mode.outputs.apply == 'true'
         env:
           DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
           ALLOW_DESTROY: ${{ inputs.flexprice_allow_destroy }}
@@ -1963,7 +1964,7 @@ jobs:
           fi
 
       - name: Apply
-        if: inputs.flexprice_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         working-directory: ${{ env.FP_TF_DIR }}
         run: terraform apply -input=false -auto-approve fp.tfplan
 
@@ -1983,7 +1984,7 @@ jobs:
           done
 
       - name: Verify the stack answers
-        if: inputs.flexprice_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         run: |
           set -euo pipefail
           for d in flexprice-api flexprice-consumer flexprice-worker; do
@@ -2035,7 +2036,7 @@ jobs:
           fi
 
       - name: What is still the operator's job
-        if: inputs.flexprice_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         run: |
           set -euo pipefail
           cd "$FP_TF_DIR"
@@ -2442,7 +2443,7 @@ jobs:
           fi
 
       - name: Block a destroying apply
-        if: inputs.litellm_plan_only != 'true'
+        if: steps.mode.outputs.apply == 'true'
         env:
           DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
           ALLOW_DESTROY: ${{ inputs.litellm_allow_destroy }}
@@ -2454,7 +2455,7 @@ jobs:
           fi
 
       - name: Apply
-        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         working-directory: ${{ env.LL_TF_DIR }}
         run: terraform apply -input=false -auto-approve ll.tfplan
 
@@ -2477,7 +2478,7 @@ jobs:
           helm -n "$LL_NAMESPACE" list
 
       - name: Verify the gateway answers
-        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         env:
           # Same source the Plan step uses, read again rather than passed between steps:
           # these are repository variables, and a step that verifies the langfuse wiring
@@ -2550,7 +2551,7 @@ jobs:
           fi
 
       - name: What is still the operator's job
-        if: inputs.litellm_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         working-directory: ${{ env.LL_TF_DIR }}
         run: |
           set -euo pipefail
@@ -2845,6 +2846,7 @@ jobs:
             crd/podmonitors.monitoring.coreos.com
 
       - name: Plan
+        id: mode
         working-directory: ${{ env.OBS_TF_DIR }}
         env:
           PLAN_ONLY: ${{ inputs.observability_plan_only }}
@@ -2900,7 +2902,7 @@ jobs:
           fi
 
       - name: Block a destroying apply
-        if: inputs.observability_plan_only != 'true'
+        if: steps.mode.outputs.apply == 'true'
         env:
           DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
           ALLOW_DESTROY: ${{ inputs.observability_allow_destroy }}
@@ -2912,7 +2914,7 @@ jobs:
           fi
 
       - name: Apply
-        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         working-directory: ${{ env.OBS_TF_DIR }}
         run: terraform apply -input=false -auto-approve obs.tfplan
 
@@ -2936,7 +2938,7 @@ jobs:
           helm -n "$AGENTEVALS_NAMESPACE" list 2>/dev/null
 
       - name: Verify the plane answers
-        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
         working-directory: ${{ env.OBS_TF_DIR }}
         run: |
           set -euo pipefail
@@ -3025,7 +3027,7 @@ jobs:
           fi
 
       - name: What is still the operator's job
-        if: inputs.observability_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
         working-directory: ${{ env.OBS_TF_DIR }}
         run: |
           set -euo pipefail
@@ -3215,6 +3217,7 @@ jobs:
           echo "pool $VELERO_NODE_POOL has $READY Ready node(s)"
 
       - name: Plan
+        id: mode
         working-directory: ${{ env.VELERO_TF_DIR }}
         env:
           PLAN_ONLY: ${{ inputs.velero_plan_only }}
@@ -3269,7 +3272,7 @@ jobs:
           fi
 
       - name: Block a destroying apply
-        if: inputs.velero_plan_only != 'true'
+        if: steps.mode.outputs.apply == 'true'
         env:
           DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
           ALLOW_DESTROY: ${{ inputs.velero_allow_destroy }}
@@ -3281,12 +3284,19 @@ jobs:
           fi
 
       - name: Apply
-        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0'
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
         working-directory: ${{ env.VELERO_TF_DIR }}
         run: terraform apply -input=false -auto-approve velero.tfplan
 
       - name: Preflight the plane
-        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.VELERO_ENABLED == 'true'
+        # Two entry conditions, deliberately. After an apply it is the post-install gate; it ALSO
+        # runs on an already-converged plane when the operator asks for the proof backup, because a
+        # gate on changed != 0 alone means the one claim this root's README makes — a Completed
+        # Backup with volumeSnapshotsAttempted >= 1 — could never be produced or re-checked from CI.
+        if: |
+          env.VELERO_ENABLED == 'true' &&
+          ((steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0') ||
+           needs.changes.outputs.velero_preflight == 'true')
         working-directory: ${{ env.VELERO_TF_DIR }}
         env:
           RUN_BACKUP: ${{ needs.changes.outputs.velero_preflight }}
@@ -3307,13 +3317,25 @@ jobs:
           kubectl -n "$VELERO_NAMESPACE" get pods -l app.kubernetes.io/name=velero -o wide
 
           # Available, not merely present. A BSL in InvalidConfiguration still exists.
+          #
+          # Polled, not read once: the apply that created the workloadIdentityUser binding and the
+          # pod that consumes it are ~10 minutes apart in GCP's IAM, and Velero re-validates on its
+          # own sync tick. The first live run proved this — the BSL read Unavailable with
+          # `iam.serviceAccounts.getAccessToken` denied, and the exact same object was Available nine
+          # minutes later with nothing changed. A single read reports the propagation window as a
+          # broken Workload Identity pair, and `atomic` then tears down a plane that was fine.
           for kind in backupstoragelocation volumesnapshotlocation; do
-            PHASES="$(kubectl -n "$VELERO_NAMESPACE" get "$kind" -o json | jq -r '.items[] | "\(.metadata.name)=\(.status.phase // "Pending")"' | tr '\n' ' ')"
+            PHASES=""
+            for _ in $(seq 1 40); do
+              PHASES="$(kubectl -n "$VELERO_NAMESPACE" get "$kind" -o json | jq -r '.items[] | "\(.metadata.name)=\(.status.phase // "Pending")"' | tr '\n' ' ')"
+              case "$PHASES" in *"=Available"*) break ;; esac
+              sleep 15
+            done
             echo "$kind: ${PHASES:-NONE}" | tee -a "$GITHUB_STEP_SUMMARY"
             [ -n "$PHASES" ] || { echo "::error::No $kind object exists in $VELERO_NAMESPACE. With snapshotsEnabled/backupsEnabled true the chart always renders one, so its absence means the release did not install the configuration block (check velero.tf's values merge for a list key restated in base.yaml — Helm REPLACES lists)."; exit 1; }
             case "$PHASES" in
               *"=Available"*) : ;;
-              *) echo "::error::$kind never reached Available. For a BSL the two usual causes are a config key outside the GCP plugin's allowlist (a `region` key is rejected -> InvalidConfiguration -> every Backup reads ValidationFailed) or the Workload Identity pair being half-applied so the pod is using the NODE identity. APPLY.md §4."; exit 1 ;;
+              *) echo "::error::$kind never reached Available within 10 minutes. For a BSL the two usual causes are a config key outside the GCP plugin's allowlist (a \`region\` key is rejected -> InvalidConfiguration -> every Backup reads ValidationFailed) or the Workload Identity pair being half-applied so the pod is using the NODE identity — check \`gcloud iam service-accounts get-iam-policy substrate-velero-sa@\$PROJECT_ID.iam.gserviceaccount.com\` names the KSA, and that the pod's serviceAccountName is the annotated one. APPLY.md §4."; exit 1 ;;
             esac
           done
 
@@ -3334,7 +3356,10 @@ jobs:
           # it is passed explicitly; attempted == 0 means every manifest was copied and no data
           # was, which is the most convincing-looking empty backup there is.
           STAMP="ci-preflight-$(date -u +%m%d%H%M)"
-          kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- velero backup create "$STAMP" \
+          # `/velero`, not `velero`. The server image is distroless and keeps the binary at the
+          # filesystem root, off PATH, so `exec deploy/velero -- velero ...` fails with
+          # "executable file not found in $PATH" and the proof never happens (first live run).
+          kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- /velero backup create "$STAMP" \
             --storage-location gcp-default --snapshot-volumes --include-cluster-resources \
             --label "fleet.dev/backup=preflight" | sed 's/^/created: /'
           PHASE=""
@@ -3343,9 +3368,16 @@ jobs:
             case "$PHASE" in Completed|PartiallyFailed|Failed) break ;; esac
             sleep 30
           done
-          SNAP="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -r '.status.volumeSnapshotsAttempted // 0')"
-          DONE="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -r '.status.volumeSnapshotsCompleted // 0')"
-          ERRS="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json | jq -c '(.status.validationErrors // []) + ((.status.warnings.errors // [])[0:5]) + ((.status.errors.errors // [])[0:5])')"
+          BACKUP_JSON="$(kubectl -n "$VELERO_NAMESPACE" get backup "$STAMP" -o json 2>/dev/null || echo '{}')"
+          SNAP="$(jq -r '.status.volumeSnapshotsAttempted // 0' <<<"$BACKUP_JSON")"
+          DONE="$(jq -r '.status.volumeSnapshotsCompleted // 0' <<<"$BACKUP_JSON")"
+          ERRS="$(jq -c '(.status.validationErrors // []) + ((.status.warnings.errors // [])[0:5]) + ((.status.errors.errors // [])[0:5])' <<<"$BACKUP_JSON")"
+          # The snapshot NAMES, read before anything is deleted. The GCP plugin names a snapshot
+          # after the DISK it copied (pvc-<uid>-<snapshot-uuid>); the backup name appears only inside
+          # the snapshot's JSON description. So a --filter="name~<stamp>" orphan check matches
+          # nothing forever and reports a clean reclaim whether or not the GC chain works — the first
+          # live run proved it: 10 snapshots existed, `name~'preflight'` listed none of them.
+          SNAPS="$(jq -r '[.status.volumeSnapshots // {} | to_entries[].value | split("/")[-1]] | join(",")' <<<"$BACKUP_JSON")"
           {
             echo ""
             echo "### Preflight backup \`$STAMP\`"
@@ -3353,25 +3385,36 @@ jobs:
             echo "* phase: \`$PHASE\`"
             echo "* volumeSnapshotsAttempted: \`$SNAP\` · completed: \`$DONE\`"
             echo "* validation/warning errors: \`$ERRS\`"
+            echo "* snapshots tracked for reclaim: $(jq -nr --arg s "$SNAPS" '($s | split(",") | map(select(. != "")) | length)')"
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$PHASE" != "Completed" ] || [ "$SNAP" -lt 1 ]; then
             echo "::error::Preflight backup ended as phase=$PHASE with volumeSnapshotsAttempted=$SNAP. phase=Completed with attempted=0 is the silently-backing-up-nothing state this root exists to escape; check compute.storageAdmin on the GSA (iam.tf) and that the pod is not on the node identity. APPLY.md §5."
-            kubectl -n "$VELERO_NAMESPACE" delete backup "$STAMP" --wait=false || true
+            # CLI, not `kubectl delete backup`: the CLI creates the DeleteBackupRequest that drives
+            # DeleteSnapshot. Deleting the CR directly leaves the snapshots and the tarball behind.
+            kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- /velero backup delete "$STAMP" --confirm || true
+            exit 1
+          fi
+          if [ -z "$SNAPS" ]; then
+            echo "::error::The Backup reports volumeSnapshotsAttempted=$SNAP but its status.volumeSnapshots map is empty, so there is no list to prove reclamation against. Do not treat the next check as passed — read the Backup's own snapshot IDs (APPLY.md §5)."
             exit 1
           fi
           # The delete is the second half of the test: ttl -> DeleteBackupRequest ->
           # DeleteSnapshot is the ONLY reclaim path, and a snapshot that lingers after the
           # Backup is gone means the 60-day window is fiction.
-          kubectl -n "$VELERO_NAMESPACE" delete backup "$STAMP" --wait=false
+          kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- /velero backup delete "$STAMP" --confirm
           LEFT=""
-          for _ in $(seq 1 20); do
-            LEFT="$(gcloud compute snapshots list --project "$PROJECT_ID" \
-              --filter="name~'${STAMP}'" --format='value(name)' | tr -d '\r' | paste -sd, -)"
+          for _ in $(seq 1 40); do
+            LEFT=""
+            for s in ${SNAPS//,/ }; do
+              if gcloud compute snapshots describe "$s" --project "$PROJECT_ID" >/dev/null 2>&1; then
+                LEFT="$LEFT${LEFT:+,}$s"
+              fi
+            done
             [ -z "$LEFT" ] && break
             sleep 15
           done
           [ -z "$LEFT" ] || { echo "::error::Snapshots [$LEFT] outlived their Backup object, so the GC chain is not reclaiming volume data and retention is spend that never stops. APPLY.md §5."; exit 1; }
-          echo "preflight backup completed with $DONE/$SNAP snapshots and its snapshots were reclaimed"
+          echo "preflight backup completed with $DONE/$SNAP snapshots and all $SNAP were reclaimed"
 
       - name: Dump why the cluster is unhappy
         if: failure()
@@ -3391,7 +3434,10 @@ jobs:
             "substrate-velero-sa@$PROJECT_ID.iam.gserviceaccount.com" 2>&1 | head -30
 
       - name: What is still the operator's job
-        if: inputs.velero_plan_only != 'true' && steps.plan.outputs.changed != '0' && env.VELERO_ENABLED == 'true'
+        if: |
+          env.VELERO_ENABLED == 'true' &&
+          ((steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0') ||
+           needs.changes.outputs.velero_preflight == 'true')
         working-directory: ${{ env.VELERO_TF_DIR }}
         run: |
           set -euo pipefail

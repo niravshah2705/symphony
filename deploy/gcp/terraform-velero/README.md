@@ -135,10 +135,39 @@ indexes field 1 inside `try(…, -1)` so the comparison is total against any inp
 the index, and the corrected condition was verified against seven cron shapes in a scratch root.
 The lesson generalises: a precondition whose expression can error defeats its own error message.
 
-**Not checked, and it is the check that matters:** no `Completed` Backup with
-`volumeSnapshotsAttempted >= 1` has been observed, because the root is `velero_enabled = false`
-and an uninstalled plane cannot be drilled. `APPLY.md` §5 and §6 are the steps that produce that
-evidence, and this file should be edited by the commit that records them.
+**What the first live apply caught, that no offline check could:** three things, all now pinned.
+
+1. **`Available` is not instant.** The apply that creates the `workloadIdentityUser` binding also
+   starts the pod that consumes it, and GCP's IAM takes minutes to agree. The BSL reported
+   `Unavailable` with `iam.serviceAccounts.getAccessToken` denied for ~9 minutes, then went
+   `Available` untouched. The preflight read the phase once and called it a broken identity pair.
+   It polls for 10 minutes now.
+2. **The CLI is not on `PATH`.** The server image is distroless and keeps the binary at `/velero`, so
+   `kubectl exec deploy/velero -- velero backup create …` fails with "executable file not found in
+   `$PATH"` — the proof step would never have taken a backup at all, in CI or from the runbook.
+3. **A `name~<backup>` snapshot filter is vacuous.** The GCP plugin names a snapshot after the
+   *disk* (`pvc-<pv-uid>-<snapshot-uuid>`); the backup name only appears inside the snapshot's
+   description JSON. So `gcloud compute snapshots list --filter="name~'ci-preflight-…'"` matches
+   nothing forever, and the "snapshots were reclaimed" assertion passed while being blind. The
+   reclaim check now reads the Backup's own `status.volumeSnapshots` IDs before deleting.
+
+A fourth was caught outside this root's boundary but belongs to it: `if: inputs.X_plan_only !=
+'true'` never stops anything, because GitHub coerces a boolean input and a quoted string to numbers
+and `Number('true')` is NaN. The run dispatched with `velero_plan_only=true` applied 11 resources.
+Four roots carried that gate (`flexprice`, `litellm`, `observability`, `velero`); all four now read
+a step output — the shape the substrate `gke` job already used.
+
+**What has been proven, on the live plane (2026-12-09):** `phase=Completed` with
+`volumeSnapshotsAttempted: 10`, `volumeSnapshotsCompleted: 10`, `failed: 0`, no validation errors,
+no warnings — covering `ate-system/data-postgres-0` (the `dynamic-rwo` PVC whose PV is
+`reclaimPolicy: Delete`, the reason this root exists), the four FlexPrice stores,
+`shared-stores/fleet-postgres`, and the telemetry DBs. Deleting the backup through the CLI then
+removed all 10 compute snapshots and emptied the bucket, so
+`ttl → DeleteBackupRequest → DeleteSnapshot` works end to end and the 60-day window is real.
+
+**Still not checked, and it is the one that decides whether this is a backup:** §6's restore drill.
+`APPLY.md` §6 is the procedure; `data-postgres-0` is the object to bring back. A `Completed` backup
+that has never been restored is a hypothesis about a hypothesis.
 
 ## Turning it on
 

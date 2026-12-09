@@ -139,17 +139,21 @@ in the pair above.
 [`deploy/gcp/terraform-velero`](../deploy/gcp/terraform-velero/README.md) adds the
 missing mechanism: Velero with a weekly in-cluster `Schedule`
 (`velero-weekly-full`, Fri 10:00 UTC) taking **native Compute PD snapshots** plus
-cluster-scoped manifests into its own bucket. It is **dark**: `velero_enabled` defaults
-false and no repository variable turns it on, so nothing is installed and the fleet's
-recovery story is still the two scripts. Two things the row above does not change.
+cluster-scoped manifests into its own bucket. It is **installed and proven on the plane**:
+`VELERO_ENABLED=true` is set as a repository variable, the release is deployed, both the
+`BackupStorageLocation` and the `VolumeSnapshotLocation` read `Available`, and a hand-run proof
+backup (APPLY.md §5) came back `Completed` with `volumeSnapshotsAttempted: 10` /
+`volumeSnapshotsCompleted: 10` / `failed: 0` — covering `ate-system/data-postgres-0`, the four
+FlexPrice stores, `shared-stores/fleet-postgres` and the telemetry DBs — after which deleting the
+backup reclaimed all 10 snapshots and emptied the bucket. The weekly copy has not yet fired on its
+own, and **§6's restore drill has not been run**, so this is a backed-up fleet, not yet a
+restorable one. The root's own `velero_enabled` still defaults false, so a plan from any
+deployment that has not read the variable would take the plane down.
+Two things the row above does not change.
 `roles/compute.storageAdmin` in `iam.tf` binds to **`substrate-velero-sa`**, a separate
 identity, not to `gh-deployer` — so a cleanup run with `--with-disk-snapshot` still fails
 exactly as the table says, and the snapshot grants live with the component that needs them
-rather than with the runner. And the Velero path is **unproven** in the way this document
-insists on: no `Completed` backup with `volumeSnapshotsAttempted >= 1` has been observed
-yet, which is why APPLY.md §5 (first backup) and §6 (restore drill) are written as steps to
-run rather than as results, and why the `velero_reconcile` job prints the location *phase*
-instead of merely listing the objects. The node-agent DaemonSet is refused outright in that
+rather than with the runner. The node-agent DaemonSet is refused outright in that
 root: it would be drained by the nightly parking every day and stream a copy interrupted
 mid-upload, where a control-plane snapshot survives the outage.
 
