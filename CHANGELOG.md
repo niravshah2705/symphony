@@ -21,6 +21,43 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   line cite in `substrate-pool-bounds.test.js` that had never pointed at the step it described.
 ### Added
 
+- **`deploy/gcp/terraform-fleet` now reconciles from CI — image build included.**
+  This was the only GCP stack in the repo with no job: the generic `build` matrix pushed
+  `fleet-bff` and nothing consumed it, so every change to the fleet control plane cost a laptop
+  `terraform apply`, and `fleet-system/fleet-bff-env` existed only because a human ran a mirror
+  script. The new `fleet_reconcile` job in `.github/workflows/deploy.yml` builds the image, plans,
+  applies, mirrors the Secret and verifies the front. The decisions that keep it from becoming a
+  second writer:
+  - **The image is built here and nowhere else.** `push fleet-bff …` left the matrix, so a fleet
+    change no longer drags in the app-root `terraform` job and a `proxy` rebuild it never needed.
+  - **A root-only change plans against the digest the live Deployment already runs.** Rebuilding
+    on every reconcile would roll the Deployment to a commit-SHA tag nobody pushed — the failure
+    measured on the first manual apply of this root, where the plan moved to a SHA with zero
+    images in Artifact Registry. `changes` therefore answers twice (`run_fleet`, `fleet_build`), and
+    the second one is `false` for a root-only edit.
+  - **A digest, never a tag.** The BFF is the one workload in the cluster holding cluster-admin, so
+    "which bytes" must not be a question a mutable tag can answer differently after a re-push.
+  - **The mirror reads its key → container map from the root's own output**
+    (`fleet_bff_secret_sources`) rather than a copy that goes stale the day `secrets.tf` moves a
+    credential, writes values through 0600 files in a 0700 temp dir (never `--from-literal`, which
+    puts them in the process arguments), and fails closed when a container has no enabled version:
+    this job never creates secret material. `FLEXPRICE_API_KEY` is extracted from the
+    `litellm-fleet-secrets` blob with `jq -j`, because `-r` appends a newline and a trailing newline
+    inside an API key is an invisible 401.
+  - **Readiness is asserted after the mirror, not before.** `wait_for_rollout = false` means a
+    first apply returns before the pod is Ready, and the mirror is what makes it schedulable at
+    all; the front is then checked from outside (`/healthz`, the browser preflight's 204 + ACAO,
+    and an unauthenticated `/api/orgs` still answering 401).
+  - The plan-time filter covers `fleet-local/deploy/bff/configmap.yaml` because `main.tf` reads it
+    with `file()` + `yamldecode` — a filter that missed it would leave the cluster on a model
+    catalog nobody develops against, with a green run reporting nothing.
+  `deploy/gcp/fleet-reconcile.test.js` (12 assertions) pins all of the above against the workflow
+  text. The `changes` job grew by 65 lines above `gke_reconcile`, so the two windows
+  `kagent-infra.test.js` pins (1413 → 1478, 1464 → 1529) and the seven prose cites naming them were
+  renumbered; `observability-infra.test.js`'s `deploy_all` gate slice was re-bounded at the next
+  gate, because it ran to the final echo and would now fail on the fleet gate's legitimate
+  `$FORCE_ALL` read rather than on this plane's.
+
 - **Per-project-key blocking in the wallet-block worker**
   `services/flexprice-litellm-sync`: a stop now blocks **every active key of every project team**
   of the org, not only the team row, and lifts the ones it authored on a recharge. The team block was
