@@ -257,7 +257,10 @@ listener still reported `ResolvedRefs=False InvalidCertificateRef`.
 `AddressNotAssigned` has a second cause, and it is the one that actually bit this
 front: `networking.gke.io/load-balancer-ip-addresses` must carry the reserved
 address's **name** (`substrate-ip`), while the deprecated `loadBalancerIP` field
-must carry its **value** (`34.14.188.214`). GKE forwards the annotation string
+must carry its **value** (`34.14.188.214`) — and while that field is deprecated, a
+Service that sets *both* is its own failure: GKE logs `MixedStaticIP` and the
+in-place external→internal conversion churns. The internal front now renders the
+name annotation alone. GKE forwards the annotation string
 into the forwarding rule's `address` field, which validates against an
 address-name regex, so an IP literal there is a `400 Invalid value for field
 'address'` from `SyncExternalLoadBalancer` — no forwarding rule, `EXTERNAL-IP
@@ -268,6 +271,19 @@ reserved address, `gcloud compute addresses describe substrate-ip` reports
 `RESERVED` (held and unbound — if a front had stolen it you would see `IN_USE`),
 the certificate is Ready, and the Envoy pods are Running. Check the forwarding
 rule before believing any capacity or certificate story.
+
+**Update from the internal-front cutover:** those two fields are no longer both
+rendered. GKE warns on a Service that sets them together — `MixedStaticIP — Found
+both .Spec.LoadBalancerIP and the address-name annotation; consider using the
+annotation only` — and the first cutover apply then sat in
+`DeletingLoadBalancer → UnexpectedlyRemovedFinalizer gke.networking.io/l4-ilb-v2 →
+SyncLoadBalancerFailed 409 OPERATION_CANCELED_BY_USER` for ~9 minutes with the
+Gateway at `AddressNotAssigned`, because the in-place external→internal conversion
+had two sources naming the address. The internal front (the default) is now pinned by
+the annotation's NAME alone and renders no `loadBalancerIP`; the value field survives
+only on the public rollback branch, where it is still the documented pin. The rule
+itself stands: **name in the annotation, value in the field** — a front that needs
+both is one address spelled two ways, and one way is now enough.
 
 Two manifests carry that through:
 
