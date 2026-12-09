@@ -246,6 +246,14 @@ executed in CI: every earlier run died at the BSL single-read and then at the VS
 flag sat downstream of a gate that could not pass. That is the general shape of this root's bug list —
 an unreachable check hides everything after it, and only running the step finds it.
 
+**The fourth was in the step *after* the proof.** With `--labels` fixed, the preflight completed —
+`preflight backup completed with 10/10 snapshots and all 10 were reclaimed`, the first time that claim
+ran from CI — and then the job went red anyway, because the operator-summary step read the exclusion
+list with `terraform output -raw`, and `-raw` rejects a tuple. Read the outcome, not the colour: this
+is a run where the plane passed and the reporting failed. That output is now read via `-json`, and the
+`-raw` lines each got the newline they were missing (without it, five `sed`s concatenated the summary
+into one row, which is how the same log also proved the point).
+
 ## Turning it on
 
 [`APPLY.md`](./APPLY.md) is the runbook: §0 the CMEK/`cloudkms.admin` prerequisite, §1 the

@@ -112,6 +112,15 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The step after the preflight aborted on a Terraform output type.** `What is still the
+  operator's job` read the plane's facts with `terraform output -raw excluded_namespaces`, and that
+  output is a list — `-raw` accepts primitives only, so the run finished with `Error: Unsupported
+  value for raw output … "excluded_namespaces" is tuple` **after** the proof backup had already
+  completed and reclaimed 10/10 snapshots. A green proof in a red job reads as a failure of the plane,
+  so the list now goes through `-json` + `jq join(" ")`, with the `velero_enabled = false` null
+  handled too. The same line had a second bug visible in that log: `-raw` emits no trailing newline,
+  so five piped `sed`s concatenated into one summary row
+  (`schedule object = velero-weekly-fullbucket = gs://…`); each value now gets its own `echo`.
 - **The preflight's proof backup could never be taken.** `/velero backup create … --label
   "fleet.dev/backup=preflight"` used a flag velero does not have (`--labels mapStringString` is the
   real one), so the CLI printed `An error occurred: unknown flag: --label` and `set -e` ended the step
