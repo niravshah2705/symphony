@@ -3386,11 +3386,20 @@ jobs:
           #      key at BACKUP time, so it never appears on the object — this is the only place it can
           #      be caught before a weekly window is spent discovering it.
           VSL="$(kubectl -n "$VELERO_NAMESPACE" get volumesnapshotlocation -o json)"
-          # Captured once, and matched off a here-string instead of a pipe. Under `set -o pipefail`
-          # `kubectl logs | grep -q` exits 141 even when the line IS there: grep stops at the first
-          # match and kubectl dies on the resulting SIGPIPE, so the pipe form is a permanent false
-          # negative on a 6 MB log. (Verified against this pod: pipe+grep -q -> 141, here-string -> 0.)
-          SNAP_PLUGINS="$(kubectl -n "$VELERO_NAMESPACE" logs deploy/velero 2>/dev/null || true)"
+          # Read the server's OWN plugin registry, not its stdout. This line used to grep a
+          # `registering plugin … kind=VolumeSnapshotter` line out of `kubectl logs`, and that was a
+          # timer rather than a gate: kubelet rotates the container log and `kubectl logs` returns only
+          # the newest file, and
+          # velero's per-item backup chatter fills that file in hours. Measured on the live pod five
+          # hours after install — `grep -c 'registering plugin'` = 0, oldest surviving line
+          # 12:58:06Z from a proof backup, while `/velero plugin get` still answered
+          # `velero.io/gcp VolumeSnapshotter`. So the old check passed on a fresh install and failed
+          # forever after, aborting the step BEFORE the proof backup it exists to take. A gate that
+          # reads a log tail is only valid for the first few hours of a pod's life.
+          # `/velero` (not `velero`) — distroless, binary off PATH; the "Defaulted container" notice
+          # goes to stderr, so it is dropped rather than parsed.
+          SNAP_PLUGINS="$(kubectl -n "$VELERO_NAMESPACE" exec deploy/velero -- /velero plugin get 2>/dev/null \
+            | awk 'NR > 1 && $2 == "VolumeSnapshotter" { print $1 }')"
           {
             echo ""
             echo "volumesnapshotlocation: $(jq -r '.items[] | "\(.metadata.name) provider=\(.spec.provider) phase=\(.status.phase // "<none> (velero writes no VSL status)") config=\(.spec.config // {})"' <<<"$VSL" | tr '\n' '|')"
@@ -3399,7 +3408,8 @@ jobs:
           while read -r NAME PROVIDER; do
             [ -n "$NAME" ] || continue
             [ "$PROVIDER" = "velero.io/gcp" ] || { echo "::error::VolumeSnapshotLocation [$NAME] names provider=$PROVIDER, but this root installs velero-plugin-for-gcp — the allowlist and the registration check below are that plugin's. Update this step and APPLY.md §4 to the new plugin's keys, do not loosen the check."; exit 1; }
-            grep -q "kind=VolumeSnapshotter.*name=$PROVIDER" <<<"$SNAP_PLUGINS" || { echo "::error::The velero server registered no VolumeSnapshotter named $PROVIDER. Look for a \`registering plugin … kind=VolumeSnapshotter\` line in \`kubectl -n $VELERO_NAMESPACE logs deploy/velero\` and for the /plugins/velero-plugin-for-gcp initContainer in the pod spec: with no snapshotter, a native-PD volume is skipped silently and volumeSnapshotsAttempted reads 0 while every manifest still copies. APPLY.md §4."; exit 1; }
+            [ -z "$SNAP_PLUGINS" ] && { echo "::error::The velero server reports no VolumeSnapshotter plugin at all (\`/velero plugin get\` has no such row). The /plugins/velero-plugin-for-gcp initContainer is the whole mechanism: check its image tag in the pod spec — a plugin that fails to copy leaves a Ready pod, and every Backup then skips the disk silently while all the manifests still copy. APPLY.md §4."; exit 1; }
+            grep -qx "$PROVIDER" <<<"$SNAP_PLUGINS" || { echo "::error::The velero server registered no VolumeSnapshotter named $PROVIDER; its plugin list is [$SNAP_PLUGINS]. Run \`kubectl -n $VELERO_NAMESPACE exec deploy/velero -- /velero plugin get\` and read the VolumeSnapshotter rows against the VSL's .spec.provider: with no snapshotter under that exact name, a native-PD volume is skipped silently and volumeSnapshotsAttempted reads 0 while every manifest still copies. APPLY.md §4."; exit 1; }
             BAD_KEYS="$(jq -r --arg n "$NAME" '.items[] | select(.metadata.name == $n) | (.spec.config // {}) | keys[] | select(IN("snapshotLocation", "snapshotType", "project", "credentialsFile", "volumeProject") | not)' <<<"$VSL" | tr '\n' ' ')"
             [ -z "${BAD_KEYS// /}" ] || { echo "::error::VolumeSnapshotLocation [$NAME] carries config keys outside the GCP plugin's allowlist: [$BAD_KEYS]. The plugin rejects them when a backup asks it for a snapshot, so nothing on the object or in the release shows it and every weekly Backup fails — allowed keys are snapshotLocation, snapshotType, project, credentialsFile, volumeProject (velero-plugin-for-gcp volume_snapshotter.go). APPLY.md §4."; exit 1; }
             echo "volumesnapshotlocation: $NAME provider=$PROVIDER plugin-registered config-keys=valid" | tee -a "$GITHUB_STEP_SUMMARY"

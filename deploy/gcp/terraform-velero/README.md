@@ -229,13 +229,11 @@ that. See APPLY.md §2.
 Workload Identity pair belonging to a plane that had just snapshotted 10 disks through that exact VSL.
 The gate now polls the BSL alone (that half *is* a real async validation, and the 9-minute propagation
 window above is why) and checks the VSL for the three things that are observable: that it exists, that
-the server logged `kind=VolumeSnapshotter … name=velero.io/gcp` (the initContainer is the whole
-mechanism, and a pod without the plugin is still Ready), and that every config key sits inside the
+a VolumeSnapshotter is registered under the provider it names, and that every config key sits inside the
 plugin's allowlist — an unknown key is rejected at backup time and appears nowhere else. Fixing that
 exposed a second trap in the same line: under `set -o pipefail`, `kubectl logs | grep -q` exits **141**
-even when the line matches, because `grep -q` stops at the match and `kubectl` dies on the SIGPIPE. The
-check was therefore a permanent false negative on the one signal it had left, which is why the log
-stream is now captured and matched off a here-string.
+even when the line matches, because `grep -q` stops at the match and `kubectl` dies on the SIGPIPE. That
+one is documented in APPLY.md §4 and still bites anything that reads a log stream.
 
 **…and a third, three seconds later.** Once that gate passed, the next command failed the run:
 `/velero backup create … --label "fleet.dev/backup=preflight"`. velero has no `--label` flag — only
@@ -253,6 +251,18 @@ list with `terraform output -raw`, and `-raw` rejects a tuple. Read the outcome,
 is a run where the plane passed and the reporting failed. That output is now read via `-json`, and the
 `-raw` lines each got the newline they were missing (without it, five `sed`s concatenated the summary
 into one row, which is how the same log also proved the point).
+
+**The fifth was a check that expired.** The replacement registration probe grepped
+`kind=VolumeSnapshotter` out of `kubectl logs deploy/velero`, and it passed three runs in a row — for the
+first few hours. velero prints its plugin registrations *once*, at process start; kubelet rotates the
+container log, `kubectl logs` returns only the newest file, and velero's per-item backup chatter fills
+that file. Five hours after install the oldest surviving line came from a 12:58 proof backup and
+`grep -c 'registering plugin'` was **0**, so the gate fired on a healthy plane — and did the same thing
+the VSL phase had done: aborted **before** taking the proof backup it exists to take. At that same moment
+`/velero plugin get` answered `velero.io/gcp  VolumeSnapshotter`, from the running server's registry,
+where nothing rotates and no `exec` truncation applies. The step reads the registry now. The rule for
+any future gate in this job: **a controller-written `.status`, or an RPC to the server, is a gate; a log
+tail is a timer.**
 
 ## Turning it on
 
