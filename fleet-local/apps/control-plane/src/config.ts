@@ -118,6 +118,13 @@ export const config = {
   // half-rendered release behind.
   provisionerUrl: opt('FLEET_PROVISIONER_URL', ''),
   provisionerToken: opt('FLEET_PROVISIONER_TOKEN', ''),
+  // The wallet-allowance route's own bearer, read by the LiteLLM usage guardrail on every
+  // model call. It is a DIFFERENT secret on purpose: FLEET_PROVISIONER_TOKEN also opens
+  // /internal/cluster/exec, which runs kubectl and helm, and the caller here is a pod that
+  // model-generated code can reach — reusing it would hand every agent in the fleet the
+  // cluster-admin verbs that token carries. Empty is a valid, inert state: the route then
+  // refuses every caller rather than falling back to the provisioner token.
+  usageGateToken: opt('FLEET_USAGE_GATE_TOKEN', ''),
   // A delegated call must outlast the `kubectl wait --timeout` it carries, or the edge
   // aborts a helm upgrade that the provisioner goes on to succeed at — which is worse than
   // a failure, because the release exists and the onboarding step reports that it does not.

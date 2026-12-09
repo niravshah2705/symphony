@@ -7,6 +7,7 @@ proxy_config:
       # Keep = values-base's list + langfuse. Helm replaces lists on merge, so any
       # callback missing here disappears from a release patched through this file.
       - topic_guardrail.topic_guard
+      - usage_guardrail.usage_guard
       - flexprice_callback.flexprice_logger
       - fleet_metadata.fleet_hook
       - langfuse
@@ -37,6 +38,18 @@ envVars:
   TOPIC_GUARDRAIL_FALLBACK: "allow"
   TOPIC_GUARDRAIL_POLICY_FILE: "/callbacks/topic-policy.json"
   TOPIC_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
+  # The wallet gate's flags, repeated for the same reason as the topic gate's: this file
+  # is the one an upgrade re-reads. The full reasoning is in values-base.yaml.
+  USAGE_GUARDRAIL_ENABLED: "false"
+  USAGE_GUARDRAIL_MODE: "shadow"
+  USAGE_GUARDRAIL_API_URL: "http://fleet-bff.fleet-system.svc.cluster.local:8080"
+  USAGE_GUARDRAIL_API_TOKEN_FILE: "/var/run/fleet/usage-gate/token"
+  USAGE_GUARDRAIL_TIMEOUT_MS: "400"
+  USAGE_GUARDRAIL_CACHE_TTL_MS: "5000"
+  USAGE_GUARDRAIL_STALE_MS: "30000"
+  USAGE_GUARDRAIL_FAIL_MODE: "open"
+  USAGE_GUARDRAIL_FALLBACK_MODEL: "mock-gpt"
+  USAGE_GUARDRAIL_REPLY: "This organization has no usage credit left. Add credit to continue."
 environmentSecrets:
   # Helm replaces LISTS on merge — reusing only [litellm-langfuse-keys] here
   # silently dropped values-base's litellm-fleet-secrets and the restarted

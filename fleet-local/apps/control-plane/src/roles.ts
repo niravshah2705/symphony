@@ -53,6 +53,17 @@ export function servesClusterApi(role: FleetRole): boolean {
   return role === 'cluster';
 }
 
+// True when this process answers the wallet gate. It is deliberately NOT servesClusterApi:
+// that predicate is about cluster-exec, and `all` refuses to mount it because a
+// kubectl/helm route behind a token nobody configured is a wider surface than kind needs.
+// The gate is the opposite trade — it holds no kube credential, writes nothing, and its only
+// caller is the LiteLLM pod, which on both the kind stack and terraform-fleet runs beside a
+// control plane in role `all`. Gating it on `cluster` would mean the URL the proxy ships
+// resolves only on a Deployment no installer applies.
+export function servesUsageGate(role: FleetRole): boolean {
+  return role !== 'edge';
+}
+
 // True when this process may shell out rather than delegate.
 export function holdsClusterAccess(role: FleetRole): boolean {
   return role !== 'edge';

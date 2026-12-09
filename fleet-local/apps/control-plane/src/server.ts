@@ -34,6 +34,12 @@ async function build() {
   // probe still sits ahead of the auth-guarded routes.
   if (servesBrowser(config.role)) registerCors(app);
   app.get('/healthz', async () => ({ ok: true }));
+  if (servesUsageGate(config.role)) {
+    // The wallet gate the LiteLLM proxy dials. Before the cluster branch and before the SPA
+    // fallback for the same reason internalRoutes is: a machine caller must never be answered
+    // with index.html and a 200.
+    await app.register(usageGateRoutes);
+  }
   if (servesClusterApi(config.role)) {
     // The provisioner answers only this. It is registered before the browser block so a
     // mis-typed /internal path cannot fall through to the SPA fallback below, which would
