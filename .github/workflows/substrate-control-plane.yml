@@ -75,6 +75,12 @@ jobs:
       SUBSTRATE_VERSION: ${{ vars.SUBSTRATE_VERSION }}
       SUBSTRATE_SNAPSHOT_BUCKET: ${{ vars.SUBSTRATE_SNAPSHOT_BUCKET }}
       SUBSTRATE_SANDBOX_CLASSES: ${{ vars.SUBSTRATE_SANDBOX_CLASSES }}
+      # Which image terminates actor traffic in atenet-router / atenet-egress. Blank
+      # means upstream's default (`envoy`), which is what this cluster runs today.
+      # fleet-local is not on that default: the substrate chart installs the
+      # agentgateway dataplane out of the box (docs/SUBSTRATE_INTEGRATION.md §5.2),
+      # so parity is a repo variable and an install, not a code change.
+      SUBSTRATE_ATENET_DATAPLANE: ${{ vars.SUBSTRATE_ATENET_DATAPLANE }}
       SUBSTRATE_CREDENTIAL_PROVIDER: ${{ vars.SUBSTRATE_CREDENTIAL_PROVIDER }}
       SUBSTRATE_INGRESS_SPIFFE_IDS: ${{ vars.SUBSTRATE_INGRESS_SPIFFE_IDS }}
       SUBSTRATE_POSTGRES_STORAGE_CLASS: ${{ vars.SUBSTRATE_POSTGRES_STORAGE_CLASS }}
@@ -133,6 +139,15 @@ jobs:
 
           bucket="${SUBSTRATE_SNAPSHOT_BUCKET:-ate-snapshots-${PROJECT_ID//-}}"
           sandbox_classes="${SUBSTRATE_SANDBOX_CLASSES:-gvisor}"
+          # The dataplane is a switch, not a preference: it decides which image runs
+          # in atenet-router and atenet-egress, and the two render the egress
+          # credential injection differently. Reject a typo here rather than
+          # discovering it when the installer's own validation names the flag.
+          dataplane="${SUBSTRATE_ATENET_DATAPLANE:-envoy}"
+          case "$dataplane" in
+            envoy|agentgateway) ;;
+            *) fail "SUBSTRATE_ATENET_DATAPLANE '$dataplane' is neither envoy nor agentgateway." ;;
+          esac
           credential_provider="${SUBSTRATE_CREDENTIAL_PROVIDER:-{\"name\":\"k8s.io\"}}"
           spiffe_ids="${SUBSTRATE_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
           rollout_timeout="${SUBSTRATE_ROLLOUT_TIMEOUT:-10m}"
@@ -157,11 +172,28 @@ jobs:
             fail "SUBSTRATE_SNAPSHOT_BUCKET '$bucket' is ${#bucket} characters; the -assets suffix needs 7 of them."
           fi
 
+          # fleet-local is the reference this whole fleet is developed against, and
+          # its substrate revision lives in this repository — so compare instead of
+          # assuming. A different revision means the two clusters do not run the same
+          # installer, which is what most "works locally, fails on GKE" reports are.
+          # Advisory by design: pinning GKE behind the local revision is a legitimate
+          # choice for a cluster that is already live.
+          local_pin=""
+          if [ -f fleet-local/scripts/setup/s06-substrate.sh ]; then
+            local_pin="$(sed -nE 's/.*--version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' \
+              fleet-local/scripts/setup/s06-substrate.sh | head -1)"
+          fi
+          if [ -n "$local_pin" ] && [ "${version#v}" != "$local_pin" ]; then
+            echo "::warning::GKE is pinned to substrate ${version} but fleet-local installs ${local_pin} (and its chart defaults to the agentgateway dataplane) — the two are not running the same control plane."
+          fi
+
           {
             echo "version=$version"
             echo "bucket=$bucket"
             echo "region=$region"
             echo "sandbox_classes=$sandbox_classes"
+            echo "dataplane=$dataplane"
+            echo "local_pin=$local_pin"
             echo "credential_provider=$credential_provider"
             echo "spiffe_ids=$spiffe_ids"
             echo "rollout_timeout=$rollout_timeout"
@@ -178,6 +210,8 @@ jobs:
             echo "| snapshot bucket | \`$bucket\` |"
             echo "| bucket location | \`$region\` (= the cluster's) |"
             echo "| sandbox classes | \`$sandbox_classes\` |"
+            echo "| atenet dataplane | \`$dataplane\`$( [ "$dataplane" = envoy ] && echo ' — upstream default; fleet-local runs agentgateway' ) |"
+            echo "| fleet-local revision | ${local_pin:-not found in this checkout} vs this install \`${version#v}\` |"
             echo "| credential provider | \`$credential_provider\` |"
             echo "| ingress SPIFFE allowlist | \`$spiffe_ids\` |"
             echo "| rollout timeout | \`$rollout_timeout\` |"
@@ -191,6 +225,8 @@ jobs:
           BUCKET_REGION: ${{ steps.cfg.outputs.region }}
           VERSION: ${{ steps.cfg.outputs.version }}
           SANDBOX_CLASSES: ${{ steps.cfg.outputs.sandbox_classes }}
+          DATAPLANE: ${{ steps.cfg.outputs.dataplane }}
+          LOCAL_PIN: ${{ steps.cfg.outputs.local_pin }}
           IMAGE_REPO: ${{ env.SUBSTRATE_IMAGE_REPO }}
           INGRESS_HOSTNAME: ${{ vars.SUBSTRATE_INGRESS_HOSTNAME }}
           PG_SIZE: ${{ steps.cfg.outputs.pg_size }}
@@ -254,6 +290,45 @@ jobs:
           # this deploy rolls a control plane that is already serving.
           check "existing control plane" bash -c \
             'if kubectl get crd -o name 2>/dev/null | grep -q ate.dev; then echo "ate.dev CRDs present — this deploy rolls the running control plane"; else echo "no ate.dev CRDs — fresh install"; fi'
+          # The variable is not what runs: only an install that re-deploys atenet
+          # moves the dataplane, so a cluster installed on envoy keeps serving envoy
+          # while every setting says agentgateway. That matters beyond the image name
+          # — the agentgateway egress carries the GoldenEgressPolicy substrateEgress
+          # policy that injects an actor's bootstrap credential (fleet-local T-08).
+          check "live atenet dataplane" bash -c '
+            if ! imgs="$(kubectl -n ate-system get deploy atenet-router atenet-egress -o jsonpath="{.items[*].spec.template.spec.containers[*].image}" 2>&1)"; then
+              # A first install has nothing live yet, and that is the expected state, not
+              # a failed prerequisite — unlike a cluster this run cannot read.
+              case "$imgs" in
+                *"not found"*) echo "no atenet deployments in ate-system yet — fresh install, the plane arrives on $DATAPLANE"; exit 0 ;;
+              esac
+              echo "could not read the atenet deployments: $imgs"; exit 1
+            fi
+            has_envoy=0; has_agw=0
+            case "$imgs" in *envoy-dataplane*) has_envoy=1 ;; esac
+            case "$imgs" in *"/agentgateway:"*) has_agw=1 ;; esac
+            if [ "$has_envoy" = 1 ] && [ "$has_agw" = 1 ]; then
+              echo "split dataplane, the router and the egress gateway disagree: $imgs"; exit 1
+            fi
+            if [ "$has_agw" = 1 ]; then live=agentgateway
+            elif [ "$has_envoy" = 1 ]; then live=envoy
+            else echo "neither dataplane image is in the atenet pods: $imgs"; exit 1; fi
+            if [ "$live" != "$DATAPLANE" ]; then
+              echo "running $live, this run asks for $DATAPLANE — only a re-deploy of atenet moves it"; exit 1
+            fi
+            echo "$live, matching the requested dataplane"
+          '
+          # fleet-local is the reference every actor path is developed against and its
+          # revision is a file in this checkout, so a divergence is a fact and not a
+          # guess. Advisory: staying behind on a live cluster is a legitimate choice.
+          check "substrate revision vs fleet-local" bash -c '
+            [ -n "${LOCAL_PIN:-}" ] \
+              || { echo "no --version pin in fleet-local/scripts/setup/s06-substrate.sh — nothing to compare"; exit 1; }
+            if [ "${VERSION#v}" != "$LOCAL_PIN" ]; then
+              echo "GKE installs $VERSION, fleet-local installs $LOCAL_PIN — actor behaviour is validated against a different control plane"; exit 1
+            fi
+            echo "both on $LOCAL_PIN"
+          '
           # The bundled Postgres claim is not a flag ate-setup takes, so install
           # rewrites the manifest — and a bound claim cannot shrink, so a size
           # mismatch means the install deletes the StatefulSet and the claim with
@@ -338,11 +413,15 @@ jobs:
           # ate-setup resolves every image tag to a digest before it deploys
           # anything, so a repo or tag without the full set fails the install —
           # minutes in, after the checkout and the Go build. Names mirror
-          # images.ReleaseComponents; the worker image follows the sandbox class.
+          # images.ReleaseComponents; the worker image follows the sandbox class,
+          # and envoy-dataplane follows the router dataplane: it is a Dockerfile
+          # image the agentgateway install never resolves, so requiring it under
+          # --atenet-dataplane=agentgateway would fail the row on a tag that is fine.
           check "release images present" bash -c '
             host="${IMAGE_REPO%%/*}"
             path="${IMAGE_REPO#*/}"
-            images="ateapi atelet atecontroller atenet ate-idp-server podcertcontroller envoy-dataplane objectstore-plugin kubernetes-secrets"
+            images="ateapi atelet atecontroller atenet ate-idp-server podcertcontroller objectstore-plugin kubernetes-secrets"
+            [ "$DATAPLANE" = envoy ] && images="$images envoy-dataplane"
             case ",$SANDBOX_CLASSES," in
               *",microvm,"*) images="$images ateworker-microvm" ;;
               *) images="$images ateworker-gvisor" ;;
@@ -579,12 +658,16 @@ jobs:
           VERSION: ${{ steps.cfg.outputs.version }}
           BUCKET: ${{ steps.cfg.outputs.bucket }}
           SANDBOX_CLASSES: ${{ steps.cfg.outputs.sandbox_classes }}
+          DATAPLANE: ${{ steps.cfg.outputs.dataplane }}
           CREDENTIAL_PROVIDER: ${{ steps.cfg.outputs.credential_provider }}
           SPIFFE_IDS: ${{ steps.cfg.outputs.spiffe_ids }}
           ROLLOUT_TIMEOUT: ${{ steps.cfg.outputs.rollout_timeout }}
           PG_SC: ${{ env.SUBSTRATE_POSTGRES_STORAGE_CLASS }}
         run: |
           set -euo pipefail
+          # The dataplane is passed even at its upstream default, because the printed
+          # command in the job summary is what an operator re-runs by hand: a silent
+          # default there is how a rehearsal installs the other data plane.
           args=(--no-dev-env deploy ate-system
             --image-repo="$SUBSTRATE_IMAGE_REPO" --image-tag="$VERSION"
             --credential-provider="$CREDENTIAL_PROVIDER"
@@ -592,6 +675,7 @@ jobs:
             --gcp-project-id="$PROJECT_ID" --gcp-cluster-name="$CLUSTER" --gcp-cluster-location="$ZONE"
             --storage-bucket-name="$BUCKET" --snapshot-location="gs://$BUCKET/"
             --snapshot-transfer-gsa-name=ate-snapshot-transfer
+            --atenet-dataplane="$DATAPLANE"
             --sandbox-classes="$SANDBOX_CLASSES"
             --rollout-timeout="$ROLLOUT_TIMEOUT")
           # The cluster default StorageClass will not necessarily attach for the
@@ -619,6 +703,7 @@ jobs:
         if: inputs.mode == 'install'
         env:
           VERSION: ${{ steps.cfg.outputs.version }}
+          DATAPLANE: ${{ steps.cfg.outputs.dataplane }}
           SUBSTRATE_URL: ${{ env.SUBSTRATE_REPO_URL }}
           SUBSTRATE_GKE_URL: ${{ env.SUBSTRATE_GKE_REPO_URL }}
         run: |
@@ -626,6 +711,20 @@ jobs:
           # Both before setup-go, which reads substrate/go.mod for the toolchain.
           git clone --depth 1 --branch "$VERSION" "$SUBSTRATE_URL" substrate
           git clone --depth 1 "$SUBSTRATE_GKE_URL" substrate-gke
+
+          # The agentgateway image is not tagged by $VERSION: the release pins it by
+          # digest inside its own manifests, so it moves with the checkout and with
+          # nothing else. Name the build this install puts in front of the actors —
+          # a repo variable cannot tell an operator that.
+          if [ "$DATAPLANE" = agentgateway ]; then
+            agw="not found in this checkout"
+            kustom=substrate/manifests/ate-install/components/agentgateway/kustomization.yaml
+            if [ -f "$kustom" ]; then
+              found="$(sed -nE 's#.*image: (cr\.agentgateway\.dev/agentgateway:[^ ]*).*#\1#p' "$kustom" | head -1)"
+              if [ -n "$found" ]; then agw="$found"; fi
+            fi
+            echo "- agentgateway dataplane image (pinned by the \`$VERSION\` manifests): \`$agw\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Set the bundled Postgres volume size
         id: pgsize
@@ -832,6 +931,7 @@ jobs:
         if: inputs.mode == 'install'
         env:
           ATEAPI_SERVICE: ${{ env.SUBSTRATE_ATEAPI_SERVICE }}
+          DATAPLANE: ${{ steps.cfg.outputs.dataplane }}
         run: |
           set -uo pipefail
           {
@@ -852,6 +952,18 @@ jobs:
           # assumption about what the installer creates, so read it off the
           # cluster: a wrong guess fails as a silent 503 through the ingress
           # rather than as a plan error.
+          # Green rollouts are not proof of the data plane. ate-setup waits on
+          # atenet-router and atenet-egress either way, so name the image that is
+          # actually running beside the one that was asked for: the difference is
+          # which egress config injects an actor's bootstrap credential.
+          DATAPLANE_LIVE="$(kubectl -n ate-system get deploy atenet-router atenet-egress \
+            -o jsonpath='{.items[*].spec.template.spec.containers[*].image}' 2>/dev/null \
+            | tr ' ' '\n' | sed -nE 's#.*/(envoy-dataplane|agentgateway):.*#\1#p' | sort -u | tr '\n' ' ')"
+          {
+            echo "- atenet dataplane: \`${DATAPLANE_LIVE:-unknown}\` — requested \`${DATAPLANE}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
           SERVICES="$(kubectl -n ate-system get svc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.ports[0].port}{"\n"}{end}' 2>/dev/null || true)"
           ATEAPI_LINE="$(printf '%s\n' "$SERVICES" | grep -E '^(ateapi|ate-api-server|ateapi-server)( |$)' | head -1 || true)"
           if [ -z "$ATEAPI_LINE" ]; then
