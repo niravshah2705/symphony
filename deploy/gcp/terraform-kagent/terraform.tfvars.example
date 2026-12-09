@@ -1,0 +1,131 @@
+# =============================================================================
+# terraform-kagent — example inputs.
+#
+# Copy to `terraform.tfvars`, or pass individual `-var=` flags the way
+# kagent_reconcile does. EVERY value below is the module's own default restated, and
+# deploy/gcp/kagent-infra.test.js asserts that equality (the rule
+# deploy/gcp/litellm-infra.test.js:842-923 enforces for the roots beside this one) — so
+# changing a default without changing it here, or here without changing it there, fails
+# the build. `project_id` is the only input with no default, so it is the only line that
+# must be edited before a plan.
+#
+#   terraform init \
+#     -backend-config="bucket=<YOUR_TF_STATE_BUCKET>" \
+#     -backend-config="prefix=substrate/kagent"
+#   terraform plan
+# =============================================================================
+
+# --- which cluster ----------------------------------------------------------
+
+project_id = "adlc-9e72f"
+region     = "asia-south1"
+zone       = "asia-south1-a"
+
+# Read, never managed: ../terraform-substrate-gke owns the cluster and its pools.
+cluster_name = "substrate-multitenant"
+
+# --- the switch -------------------------------------------------------------
+
+# False creates nothing at all. Nothing in CI turns this on implicitly, and
+# `deploy_all` deliberately does not imply it (the velero reasoning:
+# .github/workflows/deploy.yml's `run_velero` excludes FORCE_ALL because a forced run
+# would plan the DELETION of an installed plane — the same trap inverted here, since a
+# forced run against a cluster with no kagent would install a platform nobody asked for).
+kagent_enabled = false
+
+namespace = "kagent"
+
+# --- placement --------------------------------------------------------------
+
+# Must stay UNTAINTED: this root declares no tolerations for the control plane.
+node_pool_name = "substrate-system-node-pool"
+
+# The gVisor pool, tainted `ate.dev/sandboxClass=gvisor` and running atelet. The
+# substrate controller adds that toleration to the worker pods itself.
+worker_node_pool_name = "substrate-worker-pool"
+
+# --- charts and images ------------------------------------------------------
+
+# Container path, no chart name on the end: the helm provider composes
+# `<repository>/<chart>:<version>`.
+chart_repository = "oci://ghcr.io/kagent-dev/kagent/helm"
+
+chart_name         = "kagent"
+chart_version      = "1.0.0"
+crds_chart_name    = "kagent-crds"
+crds_chart_version = "1.0.1"
+
+# Empty pulls from ghcr.io directly. Set it only after mirroring controller, ui, the
+# sandbox guest image, this root's worker image and the built-in Harness images — the
+# knob rewrites all of them at once (values/kagent/base.yaml says why that matters).
+kagent_image_registry = ""
+
+# The same reference the live `substrate-workers/planner-pool` runs. fleet-local's
+# kagent pool uses a different build of the same tag; docs/KAGENT_LOCAL_TO_GKE.md §3
+# records why the cloud follows the substrate install instead.
+worker_image = "ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0"
+
+worker_replicas = 1
+sandbox_class   = "gvisor"
+
+# Empty defers to the chart default (`gvisor-default`), which is the only SandboxConfig
+# on this cluster.
+sandbox_config_ref = ""
+
+# --- the substrate seam -----------------------------------------------------
+
+substrate_namespace = "ate-system"
+cluster_dns_domain  = "cluster.local"
+
+# --- the database -----------------------------------------------------------
+
+# The shared store ../terraform-litellm owns and exports. NOT the substrate's bundled
+# `postgres.ate-system.svc`: see variables.tf and docs/KAGENT_LOCAL_TO_GKE.md §2.
+postgres_host = "fleet-postgres.shared-stores.svc"
+postgres_port = 5432
+
+shared_stores_namespace = "shared-stores"
+postgres_admin_user     = "flexprice"
+
+kagent_database = "kagent"
+kagent_schema   = "kagent"
+
+owner_role     = "kagent_owner"
+readwrite_role = "kagent_readwrite"
+owner_user     = "kagent_owner_user"
+readwrite_user = "kagent_readwrite_user"
+
+owner_secret_name     = "kagent-postgres-owner"
+readwrite_secret_name = "kagent-postgres-readwrite"
+
+# One Secret Manager container, four keys; APPLY.md §2 mints it. Declared as a name.
+credentials_secret_id = "kagent-postgres-credentials"
+
+db_init_image       = "postgres:15.3"
+image_registry_prefix = ""
+db_init_ttl_seconds = 3600
+
+# --- auth posture -----------------------------------------------------------
+
+# The operator's recorded decision: kagent is reached only from inside the cluster, and
+# this root fronts nothing (README, "Exposure": the controller parses a Bearer JWT without
+# verifying its signature, so an address plus this mode is an impersonation boundary, not a
+# reachability fix. An internal LB in front of it would also be a lie about the boundary).
+# `trusted-proxy` additionally requires auth_mode_acknowledged = true.
+auth_mode              = "insecure"
+auth_mode_acknowledged = false
+
+# Empty = cluster-scoped ClusterRoles, which include get/list/watch on Secrets in every
+# namespace. Read README.md "Auth posture and residual risk" before leaving this empty on
+# a cluster whose `substrate-credentials` namespace holds per-organization keys.
+watch_namespaces = []
+
+# --- optional surfaces ------------------------------------------------------
+
+kagent_tools_enabled = true
+
+# Not a credential: the chart's generated default ModelConfig needs a key to validate,
+# and every real call goes to LiteLLM through a per-tenant ModelConfig.
+provider_placeholder_key = "sk-kagent-placeholder"
+
+extra_values = []

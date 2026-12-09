@@ -8,6 +8,38 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Added
 
+- **kagent on GKE, as its own Terraform root**:
+  [`deploy/gcp/terraform-kagent/`](deploy/gcp/terraform-kagent/README.md). The consumer side of kagent
+  existed everywhere except in the cluster: `terraform-substrate-gke/kagent_rbac.tf` provisioned the
+  publish RBAC, `terraform-observability` scraped `kagent-ui` as a guest, and
+  `docs/GCP_DEPLOY.md:453-533` wired six `KAGENT_*` inputs — while an explicit
+  `--context gke_adlc-9e72f_asia-south1-a_substrate-multitenant` answered `helm list` with no kagent
+  release and `kubectl get ns kagent` with NotFound. A plan of the whole cloud stack was green with
+  the platform absent, because every one of those consumers holds a *hostname* or a *namespace name*,
+  not a dependency. This root installs `kagent-crds` 1.0.1 then `kagent` 1.0.0 (the same chart and
+  version `fleet-local/scripts/setup/s07-kagent.sh` runs, cross-pinned so the parity claim has a
+  compiler behind it) onto `substrate-system-node-pool`, with the WorkerPool on
+  `substrate-worker-pool` and no tolerations of its own. The database is **`shared-stores/fleet-postgres`**
+  rather than substrate's bundled store: the local path needs a `pg_hba` line, a
+  `podcertificate-controller` argument, and an additive NetworkPolicy — three objects the substrate
+  installer owns and reverts on a rerun — so this root patches nothing in `ate-system` and instead
+  creates its own database, roles and grants from a content-hashed bootstrap Job that must print
+  `both DSNs verified` before the release is allowed to render. **Dark by default** (`kagent_enabled`
+  false), auth `insecure`, **no front and no NetworkPolicy**, on the operator's decision that this
+  platform is internal-only: `trusted-proxy` without fleet-local's oauth2-proxy and `:8083` policy is
+  worse than `insecure`, because the controller parses the Bearer JWT without verifying its signature.
+  `KAGENT_ENABLED`/`KAGENT_API_URL` therefore stay unset and the transport is a recorded open decision
+  ([`APPLY.md`](deploy/gcp/terraform-kagent/APPLY.md) §7), not a gap this change closes. Reaches CI
+  through a path-filtered `kagent_reconcile` job — `needs: litellm_reconcile` for the shared store, and
+  never implied by a forced full deploy — and by the new
+  [`deploy/gcp/kagent-infra.test.js`](deploy/gcp/kagent-infra.test.js), 30 file-text contracts covering
+  the chart pins, the four-key credential container, the two Helm values sources, the namespace name
+  across three roots, the eight CRDs the CI wait names, and the line-numbered cites in the other files.
+  [`docs/KAGENT_LOCAL_TO_GKE.md`](docs/KAGENT_LOCAL_TO_GKE.md) is the parity record, the accepted-gap
+  list (cluster-wide Secret read, one controller replica, no image staging), and the verification
+  record — which says plainly that **this root has never been applied to a real cluster**: the evidence
+  is `terraform init/validate/fmt`, a dark plan of `No changes.` and an enabled plan of `6 to add`.
+
 - **Velero disaster-recovery Terraform root**
   `deploy/gcp/terraform-velero/`: the fleet's first mechanism that can restore
   **persistent volume data** rather than the manifests describing it. The four

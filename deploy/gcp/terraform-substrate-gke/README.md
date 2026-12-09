@@ -209,6 +209,16 @@ and installs no `helm_release` for the substrate or the kagent controller (only 
 surroundings and leaves the workload contents to the installer. A Terraform owner for those releases
 would fight `helm upgrade` on every reconcile, which is the split that file's §3 records.
 
+**Read that limit precisely, because one half of it has since moved.** It is about the **substrate**
+control plane, and it holds: `ate-system`'s workload is installed by `ate-setup` static manifests, so
+this root deliberately stays out of it. The kagent controller is no longer in that set — since
+[`../terraform-kagent`](../terraform-kagent/README.md) it has its own root, and the sentence above no
+longer explains that install. It does not fight anything there, for the reason that root's
+`versions.tf` records: **no Helm release for kagent exists in this root's state**, so nothing
+concurrently owns the objects, and the plane is a chart (`kagent` + `kagent-crds`) rather than a
+manifest set the substrate installer re-applies. `docs/KAGENT_LOCAL_TO_GKE.md` §2 is the answer to
+this paragraph, and what stays true is the rule behind it: a root only owns the releases it installs.
+
 So the settings that decide whether a span from an actor reaches the collector are applied by whoever
 runs that install. Three of them, spelled the way this repository already spells them:
 

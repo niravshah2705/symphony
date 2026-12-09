@@ -334,7 +334,7 @@ variable "agentevals_model_base_url" {
 }
 
 variable "kagent_namespace" {
-  description = "Namespace holding the kagent-ui Service. No root in this repository installs kagent (the operator arrives with the installer, and ../terraform-substrate-gke grants only the publish RBAC), so this is read-only apart from the one Ingress in agentevals.tf — which must sit in this namespace because an Ingress cannot reference a Service across namespaces."
+  description = "Namespace holding the kagent-ui Service. Since deploy/gcp/terraform-kagent this plane has a Terraform owner (dark by default; docs/KAGENT_LOCAL_TO_GKE.md is the parity record), but nothing here depends on that root: the release is not in this state, so an uninstalled kagent makes this a scrape of a Service that is not there rather than a failed plan. It stays read-only apart from the one Ingress in agentevals.tf — which must sit in this namespace because an Ingress cannot reference a Service across namespaces."
   type        = string
   default     = "kagent"
 }
