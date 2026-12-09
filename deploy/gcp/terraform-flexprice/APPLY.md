@@ -48,7 +48,12 @@ terraform apply -target=google_artifact_registry_repository.flexprice_app \
 ```
 
 Then build and push, then apply the rest. CI does exactly this: the job's
-"ensure repos" step is a targeted apply ahead of the image and chart steps.
+"ensure repos" step is a targeted apply ahead of the image and chart steps. The
+image step is conditional, though: CI builds it only when something the binary is
+made from moved (`deploy/flexprice/VERSION`, the tracked chart, or the staging
+script), and otherwise resolves the `flexprice-app` tag the live Deployment already
+runs — the same `-ci<digest12>` identity, so a module-only reconcile is a no-op plan
+rather than a re-tagged rollout. Force it with the `flexprice_build` dispatch input.
 
 ## 1. Chart and image
 

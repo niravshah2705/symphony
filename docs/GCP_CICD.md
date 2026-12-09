@@ -20,6 +20,7 @@ are conditional on it:
 | root `package.json`/`package-lock.json` | rebuild all service images **and** redeploy the SPA |
 | `deploy/gcp/terraform/**` | rebuild the shared proxy artifact and run `terraform apply` (required for first broker creation) |
 | `deploy/gcp/terraform-substrate-gke/**` | `gke_reconcile` job: plan **and apply** the multi-tenant Substrate GKE module (own state prefix, no images; any delete in the plan fails the run instead of applying) |
+| `deploy/gcp/terraform-flexprice/**`, `deploy/flexprice/**`, `scripts/flexprice-*` | `flexprice_reconcile` job: stage + push the chart, plan **and apply** the billing module (own state prefix, own concurrency group). The upstream **image build is gated separately** on `deploy/flexprice/VERSION`, the tracked `flexprice/**` chart copy and `scripts/flexprice-stage-chart.js` — or the `flexprice_build` dispatch input — so a module-only merge plans against the image already running instead of recompiling Go and minting a new content-derived tag |
 | `public/**`, `firebase.json`, SPA obfuscation/deploy tooling | **Firebase Hosting** deploy of the **app** site only (`firebase deploy --only hosting:app`; no images, no Terraform) |
 | docs / anything else | nothing runs |
 

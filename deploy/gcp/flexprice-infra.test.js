@@ -731,3 +731,107 @@ test('the reconcile job exists, is path-scoped, and does not join the power grou
   assert.match(job, /-target=google_artifact_registry_repository/, 'the repos must exist before the chart can be pushed');
   assert.match(job, /rollout status/, 'a green apply that never checked the pods is not a verified stack');
 });
+
+// The build gate is a shell decision whose two branches each have a distinct failure
+// mode: rebuilding when nothing moved mints a new content tag — and the migration Job
+// hashes `<repository>:<tag>`, so a no-op config commit restarts the stack — while
+// reusing something the pin never named installs an image CI did not build. Regex
+// would not catch the `${ref##*@}` class of bug, so this runs the step for real
+// against stubbed kubectl + gcloud, the way the staging test runs the script.
+test('the flexprice build gate rebuilds on artifact-input changes and reuses only a CI-built image', () => {
+  const doc = YAML.parse(workflow);
+  const changes = doc.jobs.changes;
+  const filters = YAML.parse(
+    changes.steps.find((step) => String(step.uses || '').startsWith('dorny/paths-filter')).with.filters,
+  );
+
+  // What the artifacts are BUILT from. deploy/flexprice/VERSION is the image's commit,
+  // the tracked top-level flexprice/ tree is the chart's templates, and the stage
+  // script is the patch. Nothing else can change a byte of either.
+  assert.deepEqual(filters.flexprice_build,
+    ['deploy/flexprice/VERSION', 'flexprice/**', 'scripts/flexprice-stage-chart.js'],
+    'the build filter must name the artifact inputs, and only those');
+  assert.ok(!filters.flexprice.includes('flexprice/**'),
+    'the reconcile filter stays as it was: a tracked-chart edit re-records VERSION, which is already in it');
+  assert.equal(changes.outputs.flexprice_build, '${{ steps.plan.outputs.flexprice_build }}');
+  const planEnv = changes.steps.find((step) => step.id === 'plan').env;
+  assert.equal(planEnv.FLEXPRICE_BUILD_PATHS, '${{ steps.filter.outputs.flexprice_build }}');
+  assert.ok(doc.on.workflow_dispatch.inputs.flexprice_build,
+    'without a dispatch override there is no way to rebuild upstream on an unchanged pin');
+
+  const steps = doc.jobs.flexprice_reconcile.steps;
+  const gate = steps.find((step) => step.id === 'artifact');
+  assert.ok(gate, 'the reconcile job lost its build gate');
+  for (const id of ['src', 'image']) {
+    assert.equal(steps.find((step) => step.id === id).if, "steps.artifact.outputs.build == 'true'",
+      `the ${id} step must not run on a reconcile that did not need a rebuild`);
+  }
+  assert.equal(steps.find((step) => step.id === 'chart').if, undefined,
+    'the chart is staged on every reconcile: helm lint against values/base.yaml is the check a terraform-only edit needs');
+  assert.ok(steps.indexOf(gate) < steps.indexOf(steps.find((step) => step.id === 'src')),
+    'the gate must decide before the steps it gates');
+  const planStep = steps.find((step) => step.name === 'Plan');
+  assert.match(planStep.env.DIGEST, /steps\.image\.outputs\.digest \|\| steps\.artifact\.outputs\.digest/);
+  assert.match(planStep.env.TAG, /steps\.image\.outputs\.tag \|\| steps\.artifact\.outputs\.tag/);
+  assert.match(planStep.run, /No image identity for this plan/,
+    'both producers are conditional now, so the plan must refuse an empty digest rather than render :tag references');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-gate-'));
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'kubectl'),
+    '#!/usr/bin/env bash\n[ "${STUB_KUBECTL_FAIL:-}" = 1 ] && { echo NotFound >&2; exit 1; }\nprintf \'%s\\n\' "$STUB_LIVE"\n');
+  fs.writeFileSync(path.join(bin, 'gcloud'),
+    '#!/usr/bin/env bash\nif [ "$3" = tags ]; then printf \'%s\\n\' "$STUB_TAGS"; exit 0; fi\n'
+    + 'if [ "$3" = images ] && [ "$4" = describe ]; then printf \'%s\\n\' "${STUB_DESCRIBE:-sha256:bad}"; exit 0; fi\nexit 2\n');
+  fs.chmodSync(path.join(bin, 'kubectl'), 0o755);
+  fs.chmodSync(path.join(bin, 'gcloud'), 0o755);
+  fs.writeFileSync(path.join(dir, 'gate.sh'), gate.run);
+  const IMG = 'asia-south1-docker.pkg.dev/adlc-9e72f/flexprice-app/flexprice-app';
+  const HEX = 'a'.repeat(64);
+  const CI_TAG = `v2.1.48-ci${HEX.slice(0, 12)}`;
+  const runGate = (over = {}) => {
+    const out = path.join(dir, 'out');
+    fs.writeFileSync(out, '');
+    execFileSync('bash', [path.join(dir, 'gate.sh')], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        AR_HOST: 'asia-south1-docker.pkg.dev',
+        PROJECT_ID: 'adlc-9e72f',
+        FP_IMAGE_REPO: 'flexprice-app',
+        FP_NAMESPACE: 'flexprice',
+        CHART_SRC: 'flexprice/infrastructure/helm/flexprice',
+        REF: 'v2.1.48',
+        BUILD_PATHS: 'false',
+        STUB_LIVE: '', STUB_TAGS: '', STUB_DESCRIBE: '', STUB_KUBECTL_FAIL: '',
+        GITHUB_OUTPUT: out,
+        GITHUB_STEP_SUMMARY: path.join(dir, 'sum'),
+        ...over,
+      },
+    });
+    return Object.fromEntries(fs.readFileSync(out, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  };
+  const reuse = (live, tags, extra = {}) => runGate({ STUB_LIVE: live, STUB_TAGS: tags, ...extra });
+
+  assert.equal(runGate({ BUILD_PATHS: 'true' }).build, 'true', 'a moved artifact input must rebuild');
+  const reused = reuse(`${IMG}@sha256:${HEX}`, `sha256:${HEX} ${CI_TAG}\nsha256:${HEX} ci-4242`);
+  assert.deepEqual([reused.build, reused.tag, reused.digest], ['false', CI_TAG, `sha256:${HEX}`],
+    'the live digest must resolve back to the CI tag, ignoring the run-numbered one the build also pushes');
+  assert.equal(reuse(`${IMG}:v2.1.48-fleet1`, '').build, 'true',
+    'a hand-runbooked image (APPLY.md) is not this job\'s artifact: build the pinned commit instead');
+  assert.equal(reuse('ghcr.io/flexprice/flexprice:v2.1.48', '').build, 'true',
+    'an image outside the module\'s repository cannot be adopted as a terraform var');
+  assert.equal(runGate({ STUB_KUBECTL_FAIL: '1' }).build, 'true',
+    'a stack that has never been applied has nothing to reuse, so the gate builds rather than fails');
+  assert.equal(reuse(`${IMG}@sha256:${HEX}`, `sha256:${HEX} ${CI_TAG}\nsha256:${HEX} v2.1.48-cideadbeef01`).build, 'true',
+    'two CI tags on one digest is the pin-moved-under-an-unchanged-ref case: refuse to guess');
+  assert.equal(reuse(`${IMG}@sha256:${HEX}`, `sha256:${HEX} ci-9999`).build, 'true',
+    'a digest with no CI-shaped tag is not a reusable identity');
+  const byTag = reuse(`${IMG}:${CI_TAG}`, '', { STUB_DESCRIBE: `sha256:${HEX}` });
+  assert.deepEqual([byTag.build, byTag.digest], ['false', `sha256:${HEX}`],
+    'a live ref rendered as a tag still needs its digest read back: var.image_digest is what the chart installs');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

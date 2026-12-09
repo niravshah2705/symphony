@@ -603,8 +603,10 @@ The same stack, reconciled from state instead of from a workstation script:
 `deploy/gcp/terraform-flexprice/` installs the identical upstream chart (same
 pinned commit, same in-cluster Kafka/ClickHouse/Redis/Temporal, same
 object names) into the existing `substrate-multitenant` cluster, and the
-`flexprice_reconcile` job in `.github/workflows/deploy.yml` builds the image and
-stages the chart from `deploy/flexprice/VERSION`. Postgres is the one store it does
+`flexprice_reconcile` job in `.github/workflows/deploy.yml` stages the chart and
+builds the image from `deploy/flexprice/VERSION` — the latter only when an artifact
+input moved, since a module-only reconcile plans against the image already running.
+Postgres is the one store it does
 **not** render: it dials `shared-stores/fleet-postgres`, the single metadata database
 owned by `deploy/gcp/terraform-litellm` and shared with the LiteLLM proxy, which is
 why that root applies first (its APPLY.md §1).
