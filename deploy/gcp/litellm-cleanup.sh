@@ -11,9 +11,10 @@
 #     `fleet-postgres` in `shared-stores`, and that ONE instance holds FlexPrice's billing
 #     rows, Temporal's schemas, and LiteLLM's spend rows (variables.tf: three clients, one
 #     server). So this teardown stops the gateway AND every FlexPrice service that dials it.
-#     Step 1 therefore proves Retain on `shared-stores` first, and step 3 records who else
-#     is pointed at the host (flexprice-dependency.json) so the blast radius is written down
-#     rather than remembered.
+#     Step 1 therefore proves Retain on `shared-stores` first, and manifest.json names the other
+#     consumer of that host so the blast radius is written down rather than remembered. The
+#     flexprice namespace itself is NOT read here: it is another root's object, and a pod-phase
+#     snapshot of it told a restore nothing it could act on.
 #   * There is no static address and no public front to release. This root creates neither
 #     (deploy/gcp/litellm-infra.test.js asserts no address, no Ingress, ClusterIP only), so
 #     unlike substrate-cleanup.sh there is no --release-ip: nothing here survives the pool as
@@ -28,7 +29,6 @@
 #   pools.json                the live node-pool config — the input to litellm-recreate.sh
 #   pv-inventory.json         every PVC in shared-stores + litellm -> PV -> PD + reclaimPolicy
 #   pvc.yaml                  the workloads and claims of both namespaces
-#   flexprice-dependency.json which FlexPrice objects dial this host, and their pod phase
 #   secrets.json              Secret NAMES and data KEYS only, both namespaces. No value.
 #   manifest.json             index: what was taken, from where, how to put it back
 #
@@ -52,9 +52,6 @@ LL_NS="${LL_NS:-litellm}"
 # a backup taken.
 PG_NS="${PG_NS:-shared-stores}"
 PG_STS="${PG_STS:-fleet-postgres}"
-# Read-only: this script never touches the flexprice namespace's objects. It reads it so the
-# run says out loud what else went down with the pool.
-FP_NS="${FP_NS:-flexprice}"
 POOL="${POOL:-litellm-pool}"
 BACKUP_BUCKET_URL="${BACKUP_BUCKET_URL:-gs://${PROJECT}-litellm-backup}"
 STATE_DIR="${STATE_DIR:-.litellm-state}"
@@ -179,7 +176,9 @@ elif [ -n "$PG_TARGET" ]; then
     gzip -t "$DUMP" || die "the gzip is corrupt — refusing to clear anything"
     BYTES=$(wc -c <"$DUMP" | tr -d ' ')
     [ "${BYTES:-0}" -gt 200 ] || die "the dump is ${BYTES} bytes, which is not a shared billing cluster"
-    gunzip -c "$DUMP" | grep -qE 'CREATE ROLE|\\connect' \
+    # Deliberately not -q: grep -q exits on the first match while gunzip is still writing, and the
+    # resulting SIGPIPE fails the pipeline under pipefail even when the dump is good.
+    gunzip -c "$DUMP" | grep -E 'CREATE ROLE|\\connect' >/dev/null \
       || die "the dump contains no CREATE ROLE or \\connect — it is not a full cluster dump"
     # Name the databases rather than trusting the connection: \connect flexprice plus \connect
     # litellm is the evidence that both consumers' rows are in this one file.
@@ -244,32 +243,11 @@ else
 fi
 publish "$WORK/pvc.yaml"
 
-# The coupling, as data. Two roots read this host (flexprice's var.postgres_host default and
-# the gateway values' db.endpoint), and a third consumer exists in-cluster: every flexprice
-# workload that is Running right now is about to lose its database. Recording the phase of each
-# is what turns "we assumed flexprice was already dark" into a checkable line in the bucket.
-if [ "$DRY_RUN" = 1 ]; then
-  printf '{}\n' > "$WORK/flexprice-dependency.json"
-else
-  # jq builds the whole document, not a printf of shell-substituted JSON: the pod list is
-  # a hand-quoted version of it breaks the file the
-  # moment a pod name carries a character the shell already consumed.
-  kubectl -n "$FP_NS" get pods -o json 2>/dev/null \
-    | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase, node: .spec.nodeName}] | sort_by(.name)' \
-    > "$WORK/fp-pods.json" 2>/dev/null || printf '[]\n' > "$WORK/fp-pods.json"
-  [ -s "$WORK/fp-pods.json" ] || printf '[]\n' > "$WORK/fp-pods.json"
-  jq -n --arg host "$PG_STS.$PG_NS.svc.cluster.local" --arg stamp "$STAMP" --arg fpns "$FP_NS" \
-     --argjson pods "$(cat "$WORK/fp-pods.json")" \
-     '{postgresHost: $host, capturedAt: $stamp, flexpriceNamespace: $fpns,
-       flexpricePods: $pods,
-       note: "every one of these pods dials postgresHost, which this pool carries"}' \
-     > "$WORK/flexprice-dependency.json"
-  if kubectl get ns "$FP_NS" >/dev/null 2>&1 \
-     && kubectl -n "$FP_NS" get pods --no-headers 2>/dev/null | grep -q ' Running'; then
-    note "WARNING: $FP_NS has Running pods — this pool holds their database. Expect billing reads to fail until litellm-recreate.sh finishes."
-  fi
-fi
-publish "$WORK/flexprice-dependency.json"
+# The coupling, as a line in the log and a field in manifest.json — not a probe of another root's
+# namespace. Two consumers dial this host (flexprice's var.postgres_host default and the gateway
+# values' db.endpoint), so every FlexPrice workload loses its database for this window whatever it
+# happens to be running at teardown time.
+note "coupling: $PG_STS.$PG_NS.svc.cluster.local is shared — the gateway and the flexprice stack both dial it."
 
 # Names and keys only — the inventory a restore needs, with nothing to steal.
 run "inventory secrets (names and keys only, both namespaces)" bash -c \
@@ -291,6 +269,7 @@ jq -n --arg stamp "$STAMP" --arg project "$PROJECT" --arg cluster "$CLUSTER" --a
      backupUri: ($bucket + "/" + $prefix + "/"), files: $files, mode: $mode,
      pool: $pool, namespace: $ns, sharedStoresNamespace: $pgns,
      sharedPostgresHost: $host, gatewayClusterIP: $gateway, logicalDumpTaken: ($dump == 1),
+     sharedPostgresConsumers: "this gateway and the flexprice stack (terraform-flexprice var.postgres_host) both dial sharedPostgresHost; that namespace is not read by this run",
      volumes: $volumes,
      staticAddress: "none — this root creates no address, no Ingress and no public front (ClusterIP only)",
      secretsPolicy: "names and keys only; litellm-masterkey, litellm-fleet-secrets and shared-postgres-credentials values never copied",
@@ -325,17 +304,17 @@ say "5. Clear"
 if [ "$DESTROY_PVC" = 1 ] && [ "$CONFIRMED" != 1 ]; then
   die "--destroy-pvc needs --yes as well: it deletes the SHARED database's claim, and Retain only keeps the orphaned PD, not a working pair of stacks"
 fi
-# The refusal flexprice-cleanup.sh makes by symmetry ("PG_NS == FP_NS") reads differently here:
-# the namespaces are deliberately different, and that separation is what stops a flexprice
-# destroy reaching this data. It does NOT stop THIS destroy reaching FlexPrice's rows, so the
-# guard has to name the other stack instead of comparing names.
+# The refusal flexprice-cleanup.sh makes by symmetry (its app namespace equals the database's)
+# reads differently here: the namespaces are deliberately different, and that separation is what
+# stops a flexprice destroy reaching this data. It does NOT stop THIS destroy reaching FlexPrice's
+# rows, so the guard has to name the other stack instead of comparing names.
 if [ "$DESTROY_PVC" = 1 ] && [ "$DRY_RUN" != 1 ] && [ "$DUMP_TAKEN" != 1 ]; then
   die "--destroy-pvc would delete every claim in $PG_NS with no dump taken in this run. The Retain PD survives orphaned and unreferenced, and it holds FlexPrice's billing rows as well as the gateway's — run the backup first, or restore the PV by hand."
 fi
 if [ "$MODE" = backup ] && [ "$DESTROY_PVC" = 1 ]; then
   die "--backup-only takes no teardown flag"
 fi
-if [ "$SKIP_BACKUP" != 1 ] && [ "$DRY_RUN" != 1 ] && [ "${#FILES[@]}" -lt 4 ]; then
+if [ "$SKIP_BACKUP" != 1 ] && [ "$DRY_RUN" != 1 ] && [ "${#FILES[@]}" -lt 3 ]; then
   die "the backup produced only ${#FILES[@]} files — not clearing anything"
 fi
 
@@ -382,5 +361,5 @@ if [ "$MODE" != park ]; then
   note "Restore capacity with: deploy/gcp/litellm-recreate.sh --snapshot=${BACKUP_BUCKET_URL}/${PREFIX}"
   note "  (or --snapshot=latest once this run's prefix is the newest one in the bucket)"
   note "Or from CI: the 'LiteLLM node pool (cleanup / recreate)' workflow, action=recreate."
-  note "Then check the neighbours: kubectl -n $FP_NS rollout status deploy/flexprice (their database was down for the same window)."
+  note "Then verify billing on its own: rollout status of deploy/flexprice in the flexprice namespace (their database was down for the same window)."
 fi
