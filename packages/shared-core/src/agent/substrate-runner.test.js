@@ -514,18 +514,29 @@ function rsaKeypair(kid = 'test-key') {
   return { privateKey, jwk, kid };
 }
 
-/** A token as ate-idp-server issues one: RS256, kid in the header, SPIFFE sub. */
+/**
+ * A token as ateapi/ate-idp-server issues one: RS256, kid in the header, and the
+ * claims the real mint sets — `sub: "actor/<atespace>/<name>"`
+ * (cmd/ateapi/internal/controlapi/actor.go:592 with KindActor.SubjectPrefix()) and
+ * `iss: https://idp.<namespace>.svc` (installdefaults.ActorJWTIssuer). The old fixture
+ * used a Kubernetes SA-style SPIFFE sub because the old verifier asked for one; no
+ * control plane ever signed that shape, which is why the tests below now fail if
+ * somebody puts the prefix check back.
+ */
 // Pass `null` for a claim or header member to omit it (undefined would be
 // re-filled by the default, which is exactly the fixture bug these tests probe).
 function dropNulls(obj) {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== null));
 }
 
+const ACTOR_ISSUER = 'https://idp.ate-system.svc';
+
 function actorToken({ privateKey, kid = 'test-key', claims = {}, header = {} } = {}) {
   const now = Math.floor(Date.now() / 1000);
   const h = b64u(JSON.stringify(dropNulls(Object.assign({ alg: 'RS256', typ: 'JWT', kid }, header))));
   const p = b64u(JSON.stringify(dropNulls(Object.assign({
-    sub: 'spiffe://cluster.local/ns/ate/sa/actor-1',
+    iss: ACTOR_ISSUER,
+    sub: 'actor/ate/actor-1',
     aud: 'substrate-router',
     exp: now + 60,
     iat: now,
@@ -539,7 +550,8 @@ function actorToken({ privateKey, kid = 'test-key', claims = {}, header = {} } =
 const forgedToken = (claims = {}) => `${b64u(JSON.stringify({ alg: 'none', typ: 'JWT' }))}.${b64u(JSON.stringify(claims))}.`;
 
 const VALID_CLAIMS = {
-  sub: 'spiffe://cluster.local/ns/ate/sa/actor-1',
+  iss: ACTOR_ISSUER,
+  sub: 'actor/ate/actor-1',
   aud: 'substrate-router',
   exp: Math.floor(Date.now() / 1000) + 60,
 };
@@ -552,13 +564,16 @@ test('verifyActorJwt accepts a well-signed token and returns its claims', async 
     audience: 'substrate-router', getJwks: jwksOf([jwk]),
   });
   assert.equal(check.valid, true);
-  assert.equal(check.claims.sub, 'spiffe://cluster.local/ns/ate/sa/actor-1');
+  assert.equal(check.claims.sub, 'actor/ate/actor-1');
+  // The parsed subject is what the actor route binds to its own atespace, so a
+  // verifier that stops reporting it silently un-binds that check.
+  assert.deepEqual(check.actor, { atespace: 'ate', name: 'actor-1' });
 });
 
 // The exact shape of the original defect: keys: [] used to mean "skip verification".
 test('an empty JWKS rejects a forged token instead of accepting it', async () => {
   const check = await runner.verifyActorJwt(
-    forgedToken({ ...VALID_CLAIMS, sub: 'spiffe://cluster.local/ns/ate/sa/attacker' }),
+    forgedToken({ ...VALID_CLAIMS, sub: 'actor/ate/attacker' }),
     { audience: 'substrate-router', getJwks: jwksOf([]) },
   );
   assert.equal(check.valid, false, 'an empty key set must never be treated as verified');
@@ -691,14 +706,50 @@ test('a token with no sub is rejected, so the audit identity is never empty', as
   assert.equal(check.reason, 'sub_required');
 });
 
-test('another trust domain is rejected', async () => {
+test('a subject that is not the actor kind is rejected, including the shape the old check demanded', async () => {
   const { privateKey, jwk } = rsaKeypair();
-  const check = await runner.verifyActorJwt(
-    actorToken({ privateKey, claims: { sub: 'spiffe://other-cluster/ns/x/sa/y' } }),
-    { audience: 'substrate-router', trustDomain: 'cluster.local', getJwks: jwksOf([jwk]) },
+  // The retired rule required sub to start with `spiffe://<trustDomain>/`, and ateapi
+  // never mints that: every real token failed it. A SPIFFE-shaped sub is therefore now
+  // the rejection case, not the accepting one.
+  const spiffe = await runner.verifyActorJwt(
+    actorToken({ privateKey, claims: { sub: 'spiffe://cluster.local/ns/ate/sa/actor-1' } }),
+    { audience: 'substrate-router', issuer: ACTOR_ISSUER, getJwks: jwksOf([jwk]) },
   );
-  assert.equal(check.valid, false);
-  assert.equal(check.reason, 'trust_domain_mismatch');
+  assert.equal(spiffe.valid, false);
+  assert.equal(spiffe.reason, 'actor_subject_unexpected');
+  // worker-for-actor is the credential provider's identity for the object/snapshot
+  // exchange. A well-signed one must not authenticate a plan run.
+  const worker = await runner.verifyActorJwt(
+    actorToken({ privateKey, claims: { sub: 'worker-for-actor/ate/worker-1' } }),
+    { audience: 'substrate-router', issuer: ACTOR_ISSUER, getJwks: jwksOf([jwk]) },
+  );
+  assert.equal(worker.valid, false);
+  assert.equal(worker.reason, 'actor_subject_unexpected');
+  // A subject with the prefix but no identity behind it is hollow, not valid.
+  for (const sub of ['actor/', 'actor/ate', 'actor//name', 'actor/ate/name/extra', 'ATE/ate/name']) {
+    const hollow = await runner.verifyActorJwt(
+      actorToken({ privateKey, claims: { sub } }),
+      { audience: 'substrate-router', issuer: ACTOR_ISSUER, getJwks: jwksOf([jwk]) },
+    );
+    assert.equal(hollow.valid, false, `${sub} is not an actor subject`);
+    assert.equal(hollow.reason, 'actor_subject_unexpected');
+  }
+});
+
+test('the issuer is checked when the caller declares one, and ignored when it does not', async () => {
+  const { privateKey, jwk } = rsaKeypair();
+  const other = await runner.verifyActorJwt(
+    actorToken({ privateKey, claims: { iss: 'https://idp.ate-system.svc' } }),
+    { audience: 'substrate-router', issuer: 'https://idp.tenant-b.svc', getJwks: jwksOf([jwk]) },
+  );
+  assert.equal(other.valid, false, 'a token from another install control plane must not verify');
+  assert.equal(other.reason, 'issuer_mismatch');
+  // A control plane that renamed its Service or namespace is a redeploy, not a
+  // forgery, so the issuer stays an opt-in declaration rather than a hardcoded string.
+  const undeclared = await runner.verifyActorJwt(actorToken({ privateKey }), {
+    audience: 'substrate-router', getJwks: jwksOf([jwk]),
+  });
+  assert.equal(undeclared.valid, true, 'with no issuer configured the signature and audience still decide');
 });
 
 test('audience is matched exactly, including when aud is an array', async () => {

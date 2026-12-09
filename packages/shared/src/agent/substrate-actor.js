@@ -16,14 +16,15 @@
  * crosses this request boundary.
  *
  * The router is only mounted when the process is running as an actor and can say
- * what a token must be for (SUBSTRATE_ACTOR_MODE=true + SUBSTRATE_JWKS_URL +
- * SUBSTRATE_ACTOR_JWT_AUDIENCE), so a normal planner pod returns 404 for this path
- * and a half-configured actor pod does not start at all.
+ * what a token must be for and who signs it (SUBSTRATE_ACTOR_MODE=true +
+ * SUBSTRATE_JWKS_URL + SUBSTRATE_ACTOR_JWT_AUDIENCE + SUBSTRATE_ACTOR_JWT_ISSUER), so
+ * a normal planner pod returns 404 for this path and a half-configured actor pod does
+ * not start at all.
  */
 
 const express = require('express');
 const { executeAgentRuntime } = require('./runtimes');
-const { verifyActorJwt } = require('./substrate-runner');
+const { verifyActorJwt, parseActorSubject } = require('./substrate-runner');
 const { resolveSubstrateAtespace } = require('./substrate');
 const { runWithRemoteTraceparent } = require('./langfuse');
 const { cleanTraceparent } = require('@software-factory/shared-core/traceparent');
@@ -47,17 +48,24 @@ function createSubstrateActorRouter({
   // now a declared deployment fact (SUBSTRATE_ACTOR_JWT_AUDIENCE), and the dispatcher
   // mints for that same declared value.
   const audience = process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE || '';
-  const trustDomain = process.env.SUBSTRATE_TRUST_DOMAIN || 'cluster.local';
+  // The actor JWT's `iss` is the ate-idp-server Service URL of THIS install
+  // (`https://idp.<namespace>.svc` on both this fleet's clusters). It is the field
+  // that says which control plane signed, which is what the retired
+  // SUBSTRATE_TRUST_DOMAIN was described as doing — and unlike a SPIFFE domain it is
+  // actually in the token. No default: a fallback here is how an unset variable reads
+  // as a configured issuer, and an issuer nobody chose accepts tokens from nothing.
+  const issuer = process.env.SUBSTRATE_ACTOR_JWT_ISSUER || '';
 
   router.post('/internal/plan/run', express.json({ limit: '2mb' }), async (req, res) => {
     if (!audience) return res.status(503).json({ error: 'actor_audience_unconfigured' });
+    if (!issuer) return res.status(503).json({ error: 'actor_issuer_unconfigured' });
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
     if (!token) return res.status(401).json({ error: 'missing_actor_jwt' });
 
     let check;
     try {
-      check = await verify(token, { audience, trustDomain, getJwks: jwks });
+      check = await verify(token, { audience, issuer, getJwks: jwks });
     } catch (err) {
       // Anything the JWKS seam itself got wrong is OUR fault, not the caller's:
       // 503 says "this pod cannot verify anything right now", where 401/500 would
@@ -91,6 +99,18 @@ function createSubstrateActorRouter({
       homeAtespace = null;
     }
     if (!homeAtespace) return res.status(503).json({ error: 'actor_atespace_unresolved' });
+    // The other half of that sentence. A signature from this fleet's ate-idp says the
+    // token is real; only `sub` says whose, and a token minted for a neighbouring
+    // atespace would otherwise run here with this pod's settings — one legitimately
+    // minted credential, another tenant's harness. The subject is the control plane's
+    // own words for the identity, so it is compared to the space this ActorTemplate
+    // was created for, not to anything the caller sent.
+    const actor = check.actor || parseActorSubject(String((check.claims && check.claims.sub) || ''));
+    if (!actor) return res.status(401).json({ error: 'actor_subject_unexpected' });
+    if (actor.atespace !== homeAtespace) {
+      log.warn('substrate actor: refused a token minted outside this atespace');
+      return res.status(401).json({ error: 'actor_atespace_mismatch' });
+    }
     if (body.organizationId) {
       let claimedAtespace = null;
       try {
@@ -167,7 +187,8 @@ function createSubstrateActorRouter({
 function shouldMount() {
   return process.env.SUBSTRATE_ACTOR_MODE === 'true'
     && !!process.env.SUBSTRATE_JWKS_URL
-    && !!process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE;
+    && !!process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE
+    && !!process.env.SUBSTRATE_ACTOR_JWT_ISSUER;
 }
 
 /**
@@ -178,7 +199,7 @@ function shouldMount() {
  */
 function actorModeFault() {
   if (process.env.SUBSTRATE_ACTOR_MODE !== 'true') return '';
-  const missing = ['SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE'].filter((name) => !process.env[name]);
+  const missing = ['SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_ACTOR_JWT_ISSUER'].filter((name) => !process.env[name]);
   if (!missing.length) return '';
   return `SUBSTRATE_ACTOR_MODE is true but ${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not set`;
 }

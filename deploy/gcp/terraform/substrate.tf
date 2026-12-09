@@ -89,10 +89,12 @@ locals {
     SUBSTRATE_ACTOR_MODE = "true"
     SUBSTRATE_JWKS_URL   = trimspace(var.substrate_jwks_url)
     # The two things that decide what "verified" MEANS travel with the keys that
-    # turn verification on, because a JWKS from one trust domain judged against
-    # another domain's audience fails closed and looks like a dead cluster.
+    # turn verification on: the audience the token must be for, and the issuer that
+    # signed it. A JWKS from one install judged against another install's audience
+    # fails closed and looks like a dead cluster, so neither is left to a code-side
+    # default the operator never chose.
     SUBSTRATE_ACTOR_JWT_AUDIENCE = var.substrate_actor_jwt_audience
-    SUBSTRATE_TRUST_DOMAIN       = var.substrate_trust_domain
+    SUBSTRATE_ACTOR_JWT_ISSUER   = var.substrate_actor_jwt_issuer
   } : {}
 
   substrate_env = merge(local.substrate_control_env, local.substrate_actor_env)

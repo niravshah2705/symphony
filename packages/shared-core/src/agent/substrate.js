@@ -658,7 +658,7 @@ async function upsertActorTemplate(input = {}) {
   };
   if (String(process.env.SUBSTRATE_JWKS_URL || '').trim()) actorEnv.SUBSTRATE_JWKS_URL = String(process.env.SUBSTRATE_JWKS_URL).trim();
   if (String(process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE || '').trim()) actorEnv.SUBSTRATE_ACTOR_JWT_AUDIENCE = String(process.env.SUBSTRATE_ACTOR_JWT_AUDIENCE).trim();
-  if (String(process.env.SUBSTRATE_TRUST_DOMAIN || '').trim()) actorEnv.SUBSTRATE_TRUST_DOMAIN = String(process.env.SUBSTRATE_TRUST_DOMAIN).trim();
+  if (String(process.env.SUBSTRATE_ACTOR_JWT_ISSUER || '').trim()) actorEnv.SUBSTRATE_ACTOR_JWT_ISSUER = String(process.env.SUBSTRATE_ACTOR_JWT_ISSUER).trim();
   const containers = [{
     name: 'planner',
     image,

@@ -1506,7 +1506,7 @@ variable "substrate_actor_mode" {
 
 variable "substrate_actor_member" {
   type        = string
-  description = "The IAM member a substrate actor invokes the orchestrator as — a Google service account email, or the Workload Identity Federation principal of the cluster identity the actors run under (the same identity SUBSTRATE_TRUST_DOMAIN describes). It is the receiving half of substrate_actor_mode: empty creates no invoker binding, so the router is mounted but nobody can reach it. You cannot open /internal/plan/run without naming WHO may call it."
+  description = "The IAM member a substrate actor invokes the orchestrator as — a Google service account email, or the Workload Identity Federation principal of the cluster identity the actors run under (principal://iam.googleapis.com/locations/global/workloadIdentityPools/<pool>/subject/ns/<namespace>/sa/<service-account>, the same ns/sa segment the router's --ingress-allowed-spiffe-ids spells after spiffe://cluster.local). It is the receiving half of substrate_actor_mode: empty creates no invoker binding, so the router is mounted but nobody can reach it. You cannot open /internal/plan/run without naming WHO may call it."
   default     = ""
 }
 
@@ -1516,10 +1516,10 @@ variable "substrate_actor_jwt_audience" {
   default     = "substrate-router"
 }
 
-variable "substrate_trust_domain" {
+variable "substrate_actor_jwt_issuer" {
   type        = string
-  description = "SPIFFE trust domain an actor identity is issued under (the prefix of its JWT sub). The substrate root names it; a mismatch fails verification closed."
-  default     = "cluster.local"
+  description = "Exact iss claim a substrate actor JWT must carry, verified alongside the signature. This is the ate-idp-server Service URL of the install: ate-setup renders installdefaults.ActorJWTIssuer, which both this fleet's clusters run as https://idp.ate-system.svc (measured 2026-12-09). It replaces substrate_trust_domain: upstream mints an actor subject as actor/<atespace>/<name> (cmd/ateapi/internal/controlapi/actor.go:592), so no SPIFFE domain is ever in the token, and the cluster.local domain belongs to the platform Pod certificates (--ingress-allowed-spiffe-ids) rather than to actors. Binding trust to this exact string is what upstream's own comment on ActorJWTIssuer tells relying parties to do; a deployment that leaves the default of a moved install verifies a token from a control plane it did not choose."
+  default     = "https://idp.ate-system.svc"
 }
 
 variable "kagent_enabled" {

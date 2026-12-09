@@ -279,12 +279,27 @@ async function dispatchActorPrompt({
 }
 
 /**
+ * Parses the subject ateapi mints for an actor: `actor/<atespace>/<name>`. Returns
+ * null for any other shape. Deliberately rejects the sibling kind
+ * `worker-for-actor/<atespace>/<name>` as well: that is the credential provider's
+ * identity for the snapshot/object exchange, and it must not authenticate a plan run.
+ */
+function parseActorSubject(sub) {
+  const parts = String(sub).split('/');
+  if (parts.length !== 3 || parts[0] !== 'actor') return null;
+  const atespace = parts[1];
+  const name = parts[2];
+  if (!atespace || !name) return null;
+  return { atespace, name };
+}
+
+/**
  * Verify a Substrate-issued actor JWT against the ate-idp-server JWKS. `getJwks`
  * is injected (cached by the caller) so this stays testable and offline-capable.
  * Every rejection path is fail-closed: a token is accepted ONLY after a signature
- * has actually been checked against a key. Returns { valid, claims, reason }.
+ * has actually been checked against a key. Returns { valid, claims, actor, reason }.
  */
-async function verifyActorJwt(token, { audience, issuer, trustDomain = 'cluster.local', service = 'ate-idp-server', getJwks } = {}) {
+async function verifyActorJwt(token, { audience, issuer, service = 'ate-idp-server', getJwks } = {}) {
   if (!token || typeof token !== 'string' || token.split('.').length !== 3) {
     return { valid: false, reason: 'malformed_jwt' };
   }
@@ -311,16 +326,25 @@ async function verifyActorJwt(token, { audience, issuer, trustDomain = 'cluster.
   // sub is the only thing naming WHO is calling, and the caller logs it as the audit
   // identity. A present-but-hollow sub must not be treated as "nothing to check".
   if (typeof claims.sub !== 'string' || !claims.sub) return { valid: false, claims, reason: 'sub_required' };
-  const expectedPrefix = `spiffe://${trustDomain}/`;
-  if (!claims.sub.startsWith(expectedPrefix)) {
-    return { valid: false, claims, reason: 'trust_domain_mismatch' };
-  }
+  // This used to require sub to start with `spiffe://<trustDomain>/`, defaulting to
+  // cluster.local. Nothing ateapi ever mints that shape, so the row could only ever
+  // fail: cmd/ateapi/internal/controlapi/actor.go:592 signs
+  // `${KindActor.SubjectPrefix()}/<atespace>/<name>` = `actor/<atespace>/<name>` (same
+  // at v1.0.0 and v1.0.1), and the cluster's SPIFFE domain belongs to the *platform*
+  // Pod certificates — installdefaults.AteletTrustDomain is what
+  // --ingress-allowed-spiffe-ids names, and internal/resources/spiffe.go gives actors
+  // `substrate-actor.local` in their certificate URI SAN. Neither appears in this
+  // token, so the domain was a check that could not pass and a name for a value no
+  // operator was ever asked to choose. What this token does carry is `iss`, so that is
+  // what the deployment declares (SUBSTRATE_ACTOR_JWT_ISSUER).
+  const actor = parseActorSubject(claims.sub);
+  if (!actor) return { valid: false, claims, reason: 'actor_subject_unexpected' };
 
   if (typeof getJwks !== 'function') return { valid: false, claims, reason: 'jwks_unavailable' };
   // A getJwks failure propagates rather than becoming a `valid: false`: the route
   // turns it into 503, which says "our config is broken" instead of blaming the
   // caller for a fault they cannot fix.
-  const jwks = await getJwks({ service, trustDomain });
+  const jwks = await getJwks({ service });
   const keys = (jwks && Array.isArray(jwks.keys)) ? jwks.keys : [];
   // This is the fail-open this function used to have: an empty key set — which the
   // JWKS cache produced for any 200-without-`keys` response until substrate-jwks.js
@@ -352,7 +376,7 @@ async function verifyActorJwt(token, { audience, issuer, trustDomain = 'cluster.
     } catch {
       ok = false; // an unloadable key (e.g. non-RSA) never trusts the token; try the next kid match
     }
-    if (ok) return { valid: true, claims };
+    if (ok) return { valid: true, claims, actor };
   }
   return { valid: false, claims, reason: 'signature_invalid' };
 }
@@ -543,6 +567,7 @@ module.exports = {
   syncSubstrateSecrets,
   dispatchActorPrompt,
   verifyActorJwt,
+  parseActorSubject,
   runPlanningOnSubstrate,
   fingerprintOnly,
   CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP,
