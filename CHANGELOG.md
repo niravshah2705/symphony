@@ -32,6 +32,31 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   line cite in `substrate-pool-bounds.test.js` that had never pointed at the step it described.
 ### Added
 
+- **The fleet app is published at `platform.archagentix.com/fleet/`.**
+  Until now the fleet SPA (`fleet-local/apps/spa`) existed only inside the BFF image: the cloud
+  front has no `SPA_ROOT` on purpose, so `GET https://fleet.archagentix.com/` answers 404, and
+  the platform's Fleet tab is a management view with no create-organization form and no chat.
+  `deploy-spa` now builds it with `FLEET_SPA_BASE=/fleet/` and stages it into `public/fleet`
+  before the Hosting deploy.
+  - **The staging is unconditional inside the job.** Firebase publishes the whole `public/` tree
+    per deploy, so a run that skipped it would DELETE the live app rather than leave it alone;
+    the `spa` filter decides whether the job runs, never whether `/fleet/` is staged.
+  - **The runtime config is injected from `main.tsx`, never from a `<script>` tag.** Vite's HTML
+    transform rewrites a root-absolute `src` against the base, so a tag would ask for
+    `/fleet/config.js` — a file that does not exist — and the app would render "not configured"
+    on a deployment that is configured. The build now fails if a dist ever does that.
+  - **Sign-in is Firebase inside the SPA**, using the vendored SDK at `/vendor/firebase` and the
+    gateway's `GET /api/auth/config`; the BFF still verifies the ID token itself. Every request
+    goes through `transport.ts`, which reads the runtime globals per call and attaches a bearer
+    only in the hosted mode — so the same source still runs at the origin root behind
+    oauth2-proxy in kind, unchanged.
+  - **The Langfuse link is a runtime global.** `Costs.tsx` hardcoded `http://localhost:3000`; it
+    now reads `__FLEET_LANGFUSE_UI__` and omits the link when that is empty, which is the honest
+    default while the GKE install stays ClusterIP-only.
+  - **Only the Firebase path publishes it.** `deploy/gcp/deploy.sh` and `cloudbuild.yaml` still
+    rsync `public/` to GCS without building the fleet app, so a GCS-served site has no `/fleet/`;
+    they emit the same `config.js` line set with the value empty.
+
 - **`deploy/gcp/terraform-fleet` now reconciles from CI — image build included.**
   This was the only GCP stack in the repo with no job: the generic `build` matrix pushed
   `fleet-bff` and nothing consumed it, so every change to the fleet control plane cost a laptop

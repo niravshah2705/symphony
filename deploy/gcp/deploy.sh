@@ -375,10 +375,15 @@ GATEWAY_URL="https://gateway-${PROJECT_NUMBER}.${REGION}.run.app"
 # runtime-config set so every deploy path emits the same config.js.
 FLEET_BFF_URL=""
 [ -n "${FLEET_INGRESS_HOSTNAME:-}" ] && FLEET_BFF_URL="https://${FLEET_INGRESS_HOSTNAME}"
+# A browser-reachable Langfuse UI for the fleet app's Costs tab. This path does not build or
+# stage public/fleet (only the Firebase deploy-spa job publishes /fleet/), so the value stays
+# empty here — the line is kept so every deploy path emits the same config.js.
+FLEET_LANGFUSE_UI_URL="${FLEET_LANGFUSE_UI_URL:-}"
 printf '%s\n' \
   "window.__API_BASE__='$GATEWAY_URL';" \
   "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \
   "window.__FLEET_BFF__='$FLEET_BFF_URL';" \
+  "window.__FLEET_LANGFUSE_UI__='$FLEET_LANGFUSE_UI_URL';" \
   "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();" \
   > "$REPO_ROOT/public/config.js"
 gsutil -m rsync -r -d "$REPO_ROOT/public" "gs://${SPA_BUCKET}"

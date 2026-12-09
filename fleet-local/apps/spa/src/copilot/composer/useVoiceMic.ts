@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiUrl, authHeaders, requestCredentials } from '../../transport';
 
 // One recording at a time, sent to the CopilotKit mount's `/transcribe` route
 // (multipart `audio`, response `{text}`) — the same contract the library's own
 // CopilotChat uses. The mic button only renders when `/info` advertises
 // `audioFileTranscriptionEnabled`, so with no transcriptionService on the
 // mount this hook is never reachable; the audio blob leaves only to our own
-// same-origin BFF, never to a browser speech service.
+// BFF, never to a browser speech service.
 export function useVoiceMic(
   runtimeUrl: string,
   enabled: boolean,
@@ -56,9 +57,12 @@ export function useVoiceMic(
             const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
             const form = new FormData();
             form.append('audio', blob, 'recording.webm');
-            const response = await fetch(`${runtimeUrl}/transcribe`, {
+            const response = await fetch(apiUrl(`${runtimeUrl}/transcribe`), {
               method: 'POST',
-              credentials: 'include',
+              credentials: requestCredentials(),
+              // No Content-Type: the multipart boundary has to stay browser-generated, so the
+              // only header this adds is the hosted deployment's Authorization.
+              headers: await authHeaders(),
               body: form,
             });
             if (!response.ok) throw new Error(`transcription failed (${response.status})`);

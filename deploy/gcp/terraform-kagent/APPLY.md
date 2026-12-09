@@ -45,7 +45,7 @@ only thing that makes the app's `kagent-workflow-publisher` Role exist. The Role
 **tenant atespace** — `local.tenants` from `var.tenant_bindings`, plus every name in
 `var.kagent_publisher_namespaces`, whose module default is `""`. `gke_reconcile` builds that list
 itself from the values of `SUBSTRATE_ATESPACE_BY_ORG` merged with the repository variable
-`KAGENT_PUBLISHER_NAMESPACES` (`.github/workflows/deploy.yml:1475-1478`, and
+`KAGENT_PUBLISHER_NAMESPACES` (`.github/workflows/deploy.yml:1540-1543`, and
 `docs/GCP_DEPLOY.md:540-544`), so the namespace *this* root creates is not one of its targets
 until it appears in that repository variable. Install kagent without turning that variable
 on and the platform is healthy while every `POST /api/workflows/agents/:id/publish` fails
