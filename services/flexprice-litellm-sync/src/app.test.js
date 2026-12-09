@@ -172,7 +172,14 @@ test('admin state shows attribution, not credentials', async (t) => {
         { team_id: 'other-team', blocked: true, metadata: {} },
         { team_id: 'live-team', blocked: false, metadata: {} },
       ]
-      : u.pathname === '/v1/customers'
+      : u.pathname === '/key/list'
+        // Two revoked keys, one of them ours: the count is the answer this route gives, never the
+        // identifiers behind it.
+        ? { keys: [
+          { token: 'hash-ours', team_id: `${ORG}-p1`, blocked: true, metadata: { fleet_block_reason: 'org_wallet_zero' } },
+          { token: 'hash-human', team_id: 'other-team', blocked: true, metadata: {} },
+        ], total_pages: 1 }
+        : u.pathname === '/v1/customers'
         ? { data: [{ id: 'cust_1', external_id: ORG, api_key: 'fp-secret-value' }] }
         : u.pathname === '/v1/wallets'
           ? { data: [{ id: 'wal_1', customer_id: 'cust_1', currency: 'INR' }] }
@@ -187,6 +194,10 @@ test('admin state shows attribution, not credentials', async (t) => {
   assert.deepEqual(json.blocked_teams, [{ team: `${ORG}-p1`, org: ORG }]);
   assert.equal(json.foreign_blocked, 1);
   assert.deepEqual(json.wallets, [{ org: ORG, state: 'exhausted', balance: 0, why: '' }]);
+  // The key level of the same block, counted: an operator reading this payload needs to know whether
+  // nine project keys are down as well as the team row, and the identifiers are none of their business.
+  assert.equal(json.blocked_keys, 1);
+  assert.equal(JSON.stringify(json).includes('hash-ours'), false);
   assert.equal(JSON.stringify(json).includes('secret-hash-value'), false);
   assert.equal(JSON.stringify(json).includes('fp-secret-value'), false);
   assert.equal(JSON.stringify(json).includes('sk-master-value'), false);

@@ -42,6 +42,18 @@ async function closePool() {
 
 // --- the reads -----------------------------------------------------------------------------
 
+// An org id is a uuid column value (schema.sql:14), and Postgres answers a non-uuid with error
+// 22P02 rather than with no rows. MEASURED 2026-12-10 on kind: two Flexprice customers whose
+// external_id was a plain name (`verify-invoiced-tmp`) turned every tick into `org_failed`, because
+// orgStatus's `$1` hit a uuid column. That is the vendor guide's own suggested spelling
+// (`litellm-org:<uuid>` is in LiteLLM's org docs), so it will recur; the route that takes an org id
+// from a caller pins the same shape for the same reason (src/app.js).
+const ORG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isOrgUuid(orgId) {
+  return ORG_ID.test(String(orgId == null ? '' : orgId));
+}
+
 // Org lifecycle (schema.sql:14-16): active -> disabled -> active, or -> offboarding -> deleted.
 // An empty string means the org row does not exist, which is an unknown, not a status.
 async function orgStatus(pool, orgId) {
@@ -107,6 +119,8 @@ async function withLock(pool, lockKey, fn) {
 }
 
 module.exports = {
+  ORG_ID,
+  isOrgUuid,
   poolFor,
   closePool,
   orgStatus,
