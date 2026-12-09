@@ -489,12 +489,24 @@ jobs:
           # alongside create because google_compute_address labels the address in a
           # second call once it exists: create alone builds substrate-ip halfway and
           # then 403s, which is the harder failure to read.
+          #
+          # The create verb itself depends on which address the front is about to
+          # make: Compute gates an INTERNAL address behind
+          # compute.addresses.createInternal, and holding only `create` is a PASS here
+          # followed by a 403 mid-cutover — after the plan has already released the
+          # public address. So ask about the verb this configuration actually needs.
           check "static IP permission" bash -c '
             token="$(gcloud auth print-access-token 2>/dev/null)" \
               || { echo "no access token for the CI identity"; exit 1; }
-            perms="compute.addresses.create compute.addresses.setLabels"
+            front_internal="${SUBSTRATE_FRONT_INTERNAL:-true}"
+            if [ "$front_internal" = "true" ]; then
+              create_perm="compute.addresses.createInternal"
+            else
+              create_perm="compute.addresses.create"
+            fi
+            perms="$create_perm compute.addresses.setLabels"
             got="$(curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-              -d "{\"permissions\":[\"compute.addresses.create\",\"compute.addresses.setLabels\"]}" \
+              -d "{\"permissions\":[\"$create_perm\",\"compute.addresses.setLabels\"]}" \
               "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions")" \
               || { echo "testIamPermissions call failed"; exit 1; }
             missing=""
@@ -508,7 +520,7 @@ jobs:
               echo "the CI identity is missing:${missing} — gke_reconcile will 403 on the front's static address (deploy/gcp/bootstrap.sh grants the substrateStaticIpAdmin custom role)"
               exit 1
             fi
-            echo "the CI identity may create and label the substrate front address"
+            echo "the CI identity may create ($create_perm) and label the substrate front address"
           '
           # An internal front (substrate_front_internal, the default) ships no Certificate
           # and no DNS record, because this root manages neither: the answer that resolves

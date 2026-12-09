@@ -155,10 +155,14 @@ gh variable set SUBSTRATE_CLUSTER_AUTOSTOP --body true    # enables the IST sche
 Both workflows authenticate as `GCP_DEPLOYER_SA` (`gh-deployer`), which
 `deploy/gcp/bootstrap.sh` grants `roles/container.admin`,
 `roles/compute.viewer` and the project's `substrateStaticIpAdmin` custom role
-(`compute.addresses.create` and `setLabels` among others — viewer can read the
+(`compute.addresses.create`, `compute.addresses.createInternal` and `setLabels`
+among others — viewer can read the
 static IPs the module owns but cannot create one, and a missing grant 403s the
 substrate apply mid-resource, because the address is labelled in a second call
-once it exists). `container.admin` is what maps the identity to Kubernetes
+once it exists. `createInternal` is its own permission and `create` does not imply
+it: the first internal-front cutover released `substrate_ip` and then 403'd on
+`substrate_ip_internal`, leaving the front with no reserved address until the role
+was re-applied). `container.admin` is what maps the identity to Kubernetes
 `cluster-admin`, so drain works without
 `ci_rbac.tf`. Set `power_ci_sa_email`
 to that address if you prefer the explicit ClusterRole binding — it must match

@@ -153,6 +153,21 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The internal front's address is a different IAM permission, and the cutover found out
+  halfway.** `substrateStaticIpAdmin` carried `compute.addresses.create` from the public-front
+  days, and Compute does not treat that as authorizing an INTERNAL address: it gates it behind
+  `compute.addresses.createInternal`. The first cutover apply therefore destroyed
+  `substrate_ip` (11s, done) and then 403'd creating `substrate_ip_internal`, leaving the front
+  with no reserved address at all — the worst position this change can be in, because
+  `address_type` is immutable and the released IP is not recoverable. `deploy/gcp/bootstrap.sh`
+  now lists both verbs (and its existing `--permissions` re-apply converges a role created
+  before this landed), and the `substrate-control-plane` preflight's `static IP permission`
+  check asks about the verb `substrate_front_internal` actually needs instead of always
+  `compute.addresses.create` — it had reported PASS minutes before the 403. Both are now
+  pinned by `substrate-internal-front.test.js` (15 tests: one for the grant list and the
+  preflight, one that fails if `docs/GCP_CICD.md`'s permission literal drifts from the
+  script), which is the only place this is assertible: `terraform validate` never calls the
+  API, and the plan succeeded.
 - **The step after the preflight aborted on a Terraform output type.** `What is still the
   operator's job` read the plane's facts with `terraform output -raw excluded_namespaces`, and that
   output is a list — `-raw` accepts primitives only, so the run finished with `Error: Unsupported
