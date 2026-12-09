@@ -122,6 +122,26 @@ check for a `region` key, which the chart README's generic example shows and the
 `Available` on both is the pass condition; a pod that is Ready with a BSL that is not is the green
 release with a dead plane.
 
+**Give `Unavailable` ten minutes before believing it.** The binding that lets the pod mint a token
+is created by the same apply that starts the pod, and GCP's IAM needs minutes to agree — the first
+live apply reported
+
+```
+cannot fetch token: compute: Received 403 `Unable to generate access token; IAM returned 403
+Forbidden: Permission 'iam.serviceAccounts.getAccessToken' denied on resource`
+```
+
+for nine minutes and then went `Available` with nothing changed. Poll rather than conclude:
+
+```bash
+kubectl -n "$NAMESPACE" get bsl -w        # or: for i in $(seq 1 40); do ...; sleep 15; done
+```
+
+If it is still `Unavailable` after that, the pair really is half-applied: `gcloud iam
+service-accounts get-iam-policy substrate-velero-sa@$PROJECT.iam.gserviceaccount.com` must name
+`serviceAccount:$PROJECT.svc.id.goog[velero/substrate-velero]`, and `kubectl -n "$NAMESPACE" get pod
+-o jsonpath='{.items[*].spec.serviceAccountName}'` must return the annotated KSA, not `default`.
+
 ## 5. The first backup — deliberately, not as a side effect
 
 `backup_skip_immediately` defaults to **`true`**, so applying this root does **not** snapshot every
@@ -130,9 +150,11 @@ is spend and a load event an operator should schedule rather than inherit from a
 
 ```bash
 # proof run (this is what velero_reconcile's preflight step does, and why)
-kubectl -n "$NAMESPACE" exec deploy/velero -- velero backup create preflight \
-  --storage-location gcp-default --snapshot-volumes --include-cluster-resources
-kubectl -n "$NAMESPACE" exec deploy/velero -- velero backup describe preflight | grep -Ei 'phase|snapshots|validation'
+# `/velero`, not `velero`: the server image is distroless and keeps the binary at the filesystem
+# root, off PATH — `exec deploy/velero -- velero ...` answers "executable file not found in $PATH".
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero backup create preflight \
+  --storage-location gcp-default --snapshot-volumes --include-cluster-resources --ttl 1h
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero backup describe preflight | grep -Ei 'phase|snapshots|validation'
 ```
 
 **`volumeSnapshotsAttempted: 0` is a failure, not a clean run** — that is the
@@ -141,17 +163,36 @@ and no data, which is the most convincing-looking empty backup there is. `errors
 line is the other half (`PartiallyFailed` reads `Completed` for its objects while zero volumes
 were snapshotted).
 
+Read the snapshot IDs off the Backup BEFORE deleting anything, because that list is the only
+handle on them:
+
+```bash
+kubectl -n "$NAMESPACE" get backup preflight -o json \
+  | jq -r '.status.volumeSnapshots | to_entries[] | .value | split("/")[-1]'
+```
+
 Then delete it, because the delete is the test:
 ```bash
-kubectl -n "$NAMESPACE" velero backup delete preflight
-gcloud compute snapshots list --filter="name~velero-preflight" --project "$PROJECT"   # must be empty
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero backup delete preflight --confirm
+# every name from the list above must now be gone:
+gcloud compute snapshots describe <name> --project "$PROJECT"
 ```
+
+**Not `--filter="name~velero-preflight"`.** The GCP plugin names a snapshot after the *disk* it
+copied — `pvc-<pv-uid>-<snapshot-uuid>` — and puts the backup name only in the snapshot's
+description JSON, so a name filter matches nothing and the check passes while being blind. The
+first proof run produced 10 snapshots (`ate-system/data-postgres-0`, the four FlexPrice stores,
+`shared-stores/fleet-postgres`, the telemetry DBs) and `name~'preflight'` listed zero of them.
+
+**Not `kubectl delete backup` either.** That removes the CR and leaves the snapshots and the
+tarball in the bucket; only the CLI creates the `DeleteBackupRequest` the GC chain needs.
+
 That is the `ttl` → `DeleteBackupRequest` → `DeleteSnapshot` chain (`gc_controller.go` →
 `backup_deletion_controller.go:314-337`) proven end to end. If snapshots linger, retention is
 fiction and the 60-day window is a billing argument in waiting.
 
 To let the real schedule fire on its own, wait for Friday 10:00 UTC. To make it fire now,
-`velero backup create --from-schedule velero-weekly-full`.
+`/velero backup create --from-schedule velero-weekly-full` (inside the pod, as above).
 
 ## 6. The restore drill — before declaring this live
 
@@ -159,11 +200,11 @@ A backup nobody has restored is a hypothesis. `data-postgres-0` is the object th
 because it is the one the current runbooks cannot rebuild:
 
 ```bash
-kubectl -n "$NAMESPACE" exec deploy/velero -- velero restore create "drill-$(date +%s)" \
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero restore create "drill-$(date +%s)" \
   --from-backup <a-completed-backup> \
   --namespace-mappings ate-system:restore-drill \
   --exclude-resources persistentvolumes   # into a scratch ns without stealing the live RWO disk
-kubectl -n "$NAMESPACE" velero restore describe <name> | grep -E 'Phase|Errors|Warnings'
+kubectl -n "$NAMESPACE" exec deploy/velero -- /velero restore describe <name> | grep -E 'Phase|Errors|Warnings'
 ```
 
 Confirm the disk comes back from the snapshot and Postgres answers a query after WAL replay.
