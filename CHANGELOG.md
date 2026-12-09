@@ -112,6 +112,23 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The front's EnvoyProxy named its static address twice, and GKE spent nine minutes
+  deciding which one to believe.** `substrate.tf`'s `envoyService` set
+  `loadBalancerIP` (the address *value*) *and* `networking.gke.io/load-balancer-ip-addresses`
+  (the address *name*) — a shape inherited from the public front, where the second field was
+  the fix for the forwarding-rule 400 and nobody removed the first. On an in-place
+  external→internal conversion that is the worst case for the L4 controller: it logs
+  `MixedStaticIP — Found both .Spec.LoadBalancerIP and the address-name annotation; consider
+  using annotation only`, then `DeletingLoadBalancer` →
+  `UnexpectedlyRemovedFinalizer gke.networking.io/l4-ilb-v2` → `SyncLoadBalancerFailed 409
+  OPERATION_CANCELED_BY_USER` on repeat, with the Gateway held at
+  `Programmed=False / AddressNotAssigned` for ~9 minutes while the Envoy pod sat healthy and
+  served nothing. The internal branch now renders **one** source — the NAME annotation — and
+  the value field survives only on the public rollback branch, through
+  `local.substrate_front_service_ip_field` (a whole line or nothing: `""` relies on
+  envoy-gateway's `omitempty`, and `null` in a heredoc renders the literal word). Both renders
+  were parsed as YAML to confirm, and `substrate-ingress-config.test.js` fails if the heredoc
+  ever spells `loadBalancerIP` directly again.
 - **The internal front's address is a different IAM permission, and the cutover found out
   halfway.** `substrateStaticIpAdmin` carried `compute.addresses.create` from the public-front
   days, and Compute does not treat that as authorizing an INTERNAL address: it gates it behind

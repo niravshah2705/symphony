@@ -352,7 +352,9 @@ resource "google_compute_address" "substrate_ip_internal" {
   # requires of a reserved internal address: a plain internal address is refused by
   # the rule create. It also means the address is a VIP rather than an interface, so
   # nothing may bind it — which is the point: the only consumer is the Service's
-  # `loadBalancerIP`.
+  # static-IP pin, and on this branch that pin is the address NAME in
+  # `networking.gke.io/load-balancer-ip-addresses` (see the locals below the address
+  # pair for why the value field is not rendered as well).
   address_type = "INTERNAL"
   purpose      = "SHARED_LOADBALANCER_VIP"
   address      = cidrhost(local.front_ip_carve, var.substrate_front_host)
@@ -394,8 +396,7 @@ locals {
   # annotation takes the address NAME (GKE feeds that string into the forwarding
   # rule's `address` field, which validates against an address-name regex, so an IP
   # literal is a 400 and no forwarding rule is ever created) while the deprecated
-  # `loadBalancerIP` field takes the VALUE. Two fields, two forms of the same
-  # address — which is why they are not one interpolated local.
+  # `loadBalancerIP` field takes the VALUE.
   #
   # Both branches index a counted resource. Terraform's conditional does not
   # evaluate the branch it does not take, so the `[0]` on the count=0 side is never
@@ -403,6 +404,23 @@ locals {
   # try(..., null) rather than collapsing the two fields back into one.
   substrate_front_address_name = local.substrate_front_internal_enabled ? google_compute_address.substrate_ip_internal[0].name : google_compute_address.substrate_ip[0].name
   substrate_front_address_ip   = local.substrate_front_internal_enabled ? google_compute_address.substrate_ip_internal[0].address : google_compute_address.substrate_ip[0].address
+
+  # One static-IP source, not two, on the branch that actually runs. GKE says so
+  # directly on the Service: `MixedStaticIP — Found both .Spec.LoadBalancerIP and
+  # the address-name annotation; consider using the annotation only.` The first
+  # cutover apply then spent ~9 minutes in DeletingLoadBalancer →
+  # UnexpectedlyRemovedFinalizer gke.networking.io/l4-ilb-v2 → SyncLoadBalancerFailed
+  # 409 OPERATION_CANCELED_BY_USER before it settled on the VIP, with the Gateway at
+  # AddressNotAssigned the whole time: an in-place external→internal conversion of a
+  # Service that carries the address twice is the worst case for that controller. So the
+  # internal front is pinned by NAME through the annotation alone, and the value field
+  # survives only on the rollback branch, where the address is EXTERNAL and that field is
+  # still the documented pin.
+  #
+  # Rendered as a whole line or nothing, never as an empty string: `loadBalancerIP` set to
+  # `""` relies on envoy-gateway's omitempty to keep it off the Service, and set to null it
+  # renders the literal word null.
+  substrate_front_service_ip_field = local.substrate_front_internal_enabled ? "" : "loadBalancerIP: \"${local.substrate_front_address_ip}\""
 
   # Merge, not "set to null": a null attribute is rendered, and an annotation the
   # GKE controller does not know is silently ignored — which reads as a decision
@@ -466,7 +484,10 @@ resource "kubectl_manifest" "substrate_envoy_proxy" {
   # Lives in ate-system so parametersRef needs no cross-namespace ReferenceGrant.
   #
   # The annotations are a rendered map, so an internal front's extra two appear and
-  # the external front's absence of them is an absence rather than a null.
+  # the external front's absence of them is an absence rather than a null. The
+  # static-IP pin above the annotations is one field per branch for the same reason:
+  # GKE warns on the Service that sets both, and the address must never be spelled two
+  # ways that a later edit can move apart.
   yaml_body = <<-YAML
     apiVersion: gateway.envoyproxy.io/v1alpha1
     kind: EnvoyProxy
@@ -483,7 +504,7 @@ resource "kubectl_manifest" "substrate_envoy_proxy" {
                 "cloud.google.com/gke-nodepool": "${var.system_node_pool_name}"
           envoyService:
             type: LoadBalancer
-            loadBalancerIP: "${local.substrate_front_address_ip}"
+            ${local.substrate_front_service_ip_field}
             externalTrafficPolicy: Local
             annotations:
               ${indent(10, yamlencode(local.substrate_front_lb_annotations))}

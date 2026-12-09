@@ -100,7 +100,9 @@ function addressRefs(text, address) {
 
 test('the static IP annotation is fed the address NAME, not its value', () => {
   for (const { label, source, address, nameLocal } of FRONTS) {
-    const found = lines(source, 'load-balancer-ip-addresses');
+    // Same reason as the loadBalancerIP test below: the annotation string is quoted in
+    // prose comments about the forwarding-rule 400, and a comment is not a bind.
+    const found = lines(source, ANNOTATION).filter((line) => /load-balancer-ip-addresses"?\s*[:=]/.test(line));
     assert.equal(found.length, 1, `${label}: render exactly one bind annotation, not two that can disagree`);
     // The rendered line must read the local, and the local must resolve to a NAME
     // on every branch — a line that hardcodes one branch instead would silently
@@ -141,6 +143,39 @@ test('the deprecated loadBalancerIP field keeps the address VALUE, deliberately 
       }
     }
   }
+});
+
+test('the substrate front pins its address once per branch, never twice on one Service', () => {
+  // GKE says so on the Service itself: `MixedStaticIP — Found both .Spec.LoadBalancerIP
+  // and "networking.gke.io/load-balancer-ip-addresses" annotation. Consider using
+  // annotation only.` Setting both was not merely noisy: the first internal cutover left
+  // the Gateway at AddressNotAssigned for ~9 minutes of DeletingLoadBalancer →
+  // UnexpectedlyRemovedFinalizer gke.networking.io/l4-ilb-v2 → SyncLoadBalancerFailed 409
+  // while the controller reconciled a Service that named the address two ways.
+  const field = localRhs(substrateTf, 'substrate_front_service_ip_field');
+  assert.match(field, /^local\.substrate_front_internal_enabled \? "" :/,
+    'the internal branch must render no loadBalancerIP at all — an empty string, not null');
+  assert.match(field, /loadBalancerIP: \\"\$\{local\.substrate_front_address_ip\}\\"/,
+    'the external rollback branch still needs the value field: the annotation is the ILB path');
+  assert.doesNotMatch(field, /\.name\b/,
+    'the value field fed an address NAME is the mirror-image mistake substrate-ip already made');
+
+  // The heredoc renders that local and nothing else: a second literal field would put
+  // both sources back on the same Service, and kubectl_manifest's yaml_body is exactly
+  // where a "helpful" duplicate would land.
+  const heredoc = /yaml_body = <<-YAML([\s\S]*?)\n  YAML/.exec(
+    substrateTf.slice(substrateTf.indexOf('resource "kubectl_manifest" "substrate_envoy_proxy"')),
+  );
+  assert.ok(heredoc, 'the substrate EnvoyProxy heredoc is unfindable, so its service spec is unpinnable');
+  assert.equal(
+    lines(heredoc[1], 'loadBalancerIP').length,
+    0,
+    'the EnvoyProxy heredoc must not spell loadBalancerIP directly — bind it through the branch local',
+  );
+  assert.ok(lines(heredoc[1], 'substrate_front_service_ip_field').length === 1,
+    'the static-IP field must appear exactly once in the rendered envoyService');
+  assert.equal(lines(heredoc[1], ANNOTATION).length, 0,
+    'the annotation belongs to substrate_front_lb_annotations, not to the heredoc too');
 });
 
 test('the control-plane backend defaults name the Service that actually exists', () => {

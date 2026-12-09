@@ -57,7 +57,7 @@ Three objects produce it, all in `deploy/gcp/terraform-substrate-gke/`:
 | Object | Where | What it decides |
 | --- | --- | --- |
 | `google_compute_address.substrate_ip` | `substrate.tf:309-317` | a reserved **regional EXTERNAL** address named `substrate-ip` (no `address_type`, which defaults to `EXTERNAL`) |
-| `EnvoyProxy.substrate-proxy-config` | `substrate.tf:344-388` | `envoyService.type: LoadBalancer`, `loadBalancerIP` = the address **value**, `networking.gke.io/load-balancer-ip-addresses` = the address **name**, `externalTrafficPolicy: Local` |
+| `EnvoyProxy.substrate-proxy-config` | `substrate.tf:344-388` | `envoyService.type: LoadBalancer`, `externalTrafficPolicy: Local`, and **one** static-IP source per branch: the internal front is pinned by `networking.gke.io/load-balancer-ip-addresses` = the address **name** only, while the public rollback branch additionally renders `loadBalancerIP` = the address **value** |
 | Gateway `substrate-ingress` in `ate-system` | `substrate.tf:390-437` | `parametersRef` → that EnvoyProxy; listeners 443 (TLS Terminate) and 80 |
 
 Envoy Gateway then builds the data plane as a Deployment + Service named
@@ -74,6 +74,14 @@ validates against an address-name regex. An IP literal there produces a green ap
 pod read healthy. That whole failure mode is pinned by
 `deploy/gcp/substrate-ingress-config.test.js` (the header and the two `FRONTS` assertions), and any edit here must keep both halves of that test
 green.
+
+Setting **both** fields is its own failure mode, and the cutover paid for it: GKE logs `MixedStaticIP`
+on a Service that carries the address twice, then spent ~9 minutes in `DeletingLoadBalancer` →
+`UnexpectedlyRemovedFinalizer gke.networking.io/l4-ilb-v2` → `SyncLoadBalancerFailed 409
+OPERATION_CANCELED_BY_USER` before the internal VIP bound, with the Gateway at `AddressNotAssigned`
+throughout. So the internal front — the default — renders the annotation only, and the value field lives
+on the public rollback branch, reached through `local.substrate_front_service_ip_field`. A third
+assertion in that test file fails if the heredoc ever spells `loadBalancerIP` directly again.
 
 ## Who dials it — and who does not
 
@@ -529,6 +537,7 @@ The table above is the plan as written; every row landed, with these deltas.
 | `substrate.tf` | `substrate_certificate` is gated **off** the internal branch rather than repointed at a DNS-01 issuer; `local.substrate_front_cert_issuer` does not exist. |
 | `deploy/gcp/bootstrap.sh` | **no change**: the plan's project-level `roles/dns.admin` grant is unnecessary once this root creates no zone or record. |
 | `deploy/gcp/bootstrap.sh` | **then it did change, and that is the outage to record**: the first cutover apply released `substrate_ip` and 403'd creating `substrate-ip-internal` — `Required 'compute.addresses.createInternal'`. `substrateStaticIpAdmin` had only ever needed `compute.addresses.create`, which authorizes an EXTERNAL address and does **not** imply the internal verb. `STATIC_IP_PERMS` now carries both, and the preflight's `check "static IP permission"` derives which verb to ask about from `SUBSTRATE_FRONT_INTERNAL` (it had reported PASS on `create` while the apply failed on `createInternal`). The live role was repaired with `gcloud iam roles update`, and `docs/GCP_CICD.md` plus this root's README spell out both verbs, because a hand-bootstrapped project follows the doc, not the script. |
+| `substrate.tf` | **after the merge, one static-IP source per branch**: the internal front renders the NAME annotation only. The cutover set both and GKE said so (`MixedStaticIP`), then took ~9 minutes of forwarding-rule churn at `AddressNotAssigned` to bind `10.10.0.21`. `local.substrate_front_service_ip_field` carries the value field for the rollback branch only. |
 | `.github/workflows/substrate-control-plane.yml` | the preflight's `check "internal front DNS"` (an `iam testPermissions` + a `dig +short NS`) became `check "internal front TLS Secret"` — a `kubectl get secret` + `openssl x509 -enddate`, which the job can actually run because it has cluster credentials. |
 | `deploy/gcp/terraform/` | `provisioner.tf` and `admin_service.tf` join the orchestrator (the plan named `pipeline.tf` only); `locals.substrate_vpc_access` is dark-gated and `locals.orchestrator_vpc_access` is the union of the substrate and telemetry switches. |
 | tests | `substrate-internal-front.test.js` (new; 13 tests at merge, **15** with the two that pin `createInternal` — one for the grant list and the preflight, one that fails if the runbook's permission literal drifts from `bootstrap.sh`) carries the internal-front invariants, including one that **fails if any Cloud DNS resource, solver identity, or DNS-01 issuer returns** to the root; `substrate-ingress-config.test.js`, `substrate-workflow-config.test.js`, `internal-dns.test.js` and `gateway-vpc-egress.test.js` were extended. `internal-dns.test.js` reverted to its `main` shape once the shadow zone went away, and `internal-fronts.test.js` needed no change and stayed green. Note what the 403 proved about this file's own limits: an IAM gap is invisible to `terraform validate`, to a plan, and to every assertion here — the preflight is the only gate that can see it, which is why the verb it asks about is now load-bearing. |
