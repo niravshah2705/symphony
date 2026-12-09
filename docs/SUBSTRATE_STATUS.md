@@ -218,13 +218,24 @@ from asking it to, which is why it is the one still open.
    > half: switching it on gives the gateway a *route onto* the VPC and changes its
    > source IPs to the subnetwork's primary range. It does **not** create anything to
    > dial, because `Service api` in `ate-system` is **headless** (`ClusterIP: None`),
-   > so its 443 is per-pod and not answerable from outside the cluster, and nothing in
-   > this repo provisions an internal LB for it (every front here is a public
-   > `type: LoadBalancer` with a public static IP). The remaining work, in order:
+   > so its 443 is per-pod and not answerable from outside the cluster. The claim that
+   > follows — that nothing in this repo provisions an internal LB — is stale:
+   > `internal_fronts.tf`, `terraform-flexprice/internal_fronts.tf` and
+   > `terraform-observability/front.tf` all provision internal L4 fronts. What is true
+   > is that none is enabled on this deployment and none fronts `api:443`, and that
+   > wording mattered: "the capability does not exist" is how a dark module stays dark.
+   > The remaining work, in order:
    > an internal L4 front for `api:443`; a firewall/NetworkPolicy rule that admits the
    > subnet's primary range; and the client's `ca` + TLS server-name, since the
    > listener serves a cluster-issued certificate rather than the public hostname.
    > Do not enable the switch expecting a working control plane before those three.
+   >
+   > Separate from the above, and recorded but **not applied**: the public Substrate
+   > ingress front itself does not need to be public. Nothing outside the VPC dials it
+   > (the actor data plane has exactly one call site, from the orchestrator), and the
+   > ateapi route it carries is unauthenticated while `SUBSTRATE_CONTROL_PLANE_PUBLIC`
+   > is true here. Design, prerequisites and the two-apply sequence for moving it to a
+   > fixed internal IP: [`SUBSTRATE_INTERNAL_FRONT.md`](./SUBSTRATE_INTERNAL_FRONT.md).
 3. **Phase 3b**: move the system and substrate node pools off E2 too. That tears down
    `ate-system`, so it needs `gke_allow_destroy=true` and a re-run of the install
    afterwards. Separate PR, deliberate.
