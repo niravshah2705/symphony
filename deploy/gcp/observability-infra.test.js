@@ -11,7 +11,7 @@
 // Loki 404s while `up` stays green. A plan cannot raise any of these, which is why this
 // file is the third of the three gates in that root's APPLY.md §3.
 //
-// The tests split into ten groups:
+// The tests split into eleven groups:
 //   1. the @@TOKEN@@ contract, in both directions, per artifact file,
 //   2. release identity and pod placement,
 //   3. the kube-prometheus-stack shape (Grafana-as-code, Alertmanager, the selectors),
@@ -21,7 +21,8 @@
 //   7. least privilege, the front, and secrets-as-names,
 //   8. variables, the tfvars example, and the docs the source cites by section,
 //   9. the CI job that makes groups 1–8 convergable,
-//  10. the pool-power workflow that must never park this pool.
+//  10. the pool-power workflow that must never park this pool,
+//  11. the CI face of the pool teardown (observability-nodepools.yml + cleanup/recreate).
 //
 // Substitutions are resolved from the repository's own inputs rather than from stubs:
 // a token replaced by `var.x` is rendered with variables.tf's DEFAULT, and one replaced
@@ -71,6 +72,9 @@ const applyMd = readTf('APPLY.md');
 const tfvarsExample = readTf('terraform.tfvars.example');
 const workflow = read('.github', 'workflows', 'deploy.yml');
 const powerWorkflow = read('.github', 'workflows', 'substrate-cluster-power.yml');
+const nodepoolWorkflow = read('.github', 'workflows', 'observability-nodepools.yml');
+const cleanupSh = read('deploy', 'gcp', 'observability-cleanup.sh');
+const recreateSh = read('deploy', 'gcp', 'observability-recreate.sh');
 const deploySh = read('deploy', 'gcp', 'deploy.sh');
 const bootstrapSh = read('deploy', 'gcp', 'bootstrap.sh');
 const metricsDoc = read('docs', 'SUBSTRATE_METRICS.md');
@@ -1405,4 +1409,228 @@ test('the night scale-down cannot park this pool or its namespaces', () => {
   for (const ns of [varDefault('namespace'), varDefault('agentevals_namespace')]) {
     assert.ok(!parked.includes(ns), `the power workflow drains ${ns}, which would evict the stores onto nodes that cannot host them`);
   }
+});
+
+// --- 11. CI face of the pool teardown (observability-nodepools.yml + cleanup/recreate) ---
+
+// Same discipline as deploy/gcp/{litellm,flexprice}-infra.test.js for their roots: neither code graph
+// parses YAML or shell, so these assertions are the only thing between a flag rename in a script
+// `case` and a workflow that silently stops passing it. The teardown here is the one where the
+// recovery path is singular — there is no dump of a TSDB, a Tempo block store or a Loki chunk store —
+// so the gates below are mostly about whether the run can still prove it kept the data.
+
+test('the node-pool teardown workflow is manual-only and rehearses by default', () => {
+  // This pool is the only machine the fleet's metrics, traces and logs live on. A push or cron trigger
+  // here would make an unrelated merge a telemetry-plane outage — and, with destroy_pvc, an
+  // unrecoverable history loss.
+  const on = nodepoolWorkflow.match(/^on:\n([\s\S]*?)^\n/m)[1];
+  assert.match(on, /^ {2}workflow_dispatch:/m);
+  assert.doesNotMatch(on, /^\s{2}(push|schedule|pull_request|workflow_call|repository_dispatch):/m,
+    'observability-nodepools.yml gained a non-manual trigger');
+  assert.doesNotMatch(nodepoolWorkflow, /^\s+cron:/m);
+  assert.match(nodepoolWorkflow, /dry_run:\n(?:.*\n){1,4}        default: true/,
+    'dry_run defaulting to false is how a click becomes a teardown');
+});
+
+test('every flag the teardown workflow passes is one the script parses', () => {
+  const run = nodepoolWorkflow.match(/- name: Run\n        run: \|\n([\s\S]*?)\n\n      - name:/)[1];
+  const flags = [...new Set([...run.matchAll(/FLAGS\+=\((--[a-z-]+)/g)].map((m) => m[1]))];
+  assert.ok(flags.length >= 6, `expected the flag matrix, saw ${flags.join(' ')}`);
+  const accepts = (src) => new Set([...src.matchAll(/^\s*--([a-z-]+)[=*][^)]*\)|^\s*--([a-z-]+)\)/gm)]
+    .map((m) => `--${m[1] || m[2]}`));
+  const want = { '--dry-run': [cleanupSh, recreateSh], '--keep-pool': [cleanupSh],
+    '--backup-only': [cleanupSh], '--destroy-pvc': [cleanupSh], '--yes': [cleanupSh],
+    '--release-ip': [cleanupSh], '--with-disk-snapshot': [cleanupSh], '--snapshot': [recreateSh] };
+  for (const flag of flags) {
+    const scripts = want[flag];
+    assert.ok(scripts, `the workflow passes ${flag}, which nothing here declares — add it to the table`);
+    for (const src of scripts) {
+      assert.ok(accepts(src).has(flag.replace(/=$/, '')), `${flag} is not in that script's argument case`);
+    }
+  }
+  // --release-ip IS here, and that presence is the claim about this root having an address to
+  // release: litellm-nodepools.yml forbids the flag because that root creates no front, while
+  // front.tf reserves observability-otlp-ilb and it survives the pool as a billable, referenced name.
+  assert.ok(flags.includes('--release-ip'),
+    'this root owns observability-otlp-ilb; a teardown with no release path is a half-removal');
+  // --skip-backup is NOT here, and that absence is the other deliberate divergence from the trio:
+  // the siblings let an operator skip a pg_dump because the Retain PD is a second copy. Here the
+  // Retain PD is the FIRST and only copy, so there is no optional backup step to disarm.
+  assert.doesNotMatch(nodepoolWorkflow, /^\s{6}skip_backup:/m,
+    'there is no logical dump for these stores, so an input skipping one would be a lie');
+  assert.doesNotMatch(nodepoolWorkflow, /SKIP_BACKUP/,
+    'the run step must not grow a SKIP_BACKUP env: the backup half of this script is unconditional');
+  const cleanupArgs = cleanupSh.match(/for arg in "\$@"; do\n\s*case "\$arg" in\n([\s\S]*?)\n\s*esac/)[1];
+  assert.doesNotMatch(cleanupArgs, /skip-backup/,
+    'the cleanup must not grow a backup-skipping branch: the reclaim-policy gate is the whole safety design');
+});
+
+test('the teardown workflow names the pool, both namespaces, the tag and the release the module owns', () => {
+  // The literals here are pinned to the module because main.tf's observability_placement and every
+  // values/*.yaml fullnameOverride read the SAME defaults: a workflow pointing at another pool or
+  // namespace tears down compute nothing selects and leaves the stores Pending.
+  const pool = varDefault('node_pool_name');
+  const ns = varDefault('namespace');
+  const avNs = varDefault('agentevals_namespace');
+  const tag = mainTf.match(/observability_node_tag = "([^"]+)"/)[1];
+  const kps = mainTf.match(/kps_release_name = "([^"]+)"/)[1];
+  assert.match(nodepoolWorkflow, new RegExp(`POOL: '${pool}'`), 'workflow pool literal is not the module default');
+  assert.match(nodepoolWorkflow, new RegExp(`OBS_NS: '${ns}'`), 'workflow telemetry-namespace literal is not the module default');
+  assert.match(nodepoolWorkflow, new RegExp(`AV_NS: '${avNs}'`), 'workflow judge-namespace literal is not the module default');
+  assert.match(nodepoolWorkflow, new RegExp(`TAG: '${tag}'`), 'workflow network-tag literal is not main.tf\'s observability_node_tag');
+  // outputs.tf publishes that same tag as an output, so both the CI literal and the module's own
+  // consumer read one value; a second spelling is how the firewall target and the restore diverge.
+  assert.match(outputsTf, /output "observability_node_tag" \{[\s\S]*?value\s+= local\.observability_node_tag/);
+  assert.match(nodepoolWorkflow, new RegExp(`KPS: '${kps}'`), 'workflow release-name literal is not main.tf\'s kps_release_name');
+  // The master gate is only READ here and never defaulted: `vars.X || 'false'` would be a workflow-side
+  // copy of a module default, which group 9 forbids for the Terraform job for the same reason.
+  assert.match(nodepoolWorkflow, /STACK_ENABLED: \$\{\{ vars\.OBSERVABILITY_STACK_ENABLED \}\}/,
+    'the teardown run no longer reports whether the plane is enabled at all');
+  assert.doesNotMatch(nodepoolWorkflow, /OBSERVABILITY_STACK_ENABLED \|\|/,
+    'a workflow-side default for the master gate is a second spelling a rename forgets');
+  // And the scripts must default to the same five, so a local run without the workflow's env block
+  // cannot quietly aim at a different namespace or a different firewall target.
+  assert.match(cleanupSh, new RegExp(`POOL="\\$\\{POOL:-${pool}\\}"`), 'cleanup pool default diverged from the module');
+  assert.match(cleanupSh, new RegExp(`OBS_NS="\\$\\{OBS_NS:-${ns}\\}"`));
+  assert.match(cleanupSh, new RegExp(`AV_NS="\\$\\{AV_NS:-${avNs}\\}"`));
+  assert.match(cleanupSh, new RegExp(`TAG="\\$\\{TAG:-${tag}\\}"`), 'cleanup tag default diverged from main.tf');
+  assert.match(cleanupSh, new RegExp(`KPS="\\$\\{KPS:-${kps}\\}"`), 'the store claim names are built from the release name');
+  assert.match(cleanupSh, new RegExp(`STORE_SC="\\$\\{STORE_SC:-${varDefault('storage_class')}\\}"`),
+    'cleanup targets another StorageClass than the retained one the module declares');
+  assert.match(recreateSh, new RegExp(`POOL_NAME_DEFAULT=${pool}\\b`), 'recreate pool default diverged from the module');
+  // The cluster / zone / region the pool actually lives in, identical to deploy.yml's Terraform job:
+  // a restore into another zone strands every zonal Retain PV unreattachable.
+  for (const key of ['CLUSTER', 'ZONE', 'REGION']) {
+    const wf = nodepoolWorkflow.match(new RegExp(`${key}: \\$\\{\\{ vars\\.[A-Z0-9_]+ \\|\\| '([^']+)' \\}\\}`));
+    const job = obsJob.match(new RegExp(`^\\s+${key}: \\$\\{\\{ vars\\.[A-Z0-9_]+ \\|\\| '([^']+)' \\}\\}`, 'm'));
+    assert.ok(wf && job, `${key} is not bound to a vars fallback in both the teardown workflow and observability_reconcile`);
+    assert.equal(wf[1], job[1], `the teardown workflow and deploy.yml disagree on ${key}`);
+  }
+});
+
+test('the teardown workflow serialises with its own Terraform owner, not the power group', () => {
+  // The structural guarantee cuts both ways: naming this pool in the substrate power workflow is
+  // forbidden in group 10, and JOINING its concurrency group here would queue a telemetry restore
+  // behind a 03:00 substrate drain it must never wait for. The only other writer of this pool is
+  // deploy.yml's observability_reconcile job.
+  assert.match(nodepoolWorkflow, /^\s+group: observability-reconcile$/m);
+  assert.match(nodepoolWorkflow, /cancel-in-progress: false/);
+  assert.doesNotMatch(nodepoolWorkflow, /group: substrate-cluster-power/,
+    'joining the power group makes a pool the power workflow must never see a shared resource');
+});
+
+test('the restore reproduces the sizing shape and the network tag, not the siblings\' assumptions', () => {
+  // The taint is what makes the pool dedicated rather than merely named; the module spells it in HCL
+  // form and the script in the gcloud form. Equal values, or a restore leaves every store Pending on a
+  // toleration mismatch.
+  for (const part of ['fleet.dev/dedicated', 'observability', 'NO_SCHEDULE']) {
+    assert.ok(nodePoolTf.includes(part), `node_pool.tf no longer carries the taint part ${part}`);
+  }
+  assert.match(recreateSh, /POOL_TAINT_DEFAULT="fleet\.dev\/dedicated=observability:NoSchedule"/);
+  assert.match(recreateSh, /POOL_MIN_DEFAULT=1/, 'min 0 would violate the node_min_count precondition');
+  assert.match(recreateSh, new RegExp(`POOL_MACHINE_DEFAULT=${varDefault('node_machine_type')}\\b`));
+  assert.match(recreateSh, new RegExp(`POOL_DISK_GB_DEFAULT=${varDefault('node_disk_gb')}\\b`));
+  // The instance labels are main.tf's own local (gcp_labels) in its GCE-legal underscore form; a
+  // restore that stamped another root's component would mislabel the node and break the billing split.
+  assert.match(recreateSh, /POOL_LABELS_DEFAULT="fleet_dev_managed_by=terraform,fleet_dev_component=observability,fleet_dev_root=terraform-observability"/);
+  // node_pool.tf declares disk_size_gb and NO disk_type, and the live pool reads back pd-balanced —
+  // GKE's choice for the machine type, not the compute default of pd-standard. So the restore bakes no
+  // type and omits the flag when the snapshot had none; a literal here would change the class of the
+  // disk the stores land on, silently, on the no-snapshot path only.
+  assert.match(nodePoolTf, /disk_size_gb = var\.node_disk_gb/);
+  assert.ok(!/^\s*disk_type\s*=/m.test(nodePoolTf), 'node_pool.tf now declares a disk_type; POOL_DISK_TYPE_DEFAULT must name the same one');
+  assert.match(recreateSh, /^POOL_DISK_TYPE_DEFAULT=$/m,
+    'the restore baked a boot-disk type the module never declares');
+  assert.match(recreateSh, /\[ -n "\$POOL_DISK_TYPE" \] && args\+=\(--disk-type "\$POOL_DISK_TYPE"\)/,
+    '--disk-type is no longer conditional on the capture');
+  // --tags is the field substrate/flexprice/litellm-recreate.sh all omit and this pool cannot do
+  // without: node_pool.tf sets it precisely so front.tf's firewall survives a pool recreation.
+  assert.match(nodePoolTf, /tags = \[local\.observability_node_tag\]/);
+  const tag = mainTf.match(/observability_node_tag = "([^"]+)"/)[1];
+  assert.match(recreateSh, new RegExp(`POOL_TAG_DEFAULT=${tag}\\b`));
+  assert.match(recreateSh, /--tags "\$POOL_TAGS"/, 'the restore no longer passes the network tag to node-pools create');
+  assert.match(recreateSh, /tags\.items=/, 'the restore no longer verifies the tag on the RUNNING instance, which is what the firewall matches');
+  // The sizing branch. variables.tf's node_autoscaling_enabled defaults to false because this
+  // cluster's autoscaler is off, where an autoscaling block is accepted, read back as configured, and
+  // inert. The three sibling scripts pass --enable-autoscaling unconditionally; copying that here is
+  // the zero-node pool, so the flag must be gated on the captured shape and the fallback static.
+  assert.equal(varDefault('node_autoscaling_enabled'), false,
+    'the module default is a statically-sized pool; if that flips, the restore branch below must flip with it');
+  assert.match(recreateSh, /if \[ "\$POOL_AUTOSCALED" = 1 \]; then\n\s*args\+=\(--enable-autoscaling/,
+    '--enable-autoscaling is no longer gated on the captured shape, so a restore can rebuild an inert autoscaled pool at zero nodes');
+  assert.match(cleanupSh, /autoscaled: \(\(\.autoscaling\.minNodeCount \/\/ 0\) > 0\)/,
+    'the capture no longer records WHICH sizing shape the pool had');
+  // The static count lives TOP-LEVEL on a statically-sized pool (verified against the live pool
+  // 2026-12-09: config.nodeCount is absent entirely), so both the jq path and the --format field list
+  // have to name it. An omission here is invisible in the capture and costs a node on the restore.
+  assert.match(cleanupSh, /nodeCount: \(\.initialNodeCount \/\/ \.config\.initialNodeCount \/\/ \.config\.nodeCount\)/,
+    'the capture no longer reads the top-level field the static node count lives in');
+  assert.match(cleanupSh, /--format="json\(name,initialNodeCount,config,autoscaling\)"/,
+    'the describe field list no longer includes initialNodeCount, so the capture would read null');
+  assert.match(cleanupSh, /tags: \[\(\.config\.tags \/\/ \[\]\)\[\]\]/,
+    'the capture no longer records the pool network tags');
+  // The park half of the same rule, which the siblings cannot teach: --enable-autoscaling
+  // --min-nodes=0 on a pool sized by node_count, under a DISABLED autoscaler, is accepted, reads back as
+  // configured, and moves nothing — so the cleanup parks a static pool with --node-count=0 (the manual
+  // resize) and then proves the node count instead of trusting the update's exit code.
+  assert.match(cleanupSh, /POOL_AUTOSCALED_LIVE=0/, 'the park no longer reads which sizing shape is live');
+  assert.match(cleanupSh, /--format='value\(autoscaling\.minNodeCount\)'/);
+  assert.match(cleanupSh, /if \[ "\$POOL_AUTOSCALED_LIVE" = 1 \]; then\n\s*shape=\(--enable-autoscaling --min-nodes=0 --max-nodes=0\)\n\s*echo[\s\S]*?\n\s*else\n\s*shape=\(--node-count=0\)/,
+    'the park is back to the autoscaling form alone, which is inert on this cluster: the run would print "parked" over a running node');
+  assert.match(cleanupSh, /still reports \$PARKED_NODES node\(s\)/,
+    'the park result is no longer verified, so an inert update reports success');
+  // A truncated pools.json is a PRESENT, empty file (an upload interrupted mid-cp), and `[ -f ]` alone
+  // reads that as a valid snapshot: every field comes back empty, the restore uses the defaults, and it
+  // reports the snapshot's name. So the gate parses the object, not the path.
+  assert.match(recreateSh, /\[ -f "\$SNAPSHOT" \] && jq -e '\.pool\.machineType' "\$SNAPSHOT"/,
+    'the snapshot gate is back to a file-existence test, which a truncated upload passes');
+  assert.match(recreateSh, /has no captured pool config/);
+});
+
+test('the cleanup gates the two unrecoverable tiers, and refuses to orphan the front', () => {
+  // The abort gate that matters most in this repo: with no dump behind these volumes, a non-Retain PV
+  // is the fleet's whole telemetry history reachable by one node-pool delete.
+  assert.match(cleanupSh, /are NOT Retain/, 'the reclaim-policy gate left the cleanup script');
+  assert.match(cleanupSh, /--destroy-pvc needs --yes/);
+  assert.match(cleanupSh, /--release-ip needs --yes/);
+  assert.match(cleanupSh, /--backup-only takes no teardown flag/);
+  assert.match(cleanupSh, /the backup produced only/, 'the upload-count gate left the cleanup script');
+  // The release-ip ownership test. substrate-cleanup.sh deletes the first match of a NAME REGEX, which
+  // is safe there; here an operator who set var.telemetry_ilb_ip adopted an address this root does not
+  // own, and front.tf stamps fleet_dev_root=terraform-observability on the one it CREATES. So the label
+  // is the ownership test, and a regression to a bare name filter would delete a borrowed front.
+  assert.match(cleanupSh, /--format='value\(labels\.fleet_dev_root\)'/,
+    'the release-ip guard no longer checks the label that proves this root created the address');
+  assert.match(cleanupSh, /kept \$ADDRESS: it is absent or lacks/);
+  assert.doesNotMatch(cleanupSh, /--filter="name~/,
+    'a name-regex address delete is how a borrowed observability-otlp-ilb gets removed by a run that never owned it');
+  // Grafana has no volume by design; if values/kps/base.yaml ever turns persistence on, this note and
+  // the expected-claim list both have to change, and the plane's restore semantics change with them.
+  assert.equal(parsedArtifact('values/kps/base.yaml').grafana.persistence.enabled, false,
+    'Grafana now has a PVC; observability-cleanup.sh must name it in its expected claims, not call it absent');
+  assert.match(cleanupSh, /grafana: no PVC by design/);
+  // Cross-file, and the reason it is worth a test: the KPS operator names the volumeClaimTemplate
+  // "db-<statefulset>", so the claim is "<sts>-db-<sts>-0", NOT the "<sts>-db-0" the chart's own docs
+  // suggest. Verified against this fleet 2026-12-09 (all four Bound on fleet-retained). An expected-list
+  // that spells it the short way prints "no claim named X (dark or not yet installed)" over a volume that
+  // exists and holds the plane's whole history — the silent kind of wrong this file exists to catch.
+  const promSts = obsJob.match(/rollout status statefulset\/(\S+)/)[1];
+  const amCr = obsJob.match(/wait alertmanager\/(\S+)/)[1];
+  const claims = [...cleanupSh.match(/for want in ([\s\S]*?); do/)[1].matchAll(/"([^"]+)"/g)]
+    .map((m) => m[1].split('${KPS}').join(localText('kps_release_name')));
+  assert.equal(claims.length, 4, 'the expected-store claim list is not four entries');
+  assert.ok(claims.includes(`${promSts}-db-${promSts}-0`),
+    `the prometheus claim does not match the StatefulSet the CI verify step waits on (${promSts})`);
+  assert.ok(claims.includes(`alertmanager-${amCr}-db-alertmanager-${amCr}-0`),
+    `the alertmanager claim does not match the CR the CI verify step waits on (${amCr})`);
+  assert.ok(claims.includes(`storage-${localText('loki_service')}-0`)
+    && claims.includes(`storage-${localText('tempo_service')}-0`),
+    'the store claims are no longer the chart\'s "<sts>-<template>-<ordinal>" form for loki/tempo');
+  // A live run is typed-consent gated, strongest applicable word wins.
+  const gate = nodepoolWorkflow.match(/- name: Check the inputs agree[\s\S]*?\n      - name: Run/)[0];
+  for (const word of ['teardown', 'release-front', 'destroy-stores', 'restore']) {
+    assert.match(gate, new RegExp(`REQUIRED=${word.replace(/-/g, '\\-')}`), `no gate word ${word}`);
+  }
+  // destroy_pvc + release_ip together is a plane removal, which is terraform's job, not this one's.
+  assert.match(gate, /is a terraform destroy, not a pool teardown/);
 });
