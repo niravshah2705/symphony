@@ -8,12 +8,11 @@
 # home. What this root deliberately changes is listed in main.tf's
 # `fleet_config_overrides`.
 #
-# `FLEET_ROLE` is `all`, which is the shape fleet-local runs locally and the
-# default in config.ts. Under it the process serves the browser API
-# (servesBrowser), holds cluster access (holdsClusterAccess) and runs the sweeps
-# as timers; it does NOT serve the provisioner's `/internal` cluster API
-# (servesClusterApi is `role === 'cluster'`), which is why routes/internal.ts and
-# the relay are dead code here and are removed in the split's cleanup.
+# One process does everything: it serves the browser API, holds cluster access,
+# and runs the sweeps as timers. That is the shape fleet-local runs in kind
+# (fleet-local/deploy/bff/deployment.yaml), and it is the only shape this root
+# renders — the Cloud Run `edge` that used to forward helm/kubectl over an
+# `/internal` hop is gone, so there is no relay to configure and no role to pick.
 # ---------------------------------------------------------------------------
 
 locals {
@@ -114,8 +113,6 @@ resource "kubernetes_config_map_v1" "fleet_bff_config" {
     precondition {
       # A key written twice is not an error Kubernetes reports — envFrom resolves
       # the ConfigMap and the Secret independently and the winner is not defined.
-      # The Cloud Run edge refused it for the same reason
-      # (../terraform/fleet_bff_service.tf:308-315).
       condition     = length(setintersection(keys(local.fleet_config_data), local.fleet_env_secret_keys)) == 0
       error_message = "fleet_config_extra must not name a key that also lives in the fleet-bff-env Secret: envFrom resolves both sources independently and which one wins is undefined, so a credential silently shadowed by config (or the reverse) is a debugging session rather than a plan error."
     }
@@ -132,8 +129,8 @@ resource "kubernetes_deployment_v1" "fleet_bff" {
   }
 
   spec {
-    # ONE replica, deliberately. Under role=all this process shells helm directly
-    # (src/clients/k8s.ts execLocal) and renders the tenant chart; two replicas
+    # ONE replica, deliberately. This process shells helm directly
+    # (src/clients/k8s.ts run) and renders the tenant chart; two replicas
     # means two processes rendering the same tenant namespace concurrently. It is
     # not unsafe — src/db/advisory.ts fences the sweeps and
     # src/queue/onboard-lease.ts fences onboarding, which is what PR #440 added —

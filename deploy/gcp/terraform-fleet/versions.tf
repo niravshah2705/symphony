@@ -3,9 +3,9 @@
 # =============================================================================
 # fleet-local runs the control plane as a single in-cluster Deployment
 # (fleet-local/deploy/bff/deployment.yaml) that serves the browser API, holds
-# cluster access, and runs the three sweeps in one process — `FLEET_ROLE=all`,
-# the default. This root installs that same shape on the substrate cluster,
-# fronted by the Envoy Gateway and cert-manager the cluster already runs.
+# cluster access, and runs the three sweeps in one process. This root installs
+# that same shape on the substrate cluster, fronted by the Envoy Gateway and
+# cert-manager the cluster already runs.
 #
 # It replaces the Cloud Run `edge` + in-cluster `provisioner` split: the split
 # existed because putting authentication in front of an in-cluster BFF looked
@@ -18,7 +18,7 @@
 # the cluster: it reads `substrate-multitenant` (../terraform-substrate-gke)
 # through a data source, so destroying this stack can never take the substrate
 # control plane down. It also owns no Helm release — the BFF is a hand-written
-# Deployment, and the helm/kubectl it shells (src/clients/k8s.ts execLocal) are
+# Deployment, and the helm/kubectl it shells (src/clients/k8s.ts run) are
 # binaries inside its own image, not a chart this root installs.
 #
 # Initialize with a remote state bucket (never local state — same rule as

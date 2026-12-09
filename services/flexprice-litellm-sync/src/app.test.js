@@ -65,7 +65,7 @@ test('readyz is green when a complete config is present', async (t) => {
 });
 
 // An unset admin token refuses with 503 rather than falling back to anything: fleet-local/apps/
-// control-plane/src/routes/internal.ts:69-71 is the same rule for the same reason — a fallback on
+// control-plane/src/routes/usage-gate.ts:32-33 is the same rule for the same reason — a fallback on
 // the most privileged route in the service silently widens whatever credential it lands on.
 test('every admin route refuses when no token is configured', async (t) => {
   const w = await start(t, { config: config({ FLSYNC_ADMIN_TOKEN: '' }) });

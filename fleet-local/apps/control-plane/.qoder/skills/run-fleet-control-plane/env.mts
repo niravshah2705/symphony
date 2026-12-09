@@ -8,9 +8,5 @@ export function setDefaultEnv(pgPort = 55432): void {
   process.env.FLEXPRICE_API_KEY ??= 'smoke-flexprice-key';
   process.env.LANGFUSE_SECRET_KEY ??= 'sk-lf-smoke';
   process.env.CLAUDE_MEM_GUARD_SECRET ??= 'smoke-guard-secret-not-a-real-key-0123456789ab';
-  // `edge` refuses to boot without a provisioner delegate; `all` is the local single-process shape.
-  process.env.FLEET_ROLE ??= 'all';
-  // interval|job — the intuitive "timer" is a boot refusal, deliberately.
-  process.env.FLEET_SWEEP_MODE ??= 'interval';
   process.env.SWEEPER_INTERVAL_SECONDS ??= '3600';
 }

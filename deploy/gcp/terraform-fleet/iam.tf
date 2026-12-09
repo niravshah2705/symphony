@@ -20,8 +20,8 @@
 #     google_project_iam_member cannot reach across projects, so a
 #     secrets_firestore_project that names a different one needs the same binding
 #     made THERE by hand (the kind stack's adlc-9e72f is exactly that case).
-#     ../terraform/fleet_bff_service.tf:436-447 recorded this; it is not a
-#     limitation this root can route around.
+#     Cross-project grants are out of reach for this root by construction, not by
+#     an omission it could route around.
 #   * NO logging.logWriter / monitoring.metricWriter / telemetry.writer. The BFF
 #     pushes its own OTLP to the in-cluster collector, which is where the
 #     observability root's identity does the Cloud Trace export. A second writer

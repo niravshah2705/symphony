@@ -141,18 +141,20 @@ envVars:
   # the decision stream looks right per org, then enforce.
   USAGE_GUARDRAIL_MODE: "shadow"
   # The usage API: GET <base>/internal/usage-gate/<orgId>, served by the in-cluster control
-  # plane. fleet-bff is the name that resolves on BOTH shapes: kind installs Deployment/
+  # plane. fleet-bff is the name that resolves on both installers: kind deploys Deployment/
   # fleet-bff (scripts/50-bff-spa.sh) and terraform-fleet installs the same name and port
-  # (workload.tf), both in role `all`. The route is therefore mounted under a role predicate
-  # of its own (apps/control-plane/src/roles.ts, servesUsageGate) rather than the cluster-API
-  # one: `fleet-provisioner` would have been the honest name only on the split shape, which
-  # step 55 makes opt-in and no terraform root applies — so the URL would 404 on every stack
-  # that exists today, and a shadow-mode gate that cannot reach its API looks identical to a
-  # gate that finds every org solvent.
+  # (workload.tf). Phase 3 removed the split that made this a naming question — there is one
+  # process, and server.ts registers the gate on its unconditional path, so no role can be
+  # mis-set here. `fleet-provisioner` was the other candidate and is now nothing at all: its
+  # manifests were the delegated half of the edge. A URL that resolves to no Deployment fails as
+  # a shadow-mode gate that cannot reach its API, which looks identical to a gate that finds
+  # every org solvent.
   USAGE_GUARDRAIL_API_URL: "http://fleet-bff.fleet-system.svc.cluster.local:8080"
-  # A FILE, not an env var, and deliberately NOT FLEET_PROVISIONER_TOKEN — that token also
-  # opens /internal/cluster/exec, which runs kubectl and helm (routes/internal.ts), and
-  # this credential is reachable from the pod every model call in the fleet crosses. The
+  # A FILE, not an env var, and its own secret: this credential is reachable from the pod every
+  # model call in the fleet crosses, so it must never be the one that can mutate the cluster. It
+  # used to say so by naming FLEET_PROVISIONER_TOKEN, the bearer that opened /internal/cluster/exec
+  # and ran kubectl and helm; that route retired with the hosted fleet edge and the separation is
+  # still the point. The
   # usage gate has its own secret (FLEET_USAGE_GATE_TOKEN on the server, the same value in
   # Secret/litellm-usage-gate on this side) and its own route. The volume below declares it
   # `optional`, which is what makes shipping the mount safe: a cluster where nobody minted

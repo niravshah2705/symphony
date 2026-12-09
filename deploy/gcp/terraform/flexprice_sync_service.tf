@@ -104,11 +104,12 @@ resource "google_cloud_run_v2_job" "flexprice_sync" {
         for name in ["FLEET_DATABASE_URL", "LITELLM_MASTER_KEY", "FLEXPRICE_API_KEY"] :
         contains(keys(var.flexprice_sync_secret_ids), name)
       ])
-      error_message = "flexprice_sync_secret_ids must carry FLEET_DATABASE_URL, LITELLM_MASTER_KEY and FLEXPRICE_API_KEY — point them at the existing entries the fleet BFF already mounts rather than minting copies."
+      error_message = "flexprice_sync_secret_ids must carry FLEET_DATABASE_URL, LITELLM_MASTER_KEY and FLEXPRICE_API_KEY — point them at the containers the app root already seeds rather than minting copies."
     }
     precondition {
       # Both the DB and LiteLLM are in-cluster addresses; without the VPC the pass reads nothing
-      # and (by design) writes nothing. Same check fleet_bff_service.tf makes for the same reason.
+      # and (by design) writes nothing. The destination is why this Job is VPC-connected when the
+      # rest of its arguments could be read from anywhere.
       condition     = var.vpc_network != "" && var.vpc_subnet != ""
       error_message = "flexprice_sync_enabled requires vpc_network and vpc_subnet: a task with no vpc_access cannot reach the internal fronts or the shared-stores Postgres, and its failure looks like a healthy pass that found nothing to do."
     }

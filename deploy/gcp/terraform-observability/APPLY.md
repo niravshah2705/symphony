@@ -519,8 +519,8 @@ or `Certificate` naming langfuse anywhere in `deploy/gcp`, and `langfuse.tf` cre
 own. The console is reached by `kubectl port-forward`, the same posture as the local install. Consequences
 to accept before turning the flag on:
 
-- only in-cluster workloads can use it. The fleet edge on Cloud Run cannot dial a ClusterIP, so it keeps
-  the hosted `LANGFUSE_HOST` until the Cloud Run half of the BFF is gone (see the fleet-BFF plan).
+- only in-cluster workloads can use it. The fleet BFF is one (`deploy/gcp/terraform-fleet`), so it can
+  be pointed here; the Cloud Run services cannot dial a ClusterIP and keep the hosted `LANGFUSE_HOST`.
 - an in-cluster consumer needs `var.langfuse_base_url` in `../terraform` set from
   `terraform output -raw langfuse_public_base_url`, and `var.langfuse_host` in `../terraform-litellm`
   moves with it. Those two addresses are one decision; §5 of the parity doc says so, and a run that

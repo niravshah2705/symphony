@@ -9,8 +9,8 @@ import { config } from '../config.ts';
 // eventual writeHead().
 //
 // This is the cross-origin transport for the platform workspace page (a native public/ view
-// calling the edge on *.run.app). Transport is Bearer-only, so there is deliberately NO
-// Access-Control-Allow-Credentials: the caller never relies on the third-party cookie.
+// dialing this BFF at its own hostname). Transport is Bearer-only, so there is deliberately NO
+// Access-Control-Allow-Credentials: the caller never relies on a cookie.
 
 const ALLOW_HEADERS = 'Authorization, Content-Type, Accept, Last-Event-ID';
 const ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
@@ -28,7 +28,7 @@ function applyCors(reply: FastifyReply, origin: string): void {
 
 export function registerCors(app: FastifyInstance): void {
   // Empty allowlist ⇒ strictly same-origin, exactly as before this feature. Register nothing,
-  // so role=all / kind is byte-identical (no wildcard OPTIONS route, no Vary header).
+  // so a kind/local run is byte-identical (no wildcard OPTIONS route, no Vary header).
   if (config.allowedOrigins.length === 0) return;
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {

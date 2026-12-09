@@ -136,16 +136,18 @@ envVars:
   USAGE_GUARDRAIL_ENABLED: "false"
   USAGE_GUARDRAIL_MODE: "shadow"
   # fleet-bff, in fleet-system, is the control plane terraform-fleet actually installs
-  # (workload.tf: one Deployment, one Service on 8080, FLEET_ROLE = "all"), so this name
-  # resolves on the same terms it does on kind. `fleet-provisioner` would not: no root in
-  # deploy/gcp applies fleet-local/deploy/bff/provisioner-deployment.yaml, even though
-  # terraform-substrate-gke carves a front for it. The route is mounted for role `all` by
-  # apps/control-plane/src/roles.ts (servesUsageGate), which is the other half of why this
-  # URL works — before that, `all` refused every /internal path.
+  # (workload.tf: one Deployment, one Service on 8080), so this name resolves on the same terms
+  # it does on kind. Not `fleet-provisioner`: that Deployment and its Service were the delegated
+  # half of the hosted fleet edge, and both manifests went with it in Phase 3, so the name has no
+  # object behind it anywhere — whereas before it had one no installer applied. There is one
+  # process now, and server.ts registers the gate on its unconditional path: the half that used to
+  # be "for role `all`" is just "always".
   USAGE_GUARDRAIL_API_URL: "http://fleet-bff.fleet-system.svc.cluster.local:8080"
-  # A file, and its own secret — never FLEET_PROVISIONER_TOKEN, which also opens
-  # /internal/cluster/exec (kubectl/helm) on the same process. Declared `optional` below so
-  # an unminted token is a 401 and a `unknown` state, not a pod stuck in ContainerCreating.
+  # A file, and its own secret. It was named against FLEET_PROVISIONER_TOKEN, the bearer that
+  # opened /internal/cluster/exec (kubectl/helm) on the same process; that route retired with the
+  # hosted edge, and the rule stays: this credential is reachable from the pod every model call
+  # crosses, so it never shares a secret with a cluster-mutating one. Declared `optional` below so
+  # an unminted token is a 401 and an `unknown` state, not a pod stuck in ContainerCreating.
   # Full reasoning in fleet-local/deploy/litellm/values-base.yaml.
   USAGE_GUARDRAIL_API_TOKEN_FILE: "/var/run/fleet/usage-gate/token"
   USAGE_GUARDRAIL_TIMEOUT_MS: "400"

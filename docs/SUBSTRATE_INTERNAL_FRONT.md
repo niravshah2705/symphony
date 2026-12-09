@@ -18,9 +18,11 @@ Five decisions moved between that record and the code. Each is stated with what 
 | Step 2 covers the gateway and the orchestrator | **three** callers join the VPC: orchestrator, provisioner, admin | provisioner is the workload that most needs `SUBSTRATE_URL` (its `substrate.atespace` step answers every action SKIPPED without it) and admin lists per-org actors. `substrate_vpc_egress_enabled` in the app root gates all three; the orchestrator gets a union local because it also pushes OTLP. |
 | `substrate_control_plane_public` flips false as part of this | it **stays true** on this deployment (the repo variable), and the module default stays false | nothing in this repo can serve the control plane from inside the cluster instead: `Service api` is headless, serves TLS, has no `BackendTLSPolicy`, and Cloud Run cannot dial a ClusterIP. Flipping it would have removed the only working path. What *was* wrong and is fixed here is the coupling: the token-minting Role/RoleBinding were gated on that flag, so turning the route off deleted the grant underneath a Job that still ran. It is now gated on the front alone (`local.substrate_token_minter_enabled`). |
 
-Two things the doc left open are now closed: the front host is **21** (`16/17/19/20` belong to
-`var.internal_fronts`, `18` is unclaimed and deliberately skipped, and a `precondition` refuses a
-collision with that map), and no Cloud DNS permission is needed at all — the root creates no zone,
+Two things the doc left open are now closed: the front host is **21**, which is the number the design
+chose and keeps — the `16/17/19/20` its notes reserved for the hosted edge's fronts went with that
+edge, but renumbering onto a now-free host would change an address the docs, the tfvars example and any
+test client already name, on a resource whose address field is immutable — and no Cloud DNS
+permission is needed at all: the root creates no zone,
 so `bootstrap.sh` grants no `roles/dns.admin` and the deployer's address role stays
 permission-scoped rather than name-scoped.
 
@@ -161,7 +163,7 @@ all of them.
 | No Cloud DNS zone holds the domain | `gcloud dns managed-zones list --project adlc-9e72f` → **0 items**. `dig +short NS archagentix.com` → `ns1.bmctech.in`, `ns2.bmctech.in`; SOA `web.bmcgroup.in`. `dig +short A substrate.archagentix.com` → `34.14.188.214`. |
 | Workload Identity is off | `gcloud container clusters describe substrate-multitenant --zone asia-south1-a --format 'value(config.workloadIdentityConfig)'` → empty. `kubectl -n cert-manager get sa cert-manager -o jsonpath='{.metadata.annotations}'` → only Helm ownership annotations, no `iam.gke.io/gcp-service-account`. Nodes run `…-compute@developer.gserviceaccount.com` with the full cloud-platform scope. |
 | Both ACME issuers are HTTP-01, welded to this Gateway | `helm_components.tf:103-145` renders `letsencrypt-staging` and `letsencrypt-prod` with `solvers[0].http01.gatewayHTTPRoute.parentRefs` from `local.acme_solver_parent_refs` (`substrate.tf:55-62`), which names `substrate-ingress`. Live: `kubectl get clusterissuer letsencrypt-prod -o jsonpath='{.spec.acme.solvers}'` returns exactly that one http01 solver. |
-| No internal front exists yet | `gcloud compute addresses list --filter 'name~fleet-front'` → empty; `kubectl get svc -A | grep -i internal` → empty. So `internal_fronts_enabled` and `internal_dns_enabled` are both still false here. |
+| No internal front for the substrate exists yet | `gcloud compute addresses list --filter 'name~substrate'` → the one EXTERNAL `substrate-ip`; `kubectl get svc -A | grep -i internal` → nothing for `ate-system`. The cluster's only internal L4 front is the telemetry one (`terraform-observability/front.tf`). |
 
 ## What is already fine
 
@@ -173,44 +175,50 @@ Three things that look like they need work and do not:
   the node tag) and its `-deny` sibling are already there. Caveat worth checking rather than assuming: the
   front uses NEGs (`cloud.google.com/neg` and `cloud.google.com/l4-rbs: enabled` on the Service), so the
   backend target is a pod port; Step 0 below is what proves the port is allowed, not this bullet.
-- **Address space.** `local.front_ip_carve` is `10.10.0.0/24` (`network.tf:77`, derived from
-  `var.subnet_primary_cidr` = `10.10.0.0/20`), and **the whole /24 is free**: no reserved addresses in
-  `10.10.0.0/24`, no instances holding `10.10.0.x` — all five nodes sit at `10.10.15.195-199`.
+- **Address space.** The subnet's **primary** range is `10.10.0.0/20`
+  (`var.subnet_primary_cidr`), and **the whole `10.10.0.0/24` is free**: no reserved addresses in
+  it, no instances holding `10.10.0.x` — all five nodes sit at `10.10.15.195-199`.
 - **Routing.** `default-route-r-239a4763dc692884` is the local route for `10.10.0.0/20`; the VPC is
   `default` (auto mode) and `substrate-subnet` is `purpose=PRIVATE` in `asia-south1`, which is the region
   Cloud Run is running in — a regional ILB and a same-region DVE source range line up.
 
 ## Reuse the existing internal-front pattern
 
-`deploy/gcp/terraform-substrate-gke/internal_fronts.tf` is already the house style for exactly this, and
-this doc deliberately does not invent a fifth way. Copy its decisions, not just its syntax:
+`deploy/gcp/terraform-observability/front.tf` is the in-repo precedent for exactly this, and
+this doc deliberately does not invent a fifth way. (The other two files this section used to
+cite — `terraform-substrate-gke/internal_fronts.tf` and `terraform-flexprice/internal_fronts.tf`
+— were deleted with the hosted fleet edge they were built for; the rules below are restated here
+so the precedent does not depend on them.) Copy the surviving decisions, not just the syntax:
 
-- `purpose = "SHARED_LOADBALANCER_VIP"` — an L4 ILB forwarding rule **refuses** a plain internal address
-  (`internal_fronts.tf:51-55`).
-- VIPs from `.16` up, because GCP keeps `.0-.1`, the network, the gateway, the broadcast, and reserves
-  `.2-.15` for the internal LB's own machinery (`:68-71`).
-- The same NAME-on-annotation / VALUE-on-`loadBalancerIP` asymmetry, for the same reason (`:117-121`).
-- `cloud.google.com/load-balancer-type: "Internal"` **and**
-  `networking.gke.io/load-balancer-mode: "Regional"` (`:115-116`).
+- `purpose = "SHARED_LOADBALANCER_VIP"` — an L4 ILB forwarding rule **refuses** a plain internal
+  address, and the rejection names the subnet rather than the field
+  (`terraform-observability/front.tf:56-59`).
+- VIPs from the subnet's primary range, high in the /24, because GCP keeps `.0-.1`, the network,
+  the gateway and the broadcast, and reserves the low addresses for the internal LB's own
+  machinery. The deleted substrate fronts claimed `.16-.20`; that map is gone, so the hosts are
+  free now — but the address is still chosen once and referenced by name everywhere.
+- The same NAME-on-annotation / VALUE-on-`loadBalancerIP` asymmetry, for the same reason
+  (`front.tf:82-90`: the annotation wants the address's resource NAME, the spec field wants its value).
+- `cloud.google.com/load-balancer-type: "Internal"`, plus the regional mode the GKE controller
+  wants when the cluster is regional.
 - **No** `networking.gke.io/internal-load-balancer-allow-global-access`, not even set to `"false"` —
-  global access would advertise the VIP to anything peered or attached to the VPC (`:123-128`).
-- The front is a second Service, never a conversion of the workload's own (`:20-23`). This doc is about
+  global access would advertise the VIP to anything peered or attached to the VPC.
+- The front is a second Service, never a conversion of the workload's own. This doc is about
   converting, which is *not* a contradiction: the object being converted is one Terraform already owns
   end-to-end (`substrate.tf:344-388`), not a chart-owned Service that in-cluster callers depend on.
 
-**Host to take: 21.** The `var.internal_fronts` defaults already claim `.16` (provisioner), `.17`
-(litellm), `.19` (otel-collector), `.20` (prometheus) — `variables.tf:123-140` — and `.18` is left unused
-by that map for a reason nobody recorded in the file. The map's own rule is "a new front gets the next free
-host and no existing entry is ever renumbered" (`variables.tf:102-105`), so `.21` it is, plus a precondition
-that it does not collide with `values(local.internal_front_addresses)`. That precondition is the point: if
-someone later adds a map entry at host 21, the plan must fail loudly rather than create two fronts on one
-VIP.
+**Host to take: 21.** `.16-.20` were the deleted map's, and nothing in this repo reserves hosts in
+the primary /24 any more; `.21` is taken here because it is the first address above every range GCP
+itself pins (`.0-.15`), and the reservation should say so in the resource's own description. A
+precondition that the chosen address is not claimed by another front in the same subnet is the point:
+if someone later stands a front on the same VIP, the plan must fail loudly rather than bind two
+Services to one address.
 
-Note this front is **not** a `var.internal_fronts` map entry. The map clones an existing ClusterIP Service
-by selector; the Envoy data plane's Service is created and owned by Envoy Gateway from the `EnvoyProxy`
-CRD, so the change lands in `substrate_envoy_proxy` instead. The map's headless/ExternalName guards
-(`internal_fronts.tf:156-175`) do not apply, but its `external_traffic_policy = "Cluster"` choice does not
-apply either — keep `Local`, which is what the front runs today and what preserves the caller's real IP.
+Note this front is **not** a map entry that clones an existing ClusterIP Service. The Envoy data
+plane's Service is created and owned by Envoy Gateway from the `EnvoyProxy` CRD, so the change lands
+in `substrate_envoy_proxy` instead. The headless/ExternalName guards the deleted map carried do not
+apply, and neither does its `external_traffic_policy = "Cluster"` choice — keep `Local`, which is what
+the front runs today and what preserves the caller's real IP.
 
 ## DNS-01, and the two things it costs
 
@@ -260,8 +268,9 @@ DNS-01 is the right validation for an unreachable front, and it has two costs th
    place cluster-wide, so Workload Identity was available and a solver could have been bound to
    `roles/dns.admin` on one zone with no key in state. It does not matter: with DNS configuration out of
    scope there is no zone to write into, so there is no solver, no grant, and no identity
-   (`deploy/gcp/bootstrap.sh` grants no `roles/dns.admin`, and `dns.googleapis.com` stays gated on
-   `var.internal_dns_enabled` alone). Cost 1 was the deeper problem anyway — Workload Identity makes a
+   (`deploy/gcp/bootstrap.sh` grants no `roles/dns.admin`, and `dns.googleapis.com` is enabled by no
+   root here any more — the private zone that needed it went with the hosted fleet edge). Cost 1 was
+   the deeper problem anyway — Workload Identity makes a
    solver able to *write* a zone, not able to *be asked* by Let's Encrypt, so the NS delegation at
    `bmctech.in` would have stayed a manual prerequisite no apply could satisfy. Both costs collapse into
    one manual step now: the operator supplies a certificate for the hostname.
@@ -280,15 +289,15 @@ one for clients in the bound network, and the record at bmctech.in is left alone
 Do **not** create the private zone as `archagentix.com.`. Cloud DNS private zones are authoritative for
 their entire suffix inside the bound network, so an apex private zone would swallow every other
 `*.archagentix.com` name for every VPC client and answer NXDOMAIN for names that only exist in the public
-zone — `app.archagentix.com`, the platform origin that `fleet_bff_allowed_origins` expects, and anything the
+zone — `app.archagentix.com`, the platform origin that terraform-fleet's `allowed_origins` expects, and anything the
 actor egress path resolves. One label, one record, no collateral.
 
-This is deliberately **not** the existing `fleet_internal` zone: `network.tf:100-113` publishes
-`var.internal_dns_suffix`, whose default is `fleet.internal.` and whose validation requires the trailing
-dot (`variables.tf:71-85`). Reusing it would rename every consumer URL for no benefit. The comment at
-`network.tf:91-95` states the failure mode that both zones exist to avoid: a Cloud Run instance on DVE asks
-`169.254.169.164`, knows nothing about `*.svc.cluster.local`, and "the edge's first cluster call fails with
-SERVFAIL on a plan that succeeded".
+There is no private zone to reuse here. The one this repo had — `fleet-internal`, publishing
+`fleet.internal.` into the bound network from `terraform-substrate-gke/network.tf` — was deleted with the
+hosted fleet edge, because the only consumer of `*.fleet.internal` was that edge. So this zone is new, and
+it is deliberately a *different* suffix from a cluster-internal name: a Cloud Run instance on DVE asks
+`169.254.169.164`, knows nothing about `*.svc.cluster.local`, and the failure this shape avoids is the
+first cluster call returning SERVFAIL on a plan that succeeded.
 
 ## Why this is two applies, not one
 
@@ -341,17 +350,18 @@ In `deploy/gcp/terraform-substrate-gke/`:
   decision, so the next apply *is* the cutover; see "As implemented" above. `substrate_front_host` (number,
   default **21**) landed as planned. ~~`substrate_acme_zone` (name of the public challenge zone)~~ — not
   taken; `substrate_front_dns_tls_ready` is the variable that replaced both it and `substrate_acme_delegated`.
-- `substrate.tf`: `google_compute_address.substrate_ip_internal`, mirroring `internal_fronts.tf:55-87` —
+- `substrate.tf`: `google_compute_address.substrate_ip_internal`, mirroring
+  `terraform-observability/front.tf:50-62` (the internal address this repo still provisions) —
   `subnetwork = google_compute_subnetwork.subnet.name`, `address_type = "INTERNAL"`,
-  `purpose = "SHARED_LOADBALANCER_VIP"`, `address = cidrhost(local.front_ip_carve,
-  var.substrate_front_host)` — with preconditions for `host >= 16 && host <= 254` and non-collision against
-  `values(local.internal_front_addresses)`.
+  `purpose = "SHARED_LOADBALANCER_VIP"`, `address = cidrhost(var.subnet_primary_cidr,
+  var.substrate_front_host)` — with preconditions for `host >= 16 && host <= 254` and for the
+  chosen address not being the one the telemetry front pins.
 - `substrate.tf`, `substrate_envoy_proxy`: select the address by `substrate_front_internal`, and when
   internal add the `Internal` + `Regional` annotations. Keep one
   `networking.gke.io/load-balancer-ip-addresses` line and keep it fed the **name**.
 - `network.tf`: ~~the one-label private zone + `@ A` record, `force_destroy = true`~~ — **not taken.** No
   zone and no record are created for the front; the operator resolves the name, and the one-label warning
-  above is written for whoever does. `dns.googleapis.com` therefore stays gated on `var.internal_dns_enabled`.
+  above is written for whoever does. `dns.googleapis.com` therefore leaves the root's API list with them.
 - ~~new `dns01.tf`: public challenge zone, `cert-manager-dns01` SA, `roles/dns.admin` on that zone, the key
   Secret in `cert-manager`, and a **new** `ClusterIssuer letsencrypt-dns01` with
   `solvers[0].clouddns { project, hostedZoneName }`~~ — **not taken**, for the same reason: no zone means no
@@ -481,12 +491,15 @@ address, not on the rollback, so flipping `substrate_front_internal=false` alone
 > nothing in this repo provisions an internal LB for it (every front here is a public
 > `type: LoadBalancer` with a public static IP)
 
-That is no longer true as a general statement: `internal_fronts.tf` provisions internal L4 fronts
-(SHARED_LOADBALANCER_VIP + `load-balancer-type: Internal` + a `fleet.internal.` record), and
-`terraform-observability/front.tf` and `terraform-flexprice/internal_fronts.tf` do the same. It remains true
-that no internal front exists **on this deployment** and that none fronts `api:443`. The distinction matters
-because the sentence currently reads as "the capability does not exist," which is exactly how a dark module
-stays dark. This doc PR fixes the sentence and links here; the substance of pending 2 is unchanged.
+That is not true as a general statement: `terraform-observability/front.tf` provisions an internal L4
+front (SHARED_LOADBALANCER_VIP + `load-balancer-type: Internal` + a reserved address in the subnet's
+primary range), which is the pattern this doc copies. The two `internal_fronts.tf` files that used to
+sit beside it — in `terraform-substrate-gke` and `terraform-flexprice`, with the `fleet.internal.` zone
+they published into — were deleted with the hosted fleet edge, the only thing that dialed them. It
+remains true that no internal front exists **on this deployment** and that none fronts `api:443`. The
+distinction matters because the sentence currently reads as "the capability does not exist," which is
+exactly how a dark module stays dark. This doc PR fixes the sentence and links here; the substance of
+pending 2 is unchanged.
 
 `docs/SUBSTRATE_INTEGRATION.md:793-800` is also stale, in the useful direction. It states the front is
 "applied but **not yet serving**": that the A record "still resolves to the previous box's address

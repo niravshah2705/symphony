@@ -680,109 +680,56 @@ expecting a control plane.
 The CI contract is
 [`deploy/gcp/gateway-vpc-egress.test.js`](../deploy/gcp/gateway-vpc-egress.test.js).
 
-## Hosted fleet edge (`fleet_bff_service.tf`)
+## Fleet control plane (`terraform-fleet`)
 
-The Fleet page (`public/js/views/fleet.js`) talks to the fleet control-plane BFF running on
-Cloud Run as `role=edge` — its own origin, cross-origin from the platform SPA, authenticated
-with the signed-in user's Firebase ID token. Terraform keeps it dark: `fleet_bff_enabled` is
-false, so every resource in the file plans to zero diff.
+The Fleet page (`public/js/views/fleet.js`) talks to the fleet BFF, which runs
+**in-cluster** as one Deployment in `fleet-system` on the substrate cluster,
+fronted by the cluster's Envoy Gateway at `var.ingress_hostname`. It is not a
+Cloud Run service: the earlier `edge` + in-cluster `provisioner` split — a Cloud
+Run front relaying helm/kubectl and the A2A turn over an `/internal` hop, with
+`*.fleet.internal` L4 fronts standing behind it — is removed, along with both
+`internal_fronts.tf` roots and the `fleet_bff_*` variables in `deploy/gcp/terraform`.
+The BFF verifies Google and Firebase ID tokens itself
+(`fleet-local/apps/control-plane/src/auth/plugin.ts`), so there is no reason to
+keep the browser-facing half off the cluster, and as an in-cluster client it dials
+ClusterIP names directly: LiteLLM, FlexPrice, the telemetry collector and
+Prometheus are addressed by `<svc>.<ns>.svc.cluster.local`, not by a front.
 
-Step 1 is part of `deploy/gcp/bootstrap.sh` (sections 6b + 7): it derives the origin from the
-project number and region, and the CORS array from `SPA_ORIGIN` + `FIREBASE_CUSTOM_DOMAIN`,
-then stages everything with `FLEET_BFF_ENABLED=false`, including step 2 written as false. What it
-does not write is `FLEET_BFF_URLS`: every value there is an address the script cannot observe.
-To do step 1 by hand instead:
+The root is dark by default (`fleet_enabled = false` renders zero resources), and
+[`terraform-fleet/APPLY.md`](../deploy/gcp/terraform-fleet/APPLY.md) is the runbook
+for turning it on — the sequence, the two Secret Manager containers it owns, the
+out-of-band seeding, DNS-then-certificate ordering, and what to verify. No CI job
+applies it: unlike substrate/flexprice/litellm/observability, this root has no
+reconcile job. Its inputs come from
+[`terraform.tfvars.example`](../deploy/gcp/terraform-fleet/terraform.tfvars.example),
+copied to a local `fleet.tfvars` (never committed — it names a private image
+reference and a Langfuse key), and the full set with defaults is in
+[`variables.tf`](../deploy/gcp/terraform-fleet/variables.tf). A plan refuses an
+enabled stack that is missing a value the root cannot default — hostname, Google
+client id, auth project, CORS allowlist, Langfuse host/key pair, image reference,
+and any ConfigMap key that collides with a Secret key — and each precondition in
+`workload.tf` names its own fix.
 
-```bash
-# 1. Stage the inputs. None of these creates anything while FLEET_BFF_ENABLED stays false.
-gh variable set FLEET_BFF_ENABLED            --body "false"   # flip last
-gh variable set FLEET_BFF_PUBLIC_ORIGIN      --body "https://fleet-bff-819642330335.asia-south1.run.app"  # <name>-<project-number>.<region>.run.app
-gh variable set FLEET_BFF_ALLOWED_ORIGINS    --body '["https://platform.archagentix.com","https://adlc-9e72f.web.app"]'
-gh variable set FLEET_BFF_AUTH_PROJECT_ID    --body "adlc-9e72f"          # the Firebase web project
-gh variable set FLEET_BFF_GOOGLE_CLIENT_ID   --body "<OAuth web client id>" # == google-one-tap-client-id
-gh variable set VPC_NETWORK                  --body "default"
-gh variable set VPC_SUBNET                   --body "substrate-subnet"
-gh variable set FLEET_BFF_URLS               --body '{"FLEET_PROVISIONER_URL":"http://provisioner.fleet.internal:8080","LITELLM_URL":"http://litellm.fleet.internal:4000","PROMETHEUS_URL":"http://prometheus.fleet.internal:9090","OTEL_EXPORTER_OTLP_ENDPOINT":"http://otel-collector.fleet.internal:4318","FLEXPRICE_API_URL":"http://flexprice-api.fleet.internal"}'
-# Optional: FLEET_BFF_SERVICE_NAME (fleet-bff), FLEET_BFF_CONFIG, FLEET_BFF_SECRET_IDS,
-# FLEET_BFF_SWEEP_SCHEDULES, FLEET_BFF_SECRETS_FIRESTORE_PROJECT.
-
-# 2. The fronts the edge dials. Both roots need the same pair of switches, and the DNS facts
-#    are module defaults (zone fleet-internal, suffix fleet.internal.). bootstrap.sh stages
-#    both as false — same as the roots' own defaults, so the switch is visible in the repo
-#    instead of absent from it. Flip them here, not earlier: each front is an L4 internal
-#    load balancer plus a reserved VIP, and the DNS half is a private zone on the VPC.
-#    A repo-variable change does not select those jobs by itself — the path filters only see
-#    terraform edits — so run them explicitly after setting the switches:
-#      gh workflow run deploy.yml -f gke_reconcile=true -f flexprice_reconcile=true
-gh variable set INTERNAL_FRONTS_ENABLED      --body "false"   # flip to true with the inventory below checked
-gh variable set INTERNAL_DNS_ENABLED         --body "false"   # flip to true together with the fronts
-
-# 3. The DSN. Terraform creates the secret ids from fleet_bff_secret_ids but never a version,
-#    and the pre-apply gate refuses to roll an edge that mounts an empty one.
-gcloud secrets create fleet-database-url --project "$PROJECT_ID" \
-  --data-file=- <<< "postgres://fleet_control:<pw>@10.10.0.65:5432/fleet_control"
-```
-
-The `*.fleet.internal` URLs in step 1 are not free-form: the label is a key of the owning root's
-`internal_fronts` map (`provisioner`, `litellm`, `otel-collector`, `prometheus` in
-`terraform-substrate-gke/variables.tf`; `flexprice-api`, `flexprice-postgres` in
-`terraform-flexprice/variables.tf`), and a front **clones the live Service's port list**, so the
-port in the URL must be the port that Service publishes — `flexprice-api` publishes `80 → http`,
-which is why its URL carries no `:8080`. A front whose Service is absent makes the
-`data.kubernetes_service_v1` read fail at plan, so check the inventory before flipping step 2 on:
+The one repository variable CI reads is the front's host, staged by
+`deploy/gcp/bootstrap.sh` section 7:
 
 ```bash
-kubectl get svc -A | grep -E 'fleet-provisioner|litellm|opentelemetry-collector|prometheus|flexprice-api'
+gh variable set FLEET_INGRESS_HOSTNAME --body "fleet.archagentix.com"  # empty = no front, cluster-internal only
 ```
 
-On `adlc-9e72f` that grep returns `litellm/litellm` and `flexprice/flexprice-api` only. The
-provisioner is a Cloud Run service here (`provisioner.tf:201`, gated on `provisioner_enabled`,
-which defaults false and no workflow passes it) and the telemetry stack is kube-prometheus-stack
-in `telemetry/` (`fleet-kps-prometheus`), so the `fleet-system` and `otel-system` Namespaces the
-default map names were never created — those entries describe the fleet-local kind shape.
-`deploy.yml` passes the two booleans but no `internal_fronts` override, so turning the fronts on
-as-is plans that default map and fails on the absent Services. Either deploy what the map names,
-pass `internal_fronts` the same way the booleans are passed, or point
-`FLEET_PROVISIONER_URL`/`PROMETHEUS_URL`/`OTEL_EXPORTER_OTLP_ENDPOINT` at the addresses that do
-exist (Cloud Run URIs for the former, no front for the latter two) and drop those keys from the
-map.
+It must be the same hostname `fleet.tfvars` gives `ingress_hostname`. The SPA build
+step turns it into `window.__FLEET_BFF__ = https://<that host>`, empty when it is
+not set; an empty value renders the Fleet page as "not configured for this
+deployment" and issues no request, and the tracked default in `public/config.js`
+stays empty. Because one name feeds both the Gateway and the SPA, the browser's
+target and the BFF's `PUBLIC_ORIGIN` cannot drift apart — which is the failure
+where facade links are built against one host while the cookie and CORS were
+configured for another.
 
-What `fleet_bff_enabled=true` refuses to plan without, in `fleet_bff_service.tf`'s own
-preconditions:
-
-| Missing input | Refusal |
-|---|---|
-| `FLEET_BFF_URLS.FLEET_PROVISIONER_URL` | role=edge boots and serves the org list, then dies mid-onboarding with no delegate |
-| `fleet_bff_secret_ids` lacking `FLEET_DATABASE_URL` | `config.ts` requires the DSN at boot |
-| `FLEET_BFF_PUBLIC_ORIGIN` / `_GOOGLE_CLIENT_ID` | empty origin silently mints `app.fleet.dev` links; empty client id makes `config.ts` refuse to boot |
-| `FLEET_BFF_AUTH_PROJECT_ID` | the edge stays Google-only and 401s every call from the platform page |
-| `FLEET_BFF_ALLOWED_ORIGINS` | `src/http/cors.ts` registers no CORS, so the preflight fails before any API call |
-| `VPC_NETWORK` / `VPC_SUBNET` | no `vpc_access` block: the service renders fine and fails every cluster call |
-| fronts or DNS disabled | nothing resolves `*.fleet.internal`, which reads as a connection error that never names the VPC |
-
-Two things this file does **not** do:
-
-- **It does not map a domain.** The edge is addressed by its Cloud Run URL —
-  `https://<fleet_bff_service_name>-<project-number>.<region>.run.app`. That string is exactly
-  what the SPA step derives for `window.__FLEET_BFF__`, so state it again in
-  `FLEET_BFF_PUBLIC_ORIGIN` rather than inventing a second one: the browser's target and the
-  origin the BFF builds facade links against then cannot drift apart. A friendly host
-  (`fleet.archagentix.com`) would need a `google_cloud_run_domain_mapping` plus the DNS
-  verification record plus `PUBLIC_ORIGIN` and the OAuth client's origin moved together, and
-  this repo creates no Cloud Run mappings at all — the only custom domains terraform owns are
-  Firebase Hosting ones (`firebase.tf`). Treat that as its own change if you want it.
-- **It does not build the image on demand.** CI publishes `ai-fleet/fleet-bff` tagged by commit
-  and passes `fleet_bff_image_tag` only when the row moved, so the first enabled deploy pulls
-  whatever tag the run's SHA produced.
-
-`FLEET_BFF_ENABLED` is read by the SPA step too: the generated `public/config.js` carries
-`window.__FLEET_BFF__` as `https://<name>-<project-number>.<region>.run.app` when true, empty
-otherwise. An empty value is what renders the Fleet page as "not configured for this
-deployment" and issues no request. The tracked default in `public/config.js` stays empty.
-
-The CI contract is
-[`deploy/gcp/fleet-bff-cloud-run.test.js`](../deploy/gcp/fleet-bff-cloud-run.test.js), with the
-front half in [`deploy/gcp/internal-fronts.test.js`](../deploy/gcp/internal-fronts.test.js).
+The CI contract for the root is
+[`deploy/gcp/fleet-gke-infra.test.js`](../deploy/gcp/fleet-gke-infra.test.js), and
+the SPA-config parity across the three deploy paths is held by
+[`deploy/gcp/analytics-config.test.js`](../deploy/gcp/analytics-config.test.js).
 
 ## Telemetry producers on the same VPC (`billing_service.tf`, `pipeline.tf`)
 
