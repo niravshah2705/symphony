@@ -76,9 +76,16 @@ already live — one release reconciles the whole set of scrape definitions and 
 destroy of the plane cannot leave orphan monitors pointing at a deleted collector.
 
 All three selectors (`serviceMonitorSelector`, `podMonitorSelector`,
-`ruleSelector`) are filled from `var.monitor_selector_labels`, and every monitor,
-pod monitor and rule this root ships carries those same labels. The blog sets
-`*SelectorNilUsesHelmValues: false` to scrape the whole cluster; that is out,
+`ruleSelector`) are `{ matchLabels = var.monitor_selector_labels }` — the `matchLabels`
+wrapper is not ceremony. Those fields are a `metav1.LabelSelector`, a structural CRD
+prunes keys it does not know, and an **empty** selector matches everything: a flat label
+map applies green and leaves the plane scraping the whole namespace. And every monitor,
+pod monitor and rule the plane reads carries those same labels, including the two that
+come from subcharts (`grafana.serviceMonitor.labels`,
+`kube-state-metrics.prometheus.monitor.additionalLabels`) — `commonLabels` does not
+cross into a subchart, so a monitor that looks configured is silently outside the
+selector. The blog sets `*SelectorNilUsesHelmValues: false` to scrape the whole cluster;
+that is out,
 because on a multi-tenant plane it ingests every tenant namespace's cardinality
 into one billable pool. The consequence an operator must know: **your own monitor
 is created, valid, and ignored unless it carries those labels** — the output

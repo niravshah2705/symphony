@@ -129,11 +129,21 @@ resource "helm_release" "kps" {
       yamlencode({
         prometheus = {
           prometheusSpec = {
-            nodeSelector           = local.observability_placement.nodeSelector
-            tolerations            = local.observability_placement.tolerations
-            serviceMonitorSelector = local.monitor_selector
-            podMonitorSelector     = local.monitor_selector
-            ruleSelector           = local.monitor_selector
+            nodeSelector = local.observability_placement.nodeSelector
+            tolerations  = local.observability_placement.tolerations
+            # matchLabels, not the bare label map: these three fields are a
+            # metav1.LabelSelector, whose only keys are matchLabels/matchExpressions. The chart
+            # emits whatever the value holds verbatim (`{{ tpl (toYaml …) }}`), so a flat
+            # `{fleet.dev/telemetry = "enabled"}` renders as
+            # `serviceMonitorSelector: {fleet.dev/telemetry: enabled}` — and a structural CRD
+            # PRUNES unknown fields instead of refusing them. The release applies, the CR reads
+            # back `serviceMonitorSelector: {}`, and an empty selector MATCHES EVERYTHING. So the
+            # bound this file exists to impose silently becomes the opposite of a bound: every
+            # monitor and every PrometheusRule in the namespace is scraped and evaluated, which
+            # on a shared plane is a cardinality bill and another team's alerts firing here.
+            serviceMonitorSelector = { matchLabels = local.monitor_selector }
+            podMonitorSelector     = { matchLabels = local.monitor_selector }
+            ruleSelector           = { matchLabels = local.monitor_selector }
             # The PVC size lives here rather than in base.yaml because it is operator input;
             # accessModes stay from base.yaml (a map merge does not disturb a list it does not
             # carry). Without storageClassName the volume lands on the cluster default, which
@@ -173,11 +183,40 @@ resource "helm_release" "kps" {
         grafana = {
           nodeSelector = local.observability_placement.nodeSelector
           tolerations  = local.observability_placement.tolerations
+          # The selector above only reads monitors that CARRY the label, and a subchart does not
+          # inherit the parent's commonLabels. Grafana's own ServiceMonitor therefore arrives
+          # without it, and narrowing the selector would drop the one object that meters Grafana
+          # itself — a silently missing job, not an error. This is the label onto that monitor only
+          # (grafana/templates/servicemonitor.yaml omits `release` from this map), which is why it
+          # is serviceMonitor.labels rather than extraLabels: the latter would also relabel the
+          # Deployment's pod template for no reason.
+          serviceMonitor = {
+            labels = local.monitor_selector
+          }
         }
         # Quoted: an unquoted key with a hyphen is not a valid HCL identifier.
         "kube-state-metrics" = {
           nodeSelector = local.observability_placement.nodeSelector
           tolerations  = local.observability_placement.tolerations
+          # Same subchart gap: kube-state-metrics builds its monitor from
+          # prometheus.monitor.additionalLabels, and without it the ksm job — the source of every
+          # kube_* series the node panels use — would fall out of the narrowed selector.
+          prometheus = {
+            monitor = {
+              additionalLabels = local.monitor_selector
+            }
+          }
+        }
+        # Quoted for the same reason. This release creates no node-exporter ServiceMonitor at all
+        # (its `prometheus.monitor.enabled` stays false, so node series come from the kubelet and
+        # kube-state-metrics), and this block does not enable it — it exists so that turning the
+        # monitor on is a scrape that works rather than an object the narrowed selector ignores.
+        "prometheus-node-exporter" = {
+          prometheus = {
+            monitor = {
+              additionalLabels = local.monitor_selector
+            }
+          }
         }
       })
     ],

@@ -601,11 +601,20 @@ test('the three selectors come from one variable, and the nil-uses-helm-values d
   for (const key of ['serviceMonitorSelector', 'podMonitorSelector', 'ruleSelector']) {
     assert.deepEqual(kps.prometheus.prometheusSpec[key], {}, `${key} is hard-filled in base.yaml instead of arriving from kps.tf's generated block`);
     assert.equal(kps.prometheus.prometheusSpec[`${key}NilUsesHelmValues`], true, `${key}NilUsesHelmValues: false is the blog's cluster-wide scrape, which on a multi-tenant plane bills every namespace's cardinality`);
-    assert.ok(new RegExp(key + '\\s*=\\s*local\\.monitor_selector').test(kpsTf),
-      `kps.tf never writes local.monitor_selector into ${key}: the monitors this root ships would be created, valid, and ignored`);
+    assert.ok(new RegExp(key + '\\s*=\\s*\\{\\s*matchLabels\\s*=\\s*local\\.monitor_selector\\s*\\}').test(kpsTf),
+      `${key} must be a metav1.LabelSelector ({ matchLabels = … }), not the bare label map: the chart emits the value verbatim and the CRD prunes the unknown keys, so a flat map applies green and lands as an empty serviceMonitorSelector — which matches every monitor in the namespace, the opposite of the bound`);
   }
   assert.equal(kps.commonLabels['fleet.dev/telemetry'], asText(varDefault('monitor_selector_labels')['fleet.dev/telemetry']),
     "commonLabels must carry the selector's own label, or the built-in monitors do not match the selector");
+  // commonLabels stops at the parent chart: a subchart's own objects never receive it, and two
+  // monitors in this release come from subcharts. If either lacks the label, narrowing the
+  // selector deletes a scrape job with no error anywhere — the failure this root keeps hitting.
+  const grafanaBlock = kpsTf.slice(kpsTf.indexOf('grafana = {'), kpsTf.indexOf('"kube-state-metrics"'));
+  assert.ok(/serviceMonitor\s*=\s*\{\s*labels\s*=\s*local\.monitor_selector/.test(grafanaBlock),
+    'the grafana subchart must put the selector label on its ServiceMonitor (serviceMonitor.labels), or the grafana job disappears when the selector is honoured');
+  const ksmBlock = kpsTf.slice(kpsTf.indexOf('"kube-state-metrics" = {'));
+  assert.ok(/prometheus\s*=\s*\{\s*monitor\s*=\s*\{\s*additionalLabels\s*=\s*local\.monitor_selector/.test(ksmBlock),
+    'the kube-state-metrics subchart must put it on prometheus.monitor.additionalLabels, or every kube_* series the node panels use stops arriving');
 });
 
 test('the plane is durable: three RWO PVCs on the retained class', () => {

@@ -187,6 +187,16 @@ the `fleet-agentic`-style rule set. Rejected or corrected:
   `prometheus-fleet-kps-prometheus` (the same rule that gives `alertmanager-fleet-kps-alertmanager`).
   A verify step that asks for the short name reports `NotFound` on a plane whose every pod is
   Running, which is the worst kind of red: it looks like the release broke.
+- A flat label map in `serviceMonitorSelector` / `podMonitorSelector` / `ruleSelector` — those
+  fields are a `metav1.LabelSelector`, a structural CRD prunes keys it does not recognise rather
+  than refusing them, and the surviving empty selector matches **everything**. The plane then
+  scrapes every monitor and evaluates every rule in the namespace while the release reports
+  success; `helm get manifest` shows the labels and `kubectl get prometheus` shows `{}`, and that
+  gap is the whole bug. The shape is `{ matchLabels = var.monitor_selector_labels }`.
+- `commonLabels` as the way to label a subchart's monitors — it never crosses into a subchart, so
+  the grafana and kube-state-metrics ServiceMonitors arrive without the selector label and vanish
+  from the scrape the moment the selector is honoured. Each subchart needs its own key
+  (`grafana.serviceMonitor.labels`, `kube-state-metrics.prometheus.monitor.additionalLabels`).
 - The `kubectl get secret … | kubectl create secret` judge-key copy — a provider key
   through a terminal, and a second home for a credential that already has one.
 - The blog's node target labels (`prometheus.dev/<pool>` for scraping) — this plane
