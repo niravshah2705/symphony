@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -599,6 +600,64 @@ class TestDecisionSink(GuardrailCase):
         lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
         self.assertEqual(len(lines), 1, f"expected one record, got {len(lines)}")
         self.assertEqual(json.loads(lines[0])["decision"], "would_block")
+
+
+class VerifyScript(unittest.TestCase):
+    """Guards scripts/verify-usage-gate.sh, the read-back for the whole chain.
+
+    The script is the thing an operator trusts when the gate is dark, so the two ways it can
+    mislead are cheap to check statically: a remediation hint naming a step that no longer exists,
+    and a line that prints the bearer it is supposed to only hash.
+    """
+
+    PATH = os.path.join(HERE, "..", "..", "scripts", "verify-usage-gate.sh")
+
+    def text(self):
+        with open(self.PATH, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_every_remediation_hint_names_a_script_that_exists(self):
+        root = os.path.abspath(os.path.join(HERE, "..", ".."))
+        refs = set(re.findall(r"scripts/[0-9A-Za-z._/-]+\.sh", self.text()))
+        self.assertTrue(refs, "the verifier offers no remediation command at all")
+        for ref in sorted(refs):
+            self.assertTrue(os.path.isfile(os.path.join(root, ref)),
+                            f"hint tells the operator to run {ref}, which is not in the repo")
+
+    def test_the_bearer_value_is_never_printed(self):
+        # A presence test, a hash, and a byte count are the only three places the fetched secret may
+        # be expanded; all three yield something other than the value. Everything else (echo,
+        # ok/bad/man, a command line) would put the token in the terminal or in whatever captures
+        # the verifier's stdout.
+        for i, line in enumerate(self.text().splitlines(), 1):
+            if "GATE_TOKEN_B64" not in line.replace("GATE_TOKEN_B64=", ""):
+                continue
+            guarded = bool(re.search(r'-[nz]\s+"?\$\{?GATE_TOKEN_B64', line))
+            digested = "base64 -d" in line and ("sha256sum" in line or "wc -c" in line)
+            self.assertTrue(guarded or digested,
+                            f"line {i} expands the raw bearer outside a presence test, a hash or a length: {line.strip()}")
+
+    def test_no_expansion_runs_into_a_non_ascii_character(self):
+        # macOS ships bash 3.2, where `$POD_SHA…` is one name — the trailing UTF-8 ellipsis joins
+        # it and `set -u` aborts the script on "unbound variable" mid-report. Braces fix it.
+        for i, line in enumerate(self.text().splitlines(), 1):
+            for m in re.finditer(r"\$\w+", line):
+                nxt = line[m.end():m.end() + 1]
+                self.assertTrue(
+                    not nxt or ord(nxt) < 128,
+                    f"line {i}: {m.group(0)} is followed by {nxt!r}; write ${{{m.group(0)[1:]}}}")
+
+    def test_a_non_kind_context_is_refused(self):
+        # This box's current-context is a live GKE cluster; the verifier must not read it by typo.
+        self.assertIn('!= kind-*', self.text())
+        self.assertIn("FORCE_CONTEXT", self.text())
+
+    def test_a_terminating_proxy_pod_is_not_probed(self):
+        # phase=Running is true of a pod being deleted, and its containerStatuses stay ready=true
+        # until the container stops, so the only reliable exclusions are a deletionTimestamp test
+        # plus a readiness test on the newest candidate.
+        self.assertIn("not .metadata.deletionTimestamp", self.text())
+        self.assertIn(".status.containerStatuses 0).ready", self.text())
 
 
 if __name__ == "__main__":

@@ -111,6 +111,24 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   [`LITELLM_LOCAL_TO_GKE.md`](docs/LITELLM_LOCAL_TO_GKE.md) records with the exact path.
   163 Python tests (`test_usage_guardrail.py` and the drift gate), 10 gate tests in
   `usage-gate.test.ts`, the role matrix, and `node --test deploy/gcp/litellm-infra.test.js`.
+- **`fleet-local/scripts/verify-usage-gate.sh`**, the read-back for that gate. Every failure mode
+  in the chain is silent from the outside: an unrebuilt `fleet-bff` image reports Ready while
+  serving no `/internal/usage-gate` route, a missing `Secret/litellm-usage-gate` mounts an empty
+  directory while the pod reports Running, an unminted token answers 401, and `MODE: shadow` turns
+  all three into "nothing blocked, everything green". So the script walks the chain in the order a
+  request crosses it — callback ConfigMap, the file in the running pod, the rendered chain, the ten
+  `USAGE_GUARDRAIL_*` flags, the bearer on both ends, the route, the decision record, the posture —
+  and names the hop that is dark instead of asserting the last one. The route is dialed by a
+  `python3` probe **exec'd inside the proxy pod** rather than curled from a laptop, because that is
+  the path `async_pre_call_hook` takes: it asserts in-cluster DNS, the Service name, the port, the
+  NetworkPolicy treatment, and the token *file* in one shot. Secret material never leaves the pod
+  and never reaches a command line; the two halves of the bearer are compared by sha256 prefix.
+  Read-only by construction (nothing applied, minted, or restarted), and it exits non-zero only on
+  a FAIL — a fresh cluster where the gate is dark is a legitimate state, and a verifier that
+  screams about the shipped posture trains people to ignore it. `ORG_UUID=<uuid>` upgrades the
+  probe-org check into a real wallet verdict, `SHOW_LOG=1` echoes the gate's decision lines, and
+  a non-`kind-*` `KUBE_CONTEXT` is refused: this developer box's `current-context` is a live GKE
+  cluster.
 
 
 ### Changed
