@@ -1,5 +1,5 @@
-// Native Fleet control-plane view for the platform workspace. It talks to the hosted
-// edge (public/js/fleet-api.js), not the gateway, and shows the org lifecycle the fleet
+// Native Fleet control-plane view for the platform workspace. It talks to the fleet control
+// plane BFF (public/js/fleet-api.js), not the gateway, and shows the org lifecycle the fleet
 // SPA owns: onboarding, costs, secure credentials, offboarding. Chat/A2A stays in the
 // fleet app for now (phase 2) — this is the management surface.
 //
@@ -64,7 +64,7 @@ function notConfigured() {
   return el('div', { class: 'page-head' }, [
     el('div', {}, [
       el('h1', {}, 'Fleet control plane'),
-      el('p', { class: 'muted' }, 'This deployment has no hosted fleet edge configured, so there is nothing to manage here.'),
+      el('p', { class: 'muted' }, 'This deployment has no fleet control plane configured, so there is nothing to manage here.'),
     ]),
   ]);
 }
@@ -73,7 +73,7 @@ function errorPanel(err) {
   const configured = err instanceof FleetApiError ? err.configured : true;
   const heading = el('div', { class: 'page-head' }, [el('div', {}, [
     el('h1', {}, 'Fleet control plane'),
-    el('p', { class: 'muted' }, configured ? 'The fleet edge could not be reached.' : 'Not configured for this deployment.'),
+    el('p', { class: 'muted' }, configured ? 'The fleet control plane could not be reached.' : 'Not configured for this deployment.'),
   ])]);
   const body = el('div', { class: 'error-banner' }, err?.message || 'The fleet control plane request failed.');
   const retry = el('div', { class: 'fleet-actions' }, [

@@ -323,11 +323,11 @@ export async function ensureFreshToken() {
 }
 
 // The signed-in user's Firebase ID token, for a caller that must present it on a
-// DIFFERENT origin than the gateway (the hosted fleet edge). This is the same token
+// DIFFERENT origin than the gateway (the fleet control plane BFF). This is the same token
 // api.js attaches via the accessTokenProvider; the fleet client uses its own fetch, so
 // it reads the credential here rather than through api.js. Returns '' for an anonymous or
-// auth-disabled session (the edge then answers 401, and the view shows the sign-in hint) —
-// it never throws, so a stale token surfaces as the edge's rejection, not a page crash.
+// auth-disabled session (the BFF then answers 401, and the view shows the sign-in hint) —
+// it never throws, so a stale token surfaces as the BFF's rejection, not a page crash.
 export async function getFirebaseIdToken(forceRefresh = false) {
   if (!auth || !currentUser) return '';
   try {
