@@ -1,0 +1,89 @@
+# The block-sync worker. Built by deploy/gcp/Dockerfile.flexprice-litellm-sync from the
+# monorepo root and loaded into kind as fleet-flsync:local by
+# scripts/60-flexprice-litellm-sync.sh.
+#
+# `serve` is the container's CMD: it ticks every FLSYNC_TICK_SECONDS under a
+# pg_try_advisory_lock, so replicas: 1 is a cost decision rather than a correctness one — two
+# pods would serialize on the lock anyway and the second logs `lock_held` and does nothing.
+# The same image runs the one-shot form (`tick`) when a Cron Job overrides the arg.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flexprice-litellm-sync
+  namespace: fleet-system
+  labels:
+    app: flexprice-litellm-sync
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: flexprice-litellm-sync
+  template:
+    metadata:
+      labels:
+        app: flexprice-litellm-sync
+    spec:
+      # The service is an HTTP + Postgres client and nothing else: it never calls the Kubernetes
+      # API, so it is not given a token to try.
+      automountServiceAccountToken: false
+      containers:
+        - name: sync
+          image: fleet-flsync:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4060
+              name: http
+          envFrom:
+            - configMapRef:
+                name: flexprice-litellm-sync-config
+            - secretRef:
+                name: flexprice-litellm-sync-env
+          # Liveness on /healthz, which answers from the moment the socket opens and reports the
+          # RESOLVED mode. Readiness on /readyz, which is the config-completeness answer: a pod
+          # missing a credential is not a pod anyone should send an admin request to.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 4060
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 4060
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+# Nothing in the stack dials this port: /admin/* is operator-only (port-forward), and the tick is
+# timer-driven rather than pushed. The Service exists so `kubectl port-forward svc/... 4060` is
+# stable across pod restarts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: flexprice-litellm-sync
+  namespace: fleet-system
+spec:
+  selector:
+    app: flexprice-litellm-sync
+  ports:
+    - name: http
+      port: 4060
+      targetPort: 4060

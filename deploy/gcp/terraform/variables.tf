@@ -866,6 +866,140 @@ variable "billing_job_dry_run" {
   default     = false
 }
 
+# --- Flexprice -> LiteLLM block sync (flexprice_sync_service.tf) -------------
+# The enforcement layer that writes a broke org's state onto LiteLLM itself: /team/block per
+# project, keyed to the live Flexprice wallet. Off by default, and shadow when on — see the
+# mode/probe pair below, which is the reason this is not simply derived from flexprice_enabled.
+
+variable "flexprice_sync_enabled" {
+  type        = bool
+  description = "Create the block-sync Job and its scheduler entry. False means the mechanism does not exist: a wallet at zero keeps only the per-request guardrail in front of it, which is today's behaviour. Independent of flexprice_billing_cutover_enabled because blocking is a separate decision from which number is authoritative."
+  default     = false
+}
+
+variable "flexprice_sync_mode" {
+  type        = string
+  description = "FLSYNC_MODE for the Job: off | shadow | enforce. shadow reads everything, writes nothing, and logs would_block/would_unblock — run it until those lines match what you expect. enforce is refused by a precondition unless flexprice_sync_probe_verified says gate C was measured."
+  default     = "shadow"
+
+  validation {
+    condition     = contains(["off", "shadow", "enforce"], var.flexprice_sync_mode)
+    error_message = "flexprice_sync_mode must be off, shadow or enforce."
+  }
+}
+
+variable "flexprice_sync_probe_verified" {
+  type        = bool
+  description = "Declares that services/flexprice-litellm-sync/probe.js ran against THIS deployment and gate C passed (/team/block refused a key and /team/unblock restored it). Only meaningful as a human statement: an un-liftable block is a customer outage, so the plan refuses enforce without it. Re-run the probe after any LiteLLM `lts` bump — the chart renders no digest, so a re-apply can silently run different bytes than the ones that were probed."
+  default     = false
+}
+
+variable "flexprice_sync_detect" {
+  type        = string
+  description = "FLSYNC_DETECT: alerts narrows candidates with Flexprice's wallet-balance alerts (one call); scan reads every active org's wallet (O(orgs)). Both are implemented because probe gate I — whether crossing zero writes an in_alarm row on this Flexprice build — has never been measured. The recovery half is identical either way, since it is driven by LiteLLM's own marked teams. Use scan if gate H or I fails."
+  default     = "alerts"
+
+  validation {
+    condition     = contains(["alerts", "scan"], var.flexprice_sync_detect)
+    error_message = "flexprice_sync_detect must be alerts or scan."
+  }
+}
+
+variable "flexprice_sync_litellm_url" {
+  type        = string
+  description = "Base URL of the LiteLLM proxy this Job enforces against. On a hosted stack this is an internal front (terraform-substrate-gke exports the litellm front), NOT litellm.litellm.svc.cluster.local — a Job cannot resolve cluster DNS. Empty is refused by a precondition, because the service's designed failure mode is inert: an unreachable proxy blocks nobody and reports a successful-looking skip."
+  default     = ""
+
+  validation {
+    condition     = trimspace(var.flexprice_sync_litellm_url) == "" || can(regex("^https?://[^[:space:]]+$", trimspace(var.flexprice_sync_litellm_url)))
+    error_message = "flexprice_sync_litellm_url must be empty or a full HTTP(S) URL."
+  }
+}
+
+variable "flexprice_sync_job_name" {
+  type        = string
+  description = "Cloud Run Job name. One task, one pass, exit code from the pass."
+  default     = "flexprice-litellm-sync"
+}
+
+variable "flexprice_sync_service_account" {
+  type        = string
+  description = "SA holding ONLY the three credential reads this Job needs (LiteLLM master key, Flexprice API key, fleet_control DSN). It gets no billing, org, or datastore role: the service writes to LiteLLM over HTTP and reads fleet_control with SELECTs."
+  default     = "flexprice-sync-sa"
+}
+
+variable "flexprice_sync_image_name" {
+  type        = string
+  description = "Artifact Registry image name built from deploy/gcp/Dockerfile.flexprice-litellm-sync."
+  default     = "flexprice-litellm-sync"
+}
+
+variable "flexprice_sync_image_tag" {
+  type        = string
+  description = "Per-service image tag override; empty falls back to var.image_tag. Set by the deploy workflow when the service's paths changed."
+  default     = ""
+}
+
+variable "flexprice_sync_schedule" {
+  type        = string
+  description = "Cron for the tick, in var.scheduler_time_zone. This IS the enforcement lag while Flexprice has no reachable webhook destination (the alert worker terminates at LogAlert; svix is off), so halving it halves how long an org can spend on an empty wallet. FLSYNC_TICK_SECONDS is an env the Job form never reads."
+  default     = "*/5 * * * *"
+}
+
+variable "flexprice_sync_task_timeout" {
+  type        = string
+  description = "Cloud Run task timeout for one pass. A pass is O(candidates) sequential upstream reads plus at most that many writes, so an overrun is a large-org signal, not a tuning knob."
+  default     = "600s"
+}
+
+variable "flexprice_sync_max_orgs" {
+  type        = number
+  description = "Caps the candidate list per pass (FLSYNC_MAX_ORGS). It bounds the scan only; a wallet verdict is never cached, so an org that misses one tick is re-read on the next."
+  default     = 200
+
+  validation {
+    condition     = var.flexprice_sync_max_orgs >= 1 && var.flexprice_sync_max_orgs <= 1000
+    error_message = "flexprice_sync_max_orgs must be between 1 and 1000."
+  }
+}
+
+variable "flexprice_sync_timeout_ms" {
+  type        = number
+  description = "Per-upstream-call deadline (FLSYNC_TIMEOUT_MS). Keep it well under flexprice_sync_task_timeout / flexprice_sync_max_orgs or a hung read consumes the pass budget and the remaining orgs are simply never examined."
+  default     = 10000
+}
+
+variable "flexprice_sync_currency" {
+  type        = string
+  description = "Which wallet counts as an org's credit (FLSYNC_WALLET_CURRENCY). Onboarding creates INR/PRE_PAID only, so this normally selects the single wallet; the filter exists so a future second currency cannot be read as the org's balance."
+  default     = "INR"
+}
+
+variable "flexprice_sync_secret_ids" {
+  type        = map(string)
+  description = <<-EOT
+  ENV name -> EXISTING Secret Manager id for the three credentials the Job reads. Defaults to the
+  entries the fleet BFF already mounts, so this workload is a second reader of one secret rather
+  than a second copy of it: rotation stays a single edit and the audit trail stays single. This root
+  creates no containers and mints no values (flexprice_sync_service.tf attaches accessor grants
+  only); the versions are seeded out-of-band, and FLSYNC_ADMIN_TOKEN is absent on purpose — the Job
+  runs no listener.
+  EOT
+  default = {
+    FLEET_DATABASE_URL = "fleet-database-url"
+    LITELLM_MASTER_KEY = "fleet-litellm-master-key"
+    FLEXPRICE_API_KEY  = "fleet-flexprice-api-key"
+  }
+
+  validation {
+    condition = alltrue([
+      for k, v in var.flexprice_sync_secret_ids :
+      contains(["FLEET_DATABASE_URL", "LITELLM_MASTER_KEY", "FLEXPRICE_API_KEY"], k) && can(regex("^[a-z0-9_-]{3,128}$", v))
+    ])
+    error_message = "flexprice_sync_secret_ids keys must be one of FLEET_DATABASE_URL, LITELLM_MASTER_KEY, FLEXPRICE_API_KEY (any other name is an env this service never reads), and values valid Secret Manager ids."
+  }
+}
+
 # --- Secrets ------------------------------------------------------------------
 
 variable "langfuse_environment" {

@@ -215,6 +215,10 @@ jobs:
             email:    ['services/email/**', 'deploy/gcp/Dockerfile.email']
             identity: ['services/identity-verification/**', 'deploy/gcp/Dockerfile.identity-verification']
             billing:  ['services/billing/**', 'deploy/gcp/Dockerfile.billing']
+            # The block sync builds from the repo root like every Node service, and its own
+            # Dockerfile copies nothing but its service directory — a shared-core change must
+            # not rebuild it (the $all path from SHARED/ROOT still covers a real dependency move).
+            flexprice_sync: ['services/flexprice-litellm-sync/**', 'deploy/gcp/Dockerfile.flexprice-litellm-sync']
             admin:    ['services/admin/**', 'deploy/gcp/Dockerfile.admin']
 
       - id: plan
@@ -234,6 +238,7 @@ jobs:
           EMAIL: ${{ steps.filter.outputs.email }}
           IDENTITY: ${{ steps.filter.outputs.identity }}
           BILLING: ${{ steps.filter.outputs.billing }}
+          FLEXPRICE_SYNC: ${{ steps.filter.outputs.flexprice_sync }}
           ADMIN: ${{ steps.filter.outputs.admin }}
           GKE: ${{ steps.filter.outputs.gke }}
           GKE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.gke_reconcile }}
@@ -268,6 +273,10 @@ jobs:
           if [ "$all" = "true" ] || [ "$EMAIL"   = "true" ]; then push email   email-service deploy/gcp/Dockerfile.email   . ; fi
           if [ "$all" = "true" ] || [ "$IDENTITY" = "true" ]; then push identity identity-verification deploy/gcp/Dockerfile.identity-verification . ; fi
           if [ "$all" = "true" ] || [ "$BILLING"  = "true" ]; then push billing billing deploy/gcp/Dockerfile.billing . ; fi
+          # Built on its own path change or on a shared/root rebuild; the Job it feeds is
+          # created only when flexprice_sync_enabled, so a stack that never turns the feature on
+          # pushes an unused image rather than a plan that cannot resolve a tag.
+          if [ "$all" = "true" ] || [ "$FLEXPRICE_SYNC" = "true" ]; then push flexprice-sync flexprice-litellm-sync deploy/gcp/Dockerfile.flexprice-litellm-sync . ; fi
           if [ "$all" = "true" ] || [ "$ADMIN"    = "true" ]; then push admin admin-service deploy/gcp/Dockerfile.admin . ; fi
           # The provisioner is a Node service (rebuilds on shared/root/force too).
           # Its image is built even while provisioning is disabled so enabling is a
@@ -524,6 +533,10 @@ jobs:
           PROVISIONING_ENABLED: ${{ vars.PROVISIONING_ENABLED || 'false' }}
           FLEET_BFF_ENABLED: ${{ vars.FLEET_BFF_ENABLED || 'false' }}
           FLEET_BFF_SERVICE_NAME: ${{ vars.FLEET_BFF_SERVICE_NAME || 'fleet-bff' }}
+          # The block sync is a Cloud Run JOB, so it cannot use resolve_optional: that helper
+          # reads a live *Service*'s image, and there is no Service to describe here.
+          FLEXPRICE_SYNC_ENABLED: ${{ vars.FLEXPRICE_SYNC_ENABLED || 'false' }}
+          FLEXPRICE_SYNC_JOB_NAME: ${{ vars.FLEXPRICE_SYNC_JOB_NAME || 'flexprice-litellm-sync' }}
         run: |
           set -euo pipefail
           PROJECT="${{ vars.GCP_PROJECT_ID }}"
@@ -571,6 +584,34 @@ jobs:
                 ;;
             esac
           }
+          # Same job for a Cloud Run JOB: the live tag is read from the Job's task container
+          # instead of a Service revision. An empty job name (or a Job that does not exist yet)
+          # is only tolerated on the disabled path, where the placeholder is never dereferenced.
+          live_job_tag() { # <cloud-run-job-name>
+            local image tag
+            image="$(gcloud run jobs describe "$1" --project "$PROJECT" --region "$REGION" \
+              --format='value(template.template.containers[0].image)' 2>/dev/null || true)"
+            tag="${image##*:}"
+            if [ -z "$image" ] || [ -z "$tag" ] || [ "$tag" = "$image" ]; then
+              echo "Unable to resolve immutable live image tag for job $1" >&2
+              return 1
+            fi
+            release_tag "$tag" "live Cloud Run job $1"
+          }
+          resolve_optional_job() { # <plan-id> <cloud-run-job-name> <enabled>
+            if built "$1"; then
+              release_tag "$GITHUB_SHA" "current GitHub revision"
+              return
+            fi
+            case "$3" in
+              true) live_job_tag "$2" ;;
+              false) release_tag "$GITHUB_SHA" "disabled optional job $2" ;;
+              *)
+                echo "Invalid enablement flag for optional job $2: $3" >&2
+                return 1
+                ;;
+            esac
+          }
           write_tag() { # <output-name> <resolver> [resolver-args...]
             local output_name="$1" tag
             shift
@@ -599,6 +640,7 @@ jobs:
             # service does not exist, so describing it would fail — the placeholder SHA is
             # what Terraform carries on a resource with count = 0.
             write_tag fleet_bff resolve_optional fleet-bff "$FLEET_BFF_SERVICE_NAME" "$FLEET_BFF_ENABLED"
+            write_tag flexprice_sync resolve_optional_job flexprice-sync "$FLEXPRICE_SYNC_JOB_NAME" "$FLEXPRICE_SYNC_ENABLED"
           } >> "$GITHUB_OUTPUT"
 
       - name: Terraform init
@@ -1038,6 +1080,18 @@ jobs:
             # repo variable is inert, and fleet_bff_enabled=true with it unset is refused by the
             # service precondition rather than shipping a Google-only edge that 401s the page.
             -var="fleet_bff_auth_project_id=${{ vars.FLEET_BFF_AUTH_PROJECT_ID }}"
+            # The Flexprice -> LiteLLM block sync. Three names go unconditionally because their
+            # Terraform defaults are empty/false, so an unset repo variable is genuinely inert and
+            # flexprice_sync_enabled=true without the URL is refused by the Job's own precondition
+            # (the failure mode of a half-wired sync is a Job that blocks nobody and reports a
+            # successful-looking skip — invisible unless the plan refuses). flexprice_sync_mode and
+            # _detect have non-empty defaults in variables.tf, so they are appended below the array
+            # only when set: `-var="flexprice_sync_mode="` is not a valid enum value, and an empty
+            # string would override the shadow default with nothing.
+            -var="flexprice_sync_enabled=${{ vars.FLEXPRICE_SYNC_ENABLED || 'false' }}"
+            -var="flexprice_sync_litellm_url=${{ vars.FLEXPRICE_SYNC_LITELLM_URL }}"
+            # Gate C, declared by a human: enforce without a measured unblock is refused in the plan.
+            -var="flexprice_sync_probe_verified=${{ vars.FLEXPRICE_SYNC_PROBE_VERIFIED || 'false' }}"
           )
           # The five names whose Terraform default is a real value are appended only
           # when the repo variable is set: substrate.tf's own rule is that a key is
@@ -1062,6 +1116,10 @@ jobs:
           [ -n "${{ steps.tags.outputs.billing }}" ] && apply_args+=(-var="billing_image_tag=${{ steps.tags.outputs.billing }}") || true
           [ -n "${{ steps.tags.outputs.admin }}" ] && apply_args+=(-var="admin_image_tag=${{ steps.tags.outputs.admin }}") || true
           [ -n "${{ steps.tags.outputs.fleet_bff }}" ] && apply_args+=(-var="fleet_bff_image_tag=${{ steps.tags.outputs.fleet_bff }}") || true
+          [ -n "${{ steps.tags.outputs.flexprice_sync }}" ] && apply_args+=(-var="flexprice_sync_image_tag=${{ steps.tags.outputs.flexprice_sync }}") || true
+          # Non-empty Terraform defaults, so only an actual operator choice may override them.
+          [ -n "${{ vars.FLEXPRICE_SYNC_MODE }}" ] && apply_args+=(-var="flexprice_sync_mode=${{ vars.FLEXPRICE_SYNC_MODE }}") || true
+          [ -n "${{ vars.FLEXPRICE_SYNC_DETECT }}" ] && apply_args+=(-var="flexprice_sync_detect=${{ vars.FLEXPRICE_SYNC_DETECT }}") || true
           # The four JSON maps are appended only when set, because `-var="fleet_bff_urls="` is
           # not valid HCL and an empty `-var="fleet_bff_urls={}"` would override a default an
           # operator already put in variables.tf. A malformed value fails the plan loudly.

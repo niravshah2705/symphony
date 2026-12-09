@@ -53,6 +53,9 @@ const LOCAL_DEPENDENCIES = [
 // Start the agent services first so the gateway's proxy targets are likely up
 // by the time the first browser request arrives (connections are lazy anyway).
 const pipelineEnabled = String(process.env.PIPELINE_ORCHESTRATOR_ENABLED || '').trim().toLowerCase() === 'true';
+// The Flexprice->LiteLLM block sync is opt-in locally for the same reason it ships in shadow:
+// it writes to live tenant keys. Nothing about it is safe by default except staying off.
+const flexpriceSyncEnabled = String(process.env.FLSYNC_ENABLED || '').trim().toLowerCase() === 'true';
 const SERVICES = [
   { name: 'email', entry: 'services/email/src/index.js' },
   { name: 'billing', entry: 'services/billing/src/index.js' },
@@ -62,6 +65,9 @@ const SERVICES = [
     { name: 'orchestrator', entry: 'services/orchestrator/src/index.js' },
   ] : []),
   { name: 'gateway', entry: 'services/gateway/src/index.js' },
+  ...(flexpriceSyncEnabled ? [
+    { name: 'flexprice-litellm-sync', entry: 'services/flexprice-litellm-sync/src/index.js' },
+  ] : []),
 ];
 
 const children = [];
@@ -96,6 +102,20 @@ function envFor(name) {
   } else if (name === 'agent') {
     env.EGRESS_PROXY_URL = `http://127.0.0.1:${egressProxyPort}`;
     env.PORT = String(agentServicePort);
+  } else if (name === 'flexprice-litellm-sync') {
+    // The credential filter above strips anything ending in _KEY/_TOKEN, and this service is the
+    // one child that genuinely needs them: it dials LiteLLM with the master key and Flexprice with
+    // the api key. Re-attaching them here is the only place that happens, so the leak surface stays
+    // the process that owns the capability rather than every child.
+    env.FLSYNC_PORT = String(Number(process.env.FLSYNC_PORT) || 4060);
+    env.FLSYNC_MODE = String(process.env.FLSYNC_MODE || 'shadow').trim().toLowerCase();
+    env.FLSYNC_DETECT = String(process.env.FLSYNC_DETECT || 'scan').trim().toLowerCase();
+    env.FLSYNC_ADMIN_TOKEN = String(process.env.FLSYNC_ADMIN_TOKEN || '').trim();
+    env.LITELLM_URL = process.env.LITELLM_URL || 'http://127.0.0.1:4000';
+    env.LITELLM_MASTER_KEY = String(process.env.LITELLM_MASTER_KEY || '').trim();
+    env.FLEXPRICE_API_URL = process.env.FLEXPRICE_API_URL || 'http://127.0.0.1:8080';
+    env.FLEXPRICE_API_KEY = String(process.env.FLEXPRICE_API_KEY || '').trim();
+    env.FLEET_DATABASE_URL = process.env.FLEET_DATABASE_URL || process.env.DATABASE_URL || '';
   }
   if (String(env.EVENTS_BACKEND || 'memory').toLowerCase() === 'firestore') return env;
   const gatewayPort = Number(env.PORT) || 4000;
