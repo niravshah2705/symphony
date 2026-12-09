@@ -103,9 +103,9 @@ function tfStr(expr, vars = {}) {
 
 const ACTOR_KEYS = [
   'SUBSTRATE_ACTOR_JWT_AUDIENCE',
+  'SUBSTRATE_ACTOR_JWT_ISSUER',
   'SUBSTRATE_ACTOR_MODE',
   'SUBSTRATE_JWKS_URL',
-  'SUBSTRATE_TRUST_DOMAIN',
 ];
 
 const ACTOR_VARS = {
@@ -213,7 +213,7 @@ test('substrate env reaches the dispatchers and no other workload', () => {
   const pipelineTf = tfFile('pipeline.tf');
   const orchestrator = envLocal('orchestrator_env', pipelineTf);
   // The orchestrator is the only service with the actor callback endpoint, so
-  // it is the only one that gets the verification pair; everything else that
+  // it is the only one that gets the verification names; everything else that
   // dispatches gets the control-plane map alone.
   assert.match(orchestrator, /local\.substrate_env,/);
   assert.match(
@@ -248,23 +248,32 @@ test('the actor callback opens only with an identity allowed to call it', () => 
   const keys = [...body.matchAll(/\b(SUBSTRATE_[A-Z0-9_]+)\s*=/g)].map(([, n]) => n).sort();
   assert.deepEqual(
     keys,
-    ['SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_ACTOR_MODE', 'SUBSTRATE_JWKS_URL', 'SUBSTRATE_TRUST_DOMAIN'],
+    ['SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_ACTOR_JWT_ISSUER', 'SUBSTRATE_ACTOR_MODE', 'SUBSTRATE_JWKS_URL'],
     'the actor verification config travels as one unit',
   );
-  // Match the endpoint's own predicate: the router mounts only on all three names.
+  // Match the endpoint's own predicate: the router mounts only on all four names.
   // The audience joined deliberately — a verifier with no declared audience silently
   // accepts whatever token the router forwards, which is the shared-audience defect.
+  // The issuer joined for the same reason in the other direction: substrate-runner.js
+  // used to carry a `trustDomain = 'cluster.local'` default that no actor token can
+  // satisfy (ateapi mints sub as `actor/<atespace>/<name>`), so the row looked
+  // configured while being unfalsifiable, and a cluster.local value would have read as
+  // a deliberate choice. See the actor-mode env table in docs/SUBSTRATE_INTEGRATION.md §6.
   const actorRoute = read('packages', 'shared', 'src', 'agent', 'substrate-actor.js');
   assert.match(
     actorRoute,
-    /process\.env\.SUBSTRATE_ACTOR_MODE === 'true'\s*&&\s*!!process\.env\.SUBSTRATE_JWKS_URL\s*&&\s*!!process\.env\.SUBSTRATE_ACTOR_JWT_AUDIENCE/,
+    /process\.env\.SUBSTRATE_ACTOR_MODE === 'true'\s*&&\s*!!process\.env\.SUBSTRATE_JWKS_URL\s*&&\s*!!process\.env\.SUBSTRATE_ACTOR_JWT_AUDIENCE\s*&&\s*!!process\.env\.SUBSTRATE_ACTOR_JWT_ISSUER/,
     'the orchestrator no longer opens the endpoint on those names — update the gate here',
   );
-  // ...and actor mode with an incomplete pair is a startup failure, not a quiet 404.
+  // No code-side fallback for either declared fact: an unset issuer must surface as a
+  // closed route, not as a string somebody once guessed.
+  assert.doesNotMatch(actorRoute, /SUBSTRATE_ACTOR_JWT_ISSUER \|\| ['"]https:/,
+    'substrate-actor.js supplies an issuer fallback, so an unset variable verifies a control plane nobody chose');
+  // ...and actor mode with an incomplete set is a startup failure, not a quiet 404.
   assert.match(
     actorRoute,
-    /function actorModeFault\(\)[\s\S]{0,600}SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE'/,
-    'actorModeFault must name both required declarations',
+    /function actorModeFault\(\)[\s\S]{0,600}'SUBSTRATE_JWKS_URL', 'SUBSTRATE_ACTOR_JWT_AUDIENCE', 'SUBSTRATE_ACTOR_JWT_ISSUER'/,
+    'actorModeFault must name every required declaration',
   );
   // The control-plane image boots through agent-server.js; the actor image through
   // substrate-actor-entry.js, which mounts unconditionally. Both must refuse to start

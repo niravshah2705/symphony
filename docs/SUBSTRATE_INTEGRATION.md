@@ -74,9 +74,13 @@ the credentials namespace. Two pieces do this:
    prefix) — the return value never contains a raw value. It throws if no
    `applyManifest` seam is injected (so a misconfigured deploy fails closed).
 
-Actor identity: `mintActorJwt` (audience-scoped, expiring), verified against the
-`ate-idp-server` JWKS in `verifyActorJwt` (malformed / expired /
-audience_mismatch / trust_domain_mismatch).
+Actor identity: `mintActorJwt` (audience-scoped, expiring), verified in
+`verifyActorJwt` against the `ate-idp-server` JWKS — the rejection names are
+malformed / expired / `audience_mismatch` / `issuer_mismatch` /
+`actor_subject_unexpected`. `sub` is what the control plane mints
+(`actor/<atespace>/<name>`, `cmd/ateapi/internal/controlapi/actor.go:592`), and the
+route binds that atespace to the space the ActorTemplate was created for, so a
+verified token from a neighbouring tenant cannot run here.
 
 ### 3.1 Two egress boundaries, and which one owns a key
 
@@ -362,7 +366,7 @@ the clone is pinned to the same revision the images carry.
 
 | Mode | What it does | Mutates? |
 |---|---|---|
-| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** the front's static address, whether `ate-system` already holds the `substrate-server-external-tls` Secret the internal front serves and how long its leaf runs (the manual prerequisite, skipped when `substrate_front_internal` is off), and whether the release images actually exist at the pinned tag, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
+| `preflight` | Reports every prerequisite PASS/FAIL (worker pool, snapshot bucket **and its region**, transfer GSA, `ate-system`, existing `ate.dev` CRDs, Envoy Gateway + cert-manager CRDs, whether the substrate front is `Programmed` and on which address, whether the CI identity may create **and label** the front's static address, whether `ate-system` already holds the `substrate-server-external-tls` Secret the internal front serves and how long its leaf runs (the manual prerequisite, skipped when `substrate_front_internal` is off), and whether the release images actually exist at the pinned tag **for the requested dataplane** (an `agentgateway` install never resolves `envoy-dataplane`, so asking for it would fail the row on a good tag), which dataplane the `atenet-router` / `atenet-egress` pods are *actually* running versus what this run asks for, how the pinned revision compares to fleet-local's, and whether the live postgres claim matches `SUBSTRATE_POSTGRES_STORAGE_SIZE` or is about to be deleted and re-provisioned) and prints the exact `ate-setup` command install mode will run | No |
 | `install` | After the same report: provisions the GCS snapshot bucket + IAM through substrate-gke's `setup-gcp`, clones substrate at the pinned tag, and runs `deploy ate-system` | Yes (creates `ate-system`) |
 
 Before the first install, three rows read FAIL by design — the snapshot bucket,
@@ -402,10 +406,11 @@ Repo variables it reads (all optional; defaults shown):
 
 | Variable | Default | Why |
 |---|---|---|
-| `SUBSTRATE_VERSION` | latest upstream release | Pins checkout **and** image tag together. Unset prints a warning each run — pin it once the cluster is live |
+| `SUBSTRATE_VERSION` | latest upstream release | Pins checkout **and** image tag together. Unset prints a warning each run — pin it once the cluster is live. The preflight compares it to fleet-local's pin, which is a file in this repository, and records a FAIL row when they differ (§Data plane and revision parity) |
 | `SUBSTRATE_IMAGE_REPO` | `ghcr.io/agent-substrate/substrate` | Release images; a mirror works if it holds every image the install needs |
 | `SUBSTRATE_SNAPSHOT_BUCKET` | `ate-snapshots-<project>` | ate-setup refuses to deploy ate-api-server on GKE without a bucket, and it will not create one — the workflow runs `setup-gcp create bucket` for you, in the **cluster's** region (`setup-gcp`'s own `--region` default is us-west1, and it rejects an existing bucket elsewhere) |
 | `SUBSTRATE_SANDBOX_CLASSES` | `gvisor` | `gvisor,microvm` additionally stages guest assets into `<bucket>-assets` |
+| `SUBSTRATE_ATENET_DATAPLANE` | `envoy` (which is also ate-setup's own default) | Which image terminates actor traffic in `atenet-router` / `atenet-egress`: `envoy` or `agentgateway`. **fleet-local is on `agentgateway`** — the substrate chart installs it unprompted (`images.agentgateway` in its computed values), so reaching parity is this variable plus an `install` run, never an edit to the workflow (§Data plane and revision parity below) |
 | `SUBSTRATE_CREDENTIAL_PROVIDER` | `{"name":"k8s.io"}` | The zero-trust path: the bundled Secrets provider plus a NetworkPolicy admitting only the egress gateway |
 | `SUBSTRATE_INGRESS_SPIFFE_IDS` | `spiffe://cluster.local/ns/ate-system/sa/atenet-client` | Unset means **no** client may reach actors through the router |
 | `SUBSTRATE_POSTGRES_STORAGE_CLASS` | unset (cluster default) | Set `dynamic-rwo` if the bundled postgres PVC will not attach to your node machine type |
@@ -419,6 +424,62 @@ Repo variables it reads (all optional; defaults shown):
 The snapshot transfer service account is fixed to substrate-gke's default name,
 `ate-snapshot-transfer`; if you override `SNAPSHOT_TRANSFER_GSA_NAME` there, the
 preflight's GSA row and the installer flag will disagree.
+
+#### Data plane and revision parity with fleet-local
+
+A read of both clusters (2026-12-09) found the GKE control plane and the kind reference are
+**not the same build**. None of the differences is a defect in this repository's code: each
+is a default nobody overrode, in a workflow that never named the switch.
+
+| | fleet-local (`kind-flexprice-local`) | GKE (`substrate-multitenant`) |
+|---|---|---|
+| Install mechanism | Helm `substrate` + `substrate-crds` charts at 1.0.1, over an `ate-setup` bootstrap | `ate-setup deploy ate-system` from a checkout at the `SUBSTRATE_VERSION` tag |
+| Revision | `ghcr.io/kagent-dev/substrate/*@v1.0.1` | `ghcr.io/agent-substrate/substrate/*@v1.0.0` — the **org** is cosmetic (both registries carry `v1.0.1`, probed 2026-12-09); the **revision** is not |
+| atenet data plane | `cr.agentgateway.dev/agentgateway:v1.7.0@sha256:60216aaf…`, one container per pod | `atenet:v1.0.0` + `envoy-dataplane:v1.0.0`, two containers per pod |
+| Egress credential config | ConfigMap `atenet-egress-agentgateway-config`, whose `substrateEgress` policy injects an actor's bootstrap `Authorization` header (T-08; it is why `kagent-controller-ingress` must admit the `ate-system/atenet-egress` pods) | ConfigMap `atenet-egress` (envoy) — no agentgateway policy object exists |
+| Preview gates | `PerTemplateSnapshotLocation`, `GoldenEgressPolicy` (`fleet-local/deploy/substrate/values-kind.yaml`) | none: the workflow passes no `--preview` |
+| Bundled credential provider | `kubernetes-secrets:v1.0.1` | `kubernetes-secrets:v1.0.0` — same design, one revision behind |
+
+Two consequences worth holding onto before anyone debugs an actor by analogy:
+
+- **A GKE actor-bootstrap stall is not fleet-local's T-08.** The local remedy widens a
+  NetworkPolicy to admit the agentgateway egress pods; on the envoy data plane an actor's
+  traffic never traverses such a pod, so the same symptom has a different cause.
+- **`GoldenEgressPolicy` is off on GKE**, so nothing there exercises the injection path the
+  reference cluster relies on. Leaving `PerTemplateSnapshotLocation` off is harmless: the
+  workflow passes `--snapshot-location` explicitly, which is the setting that gate replaces.
+
+Switching the data plane does **not** conflict with the credential provider: `ate-setup`
+patches a `credentialProviders:` block into the agentgateway egress config for every
+provider it is given (`patchAgentgatewayEgressInject`,
+`cmd/ate-setup/internal/steps/overlay.go`), and kind runs the bundled `k8s.io` provider
+beside agentgateway today. Expect `ate-setup`'s flag help for `--credential-provider` to say
+*"A provider requires `--atenet-dataplane=envoy`"* — that sentence is stale against both the
+code and the reference cluster, but it is what you will read if a provider install fails.
+The one genuinely envoy-only flag is `--experimental-additional-egress-extproc-service`,
+which configuration loading refuses under `agentgateway`; nothing in this fleet passes it.
+
+To move the cluster, in this order:
+
+```bash
+gh variable set SUBSTRATE_ATENET_DATAPLANE --body agentgateway
+gh variable set SUBSTRATE_VERSION --body v1.0.1                 # optional: same revision as the reference
+gh workflow run substrate-control-plane.yml -f mode=preflight    # read the dataplane + revision rows first
+gh workflow run substrate-control-plane.yml -f mode=install
+```
+
+`install` rolls `atenet-router` and `atenet-egress` (the egress deployment restarts whenever
+its providers change), so in-flight actor connections drop and reconnect: run it between
+harnesses, or while the power workflow has the pools parked. The `--atenet-dataplane` flag is
+passed explicitly even at its default, because the command printed in the job summary is what
+an operator re-runs by hand, and a silent default there is how a rehearsal installs the other
+data plane.
+
+What this does **not** close: the two preview gates (no `--preview` flag exists in the
+workflow, and adding it is a separate decision about actor egress policy on a multi-tenant
+cluster), and the agentgateway image itself, which is pinned by digest inside each release's
+own manifests — so it moves with `SUBSTRATE_VERSION` and with nothing else. `install` mode
+prints that pin after the checkout, since no repo variable can tell you which build landed.
 
 ### 5.3 The WorkerPool — the object that makes a sandbox exist
 
@@ -730,8 +791,20 @@ by `packages/shared-core/src/agent/registry/agent-crset.js` and committed as
 |---|---|
 | `SUBSTRATE_ACTOR_MODE=true` | Mounts the `/internal/plan/run` route; a normal orchestrator deployment does not register it. |
 | `SUBSTRATE_JWKS_URL=https://<ate-idp-server>/jwks.json` | Required. Without it the route returns 503 and refuses every request. |
-| `SUBSTRATE_ACTOR_JWT_AUDIENCE` | Defaults to `substrate-router`; must match the `aud` the runner mints. |
-| `SUBSTRATE_TRUST_DOMAIN` | Defaults to `cluster.local`; the SPIFFE trust domain the router forwards under. |
+| `SUBSTRATE_ACTOR_JWT_AUDIENCE` | Terraform default `substrate-router`; must match the `aud` the runner mints. Required: there is no code-side fallback. |
+| `SUBSTRATE_ACTOR_JWT_ISSUER` | Terraform default `https://idp.ate-system.svc`, the `iss` claim ate-idp-server stamps (`installdefaults.ActorJWTIssuer`). Required, and the route answers `503 actor_issuer_unconfigured` without it. |
+
+`SUBSTRATE_ACTOR_JWT_ISSUER` replaced a name that used to be
+`SUBSTRATE_TRUST_DOMAIN`, described as the SPIFFE trust domain an actor token is
+checked against. No actor token carries a SPIFFE ID: `actor.go:592` mints
+`sub = actor/<atespace>/<name>`, `installdefaults.AteletTrustDomain`
+(`cluster.local`) is the domain of the **platform Pod** certificates — what
+`SUBSTRATE_INGRESS_SPIFFE_IDS` above legitimately names — and the actor
+**certificate** SAN domain is `substrate-actor.local`
+(`internal/resources/spiffe.go`). So the row was unfalsifiable, and a `cluster.local`
+default read as a chosen value. What the token does carry is `iss`, so the deployment
+declares that instead, and the atespace the retired row purported to bind comes from
+`sub`.
 
 ## 7. CI
 
@@ -946,7 +1019,11 @@ as an error rather than a silent no-op:
   `substrate-ip` (34.14.188.214) is released by the cutover apply; from that apply on the name must
   answer `10.10.0.21` to VPC clients by the operator's own record, and no public record should point at
   the released address.
-- `SUBSTRATE_VERSION` is pinned to `v1.0.0` (checkout + image tag together, §5.2).
+- `SUBSTRATE_VERSION` is pinned to `v1.0.0` (checkout + image tag together, §5.2), and
+  `SUBSTRATE_ATENET_DATAPLANE` is unset — so GKE installs the **envoy** data plane while the
+  fleet-local reference installs agentgateway. The revision, the data plane, and the preview
+  gates that differ are measured in §5.2 *Data plane and revision parity*; read that before
+  debugging an actor bootstrap failure on GKE with the local T-08 remedy.
 - The `ate-system` control plane is never installed by Terraform; it lands when the
   **Substrate control plane (preflight / install)** workflow runs with `mode=install`
   (§5 step 3, §5.2).

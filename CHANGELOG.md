@@ -198,9 +198,62 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   every location, so `kms_key_name` is unset and `get_kms()` falls back to
   `InMemoryKms`, whose `encrypt()` is base64 with a prefix. Both belong to `settings`,
   not to this root; §2 now records them because the backup's value depends on them.
+- **The substrate control-plane workflow can now be told which data plane it installs,
+  and reports which one is running.** Audit row (c) of the GKE-versus-kind parity review:
+  measured on the two live clusters, `atenet-router` and `atenet-egress` each run **two**
+  containers on GKE (`atenet:v1.0.0` + `envoy-dataplane:v1.0.0`) and **one** on
+  fleet-local (`cr.agentgateway.dev/agentgateway:v1.7.0`, digest-pinned by the release's
+  own manifests) — because fleet-local installs the substrate chart, whose default *is*
+  the agentgateway dataplane, while `substrate-control-plane.yml` never passed
+  `--atenet-dataplane` and so took upstream's `envoy`. That is not cosmetic: the
+  agentgateway egress is where the actor's bootstrap `Authorization` header gets injected
+  (fleet-local T-08), so a bootstrap stall on GKE was being chased against a dataplane the
+  reference cluster never runs. `.github/workflows/substrate-control-plane.yml` now reads
+  `SUBSTRATE_ATENET_DATAPLANE`, rejects any value that is neither `envoy` nor
+  `agentgateway` in the settings step (not in YAML, so there is one fallback to keep
+  aligned), passes the flag to `ate-setup` even at its default — the printed command is
+  what an operator re-runs by hand — and stops requiring the `envoy-dataplane` image of a
+  tag that never resolves it under agentgateway. Two preflight rows make the skew visible
+  instead of asserted away: one reads the **live** container images out of the two
+  atenet Deployments and fails on a split or on a cluster that no longer matches the
+  request (only an install that re-deploys atenet moves the dataplane), and one compares
+  the pinned revision against fleet-local's own `--version` in
+  `fleet-local/scripts/setup/s06-substrate.sh`, which is a fact in this checkout rather
+  than a guess. Both registries publish `v1.0.0` **and** `v1.0.1` for every release
+  component, so the remaining half of parity is `gh variable set SUBSTRATE_VERSION --body
+  v1.0.1` — an operator action, deliberately not taken here. Neither graph parses YAML, so
+  `deploy/gcp/substrate-workflow-config.test.js` gained five rows holding the variable,
+  the image list, both new checks, and the §5.2 procedure together;
+  `docs/SUBSTRATE_INTEGRATION.md` carries the measured table and the cutover steps.
 
 ### Fixed
 
+- **`scripts/60-flexprice-litellm-sync.sh` could not put the pod on a node, and the pod it did
+  reach could not reach FlexPrice.** Both fail without a word about the cause, which is the failure
+  direction this service was designed for. `fleet-local/deploy/flexprice-litellm-sync/deployment.yaml`
+  set `runAsNonRoot: true` over an image whose runtime stage says `USER node` — a name, not a uid,
+  so the kubelet cannot verify the claim and refuses the container with `CreateContainerConfigError`:
+  no log line, just a `rollout status` timeout. It now pins `runAsUser: 1000` (what `node` is, and
+  what every `COPY --chown=node:node` writes for). Second half:
+  `fleet-local/deploy/networkpolicy/flexprice-litellm-sync.yaml` allowed egress to
+  the Flexprice namespace on `:80`, which is `Service/flexprice-api`'s port, while its container
+  listens on **8080** — and kindnet evaluates an egress match on the post-DNAT destination, so the
+  request was dropped, not refused. Every tick then reported `flexprice_unreachable` with an
+  `AbortError` at stage `candidates`, next to a Ready pod and a healthy-looking boot line, i.e.
+  indistinguishable from a Flexprice outage. Both ports are named now. The `litellm` rule needed no
+  change only because its Service port and container port are both 4000.
+- **Six of the ten enforcement gates in `fleet-local/docs/TROUBLESHOOTING.md` were hypotheses after
+  all**, including the two that decide whether `enforce` is safe to turn on at all. A wallet was
+  driven to −25 INR through `POST /v1/wallets/:id/debit` on kind with the worker in `enforce`:
+  `/team/block` and `/team/unblock` both answered (gate A, no T-04-style Enterprise 403), the same
+  probe key went 401 `Team=… is blocked` → 200 across a block and a recovery (gate **C**, the hard
+  stop), the `fleet_block_reason` marker survived write → read → delete (gate **D2**), and the
+  alerts path resolves wallet → customer → org uuid (gates H, I, J). Measured cost: the
+  `alert_logs` row lands ~100 s after the debit — with **zero rows in `alert_settings`**, and
+  `wallets.alert_state` still reading `ok`, so that column is not a signal — then up to one
+  `FLSYNC_TICK_SECONDS` before the write, so ~7 minutes worst case. Gates E, F and G are still
+  unprobed, and they are the per-key half: the org's 9 key rows never changed `blocked`, because
+  the refusal comes from LiteLLM's own team check.
 - **The wallet gate shipped a bearer flag and no place to put the bearer.**
   `values-patch.yaml` repeated the ten `USAGE_GUARDRAIL_*` flags — the file's own header says
   `--reuse-values` never re-reads `values-base.yaml` — but not the `volumes`/`volumeMounts`
@@ -418,6 +471,36 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   job` were gated on `steps.plan.outputs.changed != '0'`, so after a successful
   install — the only moment the evidence is wanted — a clean plan skipped them
   unconditionally. They now also run when `velero_backup_preflight` is set.
+- **The actor run route could never accept an actor.** `verifyActorJwt` required
+  `sub` to start with `spiffe://<trustDomain>/`, with `trustDomain` defaulting to
+  `cluster.local` — a value `SUBSTRATE_TRUST_DOMAIN` / `substrate_trust_domain` asked
+  an operator to choose for a string no actor token ever carries. Upstream mints the
+  subject as `actor/<atespace>/<name>`
+  (`cmd/ateapi/internal/controlapi/actor.go:592`, identical at v1.0.0 and v1.0.1), and
+  `cluster.local` is the domain of the **platform** Pod certificates
+  (`installdefaults.AteletTrustDomain`, which is what
+  `atenet-router --ingress-allowed-spiffe-ids` legitimately names); the actor
+  *certificate* SAN domain is a third value (`internal/resources/spiffe.go` →
+  `substrate-actor.local`). So every real token was a `401`, the row was unfalsifiable
+  rather than strict, and the repo's own fixtures had encoded the fiction — 14 SPIFFE
+  subjects in `substrate-actor.test.js` standing in for a shape production never
+  produces. It is replaced by what the token actually says: `parseActorSubject`
+  requires the actor kind with a non-empty atespace and name, and the route binds that
+  atespace to the space the ActorTemplate was created for — so the check the retired
+  row pretended to make (which tenant is calling) is now genuinely made, from the
+  control plane's own words rather than the request body. Trust anchoring moves to
+  `iss`: `SUBSTRATE_ACTOR_JWT_ISSUER` / `substrate_actor_jwt_issuer` (Terraform default
+  `https://idp.ate-system.svc`, which both this fleet's clusters run today — measured
+  from the live `ate-idp-server --issuer` arg on GKE and kind). Neither name has a
+  code-side fallback any more, so the mount gate, `actorModeFault`, the ActorTemplate
+  forwarding and the route's 503 all speak the issuer alongside the audience: an
+  unset variable closes the route instead of accepting tokens from a control plane
+  nobody chose. Actor mode is currently dark in the fleet (`gh variable list` has no
+  `SUBSTRATE_ACTOR_MODE` / `SUBSTRATE_ACTOR_MEMBER`), so the rename ships with nothing
+  to migrate. `substrate-runner.test.js` (37) and `substrate-actor.test.js` (21) pin
+  the new grammar — including that the old SPIFFE shape and a sibling
+  `worker-for-actor/…` subject are both refused — and each of the four new behaviours
+  fails when its guard is removed.
 - **A parked Substrate pool could be read back as running, in both the
   reconcile and the restore.** Audit row (e) of the substrate GKE-versus-kind
   parity review. GKE's JSON omits a zero-valued scalar, so a pool stopped with

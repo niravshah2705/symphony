@@ -462,7 +462,7 @@ const OPENROUTER = Object.freeze({
  * operator provisions an ate-system and sets
  * SUBSTRATE_URL / SUBSTRATE_INGRESS_URL.
  * JWT-verification names (SUBSTRATE_JWKS_URL, SUBSTRATE_ACTOR_JWT_AUDIENCE,
- * SUBSTRATE_TRUST_DOMAIN) are NOT here on purpose: they are read at call time
+ * SUBSTRATE_ACTOR_JWT_ISSUER) are NOT here on purpose: they are read at call time
  * by the verifier (substrate-jwks.js) and forwarded by upsertActorTemplate
  * straight from the environment Terraform rendered.
  */

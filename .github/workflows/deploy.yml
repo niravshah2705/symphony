@@ -1005,7 +1005,7 @@ jobs:
           # Terraform default and a value an operator put in the org's settings.
           [ -n "${{ vars.SUBSTRATE_WORKER_POOL }}" ] && apply_args+=(-var="substrate_worker_pool=${{ vars.SUBSTRATE_WORKER_POOL }}") || true
           [ -n "${{ vars.SUBSTRATE_ACTOR_JWT_AUDIENCE }}" ] && apply_args+=(-var="substrate_actor_jwt_audience=${{ vars.SUBSTRATE_ACTOR_JWT_AUDIENCE }}") || true
-          [ -n "${{ vars.SUBSTRATE_TRUST_DOMAIN }}" ] && apply_args+=(-var="substrate_trust_domain=${{ vars.SUBSTRATE_TRUST_DOMAIN }}") || true
+          [ -n "${{ vars.SUBSTRATE_ACTOR_JWT_ISSUER }}" ] && apply_args+=(-var="substrate_actor_jwt_issuer=${{ vars.SUBSTRATE_ACTOR_JWT_ISSUER }}") || true
           [ -n "${{ vars.SUBSTRATE_TIMEOUT_MS }}" ] && apply_args+=(-var="substrate_timeout_ms=${{ vars.SUBSTRATE_TIMEOUT_MS }}") || true
           [ -n "${{ vars.SUBSTRATE_ACTOR_TTL_MS }}" ] && apply_args+=(-var="substrate_actor_ttl_ms=${{ vars.SUBSTRATE_ACTOR_TTL_MS }}") || true
           [ -n "${KAGENT_ENABLED}" ] && apply_args+=(-var="kagent_enabled=${KAGENT_ENABLED}") || true
