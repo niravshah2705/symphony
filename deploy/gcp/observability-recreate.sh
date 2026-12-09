@@ -55,6 +55,13 @@ CLUSTER="${CLUSTER:-substrate-multitenant}"
 ZONE="${ZONE:-asia-south1-a}"
 OBS_NS="${OBS_NS:-telemetry}"
 AV_NS="${AV_NS:-agentevals}"
+# var.langfuse_namespace / var.langfuse_stores_secret_name in terraform-observability, and the key list
+# is the union of secrets.tf's langfuse_secret_keys and langfuse_shared_secret_keys. observability-
+# infra.test.js pins all three against variables.tf, because a restore that checks a Secret name the
+# module did not write reports "missing keys" for a stack that is fine.
+LF_NS="${LF_NS:-langfuse}"
+LF_SECRET="${LF_SECRET:-langfuse-stores}"
+LF_STORE_KEYS="${LF_STORE_KEYS:-salt encryption-key nextauth-secret langfuse-admin-password postgres-password clickhouse-password langfuse-secret-key langfuse-public-key}"
 KPS="${KPS:-fleet-kps}"
 SNAPSHOT="${SNAPSHOT:-.observability-state/pools.json}"
 DRY_RUN=0
@@ -293,9 +300,9 @@ check() {
 # re-provision lives in the cleanup's pv-inventory.json under the same snapshot prefix.
 # Looped over namespaces rather than `-n A -n B`: kubectl takes the LAST -n, so a doubled flag would
 # silently check one namespace and report both.
-check "all PVCs Bound ($OBS_NS, $AV_NS)" bash -c \
+check "all PVCs Bound ($OBS_NS, $AV_NS, $LF_NS)" bash -c \
   "bad=0; tot=0; \
-   for ns in '$OBS_NS' '$AV_NS'; do \
+   for ns in '$OBS_NS' '$AV_NS' '$LF_NS'; do \
      n=\$(kubectl -n \"\$ns\" get pvc --no-headers 2>/dev/null | wc -l | tr -d ' '); \
      u=\$(kubectl -n \"\$ns\" get pvc --no-headers 2>/dev/null | grep -vc ' Bound' || true); \
      tot=\$((tot+n)); bad=\$((bad+\${u:-0})); \
@@ -328,6 +335,23 @@ check "collector + grafana rolled out" bash -c \
   "kubectl -n '$OBS_NS' rollout status deploy/otel-collector --timeout=300s >/dev/null || { echo 'deploy/otel-collector did not converge'; exit 1; }; \
    kubectl -n '$OBS_NS' rollout status deploy/${KPS}-grafana --timeout=300s >/dev/null || { echo 'deploy/${KPS}-grafana did not converge'; exit 1; }; \
    echo 'collector and grafana Ready'"
+
+# Langfuse, only if this fleet installed it: the release lives on the restored pool but reads its
+# credentials from a Secret CI mirrors from THREE other roots' containers (secrets.tf's
+# langfuse_shared_secret_keys), so the failure mode after a pool restore is not a missing volume — it is
+# a pod stuck in CreateContainerConfigError because the mirror step has not run yet. Asked through the
+# Deployment rather than the HelmRelease because helm's `atomic` already rolled back on that path, and a
+# rollback leaves nothing named to inspect. Missing keys are printed by NAME, never by value.
+if kubectl -n "$LF_NS" get deploy langfuse-web >/dev/null 2>&1; then
+  check "langfuse-stores holds every key, and web/worker rolled out" bash -c \
+    "want=\$(printf '%s' '$LF_STORE_KEYS' | tr ' ' '\n' | sort); \
+     have=\$(kubectl -n '$LF_NS' get secret '$LF_SECRET' -o json 2>/dev/null | jq -r '.data | keys[]' | sort); \
+     miss=\$(comm -23 <(printf '%s' \"\$want\") <(printf '%s' \"\$have\") | tr '\n' ' '); \
+     [ -z \"\${miss// /}\" ] || { echo \"secret '$LF_SECRET' is missing: \$miss — re-run the observability_reconcile mirror step (values in Secret Manager, never here)\"; exit 1; }; \
+     kubectl -n '$LF_NS' rollout status deploy/langfuse-web --timeout=600s >/dev/null || { echo 'deploy/langfuse-web did not converge'; exit 1; }; \
+     kubectl -n '$LF_NS' rollout status deploy/langfuse-worker --timeout=600s >/dev/null || { echo 'deploy/langfuse-worker did not converge'; exit 1; }; \
+     echo 'langfuse web+worker Ready against the shared stores'"
+fi
 
 # The two stores the collector writes to, through the Service rather than a workload name: each chart
 # derives its StatefulSet name from its own helpers, and it is the address main.tf's tempo_service /
@@ -394,10 +418,11 @@ check "the pool's instances carry network tag $POOL_TAG_DEFAULT" bash -c \
    [ \"\${n:-0}\" -ge 1 ] && echo \"\$n instance(s) tagged $POOL_TAG_DEFAULT\" \
    || { echo 'no instance carries $POOL_TAG_DEFAULT: fleet-observability-otlp-from-services matches nothing and OTLP pushes from Cloud Run are dropped'; exit 1; }"
 
-# Everything in both namespaces selects the pool by name, so a pod placed elsewhere means the
+# Everything in the three namespaces selects the pool by name (a namespace that is not installed
+# contributes no pods), so a pod placed elsewhere means the
 # nodeSelector and the pool disagree — the same naming contract the taint enforces.
-check "no pod Pending in $OBS_NS or $AV_NS" bash -c \
-  "p=0; for ns in '$OBS_NS' '$AV_NS'; do \
+check "no pod Pending in $OBS_NS, $AV_NS or $LF_NS" bash -c \
+  "p=0; for ns in '$OBS_NS' '$AV_NS' '$LF_NS'; do \
        c=\$(kubectl -n \"\$ns\" get pods --no-headers 2>/dev/null | awk '\$3==\"Pending\"' | wc -l | tr -d ' '); \
        p=\$((p+\${c:-0})); \
      done; \
@@ -406,7 +431,7 @@ check "no pod Pending in $OBS_NS or $AV_NS" bash -c \
 check "pods placed on $POOL_NAME" bash -c \
   "nodes=\$(kubectl get nodes -l 'cloud.google.com/gke-nodepool=$POOL_NAME' -o jsonpath='{.items[*].metadata.name}'); \
    bad=0; \
-   for pn in \$(for ns in '$OBS_NS' '$AV_NS'; do \
+   for pn in \$(for ns in '$OBS_NS' '$AV_NS' '$LF_NS'; do \
        kubectl -n \"\$ns\" get pods -o jsonpath='{range .items[*]}{.spec.nodeName}{\"\n\"}{end}' 2>/dev/null; \
      done | grep -v '^$' | sort -u); do \
      case \" \$nodes \" in *\" \$pn \"*) ;; *) echo \"pod(s) landed on \$pn, outside the pool\"; bad=1;; esac; \

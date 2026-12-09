@@ -205,8 +205,11 @@ const varDefault = (name) => {
   return VARS.get(name).default;
 };
 
-// main.tf (and any file's) `locals` maps, shallowly: name -> RAW value text, so a quoted
+// Every .tf file's `locals` maps, shallowly: name -> RAW value text, so a quoted
 // string keeps its quotes and resolveExpr() can tell a literal from a reference.
+// main.tf is merged FIRST and a name is never overwritten: a component file's local
+// (`langfuse.tf`'s placement and address locals) resolves exactly like main.tf's, and
+// a duplicate name is a bug the plan would refuse anyway.
 function parseLocals(src, source_name) {
   const out = new Map();
   for (const m of src.matchAll(/^locals \{/gm)) {
@@ -218,7 +221,54 @@ function parseLocals(src, source_name) {
   }
   return out;
 }
-const LOCALS = parseLocals(mainTf, 'main.tf');
+const LOCALS = new Map();
+for (const f of ['main.tf', ...tfFiles().filter((x) => x !== 'main.tf')]) {
+  for (const [k, v] of parseLocals(readTf(f), f)) if (!LOCALS.has(k)) LOCALS.set(k, v);
+}
+
+// A top-level `cond ? a : b` split, ignoring anything nested in quotes or brackets — the shape a
+// "fall back to a derived default" input uses (`var.x != "" ? var.x : local.y`), which resolveExpr
+// has to actually evaluate: picking the wrong branch renders an artifact with a value no plan
+// would produce.
+function splitTernary(e) {
+  let depth = 0;
+  let inStr = false;
+  let quest = -1;
+  let colon = -1;
+  for (let i = 0; i < e.length; i += 1) {
+    const c = e[i];
+    if (inStr) {
+      if (c === '\\') i += 1;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if ('([{'.includes(c)) depth += 1;
+    else if (')]}'.includes(c)) depth -= 1;
+    else if (depth === 0 && c === '?' && quest === -1) quest = i;
+    else if (depth === 0 && c === ':' && quest !== -1) {
+      colon = i;
+      break;
+    }
+  }
+  if (quest === -1 || colon === -1) return null;
+  return [e.slice(0, quest).trim(), e.slice(quest + 1, colon).trim(), e.slice(colon + 1).trim()];
+}
+
+function truthy(cond, depth) {
+  const m = cond.match(/^([\s\S]*?)\s*(==|!=)\s*([\s\S]+)$/);
+  if (m) {
+    const left = resolveExpr(m[1], depth + 1);
+    const right = resolveExpr(m[3], depth + 1);
+    if (left === null || right === null) return null;
+    const equal = asText(left) === asText(right);
+    return m[2] === '==' ? equal : !equal;
+  }
+  const v = resolveExpr(cond, depth + 1);
+  if (v === null) return null;
+  if (typeof v === 'boolean') return v;
+  return asText(v) !== '';
+}
 
 // Resolve the expression a token is replaced with, so the rendered artifact carries the
 // repository's real defaults rather than a placeholder.
@@ -227,9 +277,26 @@ function resolveExpr(expr, depth = 0) {
   const e = String(expr).trim();
   let m;
   if ((m = e.match(/^tostring\(([\s\S]*)\)$/))) return asText(resolveExpr(m[1], depth + 1));
+  if ((m = e.match(/^trimspace\(([\s\S]*)\)$/))) {
+    const inner = resolveExpr(m[1], depth + 1);
+    return inner === null ? null : asText(inner).trim();
+  }
   if ((m = e.match(/^jsonencode\(([\s\S]*)\)$/))) return JSON.stringify(resolveExpr(m[1], depth + 1));
   if ((m = e.match(/^local\.([a-z0-9_]+)$/))) return resolveExpr(LOCALS.get(m[1]) ?? null, depth + 1);
   if ((m = e.match(/^var\.([a-z0-9_]+)$/))) return varDefault(m[1]);
+  // A value that only exists once Terraform has applied something — a resource attribute, a data
+  // read. The substitution contract this file exists to hold is about WIRING: which expression feeds
+  // which token. Rendering it under a name that says so keeps "the token is substituted" and "the
+  // token is a source-readable default" two different assertions instead of collapsing the first
+  // into a failure.
+  if (/^(google_[a-z0-9_]+|data\.[a-z0-9_.]+|kubernetes_[a-z0-9_]+|helm_release|random_[a-z0-9_]+)\.[A-Za-z0-9_.[\]-]+$/.test(e)) {
+    return `<apply-time ${e}>`;
+  }
+  if ((m = splitTernary(e))) {
+    const branch = truthy(m[0], depth);
+    if (branch === null) return null;
+    return resolveExpr(branch ? m[1] : m[2], depth + 1);
+  }
   if (e.startsWith('"') && e.endsWith('"')) {
     return e.slice(1, -1).replace(/\$\{([^}]+)\}/g, (_, inner) => asText(resolveExpr(inner, depth + 1)));
   }
@@ -241,7 +308,7 @@ const asText = (v) => (v === null || v === undefined ? '' : Array.isArray(v) || 
 // A local resolved to text: LOCALS holds raw HCL, so `"otel-collector"` and
 // `${local.x}.${var.y}` both have to pass through resolveExpr before they can be compared.
 const localText = (name) => {
-  assert.ok(LOCALS.has(name), `main.tf declares no local named "${name}"`);
+  assert.ok(LOCALS.has(name), `no .tf file in the root declares a local named "${name}"`);
   const v = resolveExpr(LOCALS.get(name));
   assert.notEqual(v, null, `local.${name} is not resolvable from this file alone: ${LOCALS.get(name)}`);
   return asText(v);
@@ -258,6 +325,7 @@ const artifactsByOwner = {
   'values/otel-collector/strip-content.yaml': ['collector.tf'],
   'values/loki/base.yaml': ['loki.tf'],
   'values/tempo/base.yaml': ['tempo.tf'],
+  'values/langfuse/base.yaml': ['langfuse.tf'],
   'alerts/fleet-agentic.yaml': ['alerts.tf'],
   'alerts/fleet-evals.yaml': ['alerts.tf'],
   'dashboards/fleet-telemetry-plane.json': ['dashboards.tf'],

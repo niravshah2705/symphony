@@ -2,13 +2,15 @@
 
 // Structural invariants for the Langfuse trace path on GKE.
 //
-// The shape here is the opposite of the FlexPrice and LiteLLM suites: those roots
-// install something and the tests keep the cloud copy faithful to the kind copy. This
-// one has NOTHING installed — GKE is a client of Langfuse Cloud, through the egress
-// sidecar's /langfuse route — so what can drift is not a chart version but the
-// *decision*: the moment a self-hosted half appears without this document changing, or
-// the moment a credential acquires a second home, or the moment an in-cluster address is
-// guessed instead of required, the failure is silent traces and a doc nobody trusts.
+// GKE has BOTH halves now, and that is what this suite is for. The hosted half is a
+// client relationship: the egress sidecar's /langfuse route plus the
+// `langfuse_base_url` / `langfuse_project_id` inputs, which stay required-input rather
+// than guessed because `langfuse_logger` swallows a failed export (healthy probes, zero
+// traces). The self-hosted half is deploy/gcp/terraform-observability/langfuse.tf, added
+// 2026-12 on the shape docs/LANGFUSE_LOCAL_TO_GKE.md §5 recorded before the install
+// existed. So the invariants here are the ones that survive having two conveyances: ONE
+// install, in the ONE root that owns the trace plane; one Secret Manager home per
+// credential; and no address for either half invented by a consumer.
 //
 // The route identity itself (prefix, auth family, key names, upstream default) is
 // already pinned in packages/shared/src/egress.test.js, the injection and its
@@ -26,6 +28,15 @@ const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
 const GCP = path.join(ROOT, 'deploy', 'gcp');
 
 const litellmDir = path.join(GCP, 'terraform-litellm');
+const obsDir = path.join(GCP, 'terraform-observability');
+const obsTf = fs.readdirSync(obsDir).filter((f) => f.endsWith('.tf')).sort()
+  .map((f) => read('deploy', 'gcp', 'terraform-observability', f)).join('\n');
+/** Every other deploy/gcp terraform root, as `<name>\n<code>` pairs. */
+function otherCloudTf() {
+  return fs.readdirSync(GCP, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && e.name.startsWith('terraform') && e.name !== 'terraform-observability')
+    .map((e) => [e.name, allCloudTf(path.join(GCP, e.name))]);
+}
 const litellmTf = ['helm.tf', 'secrets.tf', 'variables.tf', 'outputs.tf']
   .map((f) => read('deploy', 'gcp', 'terraform-litellm', f)).join('\n');
 const rootVars = read('deploy', 'gcp', 'terraform', 'variables.tf');
@@ -52,28 +63,79 @@ function codeOnly(source) {
   return source.split('\n').filter((line) => !/^\s*(#|\/\/|\*)/.test(line)).join('\n');
 }
 
-test('GKE installs no Langfuse: the cloud half is a SaaS client, by construction', () => {
-  const code = codeOnly(allCloudTf());
-  // The sentence in docs/LANGFUSE_LOCAL_TO_GKE.md is "nothing in deploy/gcp installs
-  // Langfuse". If that stops being true, the parity map needs rewriting in the same
-  // commit — and until it does, a langfuse resource in a deploy root is a bug.
-  assert.doesNotMatch(code, /^resource\s+"[^"]+"\s+"[^"]*langfuse[^"]*"/m,
-    'a Terraform resource named for Langfuse appeared in deploy/gcp; update the doc thesis first');
-  assert.doesNotMatch(code, /chart\s*=\s*"[^"]*langfuse/i,
-    'a Langfuse helm release appeared in deploy/gcp');
-  assert.doesNotMatch(code, /kind\s*=\s*"(Deployment|StatefulSet|DaemonSet|CronJob)"[^]{0,400}langfuse/i,
-    'a Langfuse workload appeared in deploy/gcp');
-  // And nothing resolves the kind cluster's in-cluster address (fleet-local/deploy/
-  // langfuse/values.yaml, port-forwards.sh). It is the failure this suite exists for:
-  // langfuse_logger swallows a failed export, so healthy probes meant zero traces.
-  assert.doesNotMatch(code, /langfuse-web/,
-    'no deploy/gcp code may dial the fleet-local langfuse-web Service');
-  // No front, same argument as the LiteLLM root: a publicly reachable trace sink is a
-  // second credential surface, and the local install keeps ingress disabled too.
-  assert.doesNotMatch(code, /kind\s*=\s*"(Ingress|Gateway|HTTPRoute|Certificate)"[^]{0,600}langfuse/is,
-    'the hosted console is the UI; nothing here may expose a Langfuse');
+test('GKE installs exactly one Langfuse, and only the trace plane\'s root may own it', () => {
+  // The rule is not "no self-hosting" — that was true until langfuse.tf landed, and docs/LANGFUSE_LOCAL_TO_GKE.md
+  // §5 was written first precisely so the install would have constraints to satisfy. The rule is that
+  // there is ONE install. Two would mean two chart versions, two `langfuse-web` Services, and
+  // ../terraform's langfuse_base_url pointing at whichever one a plan happened to create last; a trace
+  // store is only useful if every producer means the same one.
+  const owners = [];
+  for (const f of ['kps.tf', 'collector.tf', 'loki.tf', 'tempo.tf', 'agentevals.tf', 'langfuse.tf']) {
+    const code = codeOnly(read('deploy', 'gcp', 'terraform-observability', f));
+    if (/chart\s*=\s*"langfuse"/i.test(code)) owners.push(f);
+  }
+  assert.deepEqual(owners, ['langfuse.tf'], 'the Langfuse chart must be declared once, in the file whose Layout row claims it');
+
+  const obsCode = codeOnly(obsTf);
+  assert.match(obsCode, /repository\s*=\s*"oci:\/\/ghcr\.io\/langfuse\/langfuse-k8s\/charts"/,
+    'the release must pull the chart Langfuse publishes, from the repository half only: the provider composes repository + chart, and a repository that already names the chart is refused at the GHCR token endpoint with a 403 that reads like a credentials problem');
+  // Chart and app version are ONE decision, not two inputs an operator may set apart: chart 2.x is the
+  // last line whose default appVersion still runs on the ClickHouse this fleet has (v4 needs >= 25.12).
+  assert.match(obsCode, /version\s*=\s*var\.langfuse_chart_version/, 'the chart must be pinned by variable, like every other release here');
+  assert.match(obsCode, /var\.langfuse_image_tag/, 'and so must the app image, which the chart would otherwise choose for itself');
+  for (const [name, src] of otherCloudTf()) {
+    const code = codeOnly(src);
+    assert.doesNotMatch(code, /^resource\s+"[^"]+"\s+"[^"]*langfuse[^"]*"/m,
+      `${name}: a Langfuse-named resource belongs in terraform-observability, the root that owns the trace plane`);
+    assert.doesNotMatch(code, /chart\s*=\s*"[^"]*langfuse/i, `${name}: a second Langfuse helm release`);
+  }
+
+  // Nothing dials the in-cluster Service address of the KIND install (fleet-local/deploy/langfuse/
+  // values.yaml, port-forwards.sh). It was the failure this suite existed for: a cloud deployment
+  // aimed at localhost:3000 or at a kind Service exports into nothing, silently. terraform-observability
+  // may name langfuse-web because it CREATES it; no other root may assume it.
+  for (const [name, src] of otherCloudTf()) {
+    assert.doesNotMatch(codeOnly(src), /langfuse-web/,
+      `${name}: no deploy/gcp root but the one that installs the release may name the langfuse-web Service`);
+  }
+  assert.ok(/langfuse_web_service\s*=\s*"langfuse-web"/.test(obsCode),
+    'the owning root states the Service name as a local, so the output and the values file cannot disagree about it');
+
+  // No front, for either half of the fleet's Langfuse traffic: the same argument ../terraform-litellm
+  // records — a publicly reachable trace sink is a second credential surface in front of an app whose
+  // own login is NextAuth. The local install keeps ingress disabled too, so this is parity and not an
+  // accident of the cloud shape.
+  assert.doesNotMatch(obsCode, /kind\s*=\s*"(Ingress|Gateway|HTTPRoute|Certificate)"[^]{0,600}langfuse/is,
+    'nothing here may expose a Langfuse console; the access path is kubectl port-forward');
+  assert.doesNotMatch(obsCode, /resource\s+"google_compute_(address|target_tcp_proxy|global_address)\s+"[^"]*langfuse/i,
+    'Langfuse gets no front of its own, not even an internal one: the OTLP sink reaches it in-cluster');
   assert.match(localValues, /ingress:\s*\n\s*enabled: false/,
     'local stays unexposed too, or "same posture by construction" is a stale claim');
+});
+
+test('the stores Secret the workflow mirrors is the map secrets.tf declares', () => {
+  // secrets.tf's comment claims CI mirrors exactly its set; this is that claim, checked against the
+  // workflow text. A key in the root but not in the step is a pod stuck in CreateContainerConfigError
+  // with only a Secret name to read, and deploy.yml's own cross-check only runs once state has outputs
+  // — which a greenfield run does not have.
+  const obsCode = codeOnly(obsTf);
+  assert.match(obsCode, /langfuse_k8s_secret_ids = merge\(/,
+    'secrets.tf must merge the owned and shared langfuse maps into one langfuse_k8s_secret_ids');
+  const inRoot = [];
+  for (const map of ['langfuse_secret_keys', 'langfuse_shared_secret_keys']) {
+    const body = obsCode.match(new RegExp(map + ' = var\\.langfuse_enabled \\? \\{([\\s\\S]*?)\\} : \\{\\}'));
+    assert.ok(body, `secrets.tf declares no ${map}`);
+    for (const m of body[1].matchAll(/"([^"]+)"\s*=\s*(?:"[^"]+"|var\.[a-z_]+)/g)) inRoot.push(m[1]);
+  }
+  assert.ok(inRoot.length >= 8, `secrets.tf lists ${inRoot.length} keys; the pair, the two shared store passwords and the four owned values must all be there`);
+  const mirror = /LF_STORE_KEYS: >-([\s\S]*?)\n\s*working-directory/.exec(codeOnly(workflow));
+  assert.ok(mirror, 'deploy.yml must fold the langfuse-stores mirror list into LF_STORE_KEYS');
+  const inWorkflow = [...mirror[1].matchAll(/^\s*([a-z-]+)=[a-z0-9-]+\s*$/gm)].map((m) => m[1]);
+  assert.deepEqual(inWorkflow.sort(), [...new Set(inRoot)].sort(),
+    'deploy.yml and secrets.tf disagree about what `langfuse-stores` holds');
+  for (const key of ['langfuse-public-key', 'langfuse-secret-key']) {
+    assert.ok(inRoot.includes(key) && inWorkflow.includes(key), `${key} must be mirrored into the Secret by both halves`);
+  }
 });
 
 test('the Langfuse pair has one Secret Manager home, and terraform-litellm only reads it', () => {
@@ -152,6 +214,18 @@ test('the parity doc is a record, not a prediction', () => {
   assert.ok(parityDoc.includes(chart[1]), `docs must state the chart version 20-langfuse.sh installs (${chart[1]})`);
   assert.ok(parityDoc.includes(image[1]), `docs must state the image tag values.yaml pins (${image[1]})`);
   assert.match(parityDoc, /v4 requires ClickHouse/, 'and the reason the pin stops at v3');
+
+  // And the cloud install pins the SAME pair. This is the only place the two halves of the suite meet:
+  // the doc records local's literals, the root reads its own variables, and if the two drift the cloud
+  // release silently runs a schema the shared ClickHouse has never seen.
+  const obsVars = read('deploy', 'gcp', 'terraform-observability', 'variables.tf');
+  const cloudChart = /variable "langfuse_chart_version"[^{]*\{[^}]*default\s*=\s*"([^"]+)"/s.exec(obsVars);
+  const cloudImage = /variable "langfuse_image_tag"[^{]*\{[^}]*default\s*=\s*"([^"]+)"/s.exec(obsVars);
+  assert.ok(cloudChart && cloudImage, 'terraform-observability must pin the Langfuse chart and image in variables.tf');
+  assert.equal(cloudChart[1], chart[1], 'the cloud chart version must equal the one 20-langfuse.sh installs');
+  assert.equal(cloudImage[1], image[1], 'the cloud image tag must equal the one values.yaml pins');
+  assert.ok(parityDoc.includes(cloudChart[1]) && parityDoc.includes(cloudImage[1]),
+    'and the doc must state both, since it is the parity record for both halves');
 
   // The constraints a future install inherits, each recorded rather than rediscovered.
   for (const needed of [

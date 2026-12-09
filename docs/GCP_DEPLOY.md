@@ -128,8 +128,13 @@ resolve them; the egress sidecar, never an agent, holds the real values),
 (the OTel `service.name` every span carries, default `ai-fleet-agent`),
 `LANGFUSE_BASE_URL` (data-residency or self-hosted override; empty =
 `https://cloud.langfuse.com`), `LANGFUSE_PROJECT_ID` (empty = Analytics resolves it
-through the API). GKE never runs a Langfuse of its own: the cloud path is the hosted
-service through the sidecar's `/langfuse` route, and
+through the API). Since 2026-12 GKE CAN run its own Langfuse —
+`deploy/gcp/terraform-observability` installs it in the `langfuse` namespace on the
+observability pool, reusing the shared Postgres/ClickHouse/Redis and writing blobs to GCS —
+but it is off by default (`langfuse_enabled = false`), so the cloud path stays the hosted
+service through the sidecar's `/langfuse` route until an operator turns it on and repoints
+`langfuse_base_url` at the root's `langfuse_public_base_url` output. The in-cluster address
+reaches cluster workloads only; a Cloud Run consumer keeps the hosted value.
 [`LANGFUSE_LOCAL_TO_GKE.md`](./LANGFUSE_LOCAL_TO_GKE.md) is the parity record.
 `LANGSMITH_API_KEY` (legacy; the dormant `/langsmith` route only — nothing traces
 to LangSmith any more), `GOOGLE_ANALYTICS_MEASUREMENT_ID` (a public GA4 `G-...`

@@ -86,10 +86,12 @@ locals {
   #     the browser API, holds cluster access and runs the sweeps; the
   #     role-conditional boot refusals in config.ts are both `role === 'edge'`,
   #     so none of them fire.
-  #   * LANGFUSE_HOST / LANGFUSE_PUBLIC_KEY — GKE installs no Langfuse (it is a
-  #     client of the hosted service), so both the kind ClusterDNS default and the
-  #     kind public key are wrong. LANGFUSE_SECRET_KEY is req() at boot either
-  #     way, which is why the precondition in workload.tf refuses an empty host.
+  #   * LANGFUSE_HOST / LANGFUSE_PUBLIC_KEY — the hosted service is what GKE
+  #     defaults to, and `deploy/gcp/terraform-observability` can self-host one with
+  #     `langfuse_enabled`; either way the kind ClusterDNS default and the kind
+  #     public key are wrong for a deployment that has not made that choice, so
+  #     both are inputs. LANGFUSE_SECRET_KEY is req() at boot either way, which is
+  #     why the precondition in workload.tf refuses an empty host.
   #   * GOOGLE_CLIENT_ID — a public OAuth audience string, not a credential, which
   #     is why it is plain config here rather than the Secret/google-oauth keyRef
   #     the kind Deployment used. config.ts req()s it, including on the Firebase

@@ -277,15 +277,23 @@ outbound call.
   endpoints return `410` for this organization). Never put the pair in
   `OTEL_EXPORTER_OTLP_HEADERS` — a model-run `env` would print it; the span
   processor holds it in-process only.
-  **GKE never installs a Langfuse** — it is a client of the hosted service, while
-  fleet-local self-hosts v3 in kind; the two consumers of the same base URL are the
+  **GKE has both halves.** fleet-local self-hosts v3 in kind, and since 2026-12
+  `deploy/gcp/terraform-observability/langfuse.tf` can self-host the same chart on the
+  observability pool in the `langfuse` namespace (`langfuse_enabled` defaults false, so the
+  hosted service is still what a deployment gets unless an operator turns it on and repoints
+  `langfuse_base_url` at that root's `langfuse_public_base_url` output). The reused-store rules
+  are in `docs/LANGFUSE_LOCAL_TO_GKE.md` §5, and the address is ClusterIP-only by construction —
+  an in-cluster consumer dials it, a Cloud Run one cannot, which is why the hosted path stays the
+  edge's default. The two consumers of the same base URL are the
   agent's OTLP sink (`CONFIG.LANGFUSE.url`, the proxied `/langfuse`, `Basic` built
   in-process) and Analytics' REST reads (`Authorization: Basic` against the same
   host), and conflating them is how an operator hunts a missing trace in the wrong
   place. The pair has ONE Secret Manager home (`langfuse-public-key` /
   `langfuse-secret-key`, created and seeded by `deploy/gcp/terraform`'s
   `extra_secret_ids`): the `terraform-litellm` root *reads* them and must not declare a
-  container of its own. The trace dimensions are root-stack inputs —
+  container of its own, and `terraform-observability` MIRRORS both halves into its
+  `langfuse-stores` Secret by name — never by a `data` read, because a value in state is the rule
+  that root keeps. The trace dimensions are root-stack inputs —
   `langfuse_environment`, `langfuse_service_name` (the OTel `service.name`, one value per
   deployment), `langfuse_base_url` and `langfuse_project_id`, the last two emitted only
   when set, because the consumer falls back on absence. In `terraform-litellm`,

@@ -319,10 +319,14 @@ test('every fronted target is a Service the control plane really dials', () => {
   for (const dial of clusterDials) {
     // The three deliberate non-fronts, each for a reason written in the file it protects:
     // flexprice-postgresql is a kind-only alias whose front is flexprice-postgres by design,
-    // kagent-controller:8083 must not be fronted at all, and langfuse-web resolves only
-    // inside the kind cluster — GKE installs no Langfuse, so the edge dials the hosted
-    // LANGFUSE_HOST it gets from deploy (fleet_bff_service.tf) and a front would name a
-    // Service that does not exist on the cluster.
+    // kagent-controller:8083 must not be fronted at all. langfuse-web is exempt for a
+    // different reason than it was: deploy/gcp/terraform-observability now installs
+    // Langfuse in its own namespace, so the Service DOES exist on GKE — but a ClusterIP is
+    // all an in-cluster consumer needs (terraform-fleet reads this root's
+    // langfuse_public_base_url output), and the Cloud Run edge still dials the hosted
+    // LANGFUSE_HOST it gets from deploy (fleet_bff_service.tf) because nothing outside the
+    // cluster may reach a trace store. A front would be the second, VPC-reachable copy of
+    // an address that is deliberately port-forward-only.
     const exempt = ['flexprice/flexprice-postgresql', 'kagent/kagent-controller', 'langfuse/langfuse-web'];
     if (exempt.includes(dial)) continue;
     assert.ok(fronted.has(dial), `${dial} is dialed by config.ts but has no internal front`);

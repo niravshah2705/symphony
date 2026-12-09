@@ -411,3 +411,205 @@ variable "telemetry_ilb_ip" {
   type        = string
   default     = ""
 }
+
+# -----------------------------------------------------------------------------
+# Self-hosted Langfuse (langfuse.tf).
+#
+# Gated on its own switch rather than on stack_enabled, because the plane and the
+# trace store retire independently: an operator who removes the collector should not
+# lose the store holding the traces they still want to read, and the reverse. Both
+# halves still share one pool, one placement local, and one storage class.
+#
+# The store-address defaults are the values the OWNING roots render today
+# (../terraform-litellm's shared Postgres, ../terraform-flexprice's ClickHouse and
+# Redis). This repo bans a remote_state edge between roots, so those names are
+# passed here as inputs rather than read — and that makes this the file that has to
+# agree when a Service over there is renamed. APPLY.md's verify step is what catches
+# the drift, by dialing each address from inside the namespace.
+# -----------------------------------------------------------------------------
+
+variable "langfuse_enabled" {
+  description = "Install self-hosted Langfuse into the `langfuse` namespace on the observability pool. false creates nothing, so an existing deployment is byte-identical without it."
+  type        = bool
+  default     = false
+}
+
+variable "langfuse_namespace" {
+  description = "Namespace for the instance. Separate from `telemetry` on the same argument as `agentevals`: a consumer of the plane, not part of it."
+  type        = string
+  default     = "langfuse"
+}
+
+variable "langfuse_chart_version" {
+  description = "langfuse-k8s chart version. Pinned to fleet-local's (fleet-local/scripts/20-langfuse.sh:59) so kind and GKE render the same templates; the chart 2.x line also carries the native `gcs` blob provider this install uses."
+  type        = string
+  default     = "2.2.0"
+}
+
+variable "langfuse_image_tag" {
+  description = "Langfuse image tag for BOTH web and worker (the chart falls back to langfuse.image.tag). v3, not the chart's appVersion: v4 requires ClickHouse >= 25.12 and the shared server is 24.9. Same wall and same pin as fleet-local/deploy/langfuse/values.yaml:2."
+  type        = string
+  default     = "3.224.1"
+}
+
+variable "langfuse_stores_secret_name" {
+  description = "Kubernetes Secret the instance reads every credential from, in var.langfuse_namespace. NOT a Terraform resource: CI mirrors it from Secret Manager (secrets.tf), the same way the grafana and agentevals Secrets in this root are filled."
+  type        = string
+  default     = "langfuse-stores"
+}
+
+variable "langfuse_public_key_secret_id" {
+  description = "Name of the existing Secret Manager container holding the project public key, created by ../terraform's extra_secret_ids. This root never creates or seeds it, and never reads its VALUE: the name is the source of the `langfuse-public-key` key that CI mirrors into the stores Secret (secrets.tf), so a differently-named container is an input rather than an edit. The sidecar, LiteLLM and the fleet BFF already read the same container."
+  type        = string
+  default     = "langfuse-public-key"
+}
+
+# --- headless provisioning --------------------------------------------------
+
+variable "langfuse_init_org_id" {
+  description = "LANGFUSE_INIT_ORG_ID. One org for the whole platform: per docs/LANGFUSE_LOCAL_TO_GKE.md §3, multi-tenancy on this stack is trace metadata, not separate Langfuse projects."
+  type        = string
+  default     = "fleet"
+}
+
+variable "langfuse_init_org_name" {
+  description = "LANGFUSE_INIT_ORG_NAME, the display name in the console."
+  type        = string
+  default     = "AI Fleet"
+}
+
+variable "langfuse_init_project_id" {
+  description = "LANGFUSE_INIT_PROJECT_ID. The id every trace lands in, so the value the SPA links against (`traceUrlFor()`) names."
+  type        = string
+  default     = "fleet"
+}
+
+variable "langfuse_init_project_name" {
+  description = "LANGFUSE_INIT_PROJECT_NAME, the display name in the console."
+  type        = string
+  default     = "AI Fleet"
+}
+
+variable "langfuse_admin_email" {
+  description = "LANGFUSE_INIT_USER_EMAIL — the only account the headless provisioning creates, with the password at langfuse-stores/langfuse-admin-password. Required when enabled: an empty value installs a console nobody can log into."
+  type        = string
+  default     = ""
+}
+
+variable "langfuse_admin_name" {
+  description = "LANGFUSE_INIT_USER_NAME, the display name for that account."
+  type        = string
+  default     = "Fleet Admin"
+}
+
+variable "langfuse_console_url" {
+  description = "NEXTAUTH_URL. The console is ClusterIP-only and reached by port-forward (docs/LANGFUSE_LOCAL_TO_GKE.md §5: no Ingress/Gateway/HTTPRoute naming langfuse), so this is the origin a browser actually uses — `http://localhost:3000` for `kubectl port-forward svc/langfuse-web 3000:3000`. It must be the canonical URL, not the Service FQDN: NextAuth puts it in every redirect and email link, and an in-cluster name is unresolvable from a laptop."
+  type        = string
+  default     = "http://localhost:3000"
+}
+
+# --- the blob store ---------------------------------------------------------
+
+variable "langfuse_gcs_bucket" {
+  description = "Bucket for Langfuse's event/media/batch-export objects. Empty means `<project>-langfuse`, which langfuse.tf creates. Nothing may point this at a RustFS/SeaweedFS instance: §5 records GCS rather than a sixth object store, and `s3.deploy` stays false in values/langfuse/base.yaml."
+  type        = string
+  default     = ""
+}
+
+variable "langfuse_gcs_location" {
+  description = "Bucket location. Empty means var.region, which keeps the trace payloads in the same region as the pool writing them; a cross-region pair works but every upload pays the hop."
+  type        = string
+  default     = ""
+}
+
+variable "langfuse_blob_max_age_days" {
+  description = "Backstop lifecycle age on the bucket, independent of Langfuse's own project retention. It exists for the case where the deployment is retired and the bucket is not: without it, tenant prompt/response payloads sit forever in a bucket nobody is watching."
+  type        = number
+  default     = 90
+}
+
+# --- the reused stores ------------------------------------------------------
+
+variable "langfuse_postgres_host" {
+  description = "Postgres Service the `langfuse` database lives on. Default is ../terraform-litellm's shared instance (the same server as fleet_control, litellm and flexprice); §5 forbids adding a third Postgres, which is why `flexprice-postgres-password` was retired."
+  type        = string
+  default     = "fleet-postgres.shared-stores.svc.cluster.local"
+}
+
+variable "langfuse_postgres_port" {
+  description = "Postgres port on that Service."
+  type        = number
+  default     = 5432
+}
+
+variable "langfuse_postgres_user" {
+  description = "Role Langfuse connects as — the initdb superuser, as terraform-fleet's DSN does. A dedicated role would be a second password and a second rotation path on a server whose password already has exactly one home."
+  type        = string
+  default     = "flexprice"
+}
+
+variable "langfuse_postgres_database" {
+  description = "Database name, created by kubectl_manifest.langfuse_pg_init (prisma migrates a database; it does not create one)."
+  type        = string
+  default     = "langfuse"
+}
+
+variable "langfuse_redis_host" {
+  description = "Redis Service — the flexprice release's, with no ACL, as on kind. The chart's default `auth.username: \"default\"` would send an ACL user this server does not know, so values/langfuse/base.yaml nulls both halves."
+  type        = string
+  default     = "flexprice-redis.flexprice.svc.cluster.local"
+}
+
+variable "langfuse_redis_port" {
+  description = "Redis port."
+  type        = number
+  default     = 6379
+}
+
+variable "langfuse_redis_database" {
+  description = "Redis logical database index, to keep two consumers off one key space on a shared server. Must not be 0 (flexprice's) — langfuse.tf refuses it. kind uses 2 (fleet-local/deploy/langfuse/values.yaml:95)."
+  type        = number
+  default     = 2
+}
+
+variable "langfuse_clickhouse_host" {
+  description = "ClickHouse Service — the flexprice release's, the same server that gates this install at v3 (24.9-alpine)."
+  type        = string
+  default     = "flexprice-clickhouse.flexprice.svc.cluster.local"
+}
+
+variable "langfuse_clickhouse_http_port" {
+  description = "ClickHouse HTTP port: CLICKHOUSE_URL and the migrations."
+  type        = number
+  default     = 8123
+}
+
+variable "langfuse_clickhouse_native_port" {
+  description = "ClickHouse native TCP port: the migration URL and the db-init Job."
+  type        = number
+  default     = 9000
+}
+
+variable "langfuse_clickhouse_user" {
+  description = "ClickHouse user. `default` rather than a dedicated `langfuse` user: kind creates one with its own password (20-langfuse.sh:47-50), but on cloud that password would need a Secret Manager container and a rotation path of its own, for isolation between two internal workloads that already share the Postgres role."
+  type        = string
+  default     = "default"
+}
+
+variable "langfuse_clickhouse_database" {
+  description = "ClickHouse database name, created by kubectl_manifest.langfuse_ch_init."
+  type        = string
+  default     = "langfuse"
+}
+
+variable "langfuse_postgres_init_image" {
+  description = "Image for the Postgres db-init Job. Same version the shared instance runs, so `createdb` cannot be a newer client than the server."
+  type        = string
+  default     = "postgres:15.3"
+}
+
+variable "langfuse_clickhouse_init_image" {
+  description = "Image for the ClickHouse db-init Job (it carries clickhouse-client). Must stay on the server's 24.9 line — langfuse.tf refuses a mismatch, because a newer client against 24.9 fails the Job on a protocol error that reads as a database outage."
+  type        = string
+  default     = "clickhouse/clickhouse-server:24.9-alpine"
+}

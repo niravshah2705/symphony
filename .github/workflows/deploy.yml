@@ -2678,6 +2678,16 @@ jobs:
       # of the same decision — and an empty -var for a bool is not valid HCL anyway.
       STACK_ENABLED: ${{ vars.OBSERVABILITY_STACK_ENABLED }}
       AGENTEVALS_ENABLED: ${{ vars.OBSERVABILITY_AGENTEVALS_ENABLED }}
+      # The self-hosted trace UI (terraform-observability/langfuse.tf). Same flag-not-input rule:
+      # it describes per-environment state. It schedules onto this root's pool, so a plane that is
+      # dark leaves it dark too — the mirror and verify steps below are gated on STACK_ENABLED.
+      LANGFUSE_ENABLED: ${{ vars.OBSERVABILITY_LANGFUSE_ENABLED }}
+      LANGFUSE_NAMESPACE: ${{ vars.OBSERVABILITY_LANGFUSE_NAMESPACE || 'langfuse' }}
+      LANGFUSE_SECRET: ${{ vars.OBSERVABILITY_LANGFUSE_SECRET_NAME }}
+      # Only the console/NextAuth origin (var.langfuse_console_url). NOT the address the producers
+      # dial: that is this root's langfuse_url output, which ../terraform feeds to LITELLM_LANGFUSE_HOST.
+      # Two names for the same-looking thing is how an operator hunts a missing trace in the wrong place.
+      LANGFUSE_CONSOLE_URL: ${{ vars.OBSERVABILITY_LANGFUSE_CONSOLE_URL }}
       CLOUD_TRACE_ENABLED: ${{ vars.OBSERVABILITY_CLOUD_TRACE_ENABLED }}
       FRONT_ENABLED: ${{ vars.TELEMETRY_FRONT_ENABLED }}
       VPC_EGRESS_ENABLED: ${{ vars.TELEMETRY_VPC_EGRESS_ENABLED }}
@@ -2759,6 +2769,10 @@ jobs:
           ARGS="-var=project_id=$PROJECT_ID -var=region=$REGION -var=zone=$ZONE -var=cluster_name=$CLUSTER"
           [ -n "${STACK_ENABLED:-}" ]        && ARGS="$ARGS -var=stack_enabled=$STACK_ENABLED"
           [ -n "${AGENTEVALS_ENABLED:-}" ]   && ARGS="$ARGS -var=agentevals_enabled=$AGENTEVALS_ENABLED"
+          [ -n "${LANGFUSE_ENABLED:-}" ]     && ARGS="$ARGS -var=langfuse_enabled=$LANGFUSE_ENABLED"
+          # The console origin only when an operator fronted it; the module default is the
+          # port-forward shape (http://localhost:3000) that matches a ClusterIP-only install.
+          [ -n "${LANGFUSE_CONSOLE_URL:-}" ] && ARGS="$ARGS -var=langfuse_console_url=$LANGFUSE_CONSOLE_URL"
           [ -n "${CLOUD_TRACE_ENABLED:-}" ]  && ARGS="$ARGS -var=cloud_trace_enabled=$CLOUD_TRACE_ENABLED"
           [ -n "${FRONT_ENABLED:-}" ]        && ARGS="$ARGS -var=telemetry_front_enabled=$FRONT_ENABLED"
           [ -n "${VPC_EGRESS_ENABLED:-}" ]   && ARGS="$ARGS -var=telemetry_vpc_egress_enabled=$VPC_EGRESS_ENABLED"
@@ -2781,6 +2795,13 @@ jobs:
           # targeted here, so a failure leaves the plane absent rather than half-released.
           TARGETS=(-target=google_container_node_pool.observability -target=kubernetes_namespace_v1.telemetry -target=google_secret_manager_secret.observability)
           [ "${AGENTEVALS_ENABLED:-}" = "true" ] && TARGETS+=(-target=kubernetes_namespace_v1.agentevals)
+          # The langfuse namespace, for the same reason as the other two: the mirror step below writes
+          # a Secret into it, and the Secret containers are already covered by the
+          # google_secret_manager_secret.observability target (secrets.tf's flattened map). The bucket,
+          # the GSA and the Workload Identity pair are deliberately NOT targeted here — they belong to
+          # the same apply as the release that consumes them, so a failure between the two leaves the
+          # plane absent rather than half-installed with an orphan bucket holding trace payloads.
+          [ "${LANGFUSE_ENABLED:-}" = "true" ] && TARGETS+=(-target=kubernetes_namespace_v1.langfuse)
           # shellcheck disable=SC2086 # the -var list is intentionally word-split
           terraform apply -input=false -auto-approve ${{ steps.vars.outputs.args }} "${TARGETS[@]}"
           # A pool can be RUNNING and hold nothing. Sized through an autoscaler the cluster
@@ -2817,6 +2838,27 @@ jobs:
           GRAFANA_SECRET: ${{ vars.OBSERVABILITY_GRAFANA_SECRET_NAME }}
           JUDGE_KEYS: OPENAI_API_KEY=agentevals-judge-openai-api-key
           JUDGE_SECRET: ${{ vars.OBSERVABILITY_AGENTEVALS_SECRET_NAME }}
+          # The full `langfuse-stores` set, in the same `<k8s key>=<container id>` shape as the two
+          # maps above. FOUR of these containers this root owns (secrets.tf's langfuse_secret_keys);
+          # FOUR ARE MIRRORS of containers another root creates — fleet-postgres-password from
+          # ../terraform-litellm, flexprice-clickhouse-password from ../terraform-flexprice, and the
+          # project key pair from the root stack (langfuse_shared_secret_keys). That is the whole
+          # cross-root part of this step: the k8s Secret keeps the key name the chart expects, only its
+          # source moved. Both halves of the key pair come through here rather than one of them
+          # entering as a Terraform value, because the rule of this root is names in state and zero
+          # values, and an exception for "this half is only an identifier" is the exception that gets
+          # copied. The step below cross-checks this list against the root's own
+          # langfuse_stores_secret_keys output whenever state already has it.
+          LF_STORE_KEYS: >-
+            salt=langfuse-salt
+            encryption-key=langfuse-encryption-key
+            nextauth-secret=langfuse-nextauth-secret
+            langfuse-admin-password=langfuse-admin-password
+            postgres-password=fleet-postgres-password
+            clickhouse-password=flexprice-clickhouse-password
+            langfuse-secret-key=langfuse-secret-key
+            langfuse-public-key=langfuse-public-key
+        working-directory: ${{ env.OBS_TF_DIR }}
         run: |
           set -euo pipefail
           # Terraform declares Secret NAMES and never a value (secrets.tf records why:
@@ -2854,6 +2896,31 @@ jobs:
             kubectl -n "$AGENTEVALS_NAMESPACE" create secret generic "$J_SECRET" "${JFROM[@]}" \
               --dry-run=client -o yaml | kubectl apply -f -
             echo "$J_SECRET applied in $AGENTEVALS_NAMESPACE"
+          fi
+          if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
+            L_SECRET="${LANGFUSE_SECRET:-langfuse-stores}"
+            # Two lists that must agree: this step's, because a greenfield state has no outputs yet,
+            # and secrets.tf's, because that is the one that changes when a credential moves. On a
+            # state that HAS been applied the comparison is exact; on the first run the output is
+            # empty and only the Terraform-side precondition guards it.
+            WANT="$(terraform output -json langfuse_stores_secret_keys 2>/dev/null | jq -r 'keys[]' | sort || true)"
+            if [ -n "$WANT" ]; then
+              HAVE="$(printf '%s\n' $LF_STORE_KEYS | cut -d= -f1 | sort)"
+              [ "$WANT" = "$HAVE" ] || { echo "::error::LF_STORE_KEYS and the root's langfuse_stores_secret_keys output disagree: $(comm -3 <(printf '%s' "$WANT") <(printf '%s' "$HAVE") | tr '\n' ' '). A key CI does not mirror is a pod in CreateContainerConfigError whose only clue is a Secret name (secrets.tf)."; exit 1; }
+            fi
+            LFROM=()
+            for pair in $LF_STORE_KEYS; do
+              key="${pair%%=*}"; id="${pair#*=}"
+              if ! gcloud secrets versions access latest --secret="$id" --project "$PROJECT_ID" > "$DIR/$key" 2>/dev/null; then
+                echo "::error::Secret Manager has no enabled version for $id, which fills key '$key' of $L_SECRET. Seed the owner (APPLY.md §2) or run the root that creates it: the four ownerless values are this root's containers, and postgres-password / clickhouse-password and the langfuse key pair come from litellm, flexprice, and the root stack. Terraform cannot see this gap — the containers it names may simply be empty."
+                exit 1
+              fi
+              chmod 600 "$DIR/$key"
+              LFROM+=(--from-file="$key=$DIR/$key")
+            done
+            kubectl -n "$LANGFUSE_NAMESPACE" create secret generic "$L_SECRET" "${LFROM[@]}" \
+              --dry-run=client -o yaml | kubectl apply -f -
+            echo "$L_SECRET applied in $LANGFUSE_NAMESPACE ($(kubectl -n "$LANGFUSE_NAMESPACE" get secret "$L_SECRET" -o json | jq '.data | keys | length') keys; values not printed)"
           fi
 
       - name: Install the operator and wait for its CRDs
@@ -2967,6 +3034,14 @@ jobs:
           done
           helm -n "$OBS_NAMESPACE" list
           helm -n "$AGENTEVALS_NAMESPACE" list 2>/dev/null
+          # Its own namespace, its own release line: `helm -n A list` cannot show it, and a reader who
+          # sees one release per namespace assumes the plane holds all five stores there. The db-init
+          # Jobs are printed too because they are the only place a Postgres/ClickHouse refusal surfaces
+          # before the release's pods ever try to migrate.
+          helm -n "$LANGFUSE_NAMESPACE" list 2>/dev/null
+          for job in $(kubectl -n "$LANGFUSE_NAMESPACE" get job -o name 2>/dev/null); do
+            echo "--- $job ---"; kubectl -n "$LANGFUSE_NAMESPACE" logs "$job" --all-containers --tail=40
+          done
 
       - name: Verify the plane answers
         if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
@@ -3056,6 +3131,24 @@ jobs:
             [ "$BOUND" = "$PLANNED" ] || { echo "::error::svc/otel-collector-ilb bound $BOUND but terraform publishes $PLANNED. ../terraform's telemetry_otlp_metrics_endpoint must be re-read from this output."; exit 1; }
             echo "front bound at $BOUND; metrics endpoint: $(terraform output -raw otel_otlp_front_metrics_endpoint)"
           fi
+          # Langfuse, when installed. Asked through /api/public/health rather than a pod read: the
+          # consumers (the proxy's /langfuse route, LiteLLM's callback, Analytics' REST reads) all hit
+          # that endpoint, and a Node process that merely started has proven nothing about ClickHouse,
+          # Postgres, Redis or the bucket grant.
+          if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
+            kubectl -n "$LANGFUSE_NAMESPACE" rollout status deploy/langfuse-web --timeout=600s
+            kubectl -n "$LANGFUSE_NAMESPACE" rollout status deploy/langfuse-worker --timeout=600s
+            kubectl -n "$LANGFUSE_NAMESPACE" port-forward svc/langfuse-web 13000:3000 >/tmp/obs-lf-pf.log 2>&1 &
+            LPF=$!
+            LF_OK=""
+            for i in $(seq 1 45); do
+              curl -sf http://127.0.0.1:13000/api/public/health >/dev/null 2>&1 && { LF_OK=yes; break; }
+              sleep 2
+            done
+            kill "$LPF" 2>/dev/null || true
+            [ -n "$LF_OK" ] || { echo "::error::langfuse-web never answered /api/public/health. Check the two db-init Jobs (kubectl -n $LANGFUSE_NAMESPACE get job) and whether $LANGFUSE_NAMESPACE/langfuse-stores holds every key of the mirrored map; a pod that binds its port without a ClickHouse connection is exactly the half-installed state APPLY.md §7 describes."; exit 1; }
+            echo "langfuse /api/public/health OK · blob bucket: $(terraform output -raw langfuse_gcs_bucket) · identity: $(terraform output -raw langfuse_service_account_email)"
+          fi
 
       - name: What is still the operator's job
         if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0' && env.STACK_ENABLED == 'true'
@@ -3086,11 +3179,27 @@ jobs:
             echo "* **The judge is dark by default.** OBSERVABILITY_AGENTEVALS_ENABLED=true adds"
             echo "  the namespace, the release, the dashboard row and the alert group; its key is"
             echo "  the org's LiteLLM virtual key, never a copy of kagent's default-model-config."
+            if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
+              echo "* **Langfuse has no front, and that is the design.** No Ingress, Gateway or"
+              echo "  HTTPRoute is rendered for it (docs/LANGFUSE_LOCAL_TO_GKE.md §5; a second auth"
+              echo "  surface in front of NextAuth is not what this plane is for): open the UI with"
+              echo "  \`kubectl -n ${LANGFUSE_NAMESPACE} port-forward svc/langfuse-web 3000:3000\`."
+              echo "  Feed CONSUMERS \`terraform output -raw langfuse_url\` — the proxy's /langfuse"
+              echo "  route and the litellm job's LITELLM_LANGFUSE_HOST are configured at THEIR apply"
+              echo "  time, so pointing an existing stack at this install is a litellm/root-stack edit,"
+              echo "  not something this job re-points."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           terraform output -raw otel_collector_otlp_http_base_url | sed 's/^/collector (in-cluster)  = /'
           terraform output -raw otel_otlp_front_metrics_endpoint  | sed 's/^/front (metrics)       = /'
           terraform output -raw observability_node_tag            | sed 's/^/pool network tag      = /'
           terraform output -raw grafana_url                       | sed 's/^/grafana (port-forward) = /'
+          if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
+            terraform output -raw langfuse_url        | sed 's/^/langfuse (in-cluster)   = /'
+            terraform output -raw langfuse_gcs_bucket | sed 's/^/langfuse blob bucket    = /'
+            # A map, so -json: `output -raw` refuses anything that is not a primitive.
+            terraform output -json langfuse_stores_secret_keys | jq -r 'to_entries[] | "langfuse-stores key  = \(.key) <- \(.value)"'
+          fi
 
 
   # --------------------------------------------------------------------------
