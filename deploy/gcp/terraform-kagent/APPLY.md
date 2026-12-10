@@ -152,9 +152,13 @@ kubectl --context $CTX -n kagent wait --for=condition=Established --timeout=300s
 # kills the job after one of two releases is installed with nothing reported — the
 # warning observability's equivalent step records verbatim)
 
-# Then the bootstrap Job, which needs both Secrets from §2 to exist first:
+# Then the bootstrap Job, which needs both Secrets from §2 to exist first.
+# `wait = true` on the manifest only waits as far as an ACTIVE job (stores.tf),
+# so gate on completion explicitly before reading the verdict:
 terraform apply -var=kagent_enabled=true -target=kubectl_manifest.db_init_job
-kubectl -n kagent logs job/$(kubectl -n kagent get job -o name | head -1 | cut -d/ -f2) --tail=40
+JOB="$(kubectl -n kagent get job -o name | grep db-init | tail -1 | cut -d/ -f2)"
+kubectl -n kagent wait --for=condition=complete --timeout=600s "job/$JOB"
+kubectl -n kagent logs "job/$JOB" --tail=40
 
 # Phase 2: everything else.
 terraform apply -input=false -auto-approve kagent.tfplan

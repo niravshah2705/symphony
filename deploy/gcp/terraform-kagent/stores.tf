@@ -45,10 +45,13 @@ resource "kubectl_manifest" "db_init_config" {
 resource "kubectl_manifest" "db_init_job" {
   count = var.kagent_enabled ? 1 : 0
 
-  # Wait for the Job to report completion rather than merely for the pod to exist.
-  # `kubectl_manifest.wait` polls until the resource is ready, and for a batch/v1 Job
-  # that means `condition Complete=True`; without it the helm_release below would race
-  # the bootstrap and `atomic` would roll the release back over a migration that lost.
+  # Wait for the Job as far as the provider will. It is NOT a wait for Complete:
+  # measured on the first CI run (2026-12-11), the apply returned ~5s after create
+  # while the pod needed ~20 more — an active Job reads as ready to this provider.
+  # The authoritative completion gate is `.github/workflows/deploy.yml`'s Phase 1c
+  # `kubectl wait --for=condition=complete`, and APPLY.md §4 says the same by hand;
+  # without it the helm_release below races the bootstrap and `atomic` rolls the
+  # release back over a migration that lost.
   wait = true
 
   yaml_body = yamlencode({

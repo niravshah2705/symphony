@@ -482,6 +482,13 @@ test('the two-phase ordering CI applies is the ordering APPLY.md documents', () 
   assert.match(job, /-target=kubernetes_namespace_v1\.kagent/);
   assert.match(job, /-target=helm_release\.kagent_crds/);
   assert.match(job, /-target=kubectl_manifest\.db_init_job/);
+  // `wait = true` does not gate on Job Complete — the provider accepts an active
+  // Job (measured on the first CI run, 2026-12-11: apply returned ~5s after
+  // create, the pod needed ~20 more, and the verdict grep failed on a healthy
+  // bootstrap). The explicit condition wait must stay before the log read.
+  assert.match(job, /kubectl -n "\$KA_NAMESPACE" wait --for=condition=complete --timeout=600s "job\/\$JOB"/);
+  assert.match(storesTf, /wait = true/);
+  assert.match(apply, /kubectl -n kagent wait --for=condition=complete --timeout=600s "job\/\$JOB"/);
   assert.match(helmTf, /depends_on = \[\n\s*helm_release\.kagent_crds,\n\s*kubectl_manifest\.db_init_job,\n\s*\]/);
   assert.match(apply, /^## 4\. /m);
 });
