@@ -243,7 +243,9 @@ else
     --tags "$POOL_TAGS"
     --shielded-integrity-monitoring --no-shielded-secure-boot
     --metadata disable-legacy-endpoints=true
-    --node-taints "$POOL_TAINT" --resource-labels "$POOL_LABELS" --quiet)
+    # --labels is the gcloud name of the API's resourceLabels (GCE instance labels);
+    # --resource-labels does not exist and --node-labels is the Kubernetes label.
+    --node-taints "$POOL_TAINT" --labels "$POOL_LABELS" --quiet)
   # Only when the snapshot named one: with no --disk-type GKE chooses for the machine type, which is
   # exactly what node_pool.tf leaves to it (see POOL_DISK_TYPE_DEFAULT).
   [ -n "$POOL_DISK_TYPE" ] && args+=(--disk-type "$POOL_DISK_TYPE")
