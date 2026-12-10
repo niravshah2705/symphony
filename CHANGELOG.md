@@ -44,6 +44,15 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The mounted Fleet app died on import with `process is not defined`.** Vite library mode
+  deliberately does not replace `process.env.NODE_ENV` — a real library must let its consumer
+  decide — and react, assistant-ui and copilotkit all read it in module top-level statements, so
+  the first `import('/fleet-embed/fleet-embed.js')` threw a `ReferenceError` and the Fleet view
+  showed its fallback banner instead of the app. The app build never hit this because app mode
+  applies that replacement by default; `vite.embed.config.ts` now declares
+  `process.env.NODE_ENV: 'production'` itself, which also prunes the dev branches (~725 kB off
+  the entry chunk). `fleet-embed-hosting.test.js` pins the define, since the symptom is a browser
+  error with nothing on the server to inspect.
 - **The CopilotKit mount answered its own CORS preflight, so every cross-origin chat turn was refused.**
   `src/copilot/mount.ts` registered `OPTIONS` on its route behind `preHandler: requireAuth`, and
   find-my-way prefers a concrete route over `src/http/cors.ts`'s wildcard — so a preflight, which
