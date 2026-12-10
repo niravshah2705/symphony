@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { AGENT_CHOICES } from '../agentChoices';
 import { isEmbedded } from '../embed/mode';
-import type { Org, OrgStatus, TenantMode, User } from '../types';
+import type { Org, OrgStatus, SharedTenantStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Workspace } from '../copilot/Workspace';
@@ -44,11 +44,15 @@ const ALL_AGENT_IDS = AGENT_CHOICES.map((c) => c.id);
 export function Shell({
   user,
   orgs,
+  sharedTenant,
   onRefresh,
   onLogout,
 }: {
   user: User;
   orgs: Org[];
+  /** From /api/me: whether this cluster can run an org in the shared tenant at all. Absent
+   *  from an older BFF, which is treated as "available" rather than as a reason to block. */
+  sharedTenant?: SharedTenantStatus;
   onRefresh: () => Promise<void>;
   onLogout: () => Promise<void>;
 }) {
@@ -56,7 +60,10 @@ export function Shell({
   const [tab, setTab] = useState<Tab>('onboard');
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
-  const [dedicatedPool, setDedicatedPool] = useState(false);
+  // An unprovisioned shared tenant leaves a dedicated pool as the only runnable choice, so the
+  // form starts there instead of offering a mode whose create route answers 409.
+  const sharedReady = sharedTenant?.available ?? true;
+  const [dedicatedPool, setDedicatedPool] = useState(!sharedReady);
   const [agents, setAgents] = useState<Set<string>>(new Set(ALL_AGENT_IDS));
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -83,10 +90,13 @@ export function Shell({
     }
     const selected = agents.size === ALL_AGENT_IDS.length ? undefined : [...agents];
     try {
-      const { org } = await api.createOrg(name.trim(), dedicatedPool, selected);
+      // `|| !sharedReady` so what is sent matches the ticked box even if the state lagged the
+      // capability read: a shared-mode POST against an unprovisioned tenant is a 409 the user
+      // cannot act on.
+      const { org } = await api.createOrg(name.trim(), dedicatedPool || !sharedReady, selected);
       setCreating(false);
       setName('');
-      setDedicatedPool(false);
+      setDedicatedPool(!sharedReady);
       setAgents(new Set(ALL_AGENT_IDS));
       await onRefresh();
       setActiveOrgId(org.id);
@@ -213,13 +223,14 @@ export function Shell({
       {creating ? (
         <form className="card inline-form" onSubmit={createOrg}>
           <input placeholder="Organisation name" value={name} onChange={(e) => setName(e.target.value)} required />
-          <label className="muted small">
+          <label className="muted small" title={sharedReady ? undefined : sharedTenant?.missing.join(', ')}>
             <input
               type="checkbox"
-              checked={dedicatedPool}
+              checked={dedicatedPool || !sharedReady}
+              disabled={!sharedReady}
               onChange={(e) => setDedicatedPool(e.target.checked)}
             />{' '}
-            Dedicated worker pool
+            Dedicated worker pool{sharedReady ? '' : ' — required on this cluster'}
           </label>
           <div className="agent-choices">
             <span className="muted small">Agents to create:</span>
@@ -239,9 +250,11 @@ export function Shell({
             Create
           </button>
           <span className="muted small">
-            {dedicatedPool
-              ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
-              : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
+            {!sharedReady
+              ? `No shared tenant on this cluster (${sharedTenant?.missing.join(', ') || 'unknown'}). Orgs get their own namespace and pool; cluster setup provisions the shared one via ${sharedTenant?.owner}.`
+              : dedicatedPool
+                ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
+                : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
           </span>
           {agents.size < ALL_AGENT_IDS.length ? (
             <span className="muted small">

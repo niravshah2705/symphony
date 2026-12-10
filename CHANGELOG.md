@@ -44,6 +44,61 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **`terraform-kagent` configured none of its three cluster providers, so CI applied to
+  `http://localhost`.** `versions.tf` requires `kubernetes`, `helm` and `kubectl`, but the root
+  declared only `provider "google"`; a missing block is not an error, it is a fallback to a
+  kubeconfig, and the one `gcloud container clusters get-credentials` writes in a runner
+  authenticates through an exec plugin the v2 provider cannot run. The first `kagent_reconcile` to
+  reach an apply died on `kubernetes_namespace_v1.kagent[0]` with
+  `dial tcp [::1]:80: connect: connection refused` in a job that had listed the same nodes with
+  kubectl seconds earlier. `main.tf` now builds the three from the cluster data source the way
+  `terraform-flexprice/main.tf` does, and every cluster object in the root was confirmed gated on
+  `var.kagent_enabled` so a disabled plan configures nothing. The failure stayed invisible because
+  the live state (namespace, CRD release, bootstrap Job, no `helm_release.kagent`) had been written
+  from a laptop, where the ambient kubeconfig does work.
+- **The kagent bootstrap Job created each role once per catalog row, and failed.** The existence guards
+  read `SELECT format('CREATE ROLE %I', …) FROM pg_roles WHERE NOT EXISTS (…) \gexec`, and
+  `\gexec` executes one statement per ROW it receives — so the guard returned the same `CREATE
+  ROLE` once per catalog entry (measured on the live shared store: 17 rows from the old form
+  against its 17 roles, 1 from the fixed one), the first won, and the rest died on `role "kagent_owner_user"
+  already exists` under `ON_ERROR_STOP`. Four `Error` pods preceded the fifth attempt, which
+  "succeeded" only because each failure left its roles behind for the next `NOT EXISTS` to skip.
+  The four guards now read `WHERE NOT EXISTS (…)` with no `FROM`, so a CREATE is emitted at most
+  once; `kagent-infra.test.js` pins both halves of that.
+
+- **On GKE the control plane read the substrate credential gate through a Helm release that does
+  not exist, so every shared-mode org reported itself ungated.** `substratePolicy.ts` asked
+  `helm get values substrate -n ate-system -o json`, which is exactly right on kind — where the
+  substrate *is* release `substrate` — and answers `Error: release: not found` on the cluster
+  `ate-setup` installs with static manifests. The same list lives there as the key
+  `namespace-policy.yaml` of the ConfigMap `k8s-credential-provider-namespace-policy`, so the
+  module now dispatches on `SUBSTRATE_POLICY_BACKEND` (`helm` | `configmap`, validated at boot —
+  an unknown value is refused rather than silently picking one), reads and writes that ConfigMap
+  through `patchConfigMap`, and `terraform-fleet` sets `configmap`. kind keeps the default, so its
+  flow is unchanged. The reader is fail-closed: YAML it cannot parse exactly is refused, because
+  appending to a list it half-read would drop the tenants it did not parse.
+  `test/substrate-policy.test.ts` holds the installer shapes, the round-trip and the refusals;
+  `substrate-env.test.js`'s vocabulary test now pins the ConfigMap name and key against
+  `substrate-runner.js`, which mounts it.
+- **`flexprice-api-key-keys` was seeded as `{tenant id: raw key}` while the server keys on
+  `sha256(raw key)`, so every meter write answered 401 with the stack entirely healthy.** The
+  container name invites the wrong reading, and `s08-flexprice-seed.sh` printed the wrong shape;
+  both guards that could have caught it — the mirror step's grep for the tenant literal, and
+  `flexprice-helm.js`'s presence check — passed it. The seed recipe now digests the key
+  (`printf '%s' "$FK" | shasum -a 256`, no trailing newline) and maps it to
+  `{tenant_id, user_id, name, is_active}`; the CI grep is replaced by a `jq` shape assertion that
+  requires 64-hex keys and an active default tenant, so the old document fails the deploy; and
+  `terraform-flexprice/README.md` gained the "Where the keys come from" section that
+  `values/base.yaml` already pointed at. Pinned by `deploy/gcp/flexprice-infra.test.js`.
+- **One refused connection to Postgres killed the BFF's boot, and the front answered 503 until
+  the pod backed off.** `migrate()` was a single `pool.query`, and `main().catch` exits 1 — so when
+  a node-pool recreate moved `fleet-postgres-0` and its ClusterIP briefly had no ready endpoints
+  (a ClusterIP with no endpoints answers `ECONNREFUSED` rather than hanging), the BFF crashed,
+  restarted into the same window, and crashed again: nine restarts on one pod while
+  `{"service":"fleet-control-plane","error":"Service Unavailable"}` was all a browser could get.
+  The boot now retries connection-level failures for 15 × 2 s — inside the liveness budget, so a
+  genuinely absent database still fails the boot instead of starting a server that answers 500.
+  `fleet-gcp/docs/TROUBLESHOOTING-GCP.md` T-G12.
 - **The mounted Fleet app died on import with `process is not defined`.** Vite library mode
   deliberately does not replace `process.env.NODE_ENV` — a real library must let its consumer
   decide — and react, assistant-ui and copilotkit all read it in module top-level statements, so
@@ -77,6 +132,28 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   line cite in `substrate-pool-bounds.test.js` that had never pointed at the step it described.
 ### Added
 
+- **The shared tenant is cluster infrastructure Terraform can own, and the SPA knows whether this
+  cluster has one.** Creating an organisation without a dedicated worker pool runs it in
+  `tenant-common` on `pool-common`/`sa-common`. On fleet-local those objects come from
+  `scripts/setup/s07b-shared-tenant.sh`; on GKE there is no such step to run from a browser, so the
+  create route told an operator to run a laptop script and there was nothing else to run. Now
+  `deploy/gcp/terraform-substrate-gke/shared_tenant.tf` provisions the namespace (with the
+  `ate.dev/api-access` gate label), the ServiceAccount and the WorkerPool, all gated behind
+  `shared_tenancy_enabled` (default false) and a `precondition` on `shared_tenant_worker_image`, and
+  it deliberately does NOT declare the credential-provider's ConfigMap — `ate-setup` installs it and
+  a re-install resets it to `policies: []`, so a Terraform owner would collide on the field manager
+  or wipe fleet's grants. `kagent_rbac.tf` merges the shared namespace into its grant spaces, so
+  publishing needs no extra CI argument, and `onboarding/sharedTenant.ts` is the single read-only
+  probe the create route, the onboarding step and `GET /api/me` (`capabilities.sharedTenant`) all
+  consult: the answer names whoever owns the objects on THIS deployment, and on the configmap
+  backend the step appends the shared namespace's own gate entry, because nothing else does. The SPA
+  disables the dedicated-pool toggle and shows the reason when shared mode is unavailable, instead
+  of offering a mode whose POST answers 409. A shared-mode org remains a **capacity** decision, not a
+  security boundary: the publisher Role is namespace-wide and the credential Secret names are fixed,
+  so two orgs in one namespace overwrite each other's credential — dedicated pools are the isolated
+  path. `deploy/gcp/shared-tenant-infra.test.js` pins the name agreement across names.ts,
+  `shared_tenant.tf`, s07b, the kind manifests and the BFF configmap, the opt-in gating, the RBAC
+  merge, and which backend each deployment reads the gate through.
 - **The fleet app is published at `platform.archagentix.com/fleet/`.**
   Until now the fleet SPA (`fleet-local/apps/spa`) existed only inside the BFF image: the cloud
   front has no `SPA_ROOT` on purpose, so `GET https://fleet.archagentix.com/` answers 404, and

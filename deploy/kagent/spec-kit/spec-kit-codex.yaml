@@ -69,7 +69,7 @@ spec:
     command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/spec-kit-plugin@sha256:274c8418c04aa16e952d5fd85ca5a7dbc572560d9133c435ffba628654ea1fb1'
+      oci: 'ghcr.io/niravshah2705/symphony/spec-kit-plugin@sha256:d751eca0e62c3abf1a641d963b078863164cda92d403ae1ef065e33fa5a7d1cb'
     skills:
     - 'spec-kit'
 ---

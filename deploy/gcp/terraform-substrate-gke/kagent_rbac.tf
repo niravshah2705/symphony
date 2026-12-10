@@ -50,6 +50,11 @@ locals {
   kagent_grant_spaces = var.kagent_enabled ? merge(
     { for ns in local.kagent_declared_spaces : ns => "" },
     { for ns, org_id in local.tenants : ns => org_id },
+    # The shared tenant is a namespace this root creates and no organisation binds, so it
+    # arrives in neither of the sets above. Left out, every shared-mode publish would 403 with
+    # a plan that shows a correctly-granted cluster; empty org id, because the namespace is
+    # not owned by one org.
+    local.shared_grant_space,
   ) : {}
 }
 

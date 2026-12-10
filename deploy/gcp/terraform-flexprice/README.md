@@ -235,6 +235,39 @@ Terraform — a key Terraform creates is a key whose rotation is a plan.
 `secretAdmin` or a custom `secretVersionAdd` binding: `secretVersionAdd` is not
 bindable at the secret level, so the intuitive grant is the one that fails.
 
+### Where the keys come from
+
+`flexprice-api-key-keys` is **not** a list of API keys. The server hashes whatever arrives in
+`x-api-key` and looks the digest up, so the document is a map keyed by that hash:
+
+```json
+{
+  "<sha256 of the raw key, lowercase hex>": {
+    "tenant_id": "00000000-0000-0000-0000-000000000000",
+    "user_id": "00000000-0000-0000-0000-000000000000",
+    "name": "fleet-ingest",
+    "is_active": true
+  }
+}
+```
+
+Three consequences, which is why this is written down rather than left to the shape of the
+example:
+
+* The raw key never appears in the file, so the file is not the place to look for it, and a
+  document that maps **tenant id → raw key** — the intuitive reading of the name — authenticates
+  nothing. Every call answers `401 Unauthorized` with the stack entirely healthy, which is the
+  failure this section exists to prevent. `deploy/gcp/flexprice-infra.test.js` pins the shape.
+* The hash is of the raw bytes, with no trailing newline: `printf '%s' "$KEY" | shasum -a 256`.
+  A trailing newline is invisible in every log and reads as a different key.
+* `tenant_id` must equal the `FLEXPRICE_ENVIRONMENT_ID` the caller sends, and that is the one
+  seeded tenant the migration creates (`APPLY.md` §2). `scripts/flexprice-bootstrap.js` computes
+  this map for the local stack; `fleet-gcp/scripts/setup/s08-flexprice-seed.sh` prints the
+  derivation for the cloud container.
+* Rotating a key (`scripts/flexprice-provision.js --rotate-keys`) invalidates its digest, so the
+  re-mint and a new version of this map are **one** change. A rotation that only touches the
+  caller leaves the old hash serving nothing.
+
 ## Public front and the one DNS record
 
 `front.tf` renders the whole front only when `var.ingress_hostname` is non-empty,

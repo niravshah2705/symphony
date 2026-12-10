@@ -114,3 +114,48 @@ Never re-run an OLD failed attempt once the cluster has been fixed by hand:
 the old commit's `stores.tf` still carries the broken flags, and applying it
 reverts the live StatefulSet (this is the trap T-G03 walked into). Land the
 fix on main first, then let a fresh run converge.
+
+## T-G12 — the fleet app answers `{"service":"fleet-control-plane","error":"Service Unavailable"}`
+
+That body is the front's, not the BFF's: Fastify answers `{error: …}` or
+`{message: …, statusCode: …}`. A 503 in that shape means no ready pod behind
+`fleet-system/fleet-bff`, so start with
+`kubectl -n fleet-system get pod -o wide` and read `RESTARTS` plus
+`logs --previous`. The case that actually happened (2026-12-10): the previous
+container ends with
+
+```
+fatal: Error: connect ECONNREFUSED 10.24.9.115:5432
+    at async migrate (.../dist/db/client.js:17:5)
+```
+
+`10.24.9.115` is `service/fleet-postgres`, and a ClusterIP whose endpoints are
+not Ready answers ECONNREFUSED rather than hanging — which is what the minutes
+of a node-pool recreate look like from the BFF: the workload moves to a new node
+and the boot races its own database. The schema migration is fatal at boot, so
+one refusal exits 1, the pod restarts into the same window, and the front keeps
+answering 503 while the backoff grows. The boot now retries connection errors
+for ~30 s (`db/client.ts`); a database that is genuinely absent still fails the
+boot. Confirm the DB rather than the BFF when the retries also fail:
+`kubectl -n shared-stores get pod,endpoints -o wide`, then T-G01/T-G03 for the
+`fleet-postgres` side.
+
+## T-G13 — creating an org in shared mode says the shared tenant is not provisioned
+
+The 409 names what is missing and who owns it, and on this deployment the owner is
+Terraform, not a script: `shared_tenancy_enabled = true` (plus
+`shared_tenant_worker_image`, read off the live pool) in
+`deploy/gcp/terraform-substrate-gke`. Until that apply lands, the SPA keeps the
+*Dedicated worker pool* box ticked and disabled, and the org gets its own namespace
+— which is the isolated path anyway. Two follow-ups worth knowing:
+
+* `helm get values substrate -n ate-system -o json` answers `release: not found`
+  here, because `ate-setup` installs static manifests. The gate is the key
+  `namespace-policy.yaml` of the ConfigMap `k8s-credential-provider-namespace-policy`;
+  the BFF reads that when `SUBSTRATE_POLICY_BACKEND=configmap`, which
+  `terraform-fleet` sets. A deployment that leaves it on `helm` reports every
+  shared-mode org as ungated.
+* A shared-mode org is a capacity decision, not a security boundary: the publisher
+  Role spans the namespace and the credential Secret names are fixed, so two orgs
+  syncing secrets into `tenant-common` overwrite each other. Dedicated pools are the
+  isolated path.

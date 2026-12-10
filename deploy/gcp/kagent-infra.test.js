@@ -20,6 +20,10 @@
 //     gVisor taint would land model-adjacent on a pool that runs atelet.
 //   * the exposure claim: README says this root fronts nothing, and
 //     fleet-local/deploy/networkpolicy/kagent-controller.yaml is the file that states why.
+//   * the three cluster-facing providers being CONFIGURED rather than merely required. A missing
+//     `provider` block is not an error; it is a fallback to a kubeconfig, and the runner's GKE
+//     kubeconfig authenticates through an exec plugin the v2 provider cannot run — so CI applies
+//     to `http://localhost` while its own kubectl steps work. Nothing compiles that.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -292,6 +296,14 @@ test('the bootstrap SQL is idempotent and never interpolates a credential into s
   // on every runtime query (docs/SUBSTRATE_KAGENT_LOCAL.md §1b).
   assert.equal((sql.match(/ALTER DEFAULT PRIVILEGES/g) || []).length, 3, 'TABLES, SEQUENCES, FUNCTIONS');
   assert.ok((sql.match(/\\gexec/g) || []).length >= 10, '\\gexec is what keeps CREATE idempotent without a DO block');
+  // …and ONE ROW per \gexec. `\gexec` executes every row it is handed, so a guard that selects
+  // FROM a catalog table emits its statement once per catalog row: the first CREATE wins and the
+  // rest die on `role "…" already exists`, which `ON_ERROR_STOP` turns into a failed pod. Observed
+  // on the first cloud install 2026-12-10: four `Error` pods before the bootstrap Job's fifth
+  // attempt converged, and it converged only because each failure left its roles behind for the
+  // next `NOT EXISTS` to skip. Idempotent by accident is not idempotent.
+  assert.ok(!/format\([^\n]*FROM pg_roles WHERE NOT EXISTS/.test(sql), 'an existence guard must not select FROM the catalog it queries');
+  assert.equal((sql.match(/WHERE NOT EXISTS \(SELECT 1 FROM pg_roles/g) || []).length, 4, 'the four CREATE ROLE guards are the only gate on CREATE');
   // And the DSN verification is the check fleet-local learned the hard way (T-15). The quotes are
   // backslash-escaped because this shell lives inside an HCL string.
   const script = mainTf.slice(mainTf.indexOf('db_init_script = join('));
@@ -401,7 +413,7 @@ test('three roots and one Deployment say the same namespace', () => {
 });
 
 test('the substrate-gke objection this root exists to answer is still quoted correctly', () => {
-  // ../terraform-substrate-gke/README.md:203-210 says a Terraform owner for the kagent releases
+  // ../terraform-substrate-gke/README.md:232-239 says a Terraform owner for the kagent releases
   // "would fight helm upgrade on every reconcile". versions.tf answers it; if that README changes
   // its mind, this root's justification has to change too.
   assert.match(gkeReadme, /would fight `helm upgrade` on every reconcile/);
@@ -416,6 +428,41 @@ test('the state prefix CI uses is the one versions.tf documents', () => {
   assert.match(deploy, /KA_TF_STATE_PREFIX: substrate\/kagent/);
   assert.match(deploy, /KA_TF_DIR: deploy\/gcp\/terraform-kagent/);
   assert.match(deploy, /-backend-config="prefix=\$KA_TF_STATE_PREFIX"/);
+});
+
+test('the three cluster-facing providers are configured, so an apply reaches the cluster rather than localhost', () => {
+  // `required_providers` without a `provider` block is not an error. It is a silent fallback to
+  // an ambient kubeconfig — and the kubeconfig a runner mints for GKE authenticates through an
+  // exec plugin the v2 kubernetes provider cannot execute, so it resolves no host and uses its
+  // own default. The apply then dies on the FIRST resource with
+  // `Get "http://localhost/api/v1/namespaces/kagent": dial tcp [::1]:80: connect: connection
+  // refused` while the SAME job lists those nodes successfully with kubectl, which is what makes
+  // it read as a cluster problem. Measured 2026-12-10 on the first kagent_reconcile to reach an
+  // apply; the state it found had the namespace, the CRD release and the bootstrap Job from a
+  // laptop run and no `helm_release.kagent`, so nothing in a plan or a diff showed the root had
+  // never been reconciled by CI at all.
+  const required = (versionsTf.match(/^\s{4}(helm|kubernetes|kubectl|google) = \{/gm) || []).length;
+  assert.ok(required >= 4, 'versions.tf must still require google, kubernetes, helm and kubectl');
+  for (const name of ['kubernetes', 'helm', 'kubectl']) {
+    const block = new RegExp(`provider "${name}" \\{([\\s\\S]*?)\\n\\s*\\}`);
+    assert.ok(block.test(code(mainTf)), `versions.tf requires "${name}" and no file configures it — the provider falls back to a kubeconfig CI cannot use`);
+    const body = block.exec(code(mainTf))[1];
+    for (const attr of ['host                   = local.cluster_host', 'token                  = local.cluster_token', 'cluster_ca_certificate = local.cluster_ca']) {
+      assert.ok(body.includes(attr), `provider "${name}" is missing ${attr.split('=')[0].trim()}`);
+    }
+  }
+  // The kubectl provider has to be told, not merely given the facts: it reads a kubeconfig by
+  // default IN ADDITION to these attributes, so leaving the switch out is how a root ends up
+  // working on whichever cluster the caller's context happens to name.
+  assert.match(code(mainTf), /provider "kubectl" \{[\s\S]*?load_config_file\s+=\s+false/);
+  // And the empty-host case is only safe because the flag gates every object these providers
+  // touch: with `kagent_enabled = false` there is nothing to configure, so a plan of a disabled
+  // root cannot reach a cluster it was never told about.
+  const clusterTf = [namespacesTf, helmTf, storesTf].map(code).join('\n');
+  const clusterObjects = (clusterTf.match(/^resource "(kubernetes_|helm_|kubectl_)/gm) || []).length;
+  const gates = (clusterTf.match(/(count|for_each) = var\.kagent_enabled \?/g) || []).length;
+  assert.ok(clusterObjects > 0, 'this root stopped creating any cluster object — the assertion below is vacuous');
+  assert.equal(gates, clusterObjects, 'every kubernetes/helm/kubectl object must be gated on var.kagent_enabled');
 });
 
 test('kagent_reconcile is path-filtered, ordered behind the shared Postgres, and never a schedule', () => {
@@ -576,7 +623,7 @@ test('the line-numbered cites in other files still point where this root says th
     assert.match(window(gcpDeploy, from, to), /kagent|publisher|Roles|destroy/i, `docs/GCP_DEPLOY.md:${from}-${to} no longer says what the citation claims`);
   }
   const gkeReadmeLines = lines(gkeReadme);
-  assert.match(window(gkeReadmeLines, 203, 210), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:203-210 is the objection this root answers');
+  assert.match(window(gkeReadmeLines, 232, 239), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:232-239 is the objection this root answers');
   const deployLines = lines(deploy);
   // Anchor positions, not just window contents. #523 inserted 17 lines above both of these blocks,
   // and the window assertions here were the only thing that noticed — while the two prose cites of

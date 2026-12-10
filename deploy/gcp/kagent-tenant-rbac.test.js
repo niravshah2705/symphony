@@ -198,6 +198,10 @@ function renderGrantSpaces(vars) {
       block('tenant_bindings'),
       // The subject's derivation is checked by the binding test; here it only has to exist.
       'locals { substrate_token_creator_user = "stub@example.iam.gserviceaccount.com" }',
+      // local.shared_grant_space lives in shared_tenant.tf, which this scratch root does not
+      // carry — restate it as the empty map, i.e. shared tenancy off. The shared-tenant test
+      // pins that the real merge puts tenant-common into the same grant set.
+      'locals { shared_grant_space = {} }',
       // local.tenants lives in namespaces.tf, which this scratch root does not carry —
       // restate its shape here (the fan-out test pins the real direction to a literal).
       'locals { tenants = { for org_id, atespace in var.tenant_bindings : atespace => org_id } }',

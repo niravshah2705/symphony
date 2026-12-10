@@ -192,6 +192,23 @@ export async function secretPruneKeys(name: string, namespace: string, keys: str
   await patchSecret(name, namespace, { data: Object.fromEntries(keys.map((key) => [key, null])) });
 }
 
+// The same merge-patch shape as patchSecret, for the one ConfigMap this process writes
+// (the substrate credential-provider's read gate). Its `data` value is a YAML document,
+// so it goes through a file for the reason recorded above: `--patch-file /dev/stdin`
+// cannot be reopened from here, and argv would put the whole policy list in the process
+// table.
+export async function patchConfigMap(
+  name: string,
+  namespace: string,
+  data: Record<string, string>,
+): Promise<void> {
+  await kubectl(
+    ['patch', 'configmap', name, '-n', namespace, '--type', 'merge', '--patch-file', `${FILE_ARG}patch.json`],
+    undefined,
+    { 'patch.json': JSON.stringify({ data }) },
+  );
+}
+
 export async function labelResource(
   kind: string,
   name: string,
