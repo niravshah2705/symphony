@@ -94,7 +94,10 @@ test('a template with no CR composes a substrate node and names no objects', () 
 test('a materializable template names the objects it renders and a real agent profile', () => {
   const profileIds = new Set(DEFAULT_AGENT_PROFILES.map((profile) => profile.id));
   for (const template of harnessTemplates().filter((entry) => entry.materializable)) {
-    assert.deepEqual(template.crKinds, ['Harness', 'ModelConfig', 'ConfigMap', 'Agent'], `${template.id} crKinds`);
+    // The renderer emits the prompt ConfigMap only for a non-empty `systemPrompt`, and
+    // every template ships an empty one — so claiming a ConfigMap here would be the
+    // store asserting an object a finalise would never write.
+    assert.deepEqual(template.crKinds, ['Harness', 'ModelConfig', 'Agent'], `${template.id} crKinds`);
     assert.ok(profileIds.has(template.node.refId), `${template.id} refId ${template.node.refId} is not a platform profile`);
     assert.equal(template.node.backend, 'kagent');
     assert.equal(template.node.harness, template.harness);

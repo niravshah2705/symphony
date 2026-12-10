@@ -1083,7 +1083,7 @@ test('a harness template previews the CRs it would really produce', async () => 
   });
   const { server, url } = await start(app);
   try {
-    const codex = await call(url, 'POST', '/api/workflows/harness-templates/codex-sarvam/cr-preview', { body: {} });
+    const codex = await call(url, 'GET', '/api/workflows/harness-templates/codex-sarvam/cr-preview');
     assert.equal(codex.status, 200);
     assert.equal(client.applied.length, 0, 'a preview that writes is a materialize with extra steps');
     assert.equal(codex.body.template.id, 'codex-sarvam');
@@ -1103,7 +1103,7 @@ test('a harness template previews the CRs it would really produce', async () => 
     assert.equal(codex.body.ok, false, 'the template renders a ModelConfig codex would reject, and the preview says so');
 
     // A template that composes no CR must say so instead of fabricating an Agent.
-    const openspec = await call(url, 'POST', '/api/workflows/harness-templates/openspec/cr-preview', { body: {} });
+    const openspec = await call(url, 'GET', '/api/workflows/harness-templates/openspec/cr-preview');
     assert.equal(openspec.status, 200);
     assert.equal(openspec.body.ok, true, JSON.stringify(openspec.body.issues));
     assert.deepEqual(openspec.body.runtime, []);
@@ -1112,8 +1112,19 @@ test('a harness template previews the CRs it would really produce', async () => 
     assert.deepEqual(openspec.body.template.crKinds, []);
     assert.ok(openspec.body.issues.some((row) => row.code === 'noKagentCr'));
 
-    const unknown = await call(url, 'POST', '/api/workflows/harness-templates/not-a-template/cr-preview', { body: {} });
+    const unknown = await call(url, 'GET', '/api/workflows/harness-templates/not-a-template/cr-preview');
     assert.equal(unknown.status, 404);
     assert.equal(unknown.body.code, 'template_not_found');
+
+    // GET, and only GET: the mount turns the method into the permission level
+    // (packages/shared-core/src/authz.js requiredLevel), so a POST here would 403
+    // the workspace:read member this preview exists for. The namespace and
+    // WorkerPool the panel can name are query parameters for the same reason.
+    const post = await call(url, 'POST', '/api/workflows/harness-templates/codex/cr-preview', { body: {} });
+    assert.equal(post.status, 404, 'the write-shaped route is gone rather than shadowed by the read one');
+    const scoped = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview?namespace=fleet-tenant-a&workerPool=kagent-default');
+    assert.equal(scoped.status, 200);
+    assert.equal(scoped.body.namespace, 'fleet-tenant-a');
+    assert.ok(scoped.body.runtime.some((doc) => doc.yaml.includes('kagent-default')), 'the named WorkerPool reaches the Harness body');
   } finally { server.close(); }
 });

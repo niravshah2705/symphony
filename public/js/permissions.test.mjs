@@ -38,6 +38,19 @@ test('a signed-in viewer with workspace read can access Agent and Agent Jobs', (
   assert.equal(canAccessRoute(viewerSession, 'agent-jobs'), true);
 });
 
+test('the harness page follows its gateway mount: workspace read, and signed-in only', () => {
+  // Every read the page makes (/api/workflows/catalog, the harness-template preview)
+  // sits behind the authenticated, organization-scoped mount — unlike /api/workflows
+  // itself, whose anonymous GET answers with the demo lane. A nav item there would only
+  // 401.
+  assert.equal(canAccessRoute(publicSession, 'harness'), false);
+  assert.equal(menuRouteVisible(publicSession, 'harness'), false);
+  // The page renders and reads and writes nothing, so `read` is exactly the level at
+  // which it is usable: a workspace:read member must not be refused by any route it hits.
+  assert.equal(canAccessRoute(viewerSession, 'harness'), true);
+  assert.equal(menuRouteVisible(viewerSession, 'harness'), true, 'it ships openly rather than waiting behind the to-be-released flag');
+});
+
 test('legal routes remain public and organization-independent', () => {
   const noSession = { authenticated: false, permissions: {} };
   for (const route of ['privacy', 'terms', 'refund', 'shipping']) {

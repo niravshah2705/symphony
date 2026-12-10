@@ -280,8 +280,12 @@ export function drawEdges(svg, workflow, ctx = {}) {
     const direction = x2 >= x1 ? 1 : -1;
     const d = `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`;
     const isSelected = selected.kind === 'edge' && selected.id === edge.id;
+    // An edge into or out of a card the caller's view filter dims fades with it, so
+    // the tree reads as one filtered picture rather than dimmed cards still wired up
+    // with full-strength arrows.
+    const faded = source.dimmed === true || target.dimmed === true;
     const group = svgElement('g', {
-      class: `workflow-edge-group${isSelected ? ' is-selected' : ''}`,
+      class: `workflow-edge-group${isSelected ? ' is-selected' : ''}${faded ? ' is-dimmed' : ''}`,
       'data-edge-id': edge.id,
     });
     const visible = svgElement('path', {
@@ -307,6 +311,36 @@ export function drawEdges(svg, workflow, ctx = {}) {
         x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) - 8, class: 'workflow-edge-label', 'text-anchor': 'middle',
       });
       text.textContent = edge.outcome;
+      group.append(text);
+    }
+    svg.append(group);
+  }
+  // A loopback the graph cannot hold. The model refuses cycles, so a lane that
+  // returns to an earlier step is drawn here instead of stored: same anchor and
+  // bezier math as a real edge, `is-pending` styling rather than a solid one, and
+  // deliberately no hit path — an overlay that cannot be selected cannot be
+  // saved, which is the whole reason it is an overlay.
+  for (const loop of ctx.pendingEdges || []) {
+    const source = nodes.get(loop.source);
+    const target = nodes.get(loop.target);
+    if (!source || !target) continue;
+    const x1 = source.x + nodeWidth(source);
+    const y1 = source.y + nodeAnchorY(source);
+    const x2 = target.x;
+    const y2 = target.y + nodeAnchorY(target);
+    const bend = Math.max(70, Math.abs(x2 - x1) * 0.42);
+    const direction = x2 >= x1 ? 1 : -1;
+    const group = svgElement('g', { class: 'workflow-edge-group is-pending', 'aria-hidden': 'true' });
+    group.append(svgElement('path', {
+      d: `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`,
+      class: 'workflow-edge is-pending',
+      'marker-end': 'url(#workflow-arrow)',
+    }));
+    if (loop.label) {
+      const text = svgElement('text', {
+        x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) - 8, class: 'workflow-edge-label', 'text-anchor': 'middle',
+      });
+      text.textContent = loop.label;
       group.append(text);
     }
     svg.append(group);
@@ -359,6 +393,12 @@ export function agentCardSections(node, ctx = {}) {
       }, tier))),
     ]));
   }
+
+  // A caller's own card block. The harness page states which kagent engine a
+  // harness really renders on, which is a fact about that page's purpose and not
+  // about every graph — so it arrives as a callback rather than as a field the
+  // canvas knows the name of.
+  if (ctx.cardSections) out.push(...(ctx.cardSections(node) || []));
 
   const advanced = [
     (spec.tools || []).length ? `${spec.tools.length} tool${spec.tools.length === 1 ? '' : 's'}` : '',
@@ -455,8 +495,13 @@ export function renderNode(node, workflow, summary, svg, ctx = {}) {
   const egressRefs = (node.kagentSpec && node.kagentSpec.egressPolicyRefs) || [];
   const profile = node.kind === 'agent' ? findAgentProfile(node.refId, state) : null;
   const gateTitles = node.kind === 'gate' ? gateCriteriaTitles(node) : [];
+  // A caller's view filter, painted on and nothing else: the harness page dims the
+  // cards outside the selected sovereign origin, and a card that is dimmed is still
+  // the same node with the same configuration. Nothing here reads or writes node
+  // data, which is what keeps a filter from being saved onto a graph.
+  const dimmed = node.dimmed === true;
   const article = el('article', {
-    class: `workflow-node workflow-node--${node.kind}${active ? ' is-selected' : ''}${standalone ? ' is-standalone' : ''}${canEdit ? '' : ' is-readonly'}`,
+    class: `workflow-node workflow-node--${node.kind}${active ? ' is-selected' : ''}${standalone ? ' is-standalone' : ''}${canEdit ? '' : ' is-readonly'}${dimmed ? ' is-dimmed' : ''}`,
     style: `left:${node.x}px;top:${node.y}px`, tabindex: '0', role: 'group',
     title: node.kind === 'gate' ? 'Double-click to review the assessment cards' : undefined,
     'aria-label': `${nodeLabel(node, state)}, ${nodeKindLabel(node, state)}${standalone ? ', standalone' : ''}`,
@@ -466,6 +511,7 @@ export function renderNode(node, workflow, summary, svg, ctx = {}) {
       selected: String(active),
       standalone: String(standalone),
       readonly: String(!canEdit),
+      dimmed: String(dimmed),
     },
   }, [
     inputPort,
@@ -502,10 +548,12 @@ export function renderNode(node, workflow, summary, svg, ctx = {}) {
     node.kind === 'gate' ? null : el('p', { class: `workflow-node-body${isMarkerNode(node) ? ' workflow-node-marker-body' : ''}` }, nodeDescription(node, state)),
     node.kind === 'agent' ? el('div', { class: 'workflow-node-spec' }, agentCardSections(node, ctx)) : null,
     // The graph refuses cycles, so a lane that returns to an earlier step
-    // cannot be drawn as an edge. Where an approval gate names where rejected
-    // work goes, that is the loopback — shown on the card, not left in a field
-    // the canvas otherwise never reads.
-    node.kind === 'approval' && String(node.rejectionHandling || '').trim()
+    // cannot be drawn as an edge. Where a step names where rejected or rolled-
+    // back work goes, that is the loopback — shown on the card, not left in a
+    // field the canvas otherwise never reads. Any kind may carry it: an approval
+    // gate is the usual author, but a deploy step that hands a defect back is the
+    // same fact.
+    String(node.rejectionHandling || '').trim()
       ? el('div', { class: 'workflow-node-return' }, [
         icon('history', { size: 12 }), el('span', {}, node.rejectionHandling),
       ])
@@ -587,6 +635,9 @@ export function createCanvasController(props) {
     modelFamilyRecord = () => null,
     updateViewport = () => {},
     onSelect,
+    paletteButton = { label: 'Agents', ariaLabel: 'Open agent palette' },
+    cardSections = null,
+    getPendingEdges = () => [],
     onTogglePalette = () => {},
     onToggleInspector = () => {},
     onDrop,
@@ -620,6 +671,8 @@ export function createCanvasController(props) {
       selected: getSelected(),
       connectSource: getConnectSource(),
       modelFamilyRecord,
+      cardSections,
+      pendingEdges: getPendingEdges(),
       onSelect,
       markSelected: props.markSelected,
       onRestoreFocus: props.onRestoreFocus,
@@ -631,7 +684,7 @@ export function createCanvasController(props) {
       onCommit: props.onCommit,
       onRedrawCanvas: render,
     };
-    const paletteToggle = el('button', { type: 'button', class: 'workflow-panel-toggle', 'aria-label': 'Open agent palette' }, [icon('menu', { size: 15 }), ' Agents']);
+    const paletteToggle = el('button', { type: 'button', class: 'workflow-panel-toggle', 'aria-label': paletteButton.ariaLabel }, [icon('menu', { size: 15 }), ` ${paletteButton.label}`]);
     paletteToggle.addEventListener('click', onTogglePalette);
     const inspectorToggle = el('button', { type: 'button', class: 'workflow-panel-toggle', 'aria-label': 'Open inspector' }, [icon('panel', { size: 15 }), ' Inspector']);
     inspectorToggle.addEventListener('click', onToggleInspector);
@@ -642,7 +695,12 @@ export function createCanvasController(props) {
     const fit = el('button', { type: 'button' }, 'Fit');
     const viewport = el('div', {
       class: 'workflow-canvas-viewport', tabindex: '0',
-      'aria-label': `${workflow.name} workflow canvas. Use arrow keys on a focused node to move it.`,
+      // The arrow-key sentence is only true of an editable graph, and the label is
+      // what a screen reader announces before the first card, so a read-only canvas
+      // says what it is instead of inviting a move that does nothing.
+      'aria-label': canEdit
+        ? `${workflow.name} workflow canvas. Use arrow keys on a focused node to move it.`
+        : `${workflow.name} workflow canvas. Read-only: select a card to read its configuration.`,
     });
     fit.addEventListener('click', () => {
       const nextZoom = clamp(Math.min((viewport.clientWidth - 36) / CANVAS.WIDTH, (viewport.clientHeight - 36) / CANVAS.HEIGHT), CANVAS.MIN_ZOOM, 1);
