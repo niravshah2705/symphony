@@ -26,7 +26,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:988030488d15174e1929c5de55a06be857c5d7e0382e145b94498e525313e576"
+        "digest": "sha256:54ee8089f3ba48f933e2935ebdc0a3605465a98c8aa1f9347aa61a04ff0e50c6"
       },
       "versions": [
         { "version": "2.2.3", "releasedAt": "2026-11-17", "commit": "3f14a103a8694e51c1df9a806217a6d0b5f7a6f7" }
@@ -112,7 +112,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:532ca0bfec6320a042850ec7b4572eb6c47296a27797a5f58615d528bc0d3f12"
+        "digest": "sha256:bedcc356f6dc7df3a7cb35cda4f8afdf70b2ddde0197773374c95e1adcbc6e42"
       },
       "versions": [
         { "version": "0.6.16", "releasedAt": "2026-11-14", "commit": "39b723ceebf81474d0557c1fecd01eddab585563" }
@@ -198,7 +198,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:a39a81394b362b2efcb42a44f8f219a2716474f88e7384b7ad0a3b36a6cf8b91"
+        "digest": "sha256:416f82b4bd05165dba4d937fb71af2c120c9ca60a2f513035cafaad02b258a67"
       },
       "versions": [
         { "version": "7.0.2", "releasedAt": "2026-11-03", "commit": "22f0b463e7a5e579904dd6211a520321035526f7" }
@@ -274,7 +274,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:d751eca0e62c3abf1a641d963b078863164cda92d403ae1ef065e33fa5a7d1cb",
+        "digest": "sha256:97f0f3010c6a17b7db8e9c5f9d1c42664cf917aa3b9fd290bbda4227fbee24b7",
         "synthesized": true
       },
       "versions": [
@@ -346,7 +346,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": true,
-        "digest": "sha256:d2c1af2d93db0b59e3891e77043f0087f13a12e933d533b401b8051f7840fb7c",
+        "digest": "sha256:af4c54632037cedf4644995852fb74294c95d9239b7e69cd728c22b787967e7b",
         "synthesized": true
       },
       "versions": [
@@ -425,7 +425,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": true,
-        "digest": "sha256:e14235250a4b7399f5d4b5ab21d2815a0da102886142c5fa6485de039697855f"
+        "digest": "sha256:4366a5fe90570a9d228491093997009360b2bfd95e7612f2241d28a26073d6af"
       },
       "versions": [
         { "version": "2.4.0", "releasedAt": "2026-11-11", "commit": "b3f1285965a1337b3821e4423da03b65d70ee423" }
@@ -522,7 +522,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:408d84816f42ebbe815309186d9c6f7f620d122e88d3233e8fbcaa47626dfa05"
+        "digest": "sha256:078c51f76c6d4c38bd479be0b355ff94c1a5da4fdf157de46ba039ac1223cdcb"
       },
       "versions": [
         { "version": "2.0.0", "releasedAt": "2026-11-11", "commit": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92" }
@@ -594,7 +594,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:bd613ac129d5ff873185d0cb60369fcb3399340c7e975992e2561e954cb7bba0"
+        "digest": "sha256:d0ff99f05f602242fd5252c5402e2d299f55e6b29fb0760fb2d63eb69dad8aef"
       },
       "versions": [
         { "version": "0.1.1", "releasedAt": "2026-11-06", "commit": "dea7761de06ce5b51c177ebb9bba0469f24af5a4" }
@@ -690,7 +690,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": false,
-        "digest": "sha256:b92a6105f1335534698e88b3af472a9e335e980c6cbf5a070343d67700438e5c"
+        "digest": "sha256:0c438e8a3b0f7615d7c6620df91de40063c47f9bc1ee92a2275e9daea0fcb03b"
       },
       "versions": [
         { "version": "17.1.1", "releasedAt": "2026-11-29", "commit": "8d3bd1f57a8e52e977ebbe86a0a00571f34e12fc" }
@@ -792,7 +792,7 @@
         },
         "skillsDir": "./skills/",
         "mcp": true,
-        "digest": "sha256:9fe1592d2aaf83dff1289fcd1df27a062ad9f0b1d1d81869f9052fdd49e8b586",
+        "digest": "sha256:3f5435f1791e69f19e5916d09a9fa2a6cd56d0df7cd3f3cea26ba641bd1d10be",
         "synthesized": true
       },
       "versions": [

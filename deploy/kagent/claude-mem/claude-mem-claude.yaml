@@ -71,7 +71,7 @@ spec:
     you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/claude-mem-plugin@sha256:b92a6105f1335534698e88b3af472a9e335e980c6cbf5a070343d67700438e5c'
+      oci: 'ghcr.io/niravshah2705/symphony/claude-mem-plugin@sha256:0c438e8a3b0f7615d7c6620df91de40063c47f9bc1ee92a2275e9daea0fcb03b'
     skills:
     - 'mem-search'
     - 'knowledge-agent'

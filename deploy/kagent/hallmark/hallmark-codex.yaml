@@ -69,7 +69,7 @@ spec:
     credential into a file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/hallmark-plugin@sha256:408d84816f42ebbe815309186d9c6f7f620d122e88d3233e8fbcaa47626dfa05'
+      oci: 'ghcr.io/niravshah2705/symphony/hallmark-plugin@sha256:078c51f76c6d4c38bd479be0b355ff94c1a5da4fdf157de46ba039ac1223cdcb'
     skills:
     - hallmark
 ---
