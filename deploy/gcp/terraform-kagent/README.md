@@ -60,7 +60,7 @@ own pair of roles and logins, and password authentication, so:
 
 - nothing in `ate-system` is patched, so nothing can be reverted by a substrate
   re-install — which is the direct answer to
-  [`../terraform-substrate-gke/README.md:203-210`](../terraform-substrate-gke/README.md),
+  [`../terraform-substrate-gke/README.md:232-239`](../terraform-substrate-gke/README.md),
   "A Terraform owner for those releases would fight `helm upgrade` on every reconcile":
   there is nothing here to fight, because this root is the only owner of the objects it
   writes, and the substrate control plane on this cluster is not a Helm release at all;

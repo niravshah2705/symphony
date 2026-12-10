@@ -7,6 +7,7 @@ import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { sharedTenantStatus } from '../onboarding/sharedTenant.ts';
 import { parseLastEventId, tailOnboarding, type TailEvent } from '../onboarding/tail.ts';
 import { isOnboardBusy } from '../queue/onboard-lease.ts';
 import { byokStatus, hasManagementKey, isOpenRouterWired, wireOpenRouter } from '../onboarding/byok.ts';
@@ -185,16 +186,20 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     }
     // Fail before writing the row: a shared-mode org with no tenant-common would create
     // an org that fails three steps into onboarding, leaving a row, a member and a
-    // Flexprice customer behind for a cluster that was never set up. getJson swallows a
-    // transient API error as "absent", so the wording covers both — either way the
-    // operator's next action is the same.
-    if (!dedicatedPool && !(await getJson('namespace', config.sharedNamespace))) {
-      return refused(
-        reply,
-        409,
-        `the shared tenant namespace "${config.sharedNamespace}" is not readable from the control plane — ` +
-          'run scripts/setup/s07b-shared-tenant.sh (or create the organisation with a dedicated worker pool)',
-      );
+    // Flexprice customer behind for a cluster that was never set up. Same probe the
+    // onboarding step and GET /api/me use, so a browser is never told to run a command that
+    // its own deployment does not use — the sentence names whoever provisions the tenant.
+    if (!dedicatedPool) {
+      const tenant = await sharedTenantStatus();
+      if (!tenant.available) {
+        return refused(
+          reply,
+          409,
+          `the shared tenant namespace "${config.sharedNamespace}" is not provisioned — missing: ` +
+            `${tenant.missing.join(', ')}; it is cluster infrastructure, owned by ${tenant.owner} ` +
+            '(or create the organisation with a dedicated worker pool)',
+        );
+      }
     }
     const org = await createOrg(body.name.trim(), dedicatedPool, agentIds);
     await addMember(org.id, request.fleetUser!.id, 'owner');
