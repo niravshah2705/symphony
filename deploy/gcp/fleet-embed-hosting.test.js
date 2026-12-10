@@ -165,6 +165,12 @@ test('the embed build emits one ES module with a stable stylesheet', () => {
   assert.match(viteEmbed, /cssFileName: 'fleet-embed'/, 'mountFleet fetches ./fleet-embed.css next to the entry');
   assert.doesNotMatch(viteEmbed, /inlineDynamicImports/,
     'inlining the lazy chunks would ship one huge file the platform would have to parse up front');
+  // Library mode deliberately does NOT replace process.env.NODE_ENV (a real library must
+  // let its consumer decide), and react / assistant-ui / copilotkit read it in top-level
+  // statements. Without the define the entry throws `ReferenceError: process is not
+  // defined` the moment the Fleet view imports it, and the browser shows the fallback.
+  assert.match(viteEmbed, /'process\.env\.NODE_ENV': JSON\.stringify\('production'\)/,
+    'the embed bundle must define process.env.NODE_ENV itself or the mount dies on import');
 });
 
 test('the mount takes its identity from the host instead of building its own', () => {

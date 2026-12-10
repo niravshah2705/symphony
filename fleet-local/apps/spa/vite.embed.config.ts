@@ -13,6 +13,15 @@ import tailwindcss from '@tailwindcss/vite';
 // inlining them would ship one ~23MB file the platform would have to parse up front.
 export default defineConfig({
   base: '/fleet-embed/',
+  // Library mode deliberately leaves `process.env.NODE_ENV` unreplaced — a real npm
+  // library must let its consumer decide. This bundle has no consumer that runs Node,
+  // and react / assistant-ui / copilotkit keep `process.env.NODE_ENV !== "production"`
+  // at MODULE TOP LEVEL, so the entry throws `ReferenceError: process is not defined`
+  // the moment the Fleet view imports it. The app build gets this replacement from
+  // Vite's app-mode defaults; here it must be spelled out.
+  define: {
+    'process.env.NODE_ENV': JSON.stringify('production'),
+  },
   plugins: [portalRoot(), react(), tailwindcss()],
   build: {
     outDir: 'dist-embed',
