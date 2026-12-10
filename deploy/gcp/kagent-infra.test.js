@@ -626,5 +626,8 @@ test('README claims match the objects the root declares', () => {
     assert.ok(resources.includes(r), `the root no longer declares ${r}`);
   }
   assert.match(readme, /`kagent_reconcile`|kagent_reconcile/);
-  assert.match(readme, /Never applied to a real cluster from CI/);
+  // The honesty row: the README must keep stating the hand-apply-vs-CI split, and name
+  // the two first-apply blockers it converged through (2026-12-11).
+  assert.match(readme, /Applied and converged by hand/);
+  assert.match(readme, /`kagent_reconcile` CI job itself has not run/);
 });

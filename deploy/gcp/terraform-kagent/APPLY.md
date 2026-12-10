@@ -199,11 +199,12 @@ Then the two things a green rollout does not prove:
 kubectl --context $CTX -n kagent logs deploy/kagent-controller --tail=80 | grep -iE 'dial|forbidden|unauthorized|deadline'
 
 # The database grants, not just the connection: 42501 on a runtime query means
-# ALTER DEFAULT PRIVILEGES did not land (§2 and stores.tf).
-kubectl --context $CTX -n kagent exec deploy/kagent-controller -- \
-  psql "$(kubectl --context $CTX -n kagent get secret kagent-postgres-readwrite \
-    -o jsonpath='{.data.readWriteConnectionString}' | base64 -d)" \
-  -Atc 'select count(*) from information_schema.tables where table_schema = current_schema()'
+# ALTER DEFAULT PRIVILEGES did not land (§2 and stores.tf). Run psql from the
+# store's own pod — the controller image carries no psql client.
+DSN=$(kubectl --context $CTX -n kagent get secret kagent-postgres-readwrite \
+  -o jsonpath='{.data.readWriteConnectionString}' | base64 -d)
+kubectl --context $CTX -n shared-stores exec fleet-postgres-0 -- \
+  psql "$DSN" -Atc "select count(*) from information_schema.tables where table_schema='kagent'"
 ```
 
 ## 7. Reaching it: the `KAGENT_API_URL` decision

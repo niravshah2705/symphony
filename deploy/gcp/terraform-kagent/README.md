@@ -217,8 +217,9 @@ all, and an unlabelled namespace is exactly `privileged`.
   can fail a reconcile. `kagent_image_registry` is the knob, not a solution.
 - The DSNs assume plain TCP to the shared store; if that store ever requires TLS, the
   operator-minted strings in `kagent-postgres-credentials` are the edit.
-- Never applied to a real cluster from CI as of this change — see
-  `docs/KAGENT_LOCAL_TO_GKE.md` §6 for what was and was not verified.
+- Applied and converged by hand on `substrate-multitenant` 2026-12-11 (two blockers found
+  and fixed: the namespace PSA label and the FQDN substrate endpoints — see APPLY.md §8 and
+  `docs/KAGENT_LOCAL_TO_GKE.md` §6); the `kagent_reconcile` CI job itself has not run yet.
 
 ## Layout
 

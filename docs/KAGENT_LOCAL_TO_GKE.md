@@ -233,16 +233,24 @@ once by `APPLY.md §2`; nothing in HCL writes a value, and there is no
 
 **NOT verified:**
 
-- **This root has never been applied to a real cluster from CI.** Nothing here was converged by
-  `kagent_reconcile`; the checks that ran are `terraform init/validate/fmt -check`, a **dark** plan
-  (`kagent_enabled = false` → `No changes.`) and an **enabled** plan against the live cluster data
-  source (`Plan: 6 to add, 0 to change, 0 to destroy` — namespace, Secret container, two releases,
-  ConfigMap, Job), plus the contract tests. A plan is not an install: the migration budget, the
-  WorkerPool resolution, and the DSN verification are all first-apply claims;
-- whether the controller reaches the substrate API on this cluster (APPLY.md §6 is the log check);
-- whether kagent's migrations succeed against `fleet-postgres` (the store has run FlexPrice, LiteLLM
-  and the substrate planes; kagent's migration set is new to it);
+- **The `kagent_reconcile` job has never run this path.** The root WAS applied and converged by
+  hand against `substrate-multitenant` on 2026-12-10/11 (two-phase per APPLY.md §4, plus the
+  §5.1 label re-assert and the §6 checks — see the verified list), but CI never executed the job,
+  and the litellm SSD-quota failure that skipped it is still open (§9's ordering dependency);
+- **Two first-apply blockers found and fixed by that install**, both invisible to any plan:
+  the namespace's `baseline` pod-security label refused the ate-worker pods silently
+  (`enforce = privileged` now, §3's first row), and the FQDN substrate endpoints broke TLS
+  hostname verification on every dial — api, router and the idp OIDC discovery alike, each
+  presenting as a timeout or a post-migration crashloop until the locals moved to the short
+  `.svc` form the served SANs name (§1's parity note);
 - the `KAGENT_API_URL` transport, deliberately unmade (§3, APPLY.md §7).
+
+**Verified by the first real install (2026-12-11, by hand, explicit context):** the migration
+budget held; the bootstrap Job printed `both DSNs verified`; kagent's migrations completed
+against `fleet-postgres` (23 tables visible to the readwrite login); the controller reaches the
+substrate API — post-fix logs carry no dial/x509 errors, the WorkerPool reports `Resolved=True`
+against `gvisor-default` with 1/1 ready replicas, and the §5.1 discovery label stops the
+MCP-reconcile churn; the `insecure` auth mode and `grpcReflection: false` render as set.
 
 `deploy/gcp/kagent-infra.test.js` is the anti-drift gate for the pairs above: chart pins versus
 s07, tfvars defaults versus module defaults, the four credential keys versus the CI mirror versus
