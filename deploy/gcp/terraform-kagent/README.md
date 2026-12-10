@@ -26,7 +26,7 @@ cloud does differently.
 State lives under the `substrate/kagent` prefix of the fleet's Terraform bucket, in
 its own root rather than inside `terraform-substrate-gke`: that root's
 `gke_reconcile` job fails the entire run if its plan contains a delete
-([`../../../.github/workflows/deploy.yml:1464-1477`](../../../.github/workflows/deploy.yml)),
+([`../../../.github/workflows/deploy.yml:1594-1607`](../../../.github/workflows/deploy.yml)),
 so a stray `count` flip here would otherwise block the reconcile that owns the node
 pools the actors run on. Same reasoning `terraform-velero/versions.tf:28-35` records.
 
@@ -191,7 +191,7 @@ revision nobody asked for. `restricted` is not reachable here regardless: the ve
   That RBAC binds per **tenant atespace** (`local.tenants`, plus
   `var.kagent_publisher_namespaces` — which `gke_reconcile` composes from
   `SUBSTRATE_ATESPACE_BY_ORG` and the repository variable `KAGENT_PUBLISHER_NAMESPACES`,
-  `../../../.github/workflows/deploy.yml:1410-1413`), so this root's namespace is not one of its
+  `../../../.github/workflows/deploy.yml:1540-1543`), so this root's namespace is not one of its
   targets until an operator names it there. What this root does is make the platform those Roles
   publish INTO exist.
 - **It does not patch the substrate install.** No `postgres-config`, no

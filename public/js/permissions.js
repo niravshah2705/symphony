@@ -32,9 +32,9 @@ export const MENU_PERMISSIONS = Object.freeze({
   // administer their active context without requiring a global Firebase admin
   // claim. Global operational controls remain settings:write-only.
   settings: { domain: 'settings', level: 'read' },
-  // The hosted fleet control-plane edge. Its own API (fleet-api.js), gated independently
-  // server-side by the edge's own auth; this entry only governs whether the nav item and
-  // view show for a platform session. Every action here mutates infrastructure, so it is
+  // The fleet control plane, mounted into this view as a microfrontend. Its own API, gated
+  // independently server-side by the edge's own auth; this entry only governs whether the nav
+  // item and view show for a platform session. Every action here mutates infrastructure, so it is
   // write-gated: read-only members never see a button that the edge would refuse.
   fleet: { domain: 'settings', level: 'write' },
   // Personal projects + organization (org service). org:read → visible to any

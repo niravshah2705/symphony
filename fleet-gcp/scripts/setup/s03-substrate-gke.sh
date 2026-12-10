@@ -24,7 +24,7 @@ else
   echo "  state holds $N resources"
 fi
 
-say "read live autoscaling bounds (executes — read-only; deploy.yml:1058-1100)"
+say "read live autoscaling bounds (executes — read-only; deploy.yml:1123-1165)"
 read_pool() { # <pool> -> echoes "min max", or "" when the pool is absent
   local p="$1" j
   [ -n "$p" ] || return 0
@@ -39,7 +39,7 @@ S="$(read_pool "$SUB_POOL")"; { [ -n "$S" ] && echo "  substrate pool   min/max:
 Y="$(read_pool substrate-system-node-pool)"; { [ -n "$Y" ] && echo "  system pool      min/max: $Y"; } || echo "  system pool not found yet — module defaults stay in plan"
 
 CERT="$(gh_var SUBSTRATE_CERT_EMAIL)"
-[ -n "$CERT" ] || die "SUBSTRATE_CERT_EMAIL is unset: 'gh variable set SUBSTRATE_CERT_EMAIL --body \"<email>\"' (required module variable, no default — deploy.yml:1048-1052)."
+[ -n "$CERT" ] || die "SUBSTRATE_CERT_EMAIL is unset: 'gh variable set SUBSTRATE_CERT_EMAIL --body \"<email>\"' (required module variable, no default — deploy.yml:1113-1117)."
 
 VARS="-var=\"project_id=$PROJECT\" -var=\"zone=$ZONE\" -var=\"cluster_name=$CLUSTER\" -var=\"node_pool_name=substrate-node-pool\" -var=\"cert_email=$CERT\""
 { [ -n "$T" ] && VARS="$VARS -var=\"min_nodes=$(cut -d' ' -f1 <<<"$T")\" -var=\"max_nodes=$(cut -d' ' -f2 <<<"$T")\""; } || true
@@ -49,7 +49,7 @@ EN="$(gh_var SUBSTRATE_ENABLED)"; { [ -n "$EN" ] && VARS="$VARS -var=\"substrate
 
 plan "cd deploy/gcp/terraform-substrate-gke"
 plan "terraform plan -refresh=true -input=false $VARS -out=gke.tfplan"
-plan "terraform show -json gke.tfplan | jq '[.resource_changes[]?|select(.change.actions|index(\"delete\"))]|length'   # any delete needs gke_allow_destroy — CI refuses (deploy.yml:1260)"
+plan "terraform show -json gke.tfplan | jq '[.resource_changes[]?|select(.change.actions|index(\"delete\"))]|length'   # any delete needs gke_allow_destroy — CI refuses (deploy.yml:1325)"
 plan "terraform apply -input=false -auto-approve gke.tfplan"
 
 say "after apply (APPLY.md §4): re-fetch credentials, SECOND PLAN MUST BE EMPTY"

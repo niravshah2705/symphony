@@ -9,6 +9,8 @@ process.env.FLEET_ALLOWED_ORIGINS = PLATFORM;
 
 const Fastify = (await import('fastify')).default;
 const { registerCors } = await import('../src/http/cors.ts');
+const { copilotKitMount } = await import('../src/copilot/mount.ts');
+const cookie = (await import('@fastify/cookie')).default;
 
 async function build() {
   const app = Fastify();
@@ -16,6 +18,16 @@ async function build() {
   app.get('/healthz', async () => ({ ok: true }));
   app.get('/api/x', async () => ({ ok: true }));
   app.post('/api/y', async (req) => ({ got: (req.body as { a?: unknown })?.a ?? null }));
+  await app.ready();
+  return app;
+}
+
+// server.ts's shape: the CORS wildcard on the root, the CopilotKit mount as a child scope.
+async function buildWithMount() {
+  const app = Fastify();
+  registerCors(app);
+  await app.register(cookie);
+  await app.register(copilotKitMount);
   await app.ready();
   return app;
 }
@@ -53,6 +65,33 @@ test('preflight answers 204 with the method/header grants for a matched origin',
   // "Failed to fetch" with nothing logged on this side.
   assert.match(String(res.headers['access-control-allow-headers']), /X-AI-Fleet-Organization-Id/i);
   assert.match(String(res.headers['access-control-allow-headers']), /X-AI-Fleet-Project-Id/i);
+  // The CopilotKit mount READS this one (src/copilot/mount.ts), so a caller that sends it
+  // without the grant loses every chat turn to the same silent preflight failure.
+  assert.match(String(res.headers['access-control-allow-headers']), /X-Fleet-Model/i);
+});
+
+// The regression this whole layer exists for. The mount used to register OPTIONS on its own
+// route, and find-my-way prefers a concrete route over this wildcard — so a preflight (which
+// carries no Authorization) reached requireAuth and was answered 401. The browser then reports
+// "Failed to fetch" for every chat turn and nothing in this service's log explains it, because
+// the 401 lands on the OPTIONS the browser made on its own.
+test('a preflight under the CopilotKit mount reaches the CORS layer, not requireAuth', async () => {
+  const app = await buildWithMount();
+  const res = await app.inject({
+    method: 'OPTIONS',
+    url: '/api/copilotkit/orgs/org-1/projects/proj-1/agent/fleet/run',
+    headers: {
+      origin: PLATFORM,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'authorization,x-fleet-model',
+    },
+  });
+  assert.equal(res.statusCode, 204, 'the mount must not answer OPTIONS itself');
+  assert.equal(res.headers['access-control-allow-origin'], PLATFORM);
+  assert.match(String(res.headers['access-control-allow-methods']), /POST/);
+  assert.match(String(res.headers['access-control-allow-headers']), /X-Fleet-Model/i);
+  assert.equal(res.headers['access-control-allow-credentials'], undefined);
+  await app.close();
 });
 
 test('/healthz stays reachable cross-origin and unauthenticated', async () => {

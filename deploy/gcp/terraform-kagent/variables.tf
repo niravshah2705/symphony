@@ -61,7 +61,7 @@ variable "namespace" {
     docs/GCP_DEPLOY.md:466), and — only if the app publishes into it — one entry of
     ../terraform-substrate-gke's `kagent_publisher_namespaces` — a list CI builds
     from the repository variable `KAGENT_PUBLISHER_NAMESPACES`
-    (.github/workflows/deploy.yml:1410-1413), not a value this root can export.
+    (.github/workflows/deploy.yml:1540-1543), not a value this root can export.
     deploy/gcp/kagent-infra.test.js pins the first three. A namespace the publish
     RBAC names that no root creates is the exact failure
     docs/GCP_DEPLOY.md:544-547 warns about.

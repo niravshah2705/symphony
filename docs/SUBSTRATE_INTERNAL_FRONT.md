@@ -530,7 +530,7 @@ reviewable; the "as delivered" table records what replaced them.
 | `deploy/gcp/terraform-substrate-gke/README.md:51` | the public-front description |
 | `deploy/gcp/terraform/variables.tf`, `locals.tf`, `pipeline.tf` | `substrate_vpc_egress_enabled` + the orchestrator access local |
 | `deploy/gcp/terraform/cloud_run.tf` | none new — reuse `gateway_vpc_egress_enabled` |
-| `.github/workflows/deploy.yml:863-892,1206-1239` | thread the new variables |
+| `.github/workflows/deploy.yml:928-957,1271-1304` | thread the new variables |
 | `deploy/gcp/substrate-ingress-config.test.js` | extend `FRONTS` (`:56-59`) and the two asymmetry tests (`:61-88`) to the internal address; add assertions for `address_type = "INTERNAL"`, `purpose = "SHARED_LOADBALANCER_VIP"`, `subnetwork`, the `Internal`/`Regional` annotations, no `allow-global-access`, host-collision against `local.internal_front_addresses`, and `issuerRef` = the DNS-01 issuer when internal |
 | `deploy/gcp/internal-fronts.test.js` | must stay green: hosts 16/17/19/20 reserved, `check "internal_front_dns"` and the `internal_front_urls`/`internal_front_ips` outputs unchanged |
 | `docs/SUBSTRATE_STATUS.md:59,214-227`, `docs/SUBSTRATE_INTEGRATION.md:169-275,793-805`, `docs/GCP_DEPLOY.md:307-326` | replace "create the public A record" with the shadow-zone + DNS-01 reality |

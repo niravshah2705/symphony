@@ -190,7 +190,9 @@ else
     --scopes cloud-platform --workload-metadata GKE_METADATA
     --shielded-integrity-monitoring --no-shielded-secure-boot
     --metadata disable-legacy-endpoints=true
-    --node-taints "$POOL_TAINT" --resource-labels "$POOL_LABELS" --quiet)
+    # --labels is the gcloud name of the API's resourceLabels (GCE instance labels);
+    # --resource-labels does not exist and --node-labels is the Kubernetes label.
+    --node-taints "$POOL_TAINT" --labels "$POOL_LABELS" --quiet)
   # Hyperdisk-only flags ride along only when the snapshot says the old pool had them: GKE
   # rejects provisioned IOPS on a Persistent Disk boot disk.
   case "$POOL_DISK_TYPE" in

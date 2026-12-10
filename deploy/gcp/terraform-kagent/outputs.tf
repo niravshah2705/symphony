@@ -9,7 +9,7 @@
 # this repository, and that is the convention rather than an omission — the sibling
 # roots are wired by reading `terraform output -raw <name>` and setting a GitHub
 # repository variable (../terraform-litellm/outputs.tf:34-40 states the rule, and
-# .github/workflows/deploy.yml:2723-2724 states it for CI). APPLY.md §7 names the two
+# .github/workflows/deploy.yml:2788-2789 states it for CI). APPLY.md §7 names the two
 # values that hop that way for kagent.
 # ---------------------------------------------------------------------------
 
@@ -98,7 +98,7 @@ output "verify_commands" {
 output "operator_actions" {
   description = "What is still the operator's job after a green apply — the half that turns an installed platform into a used one."
   value = var.kagent_enabled ? [
-    "Set `kagent_enabled = true` in ../terraform-substrate-gke: that is what makes kagent_rbac.tf's publisher Roles exist at all. They bind per tenant atespace (`local.tenants`, plus `var.kagent_publisher_namespaces` — which `gke_reconcile` composes from the values of SUBSTRATE_ATESPACE_BY_ORG and the repository variable KAGENT_PUBLISHER_NAMESPACES at .github/workflows/deploy.yml:1410-1413). ADD `kagent` to that repository variable if the app publishes into this namespace too, and never by a hand apply in that root: the next untargeted merge plans a delete of those Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547).",
+    "Set `kagent_enabled = true` in ../terraform-substrate-gke: that is what makes kagent_rbac.tf's publisher Roles exist at all. They bind per tenant atespace (`local.tenants`, plus `var.kagent_publisher_namespaces` — which `gke_reconcile` composes from the values of SUBSTRATE_ATESPACE_BY_ORG and the repository variable KAGENT_PUBLISHER_NAMESPACES at .github/workflows/deploy.yml:1540-1543). ADD `kagent` to that repository variable if the app publishes into this namespace too, and never by a hand apply in that root: the next untargeted merge plans a delete of those Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547).",
     "Decide and record the KAGENT_API_URL transport (APPLY.md §7): this root intentionally fronts nothing.",
     "If real controller authentication is wanted, change var.auth_mode together with the chart's Kubernetes TokenReview opt-in, not by adding a front.",
     "Consider var.watch_namespaces: with the default the controller holds cluster-wide get/list/watch on Secrets (README.md, Auth posture and residual risk).",

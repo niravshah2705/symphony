@@ -35,6 +35,16 @@ name: Deploy to GCP
 #                                  litellm_reconcile first, because that root creates
 #                                  shared-stores/fleet-postgres (APPLY.md §0.3). Like the
 #                                  two roots above it, `deploy_all` does NOT imply it.
+#   • fleet-local/apps/control-plane/**, fleet-local/packages/**,
+#                                  fleet-local/deploy/bff/Dockerfile or
+#                                  deploy/gcp/terraform-fleet/** changed → the
+#                                  fleet-reconcile job builds + pushes fleet-bff (it owns
+#                                  the build now — the image is no longer one leg of the
+#                                  generic `build` matrix), plans and applies that root,
+#                                  mirrors fleet-system/fleet-bff-env and verifies the
+#                                  front. A root-only change reuses the digest the live
+#                                  Deployment already runs, so it cannot roll to a tag
+#                                  nobody pushed. Own state prefix + concurrency group.
 #   • SPA source, config, or release tooling changed → Firebase Hosting deploy.
 #   • docs / anything else → nothing runs.
 #
@@ -128,6 +138,18 @@ on:
         description: "kagent only: permit a plan that deletes resources"
         type: boolean
         default: false
+      fleet_reconcile:
+        description: "Reconcile the fleet control plane (fleet-bff) on the substrate cluster (build + plan + apply)"
+        type: boolean
+        default: false
+      fleet_plan_only:
+        description: "Fleet only: plan without applying"
+        type: boolean
+        default: false
+      fleet_allow_destroy:
+        description: "Fleet only: permit a plan that deletes resources"
+        type: boolean
+        default: false
 
 # Never run two applies against the same Terraform state at once.
 concurrency:
@@ -163,6 +185,8 @@ jobs:
       run_velero: ${{ steps.plan.outputs.run_velero }}
       velero_preflight: ${{ steps.plan.outputs.velero_preflight }}
       run_kagent: ${{ steps.plan.outputs.run_kagent }}
+      run_fleet: ${{ steps.plan.outputs.run_fleet }}
+      fleet_build: ${{ steps.plan.outputs.fleet_build }}
     steps:
       - uses: actions/checkout@v6
 
@@ -185,7 +209,15 @@ jobs:
             # A release-tooling change must publish the newly transformed SPA;
             # otherwise an obfuscator/default change would wait for an unrelated
             # public/** edit before reaching production.
-            spa:     ['public/**', 'firebase.json', '.firebaserc', 'scripts/obfuscate-spa.js', 'package.json', 'package-lock.json', '.github/workflows/deploy.yml']
+            #
+            # The fleet app mounted into the platform's Fleet view is built from
+            # fleet-local/apps/spa and staged into public/fleet-embed by the deploy-spa
+            # job below, so its source is a trigger too — and so is the fleet-local
+            # lockfile the build installs from. Firebase publishes the WHOLE public/
+            # tree, so a run that skipped the staging step would delete the live
+            # bundle; the step is therefore unconditional inside this job, not
+            # conditional on a filter.
+            spa:     ['public/**', 'firebase.json', '.firebaserc', 'scripts/obfuscate-spa.js', 'package.json', 'package-lock.json', 'fleet-local/apps/spa/**', 'fleet-local/package-lock.json', '.github/workflows/deploy.yml']
             infra:    ['deploy/gcp/terraform/**']
             # Separate stack, separate state prefix — deliberately NOT under
             # infra's terraform/** glob.
@@ -216,7 +248,26 @@ jobs:
             # The fleet control plane BFF: one image, one process (it serves the browser API,
             # holds cluster access and runs the sweeps). Its Dockerfile builds from the
             # fleet-local workspace root, so its lockfile is part of the trigger.
+            #
+            # This is the BUILD half — the only paths a byte of the image is made from —
+            # and it is deliberately separate from `fleet` below, which decides whether the
+            # root is reconciled at all. The fleet_reconcile job needs both: a root-only
+            # change must plan against the digest the live Deployment already runs, because
+            # rolling to a commit-SHA tag that was never pushed is an ErrImagePull with no
+            # plan to explain it (measured 2026-12-09).
             fleet_bff: ['fleet-local/apps/control-plane/**', 'fleet-local/packages/**', 'fleet-local/deploy/bff/Dockerfile', 'fleet-local/package-lock.json']
+            # The root itself: the Deployment, the front, the Secret Manager containers and
+            # the db-init Job. Its own state prefix (substrate/fleet), its own concurrency
+            # group, and — since the build moved into that job — no longer a leg of the
+            # generic `build` matrix, so a fleet change stops dragging in the app-root
+            # `terraform` job and a `proxy` rebuild it never needed.
+            #
+            # fleet-local/deploy/bff/configmap.yaml is here, not in fleet_bff, because
+            # main.tf READS it at plan time (`file()` + yamldecode) to render the ConfigMap:
+            # an edit there changes no byte of the image but does change what this root
+            # applies, and a filter that missed it would leave the cluster on a catalog
+            # nobody develops against.
+            fleet: ['deploy/gcp/terraform-fleet/**', 'fleet-local/deploy/bff/configmap.yaml']
             # The telemetry plane. Its values files, dashboards and alert rules are all
             # under the root (collector.tf and kps.tf read them with file() + a replace()
             # chain), so one glob covers every artifact a reconcile renders. The plane's
@@ -279,6 +330,8 @@ jobs:
           LITELLM: ${{ steps.filter.outputs.litellm }}
           LITELLM_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.litellm_reconcile }}
           FLEET_BFF: ${{ steps.filter.outputs.fleet_bff }}
+          FLEET: ${{ steps.filter.outputs.fleet }}
+          FLEET_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.fleet_reconcile }}
           OBSERVABILITY: ${{ steps.filter.outputs.observability }}
           OBSERVABILITY_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.observability_reconcile }}
           VELERO: ${{ steps.filter.outputs.velero }}
@@ -320,10 +373,10 @@ jobs:
           # Settings consumes the canonical shared-core harness catalog, so a
           # shared/root dependency change must rebuild it from the repo root too.
           if [ "$all" = "true" ] || [ "$SETTINGS" = "true" ]; then push settings settings-service services/settings/Dockerfile . ; fi
-          # The fleet BFF builds from the fleet-local workspace (its own lockfile and its own
-          # context), and the SAME image serves both legs — the role is env, not a build variant
-          # — so an edge-only change still rebuilds what the provisioner runs.
-          if [ "$FORCE_ALL" = "true" ] || [ "$FLEET_BFF" = "true" ]; then push fleet-bff fleet-bff fleet-local/deploy/bff/Dockerfile fleet-local ; fi
+          # fleet-bff is deliberately NOT pushed here any more: fleet_reconcile owns the
+          # build (it is the only consumer, and it needs the digest, which this matrix
+          # never exported), so a fleet change no longer makes `services != "[]"` and no
+          # longer triggers the app-root terraform job or a proxy rebuild.
 
           spa=false
           if [ "$FORCE_ALL" = "true" ] || [ "$SPA" = "true" ]; then spa=true; fi
@@ -411,6 +464,24 @@ jobs:
           run_ka=false
           if [ "$KAGENT" = "true" ] || [ "$KAGENT_REQUESTED" = "true" ]; then run_ka=true; fi
 
+          # The fleet control plane: its own stack (own state prefix, own concurrency group)
+          # AND its own image — fleet_reconcile builds it, because it is the only consumer and
+          # it needs the DIGEST, which the generic matrix never exported. It reconciles when
+          # its root or its image source changed, when everything is forced, or by dispatch.
+          run_fleet=false
+          if [ "$FORCE_ALL" = "true" ] || [ "$FLEET" = "true" ] || [ "$FLEET_BFF" = "true" ] || [ "$FLEET_REQUESTED" = "true" ]; then run_fleet=true; fi
+
+          # Whether the image must be rebuilt. Only the paths it is BUILT FROM can change a
+          # byte of it, so a root-only edit plans against the digest the live Deployment
+          # already runs rather than rolling to a commit-SHA tag nobody pushed — the failure
+          # measured on the first manual apply of this root. A dispatch DOES force the build:
+          # an operator naming this stack is asking for HEAD, not for a re-plan of what is
+          # already running.
+          fleet_build=false
+          if [ "$run_fleet" = "true" ] && { [ "$FORCE_ALL" = "true" ] || [ "$FLEET_BFF" = "true" ] || [ "$FLEET_REQUESTED" = "true" ]; }; then
+            fleet_build=true
+          fi
+
           {
             echo "services=$services"
             echo "spa=$spa"
@@ -423,9 +494,11 @@ jobs:
             echo "run_velero=$run_velero"
             echo "velero_preflight=${VELERO_PREFLIGHT:-false}"
             echo "run_kagent=$run_ka"
+            echo "run_fleet=$run_fleet"
+            echo "fleet_build=$fleet_build"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs  run_velero=$run_velero  run_kagent=$run_ka"
+          echo "Plan → services=$services  spa=$spa  run_terraform=$run_tf  run_gke=$run_gke  run_flexprice=$run_fp  flexprice_build=$fp_build  run_litellm=$run_ll  run_observability=$run_obs  run_velero=$run_velero  run_kagent=$run_ka  run_fleet=$run_fleet  fleet_build=$fleet_build"
 
   # --------------------------------------------------------------------------
   # 2a. Build + push ONLY the changed service images (one matrix leg each).
@@ -483,6 +556,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          # Two lockfiles are installed in this job: the platform's (obfuscation) and
+          # fleet-local's (the /fleet-embed/ build).
+          cache-dependency-path: |
+            package-lock.json
+            fleet-local/package-lock.json
 
       - id: auth
         uses: google-github-actions/auth@v3
@@ -505,6 +583,37 @@ jobs:
           npm ci --no-audit --no-fund --ignore-scripts
           node scripts/obfuscate-spa.js --in-place
 
+      # The fleet app mounted into the platform's Fleet view. It is built from
+      # fleet-local/apps/spa as an ES module and staged into public/fleet-embed BEFORE
+      # the deploy, because `firebase deploy --only hosting:app` publishes the WHOLE
+      # public/ tree: a run that skipped this step would DELETE the live bundle rather
+      # than leave it alone. That is why the step is unconditional inside this job — the
+      # `spa` filter decides whether the job runs, never whether /fleet-embed/ is staged.
+      # It also runs AFTER obfuscation, which rewrites public/js/** and must never see the
+      # fleet bundle. The standalone app at /fleet/ is deliberately NOT published any more:
+      # the platform's own Fleet view imports this bundle and mounts it.
+      - name: Build and stage the fleet embed bundle at /fleet-embed/
+        run: |
+          set -euo pipefail
+          npm ci --prefix fleet-local --no-audit --no-fund
+          npm --prefix fleet-local run build:embed -w @fleet-local/spa
+          # Library mode, not a page: the platform's Fleet view imports this entry and
+          # calls mountFleet(). An index.html here means the build produced the standalone
+          # app again, which is exactly what this change withdraws.
+          if [ -f fleet-local/apps/spa/dist-embed/index.html ]; then
+            echo "::error::dist-embed/index.html exists — the embed build must emit a module, not a page."
+            exit 1
+          fi
+          if [ ! -f fleet-local/apps/spa/dist-embed/fleet-embed.js ]; then
+            echo "::error::dist-embed/fleet-embed.js is missing — it is the entry the Fleet view imports."
+            exit 1
+          fi
+          # mountFleet fetches ./fleet-embed.css next to the entry, so it must keep that name.
+          test -f fleet-local/apps/spa/dist-embed/fleet-embed.css || { echo "::error::dist-embed/fleet-embed.css is missing."; exit 1; }
+          rm -rf public/fleet-embed
+          cp -R fleet-local/apps/spa/dist-embed public/fleet-embed
+          test -f public/fleet-embed/fleet-embed.js || { echo "::error::public/fleet-embed/fleet-embed.js is missing after staging."; exit 1; }
+
       - name: Deploy SPA to Firebase Hosting
         env:
           # Public GA4 web-stream id. Empty keeps analytics disabled.
@@ -515,6 +624,11 @@ jobs:
           # (deploy/gcp/terraform-fleet). Unset renders the view as "not configured" and issues
           # no request, so a project that has not stood the front up ships the same bytes as before.
           FLEET_INGRESS_HOSTNAME: ${{ vars.FLEET_INGRESS_HOSTNAME }}
+          # A browser-reachable Langfuse UI for the fleet app's Costs tab. The GKE install is
+          # ClusterIP-only by construction (deploy/gcp/terraform-observability/outputs.tf), so
+          # the honest default is empty: the tab then omits the link and says Langfuse is
+          # unexposed instead of sending an operator to a dead localhost origin.
+          FLEET_LANGFUSE_UI_URL: ${{ vars.FLEET_LANGFUSE_UI_URL }}
         run: |
           set -euo pipefail
           PROJECT_NUMBER="$(gcloud projects describe "${{ vars.GCP_PROJECT_ID }}" --format='value(projectNumber)')"
@@ -530,13 +644,29 @@ jobs:
             echo "GOOGLE_ANALYTICS_MEASUREMENT_ID must be empty or a GA4 id such as G-XXXXXXXXXX." >&2
             exit 1
           fi
+          # This value is written into a JS string literal in config.js, so a quote, a
+          # backslash or a newline in it would be a script injection into every page that
+          # loads it. Checked with grep rather than a bracket expression because a backslash
+          # inside [[ =~ ]] brackets is a literal member of the set, not an escape.
+          if [ -n "$FLEET_LANGFUSE_UI_URL" ]; then
+            case "$FLEET_LANGFUSE_UI_URL" in
+              http://*|https://*) ;;
+              *) echo "::error::FLEET_LANGFUSE_UI_URL must be empty or start with http(s)://." >&2; exit 1 ;;
+            esac
+            if printf '%s' "$FLEET_LANGFUSE_UI_URL" | grep -q "['\"\\\\[:space:]]"; then
+              echo "::error::FLEET_LANGFUSE_UI_URL must not contain a quote, a backslash or whitespace — it is written into a JS string literal in config.js." >&2
+              exit 1
+            fi
+          fi
           # api.js imports this runtime module before reading the base URL. Start
           # the gateway connection here so DNS/TLS can overlap module evaluation.
           # The GA id is public and read by google-analytics.mjs; blank is off.
+          # __FLEET_LANGFUSE_UI__ is read by the fleet app mounted in the Fleet view (Costs tab).
           printf '%s\n' \
             "window.__API_BASE__='$GATEWAY_URL';" \
             "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \
             "window.__FLEET_BFF__='$FLEET_BFF_URL';" \
+            "window.__FLEET_LANGFUSE_UI__='$FLEET_LANGFUSE_UI_URL';" \
             "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();" \
             > public/config.js
           node -e "const fs=require('fs'); const cfg={tryNowUrl:process.env.ADLC_TRY_NOW_URL || 'https://platform.archagentix.com/', canonicalOrigin:process.env.ADLC_CANONICAL_ORIGIN || 'https://www.archagentix.com'}; fs.writeFileSync('public/adlc/config.js', 'window.__ADLC_CONFIG__ = ' + JSON.stringify(cfg, null, 2) + ';\\n');"
@@ -4090,7 +4220,7 @@ jobs:
             echo "  the app's \`kagent-workflow-publisher\` Role. It binds per TENANT atespace"
             echo "  (\`local.tenants\`, plus \`var.kagent_publisher_namespaces\` — which this workflow"
             echo "  composes from SUBSTRATE_ATESPACE_BY_ORG and the repository variable"
-            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1410-1413). If the app publishes into"
+            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1540-1543). If the app publishes into"
             echo "  THIS namespace, add \`$KA_NAMESPACE\` to that REPOSITORY VARIABLE — never by a"
             echo "  hand apply in that root: the next untargeted merge then plans a delete of those"
             echo "  Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547)."
@@ -4129,4 +4259,441 @@ jobs:
           terraform output -json verify_commands \
             | jq -r 'if . == null then empty else .[] end' | sed 's|^|verify: |' \
             | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # 11. The fleet control plane (fleet-bff) on the substrate cluster.
+  #
+  # The one root in this repo whose image is NOT a leg of the generic `build`
+  # matrix: this job builds it, because it is the only consumer and it needs the
+  # DIGEST — the matrix exported none, and a cluster-admin workload should not be
+  # rolled to a mutable tag. Everything else follows the litellm / observability
+  # shape: own state prefix, own concurrency group, plan → assess → destroy gate
+  # → apply, then the Secret Manager mirror and the verification of the front.
+  # --------------------------------------------------------------------------
+  fleet_reconcile:
+    needs: changes
+    if: needs.changes.outputs.run_fleet == 'true'
+    runs-on: ubuntu-24.04
+    name: reconcile fleet control plane (gke)
+    concurrency:
+      group: fleet-reconcile
+      cancel-in-progress: false
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      CLUSTER: ${{ vars.SUBSTRATE_CLUSTER_NAME || 'substrate-multitenant' }}
+      ZONE: ${{ vars.SUBSTRATE_CLUSTER_ZONE || 'asia-south1-a' }}
+      FLEET_TF_DIR: deploy/gcp/terraform-fleet
+      FLEET_TF_STATE_PREFIX: substrate/fleet
+      FLEET_TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      FLEET_NAMESPACE: ${{ vars.FLEET_NAMESPACE || 'fleet-system' }}
+      SHARED_NAMESPACE: shared-stores
+      AR_HOST: ${{ vars.GCP_REGION || 'asia-south1' }}-docker.pkg.dev
+      FLEET_IMAGE_REPO: ai-fleet
+      FLEET_IMAGE_NAME: fleet-bff
+      # The pair the generic matrix used to push (`push fleet-bff fleet-bff
+      # fleet-local/deploy/bff/Dockerfile fleet-local`).
+      FLEET_DOCKERFILE: fleet-local/deploy/bff/Dockerfile
+      FLEET_BUILD_CONTEXT: fleet-local
+      # The front's hostname. It is also PUBLIC_ORIGIN in the ConfigMap and the SPA's
+      # window.__FLEET_BFF__ (deploy-spa reads the same repository variable), so one
+      # variable cannot drift the three apart.
+      INGRESS_HOSTNAME: ${{ vars.FLEET_INGRESS_HOSTNAME }}
+      CERT_EMAIL: ${{ vars.FLEET_CERT_EMAIL || vars.SUBSTRATE_CERT_EMAIL }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_ONE_TAP_CLIENT_ID }}
+      AUTH_PROJECT_ID: ${{ vars.FLEET_BFF_AUTH_PROJECT_ID }}
+      # A JSON array in the repository variable; the root wants a comma-separated string
+      # (variables.tf, allowed_origins). Converted in the Plan step, not here, so the
+      # conversion is visible where the -var is built.
+      ALLOWED_ORIGINS_JSON: ${{ vars.FLEET_BFF_ALLOWED_ORIGINS }}
+      FLEXPRICE_ENVIRONMENT_ID: ${{ vars.FLEXPRICE_ENVIRONMENT_ID }}
+      LANGFUSE_HOST_OVERRIDE: ${{ vars.FLEET_LANGFUSE_HOST }}
+      OBSERVABILITY_LANGFUSE_ENABLED: ${{ vars.OBSERVABILITY_LANGFUSE_ENABLED }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cluster credentials + registry login
+        run: |
+          set -euo pipefail
+          gcloud components install kubectl gke-gcloud-auth-plugin --quiet
+          gcloud container clusters get-credentials "$CLUSTER" --zone "$ZONE" --project "$PROJECT_ID"
+          gcloud auth configure-docker "$AR_HOST" --quiet
+
+      - name: Decide whether the image must be rebuilt
+        id: artifact
+        env:
+          BUILD_PATHS: ${{ needs.changes.outputs.fleet_build }}
+        run: |
+          set -euo pipefail
+          IMG="$AR_HOST/$PROJECT_ID/$FLEET_IMAGE_REPO/$FLEET_IMAGE_NAME"
+          # <live-image-ref> -> digest, non-zero when the running image cannot be tied back to
+          # an object in THIS Artifact Registry. Called from an `if`, so a failing gcloud
+          # inside it is a false answer rather than an exit: the fallback is a build, which is
+          # always a correct outcome.
+          resolve() {
+            local ref="$1" digest=""
+            case "$ref" in
+              "$IMG@sha256:"*) digest="${ref##*@}" ;;
+              "$IMG:"*) digest="$(gcloud artifacts docker images describe "$ref" \
+                          --format 'value(image_summary.digest)' --quiet)" ;;
+              *) return 1 ;;
+            esac
+            printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 1
+            printf '%s\n' "$digest"
+          }
+
+          build=true
+          reason="the paths the image is built from changed, or a dispatch asked for HEAD"
+          if [ "$BUILD_PATHS" != "true" ]; then
+            reason="nothing the image is built from changed"
+            if LIVE="$(kubectl -n "$FLEET_NAMESPACE" get deploy fleet-bff \
+                         -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)" \
+               && DIGEST="$(resolve "$LIVE")"; then
+              build=false
+            else
+              reason="no reusable artifact (fresh stack, or the live image is not in this Artifact Registry)"
+            fi
+          fi
+
+          {
+            echo "build=$build"
+            if [ "$build" = "false" ]; then echo "digest=$DIGEST"; fi
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Fleet BFF image: $([ "$build" = "true" ] && echo 'rebuild' || echo 'reuse')"
+            echo ""
+            if [ "$build" = "true" ]; then
+              echo "$reason — building \`$FLEET_IMAGE_NAME\` from this commit."
+            else
+              echo "$reason — planning against the live image @ \`$DIGEST\`, so the image is a no-op for this apply."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build + push the fleet-bff image
+        id: image
+        if: steps.artifact.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          # The repository is created here for the same reason the generic matrix's step
+          # exists: no root in this repo declares it (iam.tf only grants the node pool read
+          # on it), so the first push has to make it.
+          gcloud artifacts repositories describe "$FLEET_IMAGE_REPO" \
+            --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1 \
+          || gcloud artifacts repositories create "$FLEET_IMAGE_REPO" \
+            --project "$PROJECT_ID" --location "$REGION" --repository-format=docker
+          IMG="$AR_HOST/$PROJECT_ID/$FLEET_IMAGE_REPO/$FLEET_IMAGE_NAME:$GITHUB_SHA"
+          docker build -f "$FLEET_DOCKERFILE" -t "$IMG" "$FLEET_BUILD_CONTEXT"
+          docker push "$IMG"
+          DIGEST="$(gcloud artifacts docker images describe "$IMG" \
+            --format 'value(image_summary.digest)' --quiet)"
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Could not read a sha256 digest back from $IMG (got ${DIGEST:-<empty>}). Refusing to install an image whose identity is unknown."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "image: $IMG @ $DIGEST"
+
+      - name: Terraform init
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: |
+          set -euo pipefail
+          BUCKET="${FLEET_TF_STATE_BUCKET:-${PROJECT_ID}-tfstate}"
+          terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="prefix=$FLEET_TF_STATE_PREFIX"
+          STATE_COUNT="$(terraform state list | wc -l | tr -d ' ')"
+          GREENFIELD=false
+          if [ "$STATE_COUNT" -lt 1 ]; then
+            GREENFIELD=true
+            echo "Remote state at gs://$BUCKET/$FLEET_TF_STATE_PREFIX is empty — first apply for this prefix."
+          else
+            echo "State already holds $STATE_COUNT resources"
+          fi
+          # The create claim moves to the Assess step with the plan's own count: an empty
+          # prefix is not evidence that anything will be created.
+          echo "$GREENFIELD" > /tmp/fleet-greenfield
+
+      - name: Validate configuration
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: |
+          set -euo pipefail
+          terraform validate -no-color
+          if [ -n "$(terraform fmt -check -diff -no-color)" ]; then
+            echo "::error::terraform fmt drifted; run 'terraform fmt' in $FLEET_TF_DIR."
+            terraform fmt -check -diff -no-color || true
+            exit 1
+          fi
+
+      - name: Plan
+        id: mode
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        env:
+          PLAN_ONLY: ${{ inputs.fleet_plan_only }}
+          DIGEST: ${{ steps.image.outputs.digest || steps.artifact.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_ONLY" = "true" ]; then echo "apply=false" >> "$GITHUB_OUTPUT"; MODE="plan only";
+          else echo "apply=true" >> "$GITHUB_OUTPUT"; MODE="plan + apply"; fi
+          echo "$MODE" > /tmp/fleet-mode
+
+          [ -n "${DIGEST:-}" ] || { echo "::error::No image digest resolved — neither the build nor the live Deployment produced one, so there is no immutable reference to plan against."; exit 1; }
+
+          # Every one of these is either a config.ts req() or a ConfigMap precondition
+          # (workload.tf). Naming the repository variable here turns a ten-minute apply that
+          # fails on a precondition into a one-line error before the plan runs.
+          for pair in "INGRESS_HOSTNAME=FLEET_INGRESS_HOSTNAME" \
+                      "CERT_EMAIL=FLEET_CERT_EMAIL (or SUBSTRATE_CERT_EMAIL)" \
+                      "GOOGLE_CLIENT_ID=GOOGLE_ONE_TAP_CLIENT_ID" \
+                      "AUTH_PROJECT_ID=FLEET_BFF_AUTH_PROJECT_ID" \
+                      "ALLOWED_ORIGINS_JSON=FLEET_BFF_ALLOWED_ORIGINS" \
+                      "FLEXPRICE_ENVIRONMENT_ID=FLEXPRICE_ENVIRONMENT_ID"; do
+            name="${pair%%=*}"; var="${pair#*=}"
+            [ -n "${!name:-}" ] || { echo "::error::Repository variable $var is empty. The fleet root cannot render a BFF without it: it is a config.ts req() or a ConfigMap precondition (workload.tf), and an empty one is a pod that refuses to boot rather than a degraded one."; exit 1; }
+          done
+
+          ALLOWED_ORIGINS="$(printf '%s' "$ALLOWED_ORIGINS_JSON" | jq -r 'if type == "array" then join(",") else tostring end')"
+          [ -n "$ALLOWED_ORIGINS" ] || { echo "::error::FLEET_BFF_ALLOWED_ORIGINS did not convert to a non-empty comma-separated string. The SPA is cross-origin, so an empty FLEET_ALLOWED_ORIGINS registers no CORS layer at all and every browser call fails preflight."; exit 1; }
+          # The origin the preflight check below sends. Reading it from the same value the
+          # ConfigMap gets means the verification cannot pass against an origin the BFF does
+          # not actually allow.
+          echo "origin=$(printf '%s' "$ALLOWED_ORIGINS" | cut -d',' -f1)" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${LANGFUSE_HOST_OVERRIDE:-}" ]; then
+            LANGFUSE_HOST="$LANGFUSE_HOST_OVERRIDE"
+          elif [ "${OBSERVABILITY_LANGFUSE_ENABLED:-}" = "true" ]; then
+            # The address ../terraform-observability's langfuse_url output renders. Spelled
+            # here rather than read from that root's state, because this repo bans a
+            # remote_state edge between roots — and this workload runs on the same cluster,
+            # so the name resolves.
+            LANGFUSE_HOST="http://langfuse-web.langfuse.svc.cluster.local:3000"
+          else
+            echo "::error::No Langfuse host: set FLEET_LANGFUSE_HOST, or OBSERVABILITY_LANGFUSE_ENABLED=true so the in-cluster release's address can be used. config.ts's ClusterDNS default resolves to nothing unless that release is installed, and a trace sink that resolves to nothing is silent."
+            exit 1
+          fi
+          # The public half of the key pair, read from its ONE home (../terraform's
+          # extra_secret_ids). Public by definition — it ships in the browser-facing
+          # ConfigMap — but read rather than typed so it cannot drift from the pair's other
+          # half, and so this workflow holds no second copy of it.
+          LANGFUSE_PUBLIC_KEY="$(gcloud secrets versions access latest --secret=langfuse-public-key --project "$PROJECT_ID" 2>/dev/null || true)"
+          [ -n "$LANGFUSE_PUBLIC_KEY" ] || { echo "::error::Secret Manager has no enabled version for langfuse-public-key. The BFF req()s LANGFUSE_SECRET_KEY regardless, and the pair's other half is mirrored into fleet-bff-env — a public key with no version is a precondition that fails at apply (APPLY.md §4)."; exit 1; }
+
+          ARGS=(
+            -var="project_id=$PROJECT_ID" -var="region=$REGION" -var="zone=$ZONE" -var="cluster_name=$CLUSTER"
+            -var="fleet_enabled=true"
+            # image_repository is the AR REPOSITORY and image_name the PACKAGE inside it:
+            # a repository on its own names no image, and the kubelet's complaint is a plain
+            # ErrImagePull with nothing in the plan to explain it (measured 2026-12-09).
+            -var="image_repository=$AR_HOST/$PROJECT_ID/$FLEET_IMAGE_REPO"
+            -var="image_name=$FLEET_IMAGE_NAME"
+            -var="image_digest=$DIGEST"
+            -var="ingress_hostname=$INGRESS_HOSTNAME"
+            -var="cert_email=$CERT_EMAIL"
+            -var="google_client_id=$GOOGLE_CLIENT_ID"
+            -var="auth_project_id=$AUTH_PROJECT_ID"
+            -var="allowed_origins=$ALLOWED_ORIGINS"
+            -var="flexprice_environment_id=$FLEXPRICE_ENVIRONMENT_ID"
+            -var="langfuse_host=$LANGFUSE_HOST"
+            -var="langfuse_public_key=$LANGFUSE_PUBLIC_KEY"
+          )
+          terraform plan -refresh=true -input=false "${ARGS[@]}" -out=fleet.tfplan
+          terraform show -json fleet.tfplan > fleet.json
+          {
+            echo "## Terraform plan — fleet control plane (GKE)"
+            echo ""
+            echo "Mode: **$MODE** · image \`$FLEET_IMAGE_NAME\` @ \`$DIGEST\`"
+            echo ""
+            echo '```'
+            terraform show -no-color fleet.tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assess the plan
+        id: plan
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: |
+          set -euo pipefail
+          ADD="$(jq '[.resource_changes[]? | select(.change.actions | index("create"))] | length' fleet.json)"
+          CHANGE="$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' fleet.json)"
+          DESTROY="$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' fleet.json)"
+          {
+            echo "add=$ADD"
+            echo "change=$CHANGE"
+            echo "destroy=$DESTROY"
+            echo "changed=$(( ADD + CHANGE + DESTROY ))"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: $ADD create, $CHANGE update, $DESTROY delete"
+          if [ "$(cat /tmp/fleet-greenfield)" = "true" ] && [ "$ADD" -gt 0 ]; then
+            echo "::notice::Empty state, greenfield first apply: the plan creates $ADD resource(s). The pod stays Pending until the mirror step writes fleet-bff-env, which is why the Deployment is wait_for_rollout = false."
+          fi
+          if [ "$(( ADD + CHANGE + DESTROY ))" -gt 0 ] && [ "$(cat /tmp/fleet-mode)" != "plan + apply" ]; then
+            echo "::warning::$ADD create / $CHANGE update / $DESTROY delete pending. This was a plan-only run; the control plane is NOT converged."
+          fi
+          if [ "$DESTROY" -gt 0 ]; then
+            echo "::warning::The plan deletes $DESTROY object(s). The two owned Secret Manager containers are prevent_destroy, so a delete here means the namespace, the front or the workload — read $FLEET_TF_DIR/APPLY.md before letting it through."
+          fi
+
+      - name: Block a destroying apply
+        if: steps.mode.outputs.apply == 'true'
+        env:
+          DESTROY_COUNT: ${{ steps.plan.outputs.destroy }}
+          ALLOW_DESTROY: ${{ inputs.fleet_allow_destroy }}
+        run: |
+          set -euo pipefail
+          if [ "$DESTROY_COUNT" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::The plan destroys $DESTROY_COUNT resource(s). Refusing to apply; re-run with fleet_reconcile + fleet_allow_destroy only if that is what you expect. This root's namespace holds a cluster-admin control plane, and its session key is prevent_destroy for a reason."
+            exit 1
+          fi
+
+      - name: Apply
+        if: steps.mode.outputs.apply == 'true' && steps.plan.outputs.changed != '0'
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: terraform apply -input=false -auto-approve fleet.tfplan
+
+      - name: Mirror the Secret Manager values into the cluster
+        if: steps.mode.outputs.apply == 'true'
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: |
+          set -euo pipefail
+          # Terraform declares Secret NAMES only, never values (secrets.tf). This step copies
+          # an enabled version into the Kubernetes Secret the pod references; it never mints
+          # one and never prints a value. The key -> container map is the root's own output
+          # (fleet_bff_secret_sources), so a credential that moves in secrets.tf moves here
+          # with it instead of leaving a stale copy in this workflow.
+          SOURCES="$(terraform output -json fleet_bff_secret_sources 2>/dev/null || true)"
+          if [ -z "$SOURCES" ] || [ "$(printf '%s' "$SOURCES" | jq -r 'type')" != "object" ]; then
+            echo "::error::The root published no fleet_bff_secret_sources output — the state has no applied fleet resources, so there is nothing to mirror and a pod booting against a missing Secret crash-loops on a req(). Run an apply (not plan-only) first."
+            exit 1
+          fi
+          DIR="$(mktemp -d)"; chmod 700 "$DIR"; trap 'rm -rf "$DIR"' EXIT
+          access() {
+            gcloud secrets versions access latest --secret="$1" --project "$PROJECT_ID" > "$DIR/$2" 2>/dev/null \
+              || { echo "::error::Secret Manager has no enabled version for $1. Seed it before reconciling — the DSN is the one value this root deliberately does not compose, because the password lives in another root's container (APPLY.md §4). This job never creates secret material."; exit 1; }
+            chmod 600 "$DIR/$2"
+          }
+          FROM=()
+          while IFS='=' read -r key id; do
+            [ -n "$key" ] || continue
+            if [ "$id" = "litellm-fleet-secrets" ]; then
+              # A JSON blob owned by ../terraform-litellm, not a bare value. jq -j, not -r:
+              # a trailing newline inside an API key is invisible in every log and produces
+              # an upstream 401 that reads like a bad credential.
+              access "$id" "$key.json"
+              jq -e --arg k "$key" 'has($k) and (.[$k] | tostring | length > 0)' "$DIR/$key.json" >/dev/null \
+                || { echo "::error::litellm-fleet-secrets is missing a non-empty $key. The BFF would boot and fail on the first call that needs it."; exit 1; }
+              jq -j --arg k "$key" '.[$k]' "$DIR/$key.json" > "$DIR/$key"; chmod 600 "$DIR/$key"
+            else
+              access "$id" "$key"
+            fi
+            FROM+=(--from-file="$key=$DIR/$key")
+          done < <(printf '%s' "$SOURCES" | jq -r 'to_entries[] | "\(.key)=\(.value)"')
+          kubectl -n "$FLEET_NAMESPACE" create secret generic fleet-bff-env "${FROM[@]}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          echo "fleet-bff-env applied in $FLEET_NAMESPACE ($(kubectl -n "$FLEET_NAMESPACE" get secret fleet-bff-env -o json | jq '.data | keys | length') keys; values not printed)"
+
+      - name: Wait for the rollout and verify the front
+        if: steps.mode.outputs.apply == 'true'
+        env:
+          ORIGIN: ${{ steps.mode.outputs.origin }}
+        run: |
+          set -euo pipefail
+          # The Deployment is wait_for_rollout = false (workload.tf records why: a first apply
+          # would block ten minutes on a Secret this root does not hold, then strand the
+          # Deployment in state with a null identity). This is where readiness is actually
+          # asserted — after the mirror, which is what makes the pod schedulable at all.
+          kubectl -n "$FLEET_NAMESPACE" rollout status deploy/fleet-bff --timeout=600s
+          if kubectl -n "$SHARED_NAMESPACE" get job -l app.kubernetes.io/name=fleet-db-init -o name | grep -q 'job.batch/'; then
+            kubectl -n "$SHARED_NAMESPACE" wait --for=condition=complete --timeout=300s \
+              job -l app.kubernetes.io/name=fleet-db-init
+          else
+            echo "::notice::No fleet-db-init Job in $SHARED_NAMESPACE (ttlSecondsAfterFinished cleared it). The BFF's own migrate() is idempotent, so a completed earlier run is fine."
+          fi
+          if ! kubectl -n "$FLEET_NAMESPACE" wait --for=condition=Ready --timeout=180s \
+               certificate/fleet-bff-server-tls; then
+            echo "::error::certificate/fleet-bff-server-tls is not Ready. HTTP-01 needs $INGRESS_HOSTNAME to resolve to the front's address BEFORE the challenge is presented — create the A record at the fleet_bff_ingress_ip output (APPLY.md §7). A Certificate that never issues keeps serving nothing while nothing errors."
+            exit 1
+          fi
+          EDGE="https://$INGRESS_HOSTNAME"
+          curl -fsS --retry 6 --retry-delay 5 --retry-connrefused "$EDGE/healthz" >/dev/null \
+            || { echo "::error::$EDGE/healthz did not answer. The front is published but the BFF is not answering through it."; exit 1; }
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$EDGE/api/orgs" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: GET")"
+          [ "$CODE" = "204" ] || { echo "::error::The CORS preflight for $ORIGIN answered $CODE, not 204. FLEET_ALLOWED_ORIGINS is the value the BFF registers, so a miss here is a browser 'Failed to fetch' with nothing in the BFF log."; exit 1; }
+          curl -s -D- -o /dev/null -X OPTIONS "$EDGE/api/orgs" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: GET" \
+            | tr -d '\r' | grep -qi "^access-control-allow-origin: $ORIGIN" \
+            || { echo "::error::The preflight answered 204 without echoing $ORIGIN in access-control-allow-origin, which the browser treats as a refusal."; exit 1; }
+          # The chat surface is the preflight a green apply cannot prove by itself. The
+          # CopilotKit mount registers a route of its own, and find-my-way prefers it over the
+          # CORS wildcard — so a mount that answers OPTIONS sends a preflight (which carries no
+          # Authorization) into requireAuth and gets a 401, which the browser reports as
+          # "Failed to fetch" on every chat turn with nothing in the BFF log. x-fleet-model is
+          # the same failure from the other side: the mount READS it, so a caller that sends it
+          # without the grant is refused at preflight exactly as silently.
+          CK_PATH="/api/copilotkit/orgs/probe/projects/probe/agent/fleet/run"
+          CK="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$EDGE$CK_PATH" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: POST" \
+            -H "Access-Control-Request-Headers: authorization,x-fleet-model")"
+          [ "$CK" = "204" ] || { echo "::error::The CopilotKit preflight answered $CK, not 204. The mount must not answer OPTIONS — src/http/cors.ts owns preflight, and an auth-gated one refuses every cross-origin chat turn with nothing in the BFF log."; exit 1; }
+          curl -s -D- -o /dev/null -X OPTIONS "$EDGE$CK_PATH" \
+            -H "Origin: $ORIGIN" -H "Access-Control-Request-Method: POST" \
+            -H "Access-Control-Request-Headers: authorization,x-fleet-model" \
+            | tr -d '\r' | grep -qi "^access-control-allow-headers:.*x-fleet-model" \
+            || { echo "::error::The CopilotKit preflight did not grant x-fleet-model. The mount reads that header on every proxied request, so a caller that sends it loses every chat turn at preflight."; exit 1; }
+          UNAUTH="$(curl -s -o /dev/null -w '%{http_code}' "$EDGE/api/orgs")"
+          [ "$UNAUTH" = "401" ] || { echo "::error::Unauthenticated GET /api/orgs answered $UNAUTH, not 401. Either the front is answering before the app's auth, or the app stopped requiring one — both are worse than a failed deploy."; exit 1; }
+          echo "front verified: /healthz 200, preflight 204 for $ORIGIN (api + copilotkit, x-fleet-model granted), /api/orgs 401 without a token"
+
+      - name: Dump why the cluster is unhappy
+        if: failure()
+        run: |
+          set +e
+          kubectl -n "$FLEET_NAMESPACE" get deploy,pod,svc,secret -o wide 2>/dev/null
+          kubectl -n "$FLEET_NAMESPACE" get events --sort-by=.lastTimestamp 2>/dev/null | tail -60
+          kubectl -n "$FLEET_NAMESPACE" logs deploy/fleet-bff --all-containers --tail=80 2>/dev/null
+          kubectl -n "$FLEET_NAMESPACE" get gateway fleet-bff-ingress -o yaml 2>/dev/null | tail -60
+          kubectl -n "$FLEET_NAMESPACE" describe certificate fleet-bff-server-tls 2>/dev/null | tail -40
+          kubectl -n "$SHARED_NAMESPACE" get job -l app.kubernetes.io/name=fleet-db-init -o wide 2>/dev/null
+          kubectl -n "$SHARED_NAMESPACE" logs -l app.kubernetes.io/name=fleet-db-init --all-containers --tail=40 2>/dev/null
+
+      - name: What is still the operator's job
+        if: steps.mode.outputs.apply == 'true'
+        working-directory: ${{ env.FLEET_TF_DIR }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### fleet control plane: not done by this job"
+            echo ""
+            echo "* **The DNS A record.** The address below is what \`$INGRESS_HOSTNAME\` must"
+            echo "  resolve to, and the zone is not owned by any root in this repo, so the record"
+            echo "  stays manual (APPLY.md §7). HTTP-01 cannot issue until it exists, and a"
+            echo "  Certificate that never issues serves nothing while nothing errors."
+            echo "* **Seeding \`fleet-database-url\`.** This root deliberately does not compose the"
+            echo "  DSN — the password lives in ../terraform-litellm's container, and composing it"
+            echo "  here would put it in this root's state. If the mirror step ever reports no"
+            echo "  enabled version, that is the one value CI refuses to invent (APPLY.md §4)."
+            echo "* **The SPA repoint.** \`window.__FLEET_BFF__\` is published by deploy-spa from"
+            echo "  FLEET_INGRESS_HOSTNAME; nothing in this job touches the SPA, so a Fleet page"
+            echo "  that still renders 'not configured' is that step, not this one."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          { terraform output -raw fleet_bff_ingress_ip 2>/dev/null || echo "n/a"; } \
+            | sed 's|^|ingress ip = |' | tee -a "$GITHUB_STEP_SUMMARY"
+          { terraform output -raw fleet_bff_origin 2>/dev/null || echo "n/a"; } \
+            | sed 's|^|origin      = |' | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

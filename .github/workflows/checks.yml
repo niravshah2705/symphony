@@ -52,6 +52,12 @@ jobs:
       # would report a red light nobody has to answer.
       - run: npm ci --prefix fleet-local
       - run: npm --prefix fleet-local run build -w @fleet-local/control-plane
+      # The fleet app is built by deploy-spa from this same workspace: the standalone build
+      # (the one the BFF serves in kind) and the embed bundle the platform's Fleet view
+      # mounts. Both scripts are `tsc --noEmit && vite build`. Without these lines a type
+      # error in the SPA reaches main and only surfaces as a failed deploy.
+      - run: npm --prefix fleet-local run build -w @fleet-local/spa
+      - run: npm --prefix fleet-local run build:embed -w @fleet-local/spa
 
   e2e:
     name: Playwright E2E

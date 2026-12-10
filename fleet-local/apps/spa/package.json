@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "build:embed": "tsc -p tsconfig.json --noEmit && vite build -c vite.embed.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {

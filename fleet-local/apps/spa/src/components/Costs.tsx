@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { langfuseUi } from '../transport';
 import type { LangfuseTrace, Org, Project, ReconciledCosts } from '../types';
 
 // The ledger unit is the token credit (100 = ₹1), so the Flexprice columns are counts and
@@ -8,7 +9,6 @@ import type { LangfuseTrace, Org, Project, ReconciledCosts } from '../types';
 // trace cost genuinely is dollars.
 const usd = (n: number) => `$${n.toFixed(4)}`;
 const num = (n: number) => n.toLocaleString();
-const LANGFUSE_UI = 'http://localhost:3000';
 
 export function Costs({ org }: { org: Org }) {
   const [days, setDays] = useState(30);
@@ -38,6 +38,9 @@ export function Costs({ org }: { org: Org }) {
 
   const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? `${id.slice(0, 8)}…`;
   const t = costs?.flexprice.totals;
+  // Read per render, not at module load: main.tsx injects /config.js after the modules evaluate,
+  // so a module constant would freeze the absent value and the deployed app would never link out.
+  const langfuse = langfuseUi();
 
   return (
     <section>
@@ -179,12 +182,16 @@ export function Costs({ org }: { org: Org }) {
       <div className="row">
         <h3>Traces (Langfuse)</h3>
         <div className="spacer" />
-        <a className="ghost button" href={LANGFUSE_UI} target="_blank" rel="noreferrer">
-          Open Langfuse UI
-        </a>
+        {langfuse ? (
+          <a className="ghost button" href={langfuse} target="_blank" rel="noreferrer">
+            Open Langfuse UI
+          </a>
+        ) : null}
       </div>
       <p className="muted small">
-        Langfuse is unexposed; run scripts/port-forwards.sh and open {LANGFUSE_UI}.
+        {langfuse
+          ? `Langfuse is exposed at ${langfuse}.`
+          : 'Langfuse is unexposed for this deployment; run scripts/port-forwards.sh locally to reach it.'}
       </p>
       {traces.length === 0 ? (
         <p className="muted small">No traces yet.</p>

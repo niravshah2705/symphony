@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import type { Org } from '../types';
+import { isEmbedded } from '../embed/mode';
 import { useWorkspace } from './useWorkspace';
 import { WorkspaceContext } from './workspaceContext';
 import { TopHeader } from './TopHeader';
@@ -42,6 +43,31 @@ export function Workspace({
 }: Props) {
   const ws = useWorkspace(org, userId);
   const [navOpen, setNavOpen] = useState(false);
+
+  // Inside the platform shell the banner (brand, sign-in, theme toggle), the rail (whose
+  // entries are hardcoded and duplicate the platform's own nav) and the mast line are
+  // the host's, and a second copy of each would sit on screen. What survives is the
+  // context bar — project, agent, sessions — which nothing in the platform shows.
+  if (isEmbedded()) {
+    return (
+      <div className="cobalt h-full min-h-0 flex flex-col bg-surface text-on-background">
+        <SubHeader
+          projectName={ws.project?.name ?? 'No project'}
+          models={ws.models}
+          model={ws.model}
+          onModel={ws.setModel}
+          modelLocked={ws.started}
+          sessions={ws.sessions}
+          activeThreadId={ws.threadId}
+          onResume={ws.resume}
+          onNewChat={ws.newChat}
+        />
+        <div className="flex-1 min-w-0 min-h-0">
+          <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="cobalt min-h-dvh lg:h-dvh lg:overflow-hidden flex flex-col bg-surface text-on-background">

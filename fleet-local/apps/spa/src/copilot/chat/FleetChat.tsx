@@ -10,6 +10,7 @@ import {
 } from '@copilotkit/react-core/v2';
 import type { Message, UserMessage } from '@ag-ui/client';
 import { api } from '../../api';
+import { apiUrl, authHeaders, requestCredentials } from '../../transport';
 import type { PendingInterrupt, ThreadMessage } from '../../types';
 import { newUuid } from '../../agui/uuid';
 import { useWorkspaceValue } from '../workspaceContext';
@@ -26,9 +27,11 @@ const AUTH_REQUIRED = 'auth-required';
 const RUNTIME_AGENT_ID = 'fleet';
 
 // One path for the provider and for anything outside it that must hit the same
-// mount (the transcribe fetch), so the two can never drift.
+// mount (the transcribe fetch), so the two can never drift. apiUrl() leaves the
+// path relative in dev/kind and makes it absolute against the BFF when this SPA
+// is served as static files from another origin.
 function copilotRuntimeUrl(orgId: string, projectId: string): string {
-  return `/api/copilotkit/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}`;
+  return apiUrl(`/api/copilotkit/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}`);
 }
 
 // The CopilotKit surface for one thread of one project. The subtree is keyed by
@@ -49,10 +52,22 @@ export function FleetChat() {
   return (
     <CopilotKitProvider
       runtimeUrl={copilotRuntimeUrl(org.id, projectId)}
-      credentials="include"
+      credentials={requestCredentials()}
+      // The AG-UI inspector docks itself against the DOCUMENT: it lazy-loads a ~1MB
+      // bundle whose applyDockStyles writes document.body.style.marginLeft and
+      // documentElement.style.overflowX. Inside the platform shell that would shove the
+      // host's own chrome sideways, and nothing in the fleet app uses the inspector.
+      enableInspector={false}
       // The mount reads the model from this header on every request it proxies,
-      // so a run started by an interrupt resume carries the choice too.
-      headers={model ? { 'x-fleet-model': model } : {}}
+      // so a run started by an interrupt resume carries the choice too. A builder
+      // rather than a record because the provider keeps one stable wrapper and
+      // invokes the LATEST prop per request — so this sees both a model switch
+      // and a rotated token. It must never throw: a rejecting header source
+      // aborts the request with header_resolution_failed.
+      headers={async () => ({
+        ...(model ? { 'x-fleet-model': model } : {}),
+        ...(await authHeaders()),
+      })}
     >
       <CopilotChatConfigurationProvider agentId={RUNTIME_AGENT_ID} threadId={threadId} hasExplicitThreadId>
         <ChatSurface key={`${org.id}:${projectId}:${threadId}`} />
