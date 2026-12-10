@@ -44,6 +44,16 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **`flexprice-api-key-keys` was seeded as `{tenant id: raw key}` while the server keys on
+  `sha256(raw key)`, so every meter write answered 401 with the stack entirely healthy.** The
+  container name invites the wrong reading, and `s08-flexprice-seed.sh` printed the wrong shape;
+  both guards that could have caught it — the mirror step's grep for the tenant literal, and
+  `flexprice-helm.js`'s presence check — passed it. The seed recipe now digests the key
+  (`printf '%s' "$FK" | shasum -a 256`, no trailing newline) and maps it to
+  `{tenant_id, user_id, name, is_active}`; the CI grep is replaced by a `jq` shape assertion that
+  requires 64-hex keys and an active default tenant, so the old document fails the deploy; and
+  `terraform-flexprice/README.md` gained the "Where the keys come from" section that
+  `values/base.yaml` already pointed at. Pinned by `deploy/gcp/flexprice-infra.test.js`.
 - **The mounted Fleet app died on import with `process is not defined`.** Vite library mode
   deliberately does not replace `process.env.NODE_ENV` — a real library must let its consumer
   decide — and react, assistant-ui and copilotkit all read it in module top-level statements, so

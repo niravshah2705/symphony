@@ -1989,11 +1989,11 @@ jobs:
             fi
             chmod 600 "$DIR/$key"
           done
-          # api-key-keys is the tenant→key map the API authenticates against, and
-          # only the seeded tenant exists. A map for any other id answers 401 on
-          # every call with nothing wrong in the stack, so check it here.
-          if ! grep -q '00000000-0000-0000-0000-000000000000' "$DIR/api-key-keys"; then
-            echo "::error::flexprice-api-key-keys does not name the seeded tenant 00000000-0000-0000-0000-000000000000; the API would authenticate nothing."
+          # api-key-keys maps sha256(raw key) → {tenant_id, is_active, …}: the server hashes the
+          # submitted x-api-key and looks the digest up, so a map keyed by tenant id — the shape
+          # the container name suggests — authenticates nothing and every call answers 401.
+          if ! jq -e 'length > 0 and (keys | all(test("^[0-9a-f]{64}$"))) and all(to_entries[]; .value.tenant_id == "00000000-0000-0000-0000-000000000000" and .value.is_active == true)' "$DIR/api-key-keys" >/dev/null; then
+            echo "::error::flexprice-api-key-keys is not {sha256(raw key): {tenant_id: 00000000-…, is_active: true}} — see terraform-flexprice README \"Where the keys come from\"; the API would authenticate nothing."
             exit 1
           fi
           kubectl -n "$FP_NAMESPACE" create secret generic flexprice-secrets \
