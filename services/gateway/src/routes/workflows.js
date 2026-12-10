@@ -413,18 +413,26 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
   // server-side, so accepting an arbitrary graph here would be a new trust
   // surface for a route whose whole job is to render what the platform stores.
   // Read-only by construction — it renders and compares, and never applies.
-  router.post('/harness-templates/:templateId/cr-preview', asyncHandler(async (req, res) => {
+  //
+  // GET rather than POST because the mount derives the permission level from the
+  // method (`requiredLevel`), and this route's whole audience is the read-only
+  // harness page: under POST a workspace:read member got a 403 from a route that
+  // touches nothing. The two optional inputs are query parameters for the same
+  // reason they were body fields — they name what to render, not a change to make.
+  router.get('/harness-templates/:templateId/cr-preview', asyncHandler(async (req, res) => {
     const ctx = callerContext(req);
     const template = harnessTemplate(cleanContextId(String(req.params.templateId || '')));
     if (!template) return res.status(404).json({ error: 'Harness template was not found.', code: 'template_not_found' });
-    const body = bodyOf(req);
+    const query = req.query || {};
+    const namespace = cleanContextId(String(query.namespace || ''));
+    const workerPool = cleanContextId(String(query.workerPool || ''));
     const outcome = materialize.crPreview({
       graph: { id: template.id, name: template.label, nodes: [template.node] },
       projectId: ctx.projectId,
       organizationId: requestContext(req).organizationId,
-      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      ...(namespace ? { namespace } : {}),
       client: kagentClient(kagentAdapter) || undefined,
-      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+      ...(workerPool ? { workerPool } : {}),
       // The graph is hypothetical, so no project binding describes these objects
       // and comparing one would invent a drift verdict out of synthetic names.
       compareDrift: false,

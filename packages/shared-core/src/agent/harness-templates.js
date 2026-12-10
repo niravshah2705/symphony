@@ -48,6 +48,12 @@ const PROVIDERS = Object.freeze(['OpenAI', 'Anthropic']);
 // spec.workload.image, which no renderer here emits — so a template may name it
 // as what it WANTS while `mapped:false` records that nothing hands it out.
 const ENGINES = Object.freeze(['kagent', 'codex', 'claude', 'byo']);
+// The kinds `renderWorkflowCrs` emits for an agent node. `ConfigMap` is in the list
+// because the renderer can emit one — a prompt ConfigMap, and only when the composed
+// prompt is non-empty. Every template here ships `systemPrompt: ""`, because the prompt
+// is what the lane composes rather than what the harness configures, so no template may
+// claim a ConfigMap: the store has to say what a finalise would write, not what the
+// renderer is capable of.
 const CR_KINDS = Object.freeze(['Harness', 'ModelConfig', 'ConfigMap', 'Agent']);
 const SUMMARY_MAX = 240;
 const LABEL_MAX = 80;

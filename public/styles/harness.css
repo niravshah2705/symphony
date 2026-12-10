@@ -1,0 +1,351 @@
+/* Harness page: the read-only lifecycle decision tree built on the Workflow
+   designer's canvas. The card, panel, edge and preflight geometry all come from
+   styles/workflows.css; this file adds only what that page has no reason to own —
+   the origin filter, the engine-honesty row, the legend, and the rendered CRDs. */
+
+/* --- origin filter ---------------------------------------------------------- */
+
+.harness-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.harness-filter {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-subtle) 60%, var(--panel));
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: .02em;
+  cursor: pointer;
+}
+
+.harness-filter:hover { color: var(--text); border-color: var(--border-strong); }
+
+.harness-filter.is-active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  color: var(--text);
+}
+
+/* --- the view filter on the canvas ----------------------------------------- */
+
+/* Dimming is a way of looking at the tree, never a property of a node: the card keeps
+   its configuration, stays focusable and stays clickable, so filtering to one origin
+   cannot hide a step an operator needs to compare against. */
+.workflow-node.is-dimmed { opacity: .38; }
+.workflow-node.is-dimmed.is-selected { opacity: 1; }
+.workflow-node.is-dimmed:focus-visible { opacity: 1; }
+.workflow-edge-group.is-dimmed { opacity: .22; }
+
+/* --- engine honesty row ---------------------------------------------------- */
+
+.workflow-node-field.harness-node-engine {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.harness-node-engine .workflow-node-pill { margin-left: auto; }
+
+.harness-engine-note,
+.harness-origin-chip { flex: 1 1 100%; }
+
+.harness-engine-note {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.harness-engine-note .icon { flex: 0 0 auto; }
+
+.harness-engine-note--warn { color: color-mix(in srgb, var(--amber) 78%, var(--text)); }
+.harness-engine-note--ok { color: color-mix(in srgb, var(--green) 70%, var(--muted)); }
+
+.harness-origin-chip {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.harness-origin-chip--bring,
+.harness-origin-chip--none { text-transform: none; letter-spacing: .01em; font-weight: 600; opacity: .85; }
+
+/* --- legend panel ---------------------------------------------------------- */
+
+.harness-legend { display: grid; gap: 8px; }
+
+.harness-legend-row {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  gap: 9px;
+  align-items: start;
+}
+
+.harness-legend-row strong { display: block; font-size: 12px; }
+.harness-legend-row small { display: block; color: var(--muted); font-size: 11px; line-height: 1.45; }
+
+.harness-legend-swatch {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+
+.harness-legend-row--gate .harness-legend-swatch {
+  border-color: color-mix(in srgb, var(--amber) 60%, var(--border));
+  background: color-mix(in srgb, var(--amber) 22%, var(--panel));
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+.harness-legend-row--approval .harness-legend-swatch {
+  border-color: color-mix(in srgb, var(--green) 55%, var(--border));
+  background: color-mix(in srgb, var(--green) 18%, var(--panel));
+}
+
+.harness-legend-row--spine .harness-legend-swatch {
+  border-color: color-mix(in srgb, var(--accent-2) 60%, var(--border));
+  background: color-mix(in srgb, var(--accent-2) 20%, var(--panel));
+}
+
+.harness-legend-row--alternate .harness-legend-swatch {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--surface-subtle) 70%, var(--panel));
+}
+
+.harness-legend-loop {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 10px 0 0;
+  line-height: 1.5;
+}
+
+.harness-legend-loop .icon { flex: 0 0 auto; margin-top: 2px; color: var(--amber); }
+
+.harness-problems {
+  margin: 0;
+  padding-left: 16px;
+  color: color-mix(in srgb, var(--red) 80%, var(--text));
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.harness-gap { cursor: default; }
+.harness-gap small { line-height: 1.45; }
+
+.harness-template-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.harness-template-row.is-selected {
+  border-color: color-mix(in srgb, var(--accent-2) 62%, var(--border));
+  background: color-mix(in srgb, var(--accent-2) 12%, var(--panel));
+}
+
+.harness-template-row.is-dimmed { opacity: .45; }
+.harness-template-row .workflow-palette-icon .icon,
+.harness-template-row .workflow-palette-icon svg { display: block; }
+
+/* --- inspector: configuration, engine, manifests --------------------------- */
+
+.harness-stage { margin: 2px 0 8px; font-size: 11.5px; }
+
+.harness-origin-evidence {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0 0 10px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.harness-origin-evidence .icon { flex: 0 0 auto; margin-top: 2px; color: var(--accent-2); }
+
+.harness-unplaced {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--amber);
+  background: color-mix(in srgb, var(--amber-soft) 55%, transparent);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.harness-engine-explainer {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.harness-engine-explainer .icon { flex: 0 0 auto; margin-top: 2px; }
+
+.harness-engine-explainer--ok {
+  border: 1px solid color-mix(in srgb, var(--green) 40%, var(--border));
+  background: color-mix(in srgb, var(--green-soft) 55%, transparent);
+}
+
+.harness-engine-explainer--warn {
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
+  background: color-mix(in srgb, var(--amber-soft) 55%, transparent);
+}
+
+.harness-criteria { margin: 0 0 10px; padding-left: 18px; font-size: 12px; line-height: 1.6; }
+.harness-return { display: flex; gap: 5px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.harness-return .icon { flex: 0 0 auto; margin-top: 2px; color: var(--amber); }
+.harness-cta { margin-top: 12px; line-height: 1.55; }
+.harness-cta a { color: var(--accent-2); }
+
+.harness-config {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  gap: 5px 10px;
+  margin: 0 0 12px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface-subtle) 55%, var(--panel));
+}
+
+.harness-config dt {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  padding-top: 2px;
+}
+
+.harness-config dd { margin: 0; font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.harness-config dd code { font-family: var(--font-mono); font-size: 11px; }
+.harness-config dd small { display: block; }
+
+.harness-preview-title {
+  margin: 4px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.harness-preview-status { font-size: 11.5px; line-height: 1.5; }
+.harness-preview-status--error { color: color-mix(in srgb, var(--red) 80%, var(--text)); }
+
+/* The renderer-gap note: same soft treatment as the engine explainer, because it
+   answers the same question — is this the platform's problem or mine? */
+.harness-preview-caveat {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.harness-preview-caveat .icon { flex: 0 0 auto; margin-top: 2px; color: var(--accent-2); }
+
+/* The rendered engine, straight off the preview report rather than the registry row. */
+.harness-preview-engines {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+}
+
+.harness-preview-engines li { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.harness-preview-engines code { font-family: var(--font-mono); font-size: 11px; color: var(--accent-2); }
+.harness-preview-engines .icon { color: var(--muted); }
+
+.harness-engine-state { color: var(--muted); }
+.harness-engine-state--ok { color: color-mix(in srgb, var(--green) 70%, var(--muted)); }
+.harness-engine-state--warn { color: color-mix(in srgb, var(--amber) 78%, var(--text)); }
+
+.harness-preview-failed {
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--red) 42%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--error-bg) 65%, transparent);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.harness-preview-failed p { margin: 0 0 6px; }
+
+/* The preview report reuses .workflow-preflight-report for its verdict and issue
+   groups; this is what the rendered manifests need on top of it. */
+.harness-cr-list { margin-top: 12px; }
+.harness-cr-list h4 { margin: 0 0 6px; font-size: 11px; color: var(--muted); }
+
+.harness-cr-doc {
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-sunken);
+}
+
+.harness-cr-doc summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.harness-cr-doc summary code { color: var(--accent-2); }
+.harness-cr-actions { padding: 0 10px; }
+.harness-copy { padding: 3px 10px; font-size: 11px; }
+
+.harness-cr-yaml {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  max-height: 320px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre;
+}
+
+.harness-notes { margin-top: 12px; font-size: 11.5px; }
+.harness-notes summary { cursor: pointer; color: var(--muted); }
+.harness-notes ul { margin: 7px 0 0; padding-left: 18px; line-height: 1.55; }
+
+@media (max-width: 760px) {
+  .harness-config { grid-template-columns: 1fr; gap: 2px 0; }
+  .harness-config dt { margin-top: 6px; }
+}

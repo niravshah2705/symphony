@@ -12,6 +12,10 @@ export const MENU_PERMISSIONS = Object.freeze({
   // and an anonymous GET answers with the frozen demo lane (workflow/demo.js), so the
   // designer is part of the public read-only surface rather than an org-scoped one.
   workflows: { domain: 'workspace', level: 'read' },
+  // The harness page reads /api/workflows/catalog and /api/workflows/harness-templates/:id/cr-preview,
+  // both GETs under the workspace domain, and writes nothing — so read is exactly the
+  // level that can use it, and a read-only member sees no route they would be refused.
+  harness: { domain: 'workspace', level: 'read' },
   'agent-jobs': { domain: 'workspace', level: 'read' },
   calls: { domain: 'workspace', level: 'write' },
   // Actor cards: the list is workspace:read, but every verb on a card is a write
@@ -48,7 +52,10 @@ export const MENU_PERMISSIONS = Object.freeze({
 
 // Where an unauthenticated visitor (or a signed-out session) lands.
 export const DEFAULT_PUBLIC_ROUTE = 'agent';
-const AUTHENTICATED_ONLY_ROUTES = new Set(['agent-jobs']);
+// Unlike /api/workflows, whose anonymous GET answers with the frozen demo lane, the
+// harness catalog and its CR previews sit behind the authenticated, organization-scoped
+// mount: a signed-out visitor would get a 401 from every read on the page.
+const AUTHENTICATED_ONLY_ROUTES = new Set(['agent-jobs', 'harness']);
 
 // Surfaces removed from the default sidebar. They stay reachable (nav + direct
 // links) only for requests that opt in with `x-ai-fleet-deprecated: true`,
