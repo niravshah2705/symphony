@@ -233,10 +233,7 @@ once by `APPLY.md §2`; nothing in HCL writes a value, and there is no
 
 **NOT verified:**
 
-- **The `kagent_reconcile` job has never run this path.** The root WAS applied and converged by
-  hand against `substrate-multitenant` on 2026-12-10/11 (two-phase per APPLY.md §4, plus the
-  §5.1 label re-assert and the §6 checks — see the verified list), but CI never executed the job,
-  and the litellm SSD-quota failure that skipped it is still open (§9's ordering dependency);
+- the `KAGENT_API_URL` transport, deliberately unmade (§3, APPLY.md §7).
 - **Two first-apply blockers found and fixed by that install**, both invisible to any plan:
   the namespace's `baseline` pod-security label refused the ate-worker pods silently
   (`enforce = privileged` now, §3's first row), and the FQDN substrate endpoints broke TLS
@@ -251,6 +248,20 @@ against `fleet-postgres` (23 tables visible to the readwrite login); the control
 substrate API — post-fix logs carry no dial/x509 errors, the WorkerPool reports `Resolved=True`
 against `gvisor-default` with 1/1 ready replicas, and the §5.1 discovery label stops the
 MCP-reconcile churn; the `insecure` auth mode and `grpcReflection: false` render as set.
+
+**`kagent_reconcile` has now run the CI path, green (2026-12-11, run 48668364084):** init →
+Ready-node wait → Phase 1a/1b/1c → plan → apply against the hand-installed stack, ending at
+`No changes. 0 create, 0 update, 0 delete` — which is the parity proof in the strictest sense:
+the repository describes the live install exactly. Getting there surfaced two CI-only blockers
+the hand path had masked: `main.tf` composed `cluster_host/ca/token` but declared no
+kubernetes/helm/kubectl providers, so a runner without an ambient kubeconfig fell back to
+`http://localhost` and died at Phase 1a; and `kubectl_manifest`'s `wait = true` accepts an
+*active* Job, not a completed one, so Phase 1c grepped a running pod's partial logs and failed a
+healthy bootstrap — the step now gates on `kubectl wait --for=condition=complete` first. The
+upstream `litellm_reconcile` failure that had been skipping the whole job (regional
+`SSD_TOTAL_GB` exhausted by the provider-default pd-balanced boots) is fixed the same way: the
+litellm pool now declares `node_disk_type = "pd-standard"`, was rolled live, and its CI job is
+green.
 
 `deploy/gcp/kagent-infra.test.js` is the anti-drift gate for the pairs above: chart pins versus
 s07, tfvars defaults versus module defaults, the four credential keys versus the CI mirror versus

@@ -219,7 +219,9 @@ all, and an unlabelled namespace is exactly `privileged`.
   operator-minted strings in `kagent-postgres-credentials` are the edit.
 - Applied and converged by hand on `substrate-multitenant` 2026-12-11 (two blockers found
   and fixed: the namespace PSA label and the FQDN substrate endpoints — see APPLY.md §8 and
-  `docs/KAGENT_LOCAL_TO_GKE.md` §6); the `kagent_reconcile` CI job itself has not run yet.
+  `docs/KAGENT_LOCAL_TO_GKE.md` §6); the `kagent_reconcile` CI job went green the same day
+  (run 48668364084, plan `0 create, 0 update, 0 delete`) after two further CI-only blockers
+  were fixed — the un-declared k8s-side providers and the missing Job-completion wait (§9).
 
 ## Layout
 
