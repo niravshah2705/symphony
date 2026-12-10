@@ -234,6 +234,7 @@ at all.
 | WorkerPool `RESOLVED=False` | `sandbox_class`/`sandbox_config_ref` do not name a SandboxConfig that exists. This cluster has exactly one: `gvisor-default`. |
 | Pods Pending forever, then a rollback | the pool has no Ready node — §0.1. This root creates no pool and declares no tolerations. |
 | Agents `Accepted=False`, endless `Unauthorized` MCP reconcile | §5.1, the discovery label. |
+| `Get "http://localhost/api/v1/…": dial tcp [::1]:80: connect: connection refused` on the root's FIRST cluster object, in a CI job whose `kubectl` steps are succeeding two lines earlier | not a cluster problem. `main.tf`'s `provider "kubernetes" / "helm" / "kubectl"` blocks are what bind the apply to `data.google_container_cluster.substrate`; without them the provider reads a kubeconfig, and the one `gcloud container clusters get-credentials` writes authenticates through an exec plugin the v2 provider cannot run, so it falls back to its default host. A laptop apply never shows this — which is exactly how this root got namespace, CRDs and a Job in remote state while CI had never applied it once. |
 
 ## 9. The CI path: `kagent_reconcile` in `.github/workflows/deploy.yml`
 
