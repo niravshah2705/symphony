@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { AGENT_CHOICES } from '../agentChoices';
+import { isEmbedded } from '../embed/mode';
 import type { Org, OrgStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
@@ -62,6 +63,12 @@ export function Shell({
   const [confirmName, setConfirmName] = useState('');
   const [offboardStart, setOffboardStart] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Inside the platform shell this app is the CONTENT, not the page: the host owns the
+  // brand, the signed-in identity and sign-out, and the platform nav already lists the
+  // fleet surfaces. What stays is what only the fleet BFF knows — the organisation
+  // switcher, creating one, and the tab strip.
+  const embedded = isEmbedded();
 
   const activeOrg = orgs.find((o) => o.id === activeOrgId) ?? orgs[0];
 
@@ -141,12 +148,12 @@ export function Shell({
     setError('');
   }
 
-  // The chat owns the whole window: its shell carries the header, the workspace
-  // switcher, the sign-out and the theme toggle, so the admin chrome above it
-  // would be a second of each. Its rail links back to the tabs below.
-  if (activeOrg && tab === 'chat') {
-    return (
-      <ChatErrorBoundary>
+  // The chat owns the whole window when it stands alone: its shell carries the header,
+  // the workspace switcher, the sign-out and the theme toggle, so the admin chrome
+  // above it would be a second of each. Its rail links back to the tabs below.
+  // Embedded it is one tab among the others, under the platform's own chrome.
+  const chatSurface = activeOrg ? (
+    <ChatErrorBoundary>
       <Workspace
         key={activeOrg.id}
         org={activeOrg}
@@ -165,14 +172,15 @@ export function Shell({
       >
         <FleetChat />
       </Workspace>
-      </ChatErrorBoundary>
-    );
-  }
+    </ChatErrorBoundary>
+  ) : null;
+
+  if (!embedded && activeOrg && tab === 'chat') return chatSurface;
 
   return (
-    <div className="shell">
+    <div className={embedded && tab === 'chat' ? 'shell shell-wide' : 'shell'}>
       <header className="topbar">
-        <div className="brand">Fleet</div>
+        {embedded ? null : <div className="brand">Fleet</div>}
         {orgs.length > 0 ? (
           <select
             className="org-select"
@@ -191,11 +199,15 @@ export function Shell({
         <button className="ghost" onClick={() => setCreating((v) => !v)}>
           + New org
         </button>
-        <div className="spacer" />
-        <span className="muted small">{user.email}</span>
-        <button className="ghost" onClick={() => void onLogout()}>
-          Sign out
-        </button>
+        {embedded ? null : (
+          <>
+            <div className="spacer" />
+            <span className="muted small">{user.email}</span>
+            <button className="ghost" onClick={() => void onLogout()}>
+              Sign out
+            </button>
+          </>
+        )}
       </header>
 
       {creating ? (
@@ -304,6 +316,7 @@ export function Shell({
           </nav>
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'chat' ? chatSurface : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (

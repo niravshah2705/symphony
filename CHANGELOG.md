@@ -6,6 +6,42 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ## 2026-12-10
 
+### Changed
+
+- **The fleet app is a microfrontend inside the platform's Fleet view, not a second SPA.**
+  `platform.archagentix.com/fleet/` shipped its own header, org switcher and sign-out — the whole
+  shell, duplicated — so the platform's rail, topbar and footer vanished the moment an operator
+  opened Fleet. `deploy-spa` now builds the same app in Vite library mode
+  (`fleet-local/apps/spa/vite.embed.config.ts`) and stages it at `/fleet-embed/`;
+  `public/js/views/fleet.js` imports that module and calls `mountFleet(view, …)`, so React renders
+  into the platform's own `#view` with its chrome intact. The entry is a module, never a page: the
+  build fails if a `dist-embed/index.html` ever appears.
+  - **The guest stylesheet cannot reach the host, and the host palette still reaches the guest.**
+    The app declares `--bg/--panel/--border/--text/--muted/--accent/--radius` on `:root` — the
+    same names the platform declares — and Tailwind's preflight zeroes every element the host does
+    not style, so a document-level mount would have repainted the shell. It renders into a shadow
+    root instead, and `src/theme/platform.css` maps the app's `--c-*` tokens onto the platform's on
+    `:host`; custom properties inherit across the boundary, so light/dark follows
+    `:root[data-theme]` with no copy of the palette. `@font-face` and `@property` are
+    document-scoped, so `mountFleet` splits them out of the shadow stylesheet and links them into
+    the head — which is also why the extracted stylesheet keeps a stable name and is never cached.
+  - **Third-party overlays stay inside the shadow tree.** CopilotKit's attachment lightbox and
+    every Radix popover portal to `document.body` by default, where the guest's stylesheet cannot
+    reach them and they paint unstyled over the platform; a Vite `pre` transform points those two
+    spellings at a portal element inside the shadow root, and the AG-UI inspector — which docks
+    against the document — is disabled.
+  - **The host supplies the identity.** The guest no longer injects `/config.js` nor initialises a
+    Firebase app (a second `initializeApp` throws `app/duplicate-app`); it takes the platform's ID
+    token and the BFF/gateway origins from the mount options, and the native Fleet view's
+    cross-origin client (`public/js/fleet-api.js`) is deleted along with the view it served.
+  - **`/fleet/` is withdrawn from the site.** Its rewrites and cache rules are gone, so the path now
+    answers the platform shell. The standalone build is untouched and still serves fleet-local and
+    kind from the BFF at the origin root.
+  - **A mounted app is released when its view is discarded.** `app.js` gained a `dispose()` hook
+    on every route and calls it from `freshView()` — the one place every path discards `#view` — so
+    a mounted root cannot keep streams, timers and observers alive after navigating away or
+    switching workspace.
+
 ### Fixed
 
 - **The CopilotKit mount answered its own CORS preflight, so every cross-origin chat turn was refused.**

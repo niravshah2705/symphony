@@ -1,29 +1,7 @@
-/* The house palette IS the Cobalt palette: every var reads a theme token, so the
-   one `.dark` class on <html> re-skins the tabs that have not been redesigned
-   (onboarding, costs, credentials) instead of leaving them stuck in the old dark
-   theme while the chat flips. Status colors keep hand-tuned pairs because the
-   tokens ship one value per role, and #10b981 on near-white is not a readable
-   badge. */
-:root {
-  --bg: var(--c-background);
-  --panel: var(--c-surface-container-low);
-  --panel-2: var(--c-surface-container);
-  --border: var(--c-outline-variant);
-  --text: var(--c-on-surface);
-  --muted: var(--c-on-surface-variant);
-  --accent: var(--c-cobalt-accent);
-  --ok: #067647;
-  --warn: #8a5a00;
-  --err: #ba1a1a;
-  --radius: 10px;
-}
-
-.dark {
-  --accent: #4f8cff;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --err: #f85149;
-}
+/* The house palette lives in theme/house.css (standalone) or theme/platform.css
+   (embedded): every var below reads a theme token, so one theme re-skins the tabs
+   that have not been redesigned (onboarding, costs, credentials) instead of leaving
+   them stuck in the old dark theme while the chat flips. */
 
 * {
   box-sizing: border-box;

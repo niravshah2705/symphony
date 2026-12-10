@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { langfuseUi } from '../transport';
 import type { LangfuseTrace, Org, Project, ReconciledCosts } from '../types';
 
 // The ledger unit is the token credit (100 = ₹1), so the Flexprice columns are counts and
@@ -39,7 +40,7 @@ export function Costs({ org }: { org: Org }) {
   const t = costs?.flexprice.totals;
   // Read per render, not at module load: main.tsx injects /config.js after the modules evaluate,
   // so a module constant would freeze the absent value and the deployed app would never link out.
-  const langfuseUi = window.__FLEET_LANGFUSE_UI__ ?? '';
+  const langfuse = langfuseUi();
 
   return (
     <section>
@@ -181,15 +182,15 @@ export function Costs({ org }: { org: Org }) {
       <div className="row">
         <h3>Traces (Langfuse)</h3>
         <div className="spacer" />
-        {langfuseUi ? (
-          <a className="ghost button" href={langfuseUi} target="_blank" rel="noreferrer">
+        {langfuse ? (
+          <a className="ghost button" href={langfuse} target="_blank" rel="noreferrer">
             Open Langfuse UI
           </a>
         ) : null}
       </div>
       <p className="muted small">
-        {langfuseUi
-          ? `Langfuse is exposed at ${langfuseUi}.`
+        {langfuse
+          ? `Langfuse is exposed at ${langfuse}.`
           : 'Langfuse is unexposed for this deployment; run scripts/port-forwards.sh locally to reach it.'}
       </p>
       {traces.length === 0 ? (

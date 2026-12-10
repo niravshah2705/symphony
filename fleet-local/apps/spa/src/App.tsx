@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError } from './api';
 import { initAuth, signIn, signOut, subscribeAuth } from './auth';
+import { isEmbedded } from './embed/mode';
 import { isConfigured, isHosted } from './transport';
 import type { Org, User } from './types';
 import { Login } from './components/Login';
@@ -33,7 +34,10 @@ export function App() {
     // No fleet control plane behind this origin: issue no request at all. A relative /api path
     // would hit the platform site and come back as its catch-all index.html.
     if (!isConfigured()) return;
-    if (!isHosted()) {
+    // Mounted inside the platform shell: the page already holds the Firebase session and
+    // hands the token to the transport, so a second initializeApp would throw
+    // app/duplicate-app. Identity is the host's; the BFF still verifies the token itself.
+    if (isEmbedded() || !isHosted()) {
       void load();
       return;
     }
@@ -76,6 +80,22 @@ export function App() {
   }
 
   if (state.status === 'login') {
+    // Inside the platform there is no second sign-in to offer: the shell already gates
+    // this route, so a 401 here means the control plane refused the host's session.
+    if (isEmbedded()) {
+      return (
+        <div className="center">
+          <div className="card login">
+            <h1>Fleet</h1>
+            <p className="muted">The fleet control plane did not accept your platform session.</p>
+            {state.error ? <p className="error">Control plane unreachable: {state.error}</p> : null}
+            <button className="primary" onClick={() => void load()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <Login
         error={state.error}

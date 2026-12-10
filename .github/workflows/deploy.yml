@@ -210,12 +210,13 @@ jobs:
             # otherwise an obfuscator/default change would wait for an unrelated
             # public/** edit before reaching production.
             #
-            # The fleet app published at /fleet/ is built from fleet-local/apps/spa
-            # and staged into public/fleet by the deploy-spa job below, so its source
-            # is a trigger too — and so is the fleet-local lockfile the build installs
-            # from. Firebase publishes the WHOLE public/ tree, so a run that skipped
-            # the staging step would delete the live /fleet/ app; the step is
-            # therefore unconditional inside this job, not conditional on a filter.
+            # The fleet app mounted into the platform's Fleet view is built from
+            # fleet-local/apps/spa and staged into public/fleet-embed by the deploy-spa
+            # job below, so its source is a trigger too — and so is the fleet-local
+            # lockfile the build installs from. Firebase publishes the WHOLE public/
+            # tree, so a run that skipped the staging step would delete the live
+            # bundle; the step is therefore unconditional inside this job, not
+            # conditional on a filter.
             spa:     ['public/**', 'firebase.json', '.firebaserc', 'scripts/obfuscate-spa.js', 'package.json', 'package-lock.json', 'fleet-local/apps/spa/**', 'fleet-local/package-lock.json', '.github/workflows/deploy.yml']
             infra:    ['deploy/gcp/terraform/**']
             # Separate stack, separate state prefix — deliberately NOT under
@@ -556,7 +557,7 @@ jobs:
           node-version: 24
           cache: npm
           # Two lockfiles are installed in this job: the platform's (obfuscation) and
-          # fleet-local's (the /fleet/ build).
+          # fleet-local's (the /fleet-embed/ build).
           cache-dependency-path: |
             package-lock.json
             fleet-local/package-lock.json
@@ -582,37 +583,36 @@ jobs:
           npm ci --no-audit --no-fund --ignore-scripts
           node scripts/obfuscate-spa.js --in-place
 
-      # The fleet app published at /fleet/. It is built from fleet-local/apps/spa with the
-      # published base and staged into public/fleet BEFORE the deploy, because `firebase
-      # deploy --only hosting:app` publishes the WHOLE public/ tree: a run that skipped this
-      # step would DELETE the live app rather than leave it alone. That is why the step is
-      # unconditional inside this job — the `spa` filter decides whether the job runs, never
-      # whether /fleet/ is staged. It also runs AFTER obfuscation, which rewrites public/js/**
-      # and must never see the fleet bundle.
-      - name: Build and stage the fleet app at /fleet/
-        env:
-          FLEET_SPA_BASE: /fleet/
+      # The fleet app mounted into the platform's Fleet view. It is built from
+      # fleet-local/apps/spa as an ES module and staged into public/fleet-embed BEFORE
+      # the deploy, because `firebase deploy --only hosting:app` publishes the WHOLE
+      # public/ tree: a run that skipped this step would DELETE the live bundle rather
+      # than leave it alone. That is why the step is unconditional inside this job — the
+      # `spa` filter decides whether the job runs, never whether /fleet-embed/ is staged.
+      # It also runs AFTER obfuscation, which rewrites public/js/** and must never see the
+      # fleet bundle. The standalone app at /fleet/ is deliberately NOT published any more:
+      # the platform's own Fleet view imports this bundle and mounts it.
+      - name: Build and stage the fleet embed bundle at /fleet-embed/
         run: |
           set -euo pipefail
           npm ci --prefix fleet-local --no-audit --no-fund
-          npm --prefix fleet-local run build -w @fleet-local/spa
-          # Vite's HTML transform rewrites a root-absolute <script src> against the base, so a
-          # config.js tag in index.html would become /fleet/config.js — a file that does not
-          # exist, and the app would render "not configured". main.tsx injects /config.js at
-          # runtime instead. Fail here rather than publish an app whose runtime config 404s.
-          if grep -q '/fleet/config.js' fleet-local/apps/spa/dist/index.html; then
-            echo "::error::dist/index.html references /fleet/config.js — the runtime config must be injected from main.tsx, not from index.html."
+          npm --prefix fleet-local run build:embed -w @fleet-local/spa
+          # Library mode, not a page: the platform's Fleet view imports this entry and
+          # calls mountFleet(). An index.html here means the build produced the standalone
+          # app again, which is exactly what this change withdraws.
+          if [ -f fleet-local/apps/spa/dist-embed/index.html ]; then
+            echo "::error::dist-embed/index.html exists — the embed build must emit a module, not a page."
             exit 1
           fi
-          # The base must have reached the build, or the app requests /assets/* from the
-          # platform root and 404s every chunk.
-          if ! grep -q '/fleet/assets/' fleet-local/apps/spa/dist/index.html; then
-            echo "::error::dist/index.html does not reference /fleet/assets/ — FLEET_SPA_BASE did not reach the build."
+          if [ ! -f fleet-local/apps/spa/dist-embed/fleet-embed.js ]; then
+            echo "::error::dist-embed/fleet-embed.js is missing — it is the entry the Fleet view imports."
             exit 1
           fi
-          rm -rf public/fleet
-          cp -R fleet-local/apps/spa/dist public/fleet
-          test -f public/fleet/index.html || { echo "::error::public/fleet/index.html is missing after staging."; exit 1; }
+          # mountFleet fetches ./fleet-embed.css next to the entry, so it must keep that name.
+          test -f fleet-local/apps/spa/dist-embed/fleet-embed.css || { echo "::error::dist-embed/fleet-embed.css is missing."; exit 1; }
+          rm -rf public/fleet-embed
+          cp -R fleet-local/apps/spa/dist-embed public/fleet-embed
+          test -f public/fleet-embed/fleet-embed.js || { echo "::error::public/fleet-embed/fleet-embed.js is missing after staging."; exit 1; }
 
       - name: Deploy SPA to Firebase Hosting
         env:
@@ -661,7 +661,7 @@ jobs:
           # api.js imports this runtime module before reading the base URL. Start
           # the gateway connection here so DNS/TLS can overlap module evaluation.
           # The GA id is public and read by google-analytics.mjs; blank is off.
-          # __FLEET_LANGFUSE_UI__ is read by the fleet app at /fleet/ (Costs tab).
+          # __FLEET_LANGFUSE_UI__ is read by the fleet app mounted in the Fleet view (Costs tab).
           printf '%s\n' \
             "window.__API_BASE__='$GATEWAY_URL';" \
             "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \

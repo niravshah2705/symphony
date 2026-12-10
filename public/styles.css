@@ -606,6 +606,14 @@ body.sidebar-collapsed { --sidebar-width: 76px; }
 .view { min-width: 0; min-height: 0; overflow: auto; background: var(--bg); }
 .view-standard { padding: 28px clamp(22px, 3vw, 42px) 50px; }
 .view-immersive { padding: 22px; background: var(--panel); }
+/* The Fleet view hosts the mounted fleet app: it fills the pane and scrolls inside itself, so
+   it takes neither the standard page padding nor the view's own scroll. The app's stylesheet
+   lives in a shadow root, so nothing below reaches it — these rules only lay out the host
+   element the shadow root is attached to, and the platform chrome shown when it cannot mount. */
+.view-fleet { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.fleet-embed-mount { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.fleet-embed-host { flex: 1 1 auto; min-height: 0; }
+.fleet-embed-fallback { padding: 28px clamp(22px, 3vw, 42px) 50px; }
 .view[aria-busy='true'] { cursor: progress; }
 .view:focus { outline-offset: -3px; }
 .auth-view { display: grid; place-items: center; }

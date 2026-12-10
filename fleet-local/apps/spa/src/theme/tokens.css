@@ -36,8 +36,11 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* LIGHT — the paper plane. Status roles are the deep end of their hue, because
-   on near-white the mid-tone that reads well on #11131c measures under 2:1. */
-:root {
+   on near-white the mid-tone that reads well on #11131c measures under 2:1.
+   :host is the embedded mount: inside a shadow root :root matches nothing, so
+   without it the whole palette would be undefined there. */
+:root,
+:host {
   /* Tells the UA what a native control (the agent select's popup, form
      autocompletion, scrollbars) should look like; without it the browser keeps
      its own default and the popup disagrees with the palette. */
@@ -111,7 +114,8 @@
 /* DARK — the same hues, chroma pulled down and lightness pushed up, so a status
    colour keeps its meaning across the flip. Elevation is a lightness step; the
    panel shadow becomes a hairline, because a shadow on #11131c shows nothing. */
-.dark {
+.dark,
+:host(.dark) {
   color-scheme: dark;
   --c-primary: #b6c4ff;
   --c-on-primary: #00277f;

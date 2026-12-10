@@ -79,6 +79,7 @@ function route(loader, exportName, styles = []) {
   const routeStyles = [SHARED_STYLESHEET, ...styles];
   let rendererLoad = null;
   let moduleLoad = null;
+  let module = null;
   return Object.freeze({
     styles: Object.freeze([...routeStyles]),
     load() {
@@ -88,7 +89,8 @@ function route(loader, exportName, styles = []) {
           ...routeStyles.map(ensureStylesheet),
           moduleLoad,
         ]).then((results) => {
-          const renderer = results.at(-1)?.[exportName];
+          module = results.at(-1);
+          const renderer = module?.[exportName];
           if (typeof renderer !== 'function') throw new Error(`Route module is missing ${exportName}.`);
           return renderer;
         });
@@ -102,6 +104,12 @@ function route(loader, exportName, styles = []) {
       if (!moduleLoad) return;
       const mod = await moduleLoad.catch(() => null);
       mod?.invalidate?.();
+    },
+    // A view that owns a running app — the fleet microfrontend mounts a React root with
+    // streams, timers and observers — has to release it the moment #view is discarded.
+    // Synchronous on purpose: freshView() calls this before it swaps the element out.
+    dispose() {
+      module?.dispose?.();
     },
   });
 }
@@ -150,10 +158,10 @@ const routes = Object.freeze({
   troubleshooting: route(() => import('./views/troubleshooting.js'), 'renderTroubleshooting', ['/styles/operations.css']),
   identity: route(() => import('./views/identity.js'), 'renderIdentity', ['/styles/operations.css']),
   settings: route(() => import('./views/settings.js'), 'renderSettings', ['/styles/settings.css']),
-  // The hosted fleet control-plane edge (fleet-bff). Reuses the operations stylesheet
-  // for the step/table chrome; its own cross-origin client (fleet-api.js) talks to the
-  // edge, not the gateway.
-  fleet: route(() => import('./views/fleet.js'), 'renderFleet', ['/styles/operations.css']),
+  // The fleet microfrontend: the fleet app is published as an ES module at /fleet-embed/ and
+  // mounted into this view, so the app renders inside the platform's own shell. It brings its
+  // own stylesheet (adopted into a shadow root), which is why no platform stylesheet is listed.
+  fleet: route(() => import('./views/fleet.js'), 'renderFleet'),
   organization: route(() => import('./views/organization.js'), 'renderOrganization'),
   invite: route(() => import('./views/invite.js'), 'renderInvitation'),
   privacy: route(() => import('./views/legal.js'), 'renderPrivacy'),
@@ -183,7 +191,7 @@ const routeMeta = {
   troubleshooting: { titleKey: 'troubleshooting', eyebrowKey: 'system' },
   identity: { title: 'Identity verification', eyebrow: 'System' },
   settings: { titleKey: 'settings', eyebrowKey: 'system' },
-  fleet: { title: 'Fleet control plane', eyebrowKey: 'workspace' },
+  fleet: { title: 'Fleet', eyebrowKey: 'workspace' },
   organization: { titleKey: 'organization', eyebrowKey: 'workspace' },
   invite: { titleKey: 'invitation', eyebrowKey: 'workspace' },
   privacy: { title: 'Privacy Notice', eyebrow: 'Legal' },
@@ -249,11 +257,19 @@ function maybeRefreshRole(session) {
   return Promise.resolve();
 }
 
+// The fleet view hosts the mounted fleet app, which paints the whole pane and scrolls inside
+// itself — so it takes neither the standard page padding nor the view's own scroll. Derived
+// here rather than set by the view, because syncShell also runs on a locale change and would
+// otherwise put the padding back.
+function viewClassFor(name) {
+  if (isImmersiveRoute(name)) return 'view view-immersive';
+  return name === 'fleet' ? 'view view-fleet' : 'view view-standard';
+}
+
 function syncShell(name, view, { analyticsIdentity = null } = {}) {
   const meta = routeMeta[name];
   const title = meta.title || t(meta.titleKey);
   const eyebrow = meta.eyebrow || t(meta.eyebrowKey);
-  const immersive = isImmersiveRoute(name);
   setActiveRoute(name);
 
   document.body.dataset.route = name;
@@ -279,7 +295,7 @@ function syncShell(name, view, { analyticsIdentity = null } = {}) {
   routeEyebrow.textContent = eyebrow;
   routeTitle.textContent = title;
 
-  view.className = immersive ? 'view view-immersive' : 'view view-standard';
+  view.className = viewClassFor(name);
   view.setAttribute('aria-label', title);
 
   document.querySelectorAll('#tabs a[data-route]').forEach((link) => {
@@ -551,6 +567,10 @@ let renderEpoch = 0;
 function freshView({ reuseInitialAgent = false } = {}) {
   const previous = document.getElementById('view');
   if (reuseInitialAgent && previous?.hasAttribute('data-initial-agent-view')) return previous;
+  // Every path that discards #view goes through here, so this is the one place a mounted app
+  // can be released: the fleet microfrontend keeps streams and observers alive until it is
+  // unmounted, and an orphaned root would keep them running against a pane nobody can see.
+  for (const entry of Object.values(routes)) entry.dispose();
   const view = document.createElement('main');
   view.id = 'view';
   view.className = 'view';
