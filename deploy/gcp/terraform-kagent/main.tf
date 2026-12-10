@@ -66,9 +66,24 @@ locals {
   # trust-domain row and the substrate-namespace row are each ONE edit. The `dns:///`
   # scheme is the gRPC resolver prefix the controller's substrate client needs; the
   # router and the issuer are plain https.
-  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc.${var.cluster_dns_domain}"
+  #
+  # The api, router and issuer addresses are all the SHORT `.svc` form — deliberately
+  # not the FQDN — because all three are TLS-dialed and the served certificates say
+  # so: the leaf dialed at api.ate-system:443 carries the DNS SAN `api.ate-system.svc`
+  # and no `.cluster.local` variant (read live 2026-12-11 from the handshake of the
+  # controller's own projected credential bundle). An FQDN target passes TCP and the
+  # TLS handshake only when hostname verification is off; Go verifies always, so
+  # `api.ate-system.svc.cluster.local` fails verification on every retry and presents
+  # as `substrate: dial ate-api … context deadline exceeded` on a pod whose network,
+  # certificates and ClusterTrustBundles are all healthy (observed on the first cloud
+  # install 2026-12-10/11, and again for the issuer's OIDC discovery fetch:
+  # `x509: certificate is valid for idp.ate-system.svc, not
+  # idp.ate-system.svc.cluster.local`). fleet-local's values-base.yaml:19-20 dials the
+  # short form for the same reason, and the chart's own `actorJwtIssuer` default is
+  # `https://idp.ate-system.svc` — parity here is correctness, not style.
+  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc:443"
+  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc:443"
+  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc"
 
   # --- placement -----------------------------------------------------------
   #

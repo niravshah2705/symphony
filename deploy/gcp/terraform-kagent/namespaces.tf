@@ -15,13 +15,23 @@
 # exceeded`: nothing in a Helm release or a plan expresses this label, which is
 # precisely why it is here rather than in the chart.
 #
-# The second is pod security. `baseline`, not `restricted`, for the velero reason: a
-# pod refused by admission does not report a policy error, it reports a rollout that
-# timed out, and `atomic` then rolls the release back to a revision nobody asked for.
-# It matters more here than in most roots because this chart ships worker pods and a
-# tool server whose securityContext the subchart controls, and because the
-# k8s-credential-provider and egress machinery that talk to kagent run outside this
-# namespace entirely.
+# The second is pod security, and it has to be `privileged` here rather than the
+# `baseline` the neighbouring roots take, because of WHAT this namespace hosts: the
+# WorkerPool's gVisor ate-worker pods. Their chart-rendered template asks for
+# privileged-class things by name — a `hostPath` volume (`ate-base`),
+# `NET_ADMIN`/`NET_RAW`/`SYS_ADMIN` capabilities, unconfined AppArmor and seccomp —
+# and `baseline` refuses every one of them. Observed on `substrate-multitenant` on
+# 2026-12-10: `replicaset/kagent-default-…  Error creating: pods "…" is forbidden:
+# violates PodSecurity "baseline:latest"` — forever, with nothing in the Helm release
+# reporting it, because the WorkerPool CR is not a helm-waitable object. This is the
+# velero reasoning ("a pod refused by admission reports a rollout that timed out, not
+# a policy error") landing on the OPPOSITE side: here the refusal is silent and
+# permanent, and the install would present as a platform with no workers.
+# `warn`/`audit = restricted` stay, so a privileged pod is still logged as a finding.
+# And this is NOT a loosening relative to fleet-local: kind's `kagent` namespace
+# carries no `pod-security.kubernetes.io/*` labels at all (read 2026-12-10 from
+# `kind-flexprice-local`), and an unlabelled namespace is exactly `privileged` —
+# that is why the same WorkerPool runs there.
 # ---------------------------------------------------------------------------
 
 resource "kubernetes_namespace_v1" "kagent" {
@@ -35,7 +45,7 @@ resource "kubernetes_namespace_v1" "kagent" {
 
       "ate.dev/api-access" = "true"
 
-      "pod-security.kubernetes.io/enforce"       = "baseline"
+      "pod-security.kubernetes.io/enforce"       = "privileged"
       "pod-security.kubernetes.io/audit"         = "restricted"
       "pod-security.kubernetes.io/warn"          = "restricted"
       "pod-security.kubernetes.io/warn-version"  = "latest"

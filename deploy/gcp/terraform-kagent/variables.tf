@@ -252,14 +252,13 @@ variable "sandbox_config_ref" {
 
 variable "cluster_dns_domain" {
   description = <<-EOT
-    The suffix of every in-cluster address kagent dials: the substrate api, the
-    router, the idp issuer, and the shared Postgres host. Default matches both the
-    chart's own `global.clusterDomain` and this cluster's current trust domain.
-    It is a variable rather than four literals because of the open audit row that
-    `substrate_trust_domain` is unset: if that ever moves off `cluster.local`, the
-    three `config.substrate.*` endpoints and the DSN host all move with it through
-    here, and the failure mode it prevents is the controller booting healthy and
-    then timing out on `dial ate-api` (fleet-local's T-15 class of defect).
+    The DNS suffix on the two authority strings in outputs (the controller and UI
+    hosts). It is deliberately NOT on the three substrate endpoints — those are all
+    TLS-dialed (api, router, and the idp's OIDC discovery fetch), and their served
+    certificate SANs are the short `.svc` form; main.tf's endpoint block records the
+    evidence. Default matches this cluster's current trust domain; the variable stays
+    because of the open audit row that `substrate_trust_domain` is unset, so the
+    authority strings move through here if that ever changes.
   EOT
   type        = string
   default     = "cluster.local"

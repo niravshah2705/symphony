@@ -61,6 +61,7 @@ const litellmStores = read('deploy', 'gcp', 'terraform-litellm', 'stores.tf');
 const litellmVariables = read('deploy', 'gcp', 'terraform-litellm', 'variables.tf');
 const appVariables = read('deploy', 'gcp', 'terraform', 'variables.tf');
 const kagentNetpol = read('fleet-local', 'deploy', 'networkpolicy', 'kagent-controller.yaml');
+const localValues = read('fleet-local', 'deploy', 'kagent', 'values-base.yaml');
 const parityDoc = read('docs', 'KAGENT_LOCAL_TO_GKE.md');
 
 // The job body, cut at the next top-level key so an assertion about "what the kagent job does"
@@ -305,7 +306,10 @@ test('the namespace carries the label that admits the controller to the substrat
   // No Helm release expresses this, and `create_namespace = false` is what stops a re-render
   // from recreating the object without it.
   assert.match(namespacesTf, /"ate\.dev\/api-access" = "true"/);
-  assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/enforce"\s*=\s*"baseline"/);
+  // privileged, not the neighbours' baseline: the WorkerPool's ate-worker pods need
+  // privileged-class securityContexts (hostPath, SYS_ADMIN/NET_RAW/NET_ADMIN, unconfined
+  // apparmor/seccomp) and baseline refuses them silently and forever (namespaces.tf).
+  assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/enforce"\s*=\s*"privileged"/);
   assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/audit"\s*=\s*"restricted"/);
   assert.match(namespacesTf, /"ai-fleet\.internal\/owner" = "deploy\/gcp\/terraform-kagent"/);
   assert.doesNotMatch(code(namespacesTf), /google_container_node_pool|toleration/);
@@ -313,8 +317,20 @@ test('the namespace carries the label that admits the controller to the substrat
 
 test('the substrate endpoints are composed, never hardcoded to ate-system', () => {
   assert.equal(tfDefault('substrate_namespace'), 'ate-system');
-  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}/);
-  assert.match(mainTf, /\$\{var\.cluster_dns_domain\}/);
+  // The two TLS-dialed endpoints are the SHORT `.svc` form on purpose: the served
+  // leaf at api.ate-system:443 carries exactly the DNS SAN `api.ate-system.svc`
+  // (read live 2026-12-11), and an FQDN target passes TCP but fails grpc-go's
+  // mandatory hostname verification on every retry — which presents as
+  // `dial ate-api … context deadline exceeded`, not as a certificate error.
+  // fleet-local's values-base.yaml dials the same form; this pins the parity.
+  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_router_url\s{2,}= "https:\/\/atenet-router\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_jwt_issuer\s{2,}= "https:\/\/idp\.\$\{var\.substrate_namespace\}\.svc"/);
+  // (anchored): the chart's own default issuer is the short form — an FQDN override
+  // reproduces the x509 OIDC-discovery failure of 2026-12-11.
+  assert.ok(!/substrate_jwt_issuer\s{2,}= "[^"]*svc\.\$\{var\.cluster_dns_domain\}"/.test(mainTf), 'idp issuer must not be the FQDN form');
+  assert.match(localValues, /apiEndpoint: dns:\/\/\/api\.ate-system\.svc:443/);
+  assert.match(localValues, /routerUrl: https:\/\/atenet-router\.ate-system\.svc:443/);
   assert.match(helmTf, /apiEndpoint    = local\.substrate_api_endpoint/);
   assert.match(helmTf, /routerUrl      = local\.substrate_router_url/);
   assert.match(helmTf, /actorJwtIssuer = local\.substrate_jwt_issuer/);

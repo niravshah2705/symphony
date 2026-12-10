@@ -44,6 +44,14 @@ could be green with the platform entirely absent, because each of those consumer
 The three "same" rows are what the two clusters agree on *by construction*, and the CI job's chart
 pin plus `kagent-infra.test.js` are what stop them from agreeing only on the day this was written.
 
+One parity row was learned the hard way on the first cloud apply (2026-12-10/11): the substrate
+`apiEndpoint`/`routerUrl` must be the **short `.svc` form** fleet-local uses (values-base.yaml:19-20),
+not the FQDN. The served leaf at `api.ate-system:443` carries exactly one DNS SAN —
+`api.ate-system.svc` — so an `…svc.cluster.local` target passes TCP, passes the handshake *with
+verification off*, and then fails grpc-go's mandatory hostname check on every retry, presenting as
+`dial ate-api … context deadline exceeded` on a pod whose label, certificates and trust bundles are
+all healthy. The `main.tf` locals hold the reason; APPLY.md §8 holds the symptom row.
+
 ## 2. The database, and why the cloud does not use the local one
 
 fleet-local shares the substrate's bundled Postgres. Making that work takes three edits to objects
@@ -85,6 +93,15 @@ The divergence this leaves is *where the schema lives*: `atepg.kagent` on the lo
 other without renaming the database and re-issuing the grants. Recorded rather than papered over.
 
 ## 3. What will not port
+
+- **The namespace pod-security labels.** fleet-local's `kagent` namespace carries no
+  `pod-security.kubernetes.io/*` labels at all — an unlabelled namespace is `privileged`,
+  which is why the WorkerPool's ate-worker pods (`hostPath`, `SYS_ADMIN`/`NET_ADMIN`/
+  `NET_RAW`, unconfined apparmor/seccomp) start there unremarkably. The GKE namespace
+  labels itself explicitly (`enforce = privileged`, `warn/audit = restricted`): same
+  admission effect, plus the warning log the cloud wants. A `baseline` version of the
+  label — the posture the neighbouring roots take — refused those pods forever on
+  2026-12-10 with no signal in the release; the failure row is APPLY.md §8.
 
 - **The worker image repository.** fleet-local runs
   `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0`; GKE runs
