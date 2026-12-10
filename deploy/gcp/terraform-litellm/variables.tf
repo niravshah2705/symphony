@@ -204,6 +204,25 @@ variable "node_disk_gb" {
   default     = 100
 }
 
+variable "node_disk_type" {
+  type = string
+  # Unset, this field makes GKE boot nodes on pd-balanced, which the regional
+  # SSD_TOTAL_GB quota (500 here, ~498 spent) accounts for — leaving no headroom
+  # for a SURGE node, so a config change to this pool can fail with
+  # QUOTA_EXCEEDED before it ever applies. node_pool.tf holds the full record.
+  # pd-standard is counted by DISKS_TOTAL_GB (4096) instead, and
+  # hyperdisk-balanced by neither; both are offered, nothing else is. Changing
+  # the value recreates the pool (the field is ForceNew), which the Retain PVs
+  # survive: their disks are independent resources.
+  description = "Boot disk type for pool nodes. Must not be an SSD_TOTAL_GB-accounted tier."
+  default     = "pd-standard"
+
+  validation {
+    condition     = contains(["pd-standard", "hyperdisk-balanced"], var.node_disk_type)
+    error_message = "Use pd-standard or hyperdisk-balanced; pd-balanced and pd-ssd boot disks count against the exhausted regional SSD_TOTAL_GB quota."
+  }
+}
+
 # --- Shared Postgres --------------------------------------------------------
 # This root OWNS the database that FlexPrice also uses. The flexprice chart's
 # own postgres is disabled (values mode: postgres.external.enabled=true) and

@@ -152,9 +152,13 @@ kubectl --context $CTX -n kagent wait --for=condition=Established --timeout=300s
 # kills the job after one of two releases is installed with nothing reported — the
 # warning observability's equivalent step records verbatim)
 
-# Then the bootstrap Job, which needs both Secrets from §2 to exist first:
+# Then the bootstrap Job, which needs both Secrets from §2 to exist first.
+# `wait = true` on the manifest only waits as far as an ACTIVE job (stores.tf),
+# so gate on completion explicitly before reading the verdict:
 terraform apply -var=kagent_enabled=true -target=kubectl_manifest.db_init_job
-kubectl -n kagent logs job/$(kubectl -n kagent get job -o name | head -1 | cut -d/ -f2) --tail=40
+JOB="$(kubectl -n kagent get job -o name | grep db-init | tail -1 | cut -d/ -f2)"
+kubectl -n kagent wait --for=condition=complete --timeout=600s "job/$JOB"
+kubectl -n kagent logs "job/$JOB" --tail=40
 
 # Phase 2: everything else.
 terraform apply -input=false -auto-approve kagent.tfplan
@@ -199,11 +203,12 @@ Then the two things a green rollout does not prove:
 kubectl --context $CTX -n kagent logs deploy/kagent-controller --tail=80 | grep -iE 'dial|forbidden|unauthorized|deadline'
 
 # The database grants, not just the connection: 42501 on a runtime query means
-# ALTER DEFAULT PRIVILEGES did not land (§2 and stores.tf).
-kubectl --context $CTX -n kagent exec deploy/kagent-controller -- \
-  psql "$(kubectl --context $CTX -n kagent get secret kagent-postgres-readwrite \
-    -o jsonpath='{.data.readWriteConnectionString}' | base64 -d)" \
-  -Atc 'select count(*) from information_schema.tables where table_schema = current_schema()'
+# ALTER DEFAULT PRIVILEGES did not land (§2 and stores.tf). Run psql from the
+# store's own pod — the controller image carries no psql client.
+DSN=$(kubectl --context $CTX -n kagent get secret kagent-postgres-readwrite \
+  -o jsonpath='{.data.readWriteConnectionString}' | base64 -d)
+kubectl --context $CTX -n shared-stores exec fleet-postgres-0 -- \
+  psql "$DSN" -Atc "select count(*) from information_schema.tables where table_schema='kagent'"
 ```
 
 ## 7. Reaching it: the `KAGENT_API_URL` decision
@@ -230,8 +235,9 @@ at all.
 | `invalid PostgreSQL connection string` | the DSN, not the database: a password that needed percent-encoding, or the podcert CA path from fleet-local's DSN copied into a password DSN. §2's DSN shape is the reference. |
 | `FATAL: role "kagent_owner_user" does not exist` | the bootstrap Job never ran or never completed — §4. |
 | `FATAL: no pg_hba.conf entry` | you pointed `postgres_host` at the substrate's bundled store instead of `fleet-postgres`: that store admits `substrate_*_user` and (on the local cluster) `kagent_*_user` only. |
-| `dial ate-api … context deadline exceeded`, pod otherwise healthy | the namespace label. `namespaces.tf` sets `ate.dev/api-access=true`; if the namespace pre-existed the label, `terraform apply` re-asserts it, and a `kubectl replace` of the namespace object without it does not. |
+| `dial ate-api … context deadline exceeded`, pod otherwise healthy | two causes, in order of how cheap they are to check. (1) The namespace label: `namespaces.tf` sets `ate.dev/api-access=true`; if the namespace pre-existed the label, `terraform apply` re-asserts it, and a `kubectl replace` of the namespace object without it does not. (2) The endpoint form: a pod whose TCP, certificates and trust bundles are all verifiable still reports this exact error if `config.substrate.apiEndpoint` names the FQDN `api.ate-system.svc.cluster.local`, because the served leaf's only DNS SAN is the short `api.ate-system.svc` — grpc-go fails hostname verification on every retry, which reads as a timeout, not a certificate error (observed 2026-12-10/11, first cloud install; `main.tf`'s endpoint block holds the proof and fleet-local's matching values-base line). The `main.tf` locals are the fix; do not "fix" this by disabling the client certificate. |
 | WorkerPool `RESOLVED=False` | `sandbox_class`/`sandbox_config_ref` do not name a SandboxConfig that exists. This cluster has exactly one: `gvisor-default`. |
+| WorkerPool exists and is RESOLVED, but no worker pods ever appear; `kubectl -n kagent get events` shows `Error creating: pods "kagent-default-…" is forbidden: violates PodSecurity "baseline:latest"` | the namespace's pod-security labels. The ate-worker template is privileged-class (`hostPath`, `SYS_ADMIN`/`NET_ADMIN`/`NET_RAW`, unconfined apparmor/seccomp), so `namespaces.tf` must hold `enforce = privileged`; an older revision of this root said `baseline` and blocked the workers silently (observed 2026-12-10, first cloud install). fleet-local's `kagent` namespace carries no pod-security labels, which is why the same chart never hit this on kind. |
 | Pods Pending forever, then a rollback | the pool has no Ready node — §0.1. This root creates no pool and declares no tolerations. |
 | Agents `Accepted=False`, endless `Unauthorized` MCP reconcile | §5.1, the discovery label. |
 

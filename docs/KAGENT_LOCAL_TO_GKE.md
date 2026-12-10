@@ -44,6 +44,14 @@ could be green with the platform entirely absent, because each of those consumer
 The three "same" rows are what the two clusters agree on *by construction*, and the CI job's chart
 pin plus `kagent-infra.test.js` are what stop them from agreeing only on the day this was written.
 
+One parity row was learned the hard way on the first cloud apply (2026-12-10/11): the substrate
+`apiEndpoint`/`routerUrl` must be the **short `.svc` form** fleet-local uses (values-base.yaml:19-20),
+not the FQDN. The served leaf at `api.ate-system:443` carries exactly one DNS SAN —
+`api.ate-system.svc` — so an `…svc.cluster.local` target passes TCP, passes the handshake *with
+verification off*, and then fails grpc-go's mandatory hostname check on every retry, presenting as
+`dial ate-api … context deadline exceeded` on a pod whose label, certificates and trust bundles are
+all healthy. The `main.tf` locals hold the reason; APPLY.md §8 holds the symptom row.
+
 ## 2. The database, and why the cloud does not use the local one
 
 fleet-local shares the substrate's bundled Postgres. Making that work takes three edits to objects
@@ -85,6 +93,15 @@ The divergence this leaves is *where the schema lives*: `atepg.kagent` on the lo
 other without renaming the database and re-issuing the grants. Recorded rather than papered over.
 
 ## 3. What will not port
+
+- **The namespace pod-security labels.** fleet-local's `kagent` namespace carries no
+  `pod-security.kubernetes.io/*` labels at all — an unlabelled namespace is `privileged`,
+  which is why the WorkerPool's ate-worker pods (`hostPath`, `SYS_ADMIN`/`NET_ADMIN`/
+  `NET_RAW`, unconfined apparmor/seccomp) start there unremarkably. The GKE namespace
+  labels itself explicitly (`enforce = privileged`, `warn/audit = restricted`): same
+  admission effect, plus the warning log the cloud wants. A `baseline` version of the
+  label — the posture the neighbouring roots take — refused those pods forever on
+  2026-12-10 with no signal in the release; the failure row is APPLY.md §8.
 
 - **The worker image repository.** fleet-local runs
   `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0`; GKE runs
@@ -216,16 +233,35 @@ once by `APPLY.md §2`; nothing in HCL writes a value, and there is no
 
 **NOT verified:**
 
-- **This root has never been applied to a real cluster from CI.** Nothing here was converged by
-  `kagent_reconcile`; the checks that ran are `terraform init/validate/fmt -check`, a **dark** plan
-  (`kagent_enabled = false` → `No changes.`) and an **enabled** plan against the live cluster data
-  source (`Plan: 6 to add, 0 to change, 0 to destroy` — namespace, Secret container, two releases,
-  ConfigMap, Job), plus the contract tests. A plan is not an install: the migration budget, the
-  WorkerPool resolution, and the DSN verification are all first-apply claims;
-- whether the controller reaches the substrate API on this cluster (APPLY.md §6 is the log check);
-- whether kagent's migrations succeed against `fleet-postgres` (the store has run FlexPrice, LiteLLM
-  and the substrate planes; kagent's migration set is new to it);
 - the `KAGENT_API_URL` transport, deliberately unmade (§3, APPLY.md §7).
+- **Two first-apply blockers found and fixed by that install**, both invisible to any plan:
+  the namespace's `baseline` pod-security label refused the ate-worker pods silently
+  (`enforce = privileged` now, §3's first row), and the FQDN substrate endpoints broke TLS
+  hostname verification on every dial — api, router and the idp OIDC discovery alike, each
+  presenting as a timeout or a post-migration crashloop until the locals moved to the short
+  `.svc` form the served SANs name (§1's parity note);
+- the `KAGENT_API_URL` transport, deliberately unmade (§3, APPLY.md §7).
+
+**Verified by the first real install (2026-12-11, by hand, explicit context):** the migration
+budget held; the bootstrap Job printed `both DSNs verified`; kagent's migrations completed
+against `fleet-postgres` (23 tables visible to the readwrite login); the controller reaches the
+substrate API — post-fix logs carry no dial/x509 errors, the WorkerPool reports `Resolved=True`
+against `gvisor-default` with 1/1 ready replicas, and the §5.1 discovery label stops the
+MCP-reconcile churn; the `insecure` auth mode and `grpcReflection: false` render as set.
+
+**`kagent_reconcile` has now run the CI path, green (2026-12-11, run 48668364084):** init →
+Ready-node wait → Phase 1a/1b/1c → plan → apply against the hand-installed stack, ending at
+`No changes. 0 create, 0 update, 0 delete` — which is the parity proof in the strictest sense:
+the repository describes the live install exactly. Getting there surfaced two CI-only blockers
+the hand path had masked: `main.tf` composed `cluster_host/ca/token` but declared no
+kubernetes/helm/kubectl providers, so a runner without an ambient kubeconfig fell back to
+`http://localhost` and died at Phase 1a; and `kubectl_manifest`'s `wait = true` accepts an
+*active* Job, not a completed one, so Phase 1c grepped a running pod's partial logs and failed a
+healthy bootstrap — the step now gates on `kubectl wait --for=condition=complete` first. The
+upstream `litellm_reconcile` failure that had been skipping the whole job (regional
+`SSD_TOTAL_GB` exhausted by the provider-default pd-balanced boots) is fixed the same way: the
+litellm pool now declares `node_disk_type = "pd-standard"`, was rolled live, and its CI job is
+green.
 
 `deploy/gcp/kagent-infra.test.js` is the anti-drift gate for the pairs above: chart pins versus
 s07, tfvars defaults versus module defaults, the four credential keys versus the CI mirror versus

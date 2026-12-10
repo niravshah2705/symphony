@@ -45,6 +45,20 @@ resource "google_container_node_pool" "litellm" {
   node_config {
     machine_type = var.node_machine_type
     disk_size_gb = var.node_disk_gb
+    # Explicit, because an absent disk_type makes GKE boot pd-balanced — an SSD
+    # tier that counts against the regional SSD_TOTAL_GB quota (limit 500 in asia-south1,
+    # with ~498 of it spent on running nodes and retained PVs). A SURGE label
+    # change needs one spare boot disk for the whole swap, and at 498 that
+    # surge is unschedulable: `gke_reconcile` fails with
+    # Quota 'SSD_TOTAL_GB' exceeded. pd-standard boots are counted by
+    # DISKS_TOTAL_GB (4096), which is nowhere near spent, and nothing here is
+    # latency-bound on the boot disk — the data is on pd-balanced PVCs, and the
+    # sibling substrate root has taken the same position
+    # (terraform-substrate-gke/variables.tf: `variable "disk_type"` defaults to
+    # pd-standard). Observed 2026-12-11, CI run 48606183508: the litellm-pool
+    # label change could not schedule its surge node and skipped kagent_reconcile
+    # downstream.
+    disk_type = var.node_disk_type
     # COS for the same reason the substrate and flexprice pools use it: it is the
     # image GKE's node auto-repair and container-optimised tooling assume.
     image_type = "COS_CONTAINERD"

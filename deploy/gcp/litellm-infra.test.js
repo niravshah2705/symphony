@@ -422,6 +422,26 @@ test('the postgres exec probes pass pg_isready a flag set it actually accepts', 
 
 // --- Placement and posture ----------------------------------------------------
 
+// --- Placement --------------------------------------------------------------
+
+test('the pool boots on a tier SSD_TOTAL_GB does not count, so a SURGE node always fits', () => {
+  // An absent disk_type makes GKE boot pd-balanced: the regional SSD_TOTAL_GB
+  // quota (limit 500, ~498 spent on running nodes and Retain PVs) then has no
+  // headroom for the surge node a SURGE pool edit schedules first, and the edit
+  // fails before it applies. Observed 2026-12-11, CI run 48606183508: the
+  // litellm-pool label change errored QUOTA_EXCEEDED and skipped kagent_reconcile
+  // downstream. The declaration plus the validation are the guard.
+  assert.match(nodePoolTf, /disk_type\s*=\s*var\.node_disk_type/);
+  const disk = block(variablesTf, 'variable "node_disk_type"');
+  assert.match(disk, /default\s*=\s*"pd-standard"/);
+  assert.match(disk, /contains\(\["pd-standard", "hyperdisk-balanced"\]/,
+    'the validation must refuse the SSD-counted tiers, not just describe them');
+  // The sibling roots took the same position first; this pin exists so a
+  // re-default back to pd-balanced is a deliberate edit, not an omission.
+  assert.match(read('deploy', 'gcp', 'terraform-substrate-gke', 'variables.tf'),
+    /variable "disk_type"[\s\S]*?default\s*=\s*"pd-standard"/);
+});
+
 test('every pod this root creates selects and tolerates the dedicated pool', () => {
   const placement = localMap(mainTf, 'litellm_placement');
   assert.match(placement, /cloud\.google\.com\/gke-nodepool" = var\.node_pool_name/);

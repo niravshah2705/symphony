@@ -99,3 +99,8 @@ node_machine_type = "e2-standard-4"
 node_min_count    = 1
 node_max_count    = 3
 node_disk_gb      = 100
+# Keep pd-standard: the provider's own default is pd-balanced, whose boot disks
+# count against the regional SSD_TOTAL_GB quota (limit 500, ~498 spent) — that
+# headroom gap is what wedged a SURGE label replacement on 2026-12-11.
+# node_pool.tf holds the record.
+node_disk_type    = "pd-standard"

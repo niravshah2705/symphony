@@ -285,12 +285,13 @@ helm -n litellm list
 helm -n litellm history litellm 2>/dev/null | tail -5
 ```
 
-The five failures worth recognising by symptom:
+The six failures worth recognising by symptom:
 
 | Symptom | Cause | Where it is decided |
 |---|---|---|
 | `fleet-postgres` pod in `CreateContainerConfigError` | `shared-postgres-credentials` missing | §2 |
 | pod `Pending`, no events about images | node pool taint without toleration, or the pool has no nodes | `README.md` placement, §3 |
+| `Quota 'SSD_TOTAL_GB' exceeded` on an `Error waiting for updating GKE node pool …`, pool stuck mid-rollout | a pool edit schedules a SURGE node whose pd-balanced boot exceeded the regional SSD quota (no headroom: ~498 of 500 spent on running nodes and Retain PVs) | `node_disk_type` = pd-standard, `node_pool.tf` |
 | `ErrImagePull` on `litellm` | mirror step never ran, or `var.image_tag` names a tag that is not in AR | §3 |
 | migration hook fails `database "litellm" does not exist` | the db-init Job was skipped or expired before the release ran | §4, `stores.tf` |
 | proxy up, `/health/liveliness` 200, but nothing appears in FlexPrice | `FLEXPRICE_API_URL` wrong, or the callback chain lost an entry | §2, §5 |

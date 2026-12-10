@@ -3,6 +3,36 @@ provider "google" {
   region  = var.region
 }
 
+# The k8s-side providers are configured from the cluster read above, NOT from an
+# ambient kubeconfig — the velero/litellm pattern (terraform-velero/main.tf:156-170).
+# With no block here the kubernetes provider falls back to its schema default
+# host `http://localhost`, which passed locally only because the operator had
+# KUBE_CONFIG_PATH exported; the first CI run (2026-12-11) failed Phase 1a with
+# `dial tcp [::1]:80: connect: connection refused`. The gate that keeps a
+# disabled plan from needing a cluster is the same one on the data source: the
+# locals empty out, the resources are zero-count, and the provider is never
+# instantiated.
+provider "kubernetes" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+}
+
+provider "helm" {
+  kubernetes {
+    host                   = local.cluster_host
+    token                  = local.cluster_token
+    cluster_ca_certificate = local.cluster_ca
+  }
+}
+
+provider "kubectl" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+  load_config_file       = false
+}
+
 data "google_client_config" "default" {}
 
 # The cluster belongs to ../terraform-substrate-gke. Read, never managed — the
@@ -66,9 +96,24 @@ locals {
   # trust-domain row and the substrate-namespace row are each ONE edit. The `dns:///`
   # scheme is the gRPC resolver prefix the controller's substrate client needs; the
   # router and the issuer are plain https.
-  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc.${var.cluster_dns_domain}"
+  #
+  # The api, router and issuer addresses are all the SHORT `.svc` form — deliberately
+  # not the FQDN — because all three are TLS-dialed and the served certificates say
+  # so: the leaf dialed at api.ate-system:443 carries the DNS SAN `api.ate-system.svc`
+  # and no `.cluster.local` variant (read live 2026-12-11 from the handshake of the
+  # controller's own projected credential bundle). An FQDN target passes TCP and the
+  # TLS handshake only when hostname verification is off; Go verifies always, so
+  # `api.ate-system.svc.cluster.local` fails verification on every retry and presents
+  # as `substrate: dial ate-api … context deadline exceeded` on a pod whose network,
+  # certificates and ClusterTrustBundles are all healthy (observed on the first cloud
+  # install 2026-12-10/11, and again for the issuer's OIDC discovery fetch:
+  # `x509: certificate is valid for idp.ate-system.svc, not
+  # idp.ate-system.svc.cluster.local`). fleet-local's values-base.yaml:19-20 dials the
+  # short form for the same reason, and the chart's own `actorJwtIssuer` default is
+  # `https://idp.ate-system.svc` — parity here is correctness, not style.
+  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc:443"
+  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc:443"
+  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc"
 
   # --- placement -----------------------------------------------------------
   #

@@ -167,12 +167,17 @@ root names it and never declares it.
 
 ## PodSecurity and the pool
 
-`pod-security.kubernetes.io/enforce = baseline`, `audit`/`warn = restricted` — the
-posture `terraform-velero`, `terraform-litellm` and `terraform-flexprice` all take, for
-the shared reason: a pod refused by admission does not report a policy error, it
-reports a rollout that timed out, and `atomic` then rolls the release back to a
-revision nobody asked for. `restricted` is not reachable here regardless: the vendored
-`kagent-tools` subchart's worker and tool pods are not this root's to shape.
+`pod-security.kubernetes.io/enforce = privileged`, `audit`/`warn = restricted` —
+deliberately NOT the `baseline` posture `terraform-velero`, `terraform-litellm` and
+`terraform-flexprice` take, because this namespace hosts the WorkerPool's gVisor
+ate-worker pods, whose chart-rendered template needs privileged-class permissions
+(a `hostPath` volume, `NET_ADMIN`/`NET_RAW`/`SYS_ADMIN`, unconfined AppArmor and
+seccomp). Under `baseline` those pods were refused at ReplicaSet level with
+`violates PodSecurity "baseline:latest"` (observed 2026-12-10), a failure `atomic`
+never reports — the platform just has no workers, ever. `warn`/`audit = restricted`
+keep every privileged pod logged as a finding. The parity argument for the relaxation
+is fleet-local's own namespace: kind's `kagent` carries no `pod-security/*` labels at
+all, and an unlabelled namespace is exactly `privileged`.
 
 ## What this root does not do
 
@@ -212,8 +217,11 @@ revision nobody asked for. `restricted` is not reachable here regardless: the ve
   can fail a reconcile. `kagent_image_registry` is the knob, not a solution.
 - The DSNs assume plain TCP to the shared store; if that store ever requires TLS, the
   operator-minted strings in `kagent-postgres-credentials` are the edit.
-- Never applied to a real cluster from CI as of this change — see
-  `docs/KAGENT_LOCAL_TO_GKE.md` §6 for what was and was not verified.
+- Applied and converged by hand on `substrate-multitenant` 2026-12-11 (two blockers found
+  and fixed: the namespace PSA label and the FQDN substrate endpoints — see APPLY.md §8 and
+  `docs/KAGENT_LOCAL_TO_GKE.md` §6); the `kagent_reconcile` CI job went green the same day
+  (run 48668364084, plan `0 create, 0 update, 0 delete`) after two further CI-only blockers
+  were fixed — the un-declared k8s-side providers and the missing Job-completion wait (§9).
 
 ## Layout
 

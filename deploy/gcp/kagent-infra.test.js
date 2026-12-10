@@ -61,6 +61,7 @@ const litellmStores = read('deploy', 'gcp', 'terraform-litellm', 'stores.tf');
 const litellmVariables = read('deploy', 'gcp', 'terraform-litellm', 'variables.tf');
 const appVariables = read('deploy', 'gcp', 'terraform', 'variables.tf');
 const kagentNetpol = read('fleet-local', 'deploy', 'networkpolicy', 'kagent-controller.yaml');
+const localValues = read('fleet-local', 'deploy', 'kagent', 'values-base.yaml');
 const parityDoc = read('docs', 'KAGENT_LOCAL_TO_GKE.md');
 
 // The job body, cut at the next top-level key so an assertion about "what the kagent job does"
@@ -305,7 +306,10 @@ test('the namespace carries the label that admits the controller to the substrat
   // No Helm release expresses this, and `create_namespace = false` is what stops a re-render
   // from recreating the object without it.
   assert.match(namespacesTf, /"ate\.dev\/api-access" = "true"/);
-  assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/enforce"\s*=\s*"baseline"/);
+  // privileged, not the neighbours' baseline: the WorkerPool's ate-worker pods need
+  // privileged-class securityContexts (hostPath, SYS_ADMIN/NET_RAW/NET_ADMIN, unconfined
+  // apparmor/seccomp) and baseline refuses them silently and forever (namespaces.tf).
+  assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/enforce"\s*=\s*"privileged"/);
   assert.match(namespacesTf, /"pod-security\.kubernetes\.io\/audit"\s*=\s*"restricted"/);
   assert.match(namespacesTf, /"ai-fleet\.internal\/owner" = "deploy\/gcp\/terraform-kagent"/);
   assert.doesNotMatch(code(namespacesTf), /google_container_node_pool|toleration/);
@@ -313,8 +317,20 @@ test('the namespace carries the label that admits the controller to the substrat
 
 test('the substrate endpoints are composed, never hardcoded to ate-system', () => {
   assert.equal(tfDefault('substrate_namespace'), 'ate-system');
-  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}/);
-  assert.match(mainTf, /\$\{var\.cluster_dns_domain\}/);
+  // The two TLS-dialed endpoints are the SHORT `.svc` form on purpose: the served
+  // leaf at api.ate-system:443 carries exactly the DNS SAN `api.ate-system.svc`
+  // (read live 2026-12-11), and an FQDN target passes TCP but fails grpc-go's
+  // mandatory hostname verification on every retry — which presents as
+  // `dial ate-api … context deadline exceeded`, not as a certificate error.
+  // fleet-local's values-base.yaml dials the same form; this pins the parity.
+  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_router_url\s{2,}= "https:\/\/atenet-router\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_jwt_issuer\s{2,}= "https:\/\/idp\.\$\{var\.substrate_namespace\}\.svc"/);
+  // (anchored): the chart's own default issuer is the short form — an FQDN override
+  // reproduces the x509 OIDC-discovery failure of 2026-12-11.
+  assert.ok(!/substrate_jwt_issuer\s{2,}= "[^"]*svc\.\$\{var\.cluster_dns_domain\}"/.test(mainTf), 'idp issuer must not be the FQDN form');
+  assert.match(localValues, /apiEndpoint: dns:\/\/\/api\.ate-system\.svc:443/);
+  assert.match(localValues, /routerUrl: https:\/\/atenet-router\.ate-system\.svc:443/);
   assert.match(helmTf, /apiEndpoint    = local\.substrate_api_endpoint/);
   assert.match(helmTf, /routerUrl      = local\.substrate_router_url/);
   assert.match(helmTf, /actorJwtIssuer = local\.substrate_jwt_issuer/);
@@ -418,6 +434,23 @@ test('the state prefix CI uses is the one versions.tf documents', () => {
   assert.match(deploy, /-backend-config="prefix=\$KA_TF_STATE_PREFIX"/);
 });
 
+test('the k8s-side providers dial the cluster read, not an ambient kubeconfig', () => {
+  // An unconfigured kubernetes provider falls back to its schema default host
+  // http://localhost, so a runner without KUBE_CONFIG_PATH exported fails with
+  // `dial tcp [::1]:80` at the first targeted apply. That is exactly how the
+  // first kagent_reconcile run died (Phase 1a, 2026-12-11); the manual install
+  // had hidden it because the operator's shell exported KUBE_CONFIG_PATH.
+  // terraform-velero/main.tf:156-176 is the pattern this root now repeats.
+  for (const providerName of ['kubernetes', 'helm', 'kubectl']) {
+    assert.match(mainTf, new RegExp(`provider "${providerName}" [\\s\\S]*?host\\s+= local\\.cluster_host`),
+      `provider "${providerName}" is not wired to the cluster read`);
+  }
+  assert.match(mainTf, /provider "kubectl"[\s\S]*?load_config_file\s+= false/);
+  // The gate the disabled plan depends on: no k8s resource means the provider is
+  // never instantiated, so the empty-string locals are inert, not an error.
+  assert.match(mainTf, /cluster_host\s+= var\.kagent_enabled \? "https:\/\/\$\{data\.google_container_cluster\.substrate\[0\]\.endpoint\}" : ""/);
+});
+
 test('kagent_reconcile is path-filtered, ordered behind the shared Postgres, and never a schedule', () => {
   assert.match(deploy, /kagent:\s+\['deploy\/gcp\/terraform-kagent\/\*\*'/);
   const runKa = deploy.match(/run_ka=false\n\s*if ([^\n]+)/);
@@ -449,6 +482,13 @@ test('the two-phase ordering CI applies is the ordering APPLY.md documents', () 
   assert.match(job, /-target=kubernetes_namespace_v1\.kagent/);
   assert.match(job, /-target=helm_release\.kagent_crds/);
   assert.match(job, /-target=kubectl_manifest\.db_init_job/);
+  // `wait = true` does not gate on Job Complete — the provider accepts an active
+  // Job (measured on the first CI run, 2026-12-11: apply returned ~5s after
+  // create, the pod needed ~20 more, and the verdict grep failed on a healthy
+  // bootstrap). The explicit condition wait must stay before the log read.
+  assert.match(job, /kubectl -n "\$KA_NAMESPACE" wait --for=condition=complete --timeout=600s "job\/\$JOB"/);
+  assert.match(storesTf, /wait = true/);
+  assert.match(apply, /kubectl -n kagent wait --for=condition=complete --timeout=600s "job\/\$JOB"/);
   assert.match(helmTf, /depends_on = \[\n\s*helm_release\.kagent_crds,\n\s*kubectl_manifest\.db_init_job,\n\s*\]/);
   assert.match(apply, /^## 4\. /m);
 });
@@ -610,5 +650,9 @@ test('README claims match the objects the root declares', () => {
     assert.ok(resources.includes(r), `the root no longer declares ${r}`);
   }
   assert.match(readme, /`kagent_reconcile`|kagent_reconcile/);
-  assert.match(readme, /Never applied to a real cluster from CI/);
+  // The honesty row: the README must keep stating the hand-apply origin (2026-12-11),
+  // the blockers it converged through, and that the CI job has since gone green —
+  // a claim stated, not implied.
+  assert.match(readme, /Applied and converged by hand/);
+  assert.match(readme, /`kagent_reconcile` CI job went green/);
 });

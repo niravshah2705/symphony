@@ -167,7 +167,11 @@ pod that can carry it cleanly (`litellm-db-init`).
 
 `litellm-pool` is a **fifth always-on node** (`node_min_count` is validated `>= 1`
 — a pool that can scale to zero leaves the shared database nowhere to schedule,
-and FlexPrice stops with it). It is deliberately not one of the pools
+and FlexPrice stops with it). Its boot disk is `node_disk_type = "pd-standard"`,
+declared rather than defaulted: the provider's default is pd-balanced, an SSD tier
+that counts against a regional `SSD_TOTAL_GB` quota with no surge headroom, and a
+config edit to a SURGE pool that cannot schedule its spare node never applies
+(`node_pool.tf` records the 2026-12-11 failure). It is deliberately not one of the pools
 `.github/workflows/substrate-cluster-power.yml` parks at 03:00; the same test
 asserts that absence, because a parked pool holding the database takes billing
 and inference down together. To retire the pool, change `fleet.dev/dedicated` in

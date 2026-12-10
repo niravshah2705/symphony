@@ -4042,9 +4042,14 @@ jobs:
         working-directory: ${{ env.KA_TF_DIR }}
         run: |
           set -euo pipefail
-          # The Job is `wait = true`, so this step returns only once a pod succeeded or the
-          # backoffLimit is exhausted. What it does NOT return is whether the DSN check passed —
-          # a Job that exits 0 on `|| true` would look fine, so the last line is grepped here.
+          # `wait = true` on the manifest is NOT a wait for Job completion: measured
+          # on the first CI run (2026-12-11), the apply returned ~5s after the Job was
+          # created while the pod still needed ~20 more — the provider accepts an
+          # active Job as ready. So the completion is waited for here, explicitly,
+          # before the logs are read: grepping a running pod's partial output is how
+          # a healthy bootstrap reported "finished without printing". And a Job that
+          # exits 0 on `|| true` would still look fine to `wait`, so the last line is
+          # grepped regardless.
           terraform apply -input=false -auto-approve \
             -var=project_id="$PROJECT_ID" -var=region="$REGION" -var=zone="$ZONE" \
             -var=cluster_name="$CLUSTER" -var=kagent_enabled=true \
@@ -4054,8 +4059,13 @@ jobs:
           # spelled here — and `-o jsonpath='{.items[-1]…}'` is not a thing kubectl's jsonpath
           # supports, so read the list with jq and fall back to the object-name grep.
           JOB="$(kubectl -n "$KA_NAMESPACE" get job -l app.kubernetes.io/name=kagent-db-init \
-            -o json 2>/dev/null | jq -r '.items[-1].metadata.name // empty' 2>/dev/null || true)"
+            -o json 2>/dev/null | jq -r '.items[0].metadata.name // empty' 2>/dev/null || true)"
           [ -n "$JOB" ] || JOB="$(kubectl -n "$KA_NAMESPACE" get job -o name | grep db-init | tail -1 | cut -d/ -f2)"
+          if ! kubectl -n "$KA_NAMESPACE" wait --for=condition=complete --timeout=600s "job/$JOB"; then
+            kubectl -n "$KA_NAMESPACE" logs "job/$JOB" --tail=40 || true
+            echo "::error::$JOB did not reach Complete within 10 minutes. Full logs: kubectl -n $KA_NAMESPACE logs job/$JOB"
+            exit 1
+          fi
           LOGS="$(kubectl -n "$KA_NAMESPACE" logs "job/$JOB" --tail=60 2>/dev/null || true)"
           {
             echo "### kagent: database bootstrap ($JOB)"
