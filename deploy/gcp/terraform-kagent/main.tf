@@ -3,6 +3,36 @@ provider "google" {
   region  = var.region
 }
 
+# The k8s-side providers are configured from the cluster read above, NOT from an
+# ambient kubeconfig — the velero/litellm pattern (terraform-velero/main.tf:156-170).
+# With no block here the kubernetes provider falls back to its schema default
+# host `http://localhost`, which passed locally only because the operator had
+# KUBE_CONFIG_PATH exported; the first CI run (2026-12-11) failed Phase 1a with
+# `dial tcp [::1]:80: connect: connection refused`. The gate that keeps a
+# disabled plan from needing a cluster is the same one on the data source: the
+# locals empty out, the resources are zero-count, and the provider is never
+# instantiated.
+provider "kubernetes" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+}
+
+provider "helm" {
+  kubernetes {
+    host                   = local.cluster_host
+    token                  = local.cluster_token
+    cluster_ca_certificate = local.cluster_ca
+  }
+}
+
+provider "kubectl" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+  load_config_file       = false
+}
+
 data "google_client_config" "default" {}
 
 # The cluster belongs to ../terraform-substrate-gke. Read, never managed — the

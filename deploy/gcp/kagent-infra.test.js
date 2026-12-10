@@ -434,6 +434,23 @@ test('the state prefix CI uses is the one versions.tf documents', () => {
   assert.match(deploy, /-backend-config="prefix=\$KA_TF_STATE_PREFIX"/);
 });
 
+test('the k8s-side providers dial the cluster read, not an ambient kubeconfig', () => {
+  // An unconfigured kubernetes provider falls back to its schema default host
+  // http://localhost, so a runner without KUBE_CONFIG_PATH exported fails with
+  // `dial tcp [::1]:80` at the first targeted apply. That is exactly how the
+  // first kagent_reconcile run died (Phase 1a, 2026-12-11); the manual install
+  // had hidden it because the operator's shell exported KUBE_CONFIG_PATH.
+  // terraform-velero/main.tf:156-176 is the pattern this root now repeats.
+  for (const providerName of ['kubernetes', 'helm', 'kubectl']) {
+    assert.match(mainTf, new RegExp(`provider "${providerName}" [\\s\\S]*?host\\s+= local\\.cluster_host`),
+      `provider "${providerName}" is not wired to the cluster read`);
+  }
+  assert.match(mainTf, /provider "kubectl"[\s\S]*?load_config_file\s+= false/);
+  // The gate the disabled plan depends on: no k8s resource means the provider is
+  // never instantiated, so the empty-string locals are inert, not an error.
+  assert.match(mainTf, /cluster_host\s+= var\.kagent_enabled \? "https:\/\/\$\{data\.google_container_cluster\.substrate\[0\]\.endpoint\}" : ""/);
+});
+
 test('kagent_reconcile is path-filtered, ordered behind the shared Postgres, and never a schedule', () => {
   assert.match(deploy, /kagent:\s+\['deploy\/gcp\/terraform-kagent\/\*\*'/);
   const runKa = deploy.match(/run_ka=false\n\s*if ([^\n]+)/);
