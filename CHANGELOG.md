@@ -44,6 +44,28 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **`terraform-kagent` configured none of its three cluster providers, so CI applied to
+  `http://localhost`.** `versions.tf` requires `kubernetes`, `helm` and `kubectl`, but the root
+  declared only `provider "google"`; a missing block is not an error, it is a fallback to a
+  kubeconfig, and the one `gcloud container clusters get-credentials` writes in a runner
+  authenticates through an exec plugin the v2 provider cannot run. The first `kagent_reconcile` to
+  reach an apply died on `kubernetes_namespace_v1.kagent[0]` with
+  `dial tcp [::1]:80: connect: connection refused` in a job that had listed the same nodes with
+  kubectl seconds earlier. `main.tf` now builds the three from the cluster data source the way
+  `terraform-flexprice/main.tf` does, and every cluster object in the root was confirmed gated on
+  `var.kagent_enabled` so a disabled plan configures nothing. The failure stayed invisible because
+  the live state (namespace, CRD release, bootstrap Job, no `helm_release.kagent`) had been written
+  from a laptop, where the ambient kubeconfig does work.
+- **The kagent bootstrap Job created each role once per catalog row, and failed.** The existence guards
+  read `SELECT format('CREATE ROLE %I', …) FROM pg_roles WHERE NOT EXISTS (…) \gexec`, and
+  `\gexec` executes one statement per ROW it receives — so the guard returned the same `CREATE
+  ROLE` once per catalog entry (measured on the live shared store: 17 rows from the old form
+  against its 17 roles, 1 from the fixed one), the first won, and the rest died on `role "kagent_owner_user"
+  already exists` under `ON_ERROR_STOP`. Four `Error` pods preceded the fifth attempt, which
+  "succeeded" only because each failure left its roles behind for the next `NOT EXISTS` to skip.
+  The four guards now read `WHERE NOT EXISTS (…)` with no `FROM`, so a CREATE is emitted at most
+  once; `kagent-infra.test.js` pins both halves of that.
+
 - **On GKE the control plane read the substrate credential gate through a Helm release that does
   not exist, so every shared-mode org reported itself ungated.** `substratePolicy.ts` asked
   `helm get values substrate -n ate-system -o json`, which is exactly right on kind — where the
