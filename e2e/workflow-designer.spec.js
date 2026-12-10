@@ -1042,6 +1042,76 @@ test('a model catalog that cannot be read says so and retries on demand', async 
   expect(recording.apiMutations, 'recovering from a refused read writes nothing').toEqual([]);
 });
 
+/**
+ * The lane-wide model family control: the designer's first write that touches every
+ * agent step at once. What has to hold is the shape of the write, not that a write
+ * happened — a family stamped onto a gate or an environment row is dead data that still
+ * moves `nodeFingerprint` and re-applies every Agent, and a step left on a model from the
+ * family the lane just came from is an Agent CR that pins a model outside its family.
+ */
+test('one model family write retunes every agent step and leaves the rest of the lane alone', async ({ page }) => {
+  const recording = await installDesignerStubs(page, { globals: [FULL_LIFECYCLE_LANE()] });
+  await openDesigner(page);
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Environment release · example' });
+
+  const family = page.locator('#lane-model-family');
+  await expect(family).toBeEnabled();
+  // The same served vocabulary as the inspector's per-node field, including the
+  // `enabled: false` family staying off the list.
+  await expect(family.locator('option')).toHaveText([
+    'Set every step’s model family…', 'Anthropic Claude', 'Bring your own model', 'AWS Bedrock',
+  ]);
+  await expect(family).toHaveAttribute('title', 'Set the model family of all 6 agent steps in this lane.');
+
+  await family.selectOption('byok');
+  await pressSave(page);
+  await expect.poll(() => (recording.store.graphs(PRIMARY_ORG.id)
+    .find((graph) => graph.id === 'seed-environment-release') || {}).updatedAt).toBeTruthy();
+
+  const lane = () => recording.store.graphs(PRIMARY_ORG.id).find((graph) => graph.id === 'seed-environment-release');
+  const agents = () => lane().nodes.filter((node) => node.kind === 'agent');
+  expect(agents().map((node) => node.id), 'the write reaches every agent step, not the one under the cursor')
+    .toEqual(['er-intake', 'er-build', 'er-test', 'er-security', 'er-deploy', 'er-observe']);
+  for (const node of agents()) {
+    expect([node.id, node.modelFamily, node.model]).toEqual([node.id, 'byok', '']);
+  }
+  // The three execution contexts and the human gate: `normalizeNode` ignores a family on a
+  // non-agent node, so writing one would be data no renderer reads that still dirties the
+  // fingerprint and re-applies every Agent on the next materialize.
+  const others = lane().nodes.filter((node) => node.kind !== 'agent');
+  expect(others.map((node) => node.id)).toEqual(['er-dev', 'er-beta', 'er-approval', 'er-prod']);
+  for (const node of others) expect([node.id, node.modelFamily]).toEqual([node.id, undefined]);
+
+  // The canvas says what the graph now holds, and the note says what was taken away.
+  await expect(page.locator('.workflow-node-pill').filter({ hasText: 'Bring your own model' })).toHaveCount(6);
+  const note = page.locator('.workflow-family-note');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText('6 agent steps now on Bring your own model');
+  await expect(note).toContainText('model was cleared');
+  await expect(family, 'the control is an action, not lane state: a lane may hold mixed families').toHaveValue('');
+
+  // The write is the tenant's, not this tab's: a clean reload keeps the families and drops
+  // the note, which only ever explained what the previous save took away.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.workflow-page')).toBeVisible();
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Environment release · example' });
+  await expect(page.locator('.workflow-node-pill').filter({ hasText: 'Bring your own model' })).toHaveCount(6);
+  await expect(note).toBeHidden();
+
+  // The platform lane is the locked case: the same graph shape, refusing. `flush` skips
+  // a locked graph and the gateway answers `workflow_locked`, so there is nothing here
+  // for the page to do beyond not offering the write.
+  const writesBefore = recording.apiMutations.length;
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Full lifecycle - Ideation to Deploy · platform' });
+  await expect(family).toBeDisabled();
+  await expect(family).toHaveAttribute('title', /^Platform workflow: shared by every project/);
+  await expect(note).toBeHidden();
+  expect(recording.apiMutations.slice(writesBefore), 'a read of a locked lane writes nothing').toEqual([]);
+});
+
 test('organization members read the shared workflows and cannot change them for anyone', async ({ page }) => {
   const memberOrg = { ...PRIMARY_ORG, role: 'MEMBER' };
   const recording = await installDesignerStubs(page, { organizations: [memberOrg] });
@@ -1056,6 +1126,10 @@ test('organization members read the shared workflows and cannot change them for 
   await expect(page.getByRole('button', { name: 'New custom agent', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New context', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Add Requirements Agent to workflow' })).toBeDisabled();
+  // The lane-wide model family control opens a write path onto every agent step at once,
+  // so it obeys the same rule as the rest of the chrome: a member cannot retune the lane.
+  await expect(page.locator('#lane-model-family')).toBeDisabled();
+  await expect(page.locator('#lane-model-family')).toHaveAttribute('title', 'Read-only organization view. An organization admin can edit these workflows.');
 
   await selectCanvasNode(page, 'Change intake');
   const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
@@ -1600,6 +1674,10 @@ test('the locked default project refuses every edit, on its own graphs too', asy
     .selectOption({ label: 'Independent operations · example · read-only' });
   await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'false');
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  // The lane-wide model family control obeys the project lock rather than the graph's own
+  // `locked` flag, because `sync.isLocked` folds the project into every answer.
+  await expect(page.locator('#lane-model-family')).toBeDisabled();
+  await expect(page.locator('#lane-model-family')).toHaveAttribute('title', /^This project runs the locked platform workflow/);
 
   expectWorkflowReadsOnly(recording);
 });

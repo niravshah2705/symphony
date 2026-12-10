@@ -281,11 +281,14 @@ export async function renderWorkflows(view) {
   let canvasHost = null;
   let inspectorHost = null;
   let workflowSelect = null;
+  let familySelect = null;
+  let familyNote = null;
   let statusHost = null;
   let summaryHost = null;
   let saveButton = null;
   let pageSection = null;
   let lockBanner = null;
+  let familyNoteState = null;
   let scopeBadge = null;
   let projectButtons = [];
   let dirty = false;
@@ -348,6 +351,59 @@ export async function renderWorkflows(view) {
     const projectLocked = sync.isProjectLocked();
     for (const button of projectButtons) button.disabled = !orgCanEdit || projectLocked;
     if (saveButton) saveButton.disabled = !canEdit;
+    syncFamilyControl();
+    renderFamilyNote();
+  }
+
+  /**
+   * The lane-wide model family control. `canEdit` already carries the project lock
+   * (`sync.isLocked` folds `projectLocked` in) and the platform-lane lock, so the
+   * control refuses exactly the graphs the save path would refuse with
+   * `workflow_locked` — there is no force path here.
+   */
+  function syncFamilyControl() {
+    if (!familySelect) return;
+    const choices = workflowCaps.modelFamilyChoices(laneFamilies(), '');
+    const steps = laneAgentSteps(currentWorkflow());
+    const blocked = !canEdit || !steps.length || !choices.length;
+    familySelect.disabled = blocked;
+    // Rendered on every pass because the catalog read can land after this page painted,
+    // and an empty dropdown is otherwise indistinguishable from a registry with no families.
+    familySelect.replaceChildren(
+      option('', steps.length ? 'Set every step’s model family…' : 'No agent step in this lane', true),
+      ...choices.map((item) => option(item.value, item.label, false)),
+    );
+    familySelect.value = '';
+    familySelect.title = !canEdit ? readOnlyReason()
+      : !steps.length ? 'This lane has no agent step to retune.'
+        : !choices.length ? 'The model catalog could not be read, so no family can be chosen.'
+          : `Set the model family of all ${steps.length} agent step${steps.length === 1 ? '' : 's'} in this lane.`;
+  }
+
+  /** The families an operator may switch this lane to: the served registry, with an
+   * `enabled: false` family hidden — no step holds it yet, which is the case the
+   * inspector's per-node exception exists for and this control deliberately has none. */
+  function laneFamilies() {
+    const catalog = globalComponents.peek();
+    return (catalog && catalog.ok && catalog.modelFamilies) || [];
+  }
+
+  function laneAgentSteps(workflow) {
+    return ((workflow && workflow.nodes) || []).filter((node) => node.kind === 'agent');
+  }
+
+  function setFamilyNote(next) {
+    familyNoteState = next;
+    renderFamilyNote();
+  }
+
+  function renderFamilyNote() {
+    if (!familyNote) return;
+    const shown = familyNoteState && familyNoteState.workflowId === state.activeWorkflowId ? familyNoteState : null;
+    familyNote.hidden = !shown;
+    familyNote.textContent = shown
+      ? `${shown.count} agent step${shown.count === 1 ? '' : 's'} now on ${shown.label} · each step’s model was cleared, because a model from the family this lane just left would still be what the Agent CR pins. Pick the models, or leave them to inherit from the profile.`
+      : '';
   }
 
   function setSaveStatus(message, tone = '') {
@@ -723,6 +779,39 @@ export async function renderWorkflows(view) {
     const result = updateNode(currentWorkflow(), selected.id, patch);
     if (!result.ok) return toast(result.error || 'The node could not be updated.', 'err');
     acceptWorkflow(result.workflow, { inspector: redrawInspector, controls: false });
+  }
+
+  /**
+   * Retune every agent step in the lane to one model family, as one edit.
+   *
+   * Two rules this control is built around. Only `kind: 'agent'` nodes are written:
+   * `normalizeNode` reads `modelFamily` on an agent and ignores it elsewhere, while
+   * `nodeFingerprint` reads it on every node — so a family stamped onto a gate or an
+   * environment step is dead data that still re-applies that Agent on the next
+   * materialize. And each step's `model` is cleared, because the renderer writes the
+   * node's model onto the Agent CR verbatim, so a stale one would pin a model from the
+   * family the lane just left. The clearing is visible: the canvas repaints every card
+   * with an empty model and the note under the header says why.
+   */
+  function applyFamilyToLane(family) {
+    if (!canEdit) return;
+    const workflow = currentWorkflow();
+    const steps = laneAgentSteps(workflow);
+    if (!steps.length) return;
+    let next = workflow;
+    for (const node of steps) {
+      const result = updateNode(next, node.id, { modelFamily: family, model: '' });
+      if (!result.ok) {
+        toast(result.error || 'The model family could not be applied to every step.', 'err');
+        return;
+      }
+      next = result.workflow;
+    }
+    // Through the one door every other edit uses: the draft, the revision, and the
+    // If-Match put belong to workflow-sync, not to a control that wants a write.
+    if (!acceptWorkflow(next, { controls: false })) return;
+    const record = modelFamilyRecord(family);
+    setFamilyNote({ workflowId: workflow.id, count: steps.length, label: record ? record.label : family });
   }
 
   function paletteItem({ kind, id, name, description, category, custom = false }) {
@@ -1958,6 +2047,13 @@ export async function renderWorkflows(view) {
   function mount() {
     workflowSelect = el('select', { name: 'active-workflow', 'aria-label': 'Active workflow' });
     workflowSelect.addEventListener('change', () => activateWorkflow(workflowSelect.value));
+    familySelect = el('select', { id: 'lane-model-family', name: 'lane-model-family' });
+    familySelect.addEventListener('change', () => {
+      const value = familySelect.value;
+      familySelect.value = '';
+      if (value) applyFamilyToLane(value);
+    });
+    familyNote = el('p', { class: 'workflow-family-note', role: 'status', hidden: true });
     const newWorkflowButton = el('button', { type: 'button', disabled: !orgCanEdit }, 'New blank');
     newWorkflowButton.addEventListener('click', () => {
       const workflow = createWorkflow({ name: 'Untitled workflow', description: 'A new organization ADLC workflow.' });
@@ -2018,9 +2114,14 @@ export async function renderWorkflows(view) {
           ? 'One agent — Games Archagentix — builds a small browser game in the demo repository and ships a playable preview on the deepagent harness, shown read-only. Sign in to compose your own lane.'
           : 'Compose curated and custom agents, execution contexts, and human decisions. Disconnected lanes are valid independent workflows.'),
         summaryHost,
+        familyNote,
       ]),
       el('div', { class: 'workflow-toolbar' }, [
         el('div', { class: 'workflow-toolbar-group' }, [workflowSelect, newWorkflowButton, duplicateButton, resetButton, saveButton]),
+        el('div', { class: 'workflow-toolbar-group workflow-family-group' }, [
+          el('label', { for: 'lane-model-family' }, 'Family for all agent steps'),
+          familySelect,
+        ]),
         statusHost,
       ]),
     ]);
