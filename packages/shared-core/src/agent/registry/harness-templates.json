@@ -64,7 +64,7 @@
       ],
       "context": { "contextWindow": 1000000, "maxOutputTokens": 128000 },
       "engine": { "expected": "claude", "mapped": true },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "claude-code is one of the two HARNESS_ENGINES entries, so the Harness CR names the claude engine directly rather than falling back to the generic one.",
         "The anthropic block carries baseUrl only: the chart renders no apiFormat and no defaultHeaders for Anthropic because the claude harness rejects both.",
@@ -129,7 +129,7 @@
       ],
       "context": { "contextWindow": 372000, "maxOutputTokens": 128000 },
       "engine": { "expected": "codex", "mapped": true },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "apiFormat:responses is mandatory for the codex harness — the chart's own comment says codex rejects every other openAI setting beyond baseUrl, and its runtime never calls /v1/chat/completions.",
         "renderRuntimeCrss emits openAI.baseUrl only, so the CR preview will report apiFormat as intent the rendered body does not carry. That gap is deliberate: changing the renderer here would rewrite every materialized ModelConfig in every tenant namespace."
@@ -192,7 +192,7 @@
       ],
       "context": { "contextWindow": 131072, "maxOutputTokens": 16384 },
       "engine": { "expected": "codex", "mapped": true },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "The model id is the LiteLLM alias deploy/kagent/ecc-plugin/patch-litellm-sarvam.sh writes into the proxy's model_list, not a Sarvam vendor id: nothing on the ModelConfig path runs LiteLLM's prefix resolver.",
         "That script is the prerequisite. It mounts SARVAM_KEY, proves the key authenticates AND has credit with one tiny upstream call, and only then adds the alias — a dead key written into the router config produces a 500 at the agent that hides whether the shape was ever right.",
@@ -252,7 +252,7 @@
       "plugins": [],
       "context": { "contextWindow": 1048576, "maxOutputTokens": 65536 },
       "engine": { "expected": "byo", "mapped": false },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "gemini-cli has no HARNESS_ENGINES entry, so the Harness CR renders the generic kagent engine. The object still applies — this is reported as unmapped rather than failed, because a caller who shows the field a value that silently runs something else has to say so.",
         "A byo engine would be the honest CRD value, but it is only valid with a pinned spec.workload.image and renderRuntimeCrss emits no workload block, so naming it here would produce a Harness kagent rejects."
@@ -319,7 +319,7 @@
       "plugins": [],
       "context": { "contextWindow": 200000, "maxOutputTokens": 32768 },
       "engine": { "expected": "byo", "mapped": false },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "Qoder is the one harness that does NOT dial the tenant LiteLLM: it dials its own vendor, so the ModelConfig carries Qoder's baseUrl and the EgressPolicy substitutes QODER_API_KEY outside the sandbox. The agent only ever holds a placeholder.",
         "The two exact origins carry the substituted credential and the wildcard grants the model hosts without one — kagent rejects a wildcard that carries authentication, so authentication is per-destination rather than per-policy.",
@@ -378,7 +378,7 @@
       "plugins": [],
       "context": { "contextWindow": 131072, "maxOutputTokens": 32768 },
       "engine": { "expected": "byo", "mapped": false },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "No sovereign origin, because the byok family has none: the endpoint the operator picks decides residency. docs/litellm/harness_bindings.json records this runtime's primary model as qwencloud/qwen-coder with a CHINA model origin, and its own note says qwencloud is the international endpoint while dashscope is the CN one — a single origin here would make the filter lie.",
         "The model here is the byok family's recommended preset so the designer's Model dropdown can actually offer it; the documented primary is qwencloud/qwen-coder.",
@@ -437,7 +437,7 @@
       "plugins": [],
       "context": { "contextWindow": 131072, "maxOutputTokens": 32768 },
       "engine": { "expected": "byo", "mapped": false },
-      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "crKinds": ["Harness", "ModelConfig", "Agent"],
       "notes": [
         "No sovereign origin: harness_bindings.json records opencode's origin as \"CHINA (model origin; CLI is US/Spain)\" — the model and the tool are not from the same place, and the endpoint the operator picks decides where the data actually goes.",
         "opencode has no HARNESS_ENGINES entry, so the Harness CR renders the generic kagent engine and is reported unmapped."

@@ -144,6 +144,9 @@ function reloadWorkspace() {
 const routes = Object.freeze({
   agent: route(() => import('./views/agent.js'), 'renderAgent', ['/styles/immersive.css']),
   workflows: route(() => import('./views/workflows.js'), 'renderWorkflows', ['/styles/workflows.css']),
+  // The read-only harness catalog: same canvas module, same stylesheet, plus the origin filter
+  // and the rendered CRDs of its own page.
+  harness: route(() => import('./views/harness.js'), 'renderHarness', ['/styles/workflows.css', '/styles/harness.css']),
   'agent-jobs': route(() => import('./views/agent-jobs.js'), 'renderAgentJobs', ['/styles/operations.css']),
   calls: route(() => import('./views/calls.js'), 'renderCalls', ['/styles/immersive.css']),
   actors: route(() => import('./views/actors.js'), 'renderActors', ['/styles/operations.css']),
@@ -179,6 +182,7 @@ const AUTHENTICATION_INDEPENDENT_ROUTES = new Set(['privacy', 'terms', 'refund',
 const routeMeta = {
   agent: { titleKey: 'agentWorkspace', eyebrowKey: 'workspace' },
   workflows: { titleKey: 'workflows', eyebrowKey: 'workspace' },
+  harness: { titleKey: 'harness', eyebrowKey: 'workspace' },
   'agent-jobs': { titleKey: 'agentJobs', eyebrowKey: 'workspace' },
   calls: { titleKey: 'callRecorder', eyebrowKey: 'workspace' },
   actors: { titleKey: 'actors', eyebrowKey: 'workspace' },
