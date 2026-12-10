@@ -22,6 +22,7 @@ const materialize = require('@software-factory/shared-core/workflow/materialize'
 const runs = require('@software-factory/shared-core/workflow/runs');
 const { PERSONAS, personaAllowsCategory } = require('@software-factory/shared-core/workflow/model');
 const { globalCatalog } = require('@software-factory/shared-core/agent/global-catalog');
+const { harnessTemplate } = require('@software-factory/shared-core/agent/harness-templates');
 const { CONFIG } = require('@software-factory/shared-core/config');
 const events = require('@software-factory/shared-core/messaging/events');
 const log = require('@software-factory/shared-core/logger');
@@ -406,6 +407,53 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
     res.set('Cache-Control', 'no-store').json(globalCatalog());
   }));
 
+  // The CRs one pre-stored harness template would actually produce, as bodies.
+  //
+  // It takes no graph at all: a shipped template is already normalised
+  // server-side, so accepting an arbitrary graph here would be a new trust
+  // surface for a route whose whole job is to render what the platform stores.
+  // Read-only by construction — it renders and compares, and never applies.
+  router.post('/harness-templates/:templateId/cr-preview', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const template = harnessTemplate(cleanContextId(String(req.params.templateId || '')));
+    if (!template) return res.status(404).json({ error: 'Harness template was not found.', code: 'template_not_found' });
+    const body = bodyOf(req);
+    const outcome = materialize.crPreview({
+      graph: { id: template.id, name: template.label, nodes: [template.node] },
+      projectId: ctx.projectId,
+      organizationId: requestContext(req).organizationId,
+      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      client: kagentClient(kagentAdapter) || undefined,
+      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+      // The graph is hypothetical, so no project binding describes these objects
+      // and comparing one would invent a drift verdict out of synthetic names.
+      compareDrift: false,
+      intent: {
+        id: template.id,
+        harness: template.harness,
+        modelConfig: template.modelConfig,
+        egress: template.egress,
+        materializable: template.materializable,
+      },
+    });
+    return res.set('Cache-Control', 'no-store').json({
+      ...outcome,
+      template: {
+        id: template.id,
+        harness: template.harness,
+        label: template.label,
+        summary: template.summary,
+        sovereign: template.sovereign,
+        modelFamily: template.modelFamily,
+        model: template.model,
+        materializable: template.materializable,
+        crKinds: template.crKinds,
+        engine: template.engine,
+        notes: template.notes,
+      },
+    });
+  }));
+
   router.get('/kagent/capabilities', asyncHandler(async (req, res) => {
     if (!kagentAdapter || !kagentAdapter.enabled || !kagentAdapter.enabled()) {
       // Every key the enabled branch can return, empty. A browser that reads
@@ -584,6 +632,32 @@ function createWorkflowsRouter({ kagentAdapter = null, substrateAdapter = null, 
       client: client || undefined,
       ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
       capabilities,
+    });
+    return res.set('Cache-Control', 'no-store').json(outcome);
+  }));
+
+  // The same rendering, with the bodies. Preflight answers "what would this
+  // write" in names; this answers it in YAML, and adds whether each node has
+  // changed since the last write — the question a name-only report cannot
+  // answer. Side-effect free in the same way: it renders and compares, and never
+  // applies nor touches the binding.
+  router.post('/:id/cr-preview', asyncHandler(async (req, res) => {
+    const ctx = callerContext(req);
+    const client = kagentClient(kagentAdapter);
+    const graph = wfStore.getEffectiveWorkflow(workflowId(req), {
+      projectId: ctx.projectId,
+      isDefaultProject: ctx.isDefaultProject,
+    });
+    if (!graph) return res.status(404).json({ error: 'Workflow was not found.' });
+    const body = bodyOf(req);
+    const outcome = materialize.crPreview({
+      graph,
+      projectId: ctx.projectId,
+      organizationId: requestContext(req).organizationId,
+      ...(cleanContextId(String(body.namespace || '')) ? { namespace: cleanContextId(String(body.namespace || '')) } : {}),
+      client: client || undefined,
+      ...(cleanContextId(String(body.workerPool || '')) ? { workerPool: cleanContextId(String(body.workerPool || '')) } : {}),
+      binding: wfStore.getWorkflowBinding(ctx.projectId),
     });
     return res.set('Cache-Control', 'no-store').json(outcome);
   }));

@@ -1,0 +1,551 @@
+{
+  "schemaVersion": 1,
+  "note": "Pre-stored harness templates: one per harness the Workflow designer can select, each bundling exactly one model family plus the ModelConfig, egress, tools, plugins and context budget that configuration implies. This is the source of truth the Harness page renders and the CR preview renders from; it is platform-global and read-only, so it lives beside the other registries rather than in a tenant store. `modelFamily`/`model`/`modelConfig`/`egress`/`tools`/`plugins`/`context` are declared here and the loader composes the workflow node's kagentSpec FROM them, so the card and the node can never disagree. `sovereign` is not free text: it must equal the model family's own origin, and a byok template carries none because its endpoint decides residency. A template with materializable:false has no runtime image and therefore no CR at all — its node is backend:substrate so renderWorkflowCrs skips it structurally rather than fabricating an Agent a preview might forget to suppress.",
+  "knownGaps": [
+    {
+      "harness": "deepseek",
+      "reason": "deepseek ships a runtime image (go/harness/runtime-images.csv), a harness-catalog row, a plugin matrix column and a harness_bindings origin of CHINA — but it is absent from HARNESS_OPTIONS, so the designer cannot select it and no template can key on it. Adding it is a change to the Workflow designer's vocabulary, not to this store, so it is recorded here rather than guessed at."
+    }
+  ],
+  "templates": [
+    {
+      "id": "claude-code",
+      "harness": "claude-code",
+      "label": "Claude Code",
+      "summary": "Anthropic's Claude Code CLI on the claude engine, reaching Claude through the tenant's LiteLLM.",
+      "sovereign": "usa",
+      "modelFamily": "anthropic",
+      "model": "claude-sonnet-5",
+      "materializable": true,
+      "node": {
+        "id": "claude-code",
+        "kind": "agent",
+        "refId": "planning",
+        "name": "Claude Code",
+        "description": "Plans and sequences implementation work with Claude Sonnet 5.",
+        "backend": "kagent",
+        "harness": "claude-code",
+        "modelFamily": "anthropic",
+        "model": "claude-sonnet-5",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": {
+        "name": "claude-sonnet-5",
+        "provider": "Anthropic",
+        "model": "claude-sonnet-5",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [
+        {
+          "source": { "oci": "ghcr.io/niravshah2705/symphony/ecc-plugin@sha256:4c2aebe2b9cdc5bf3411f879105b637c93c34681c60a9bb332fbe2511b2a51ef" },
+          "skills": []
+        }
+      ],
+      "context": { "contextWindow": 1000000, "maxOutputTokens": 128000 },
+      "engine": { "expected": "claude", "mapped": true },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "claude-code is one of the two HARNESS_ENGINES entries, so the Harness CR names the claude engine directly rather than falling back to the generic one.",
+        "The anthropic block carries baseUrl only: the chart renders no apiFormat and no defaultHeaders for Anthropic because the claude harness rejects both.",
+        "The baseUrl has no /v1 suffix — the Anthropic SDK appends /v1/messages itself.",
+        "The ECC plugin ships a claude manifest (deploy/kagent/ecc-plugin/ecc-claude.yaml), which is why it is attached here and not to the byo-engine templates."
+      ]
+    },
+    {
+      "id": "codex",
+      "harness": "codex",
+      "label": "Codex",
+      "summary": "OpenAI's Codex CLI on the codex engine, posting to the Responses API through the tenant's LiteLLM.",
+      "sovereign": "usa",
+      "modelFamily": "openai",
+      "model": "gpt-5.6-sol",
+      "materializable": true,
+      "node": {
+        "id": "codex",
+        "kind": "agent",
+        "refId": "coding",
+        "name": "Codex",
+        "description": "Implements an approved change in an isolated development workspace.",
+        "backend": "kagent",
+        "harness": "codex",
+        "modelFamily": "openai",
+        "model": "gpt-5.6-sol",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": ["github"]
+      },
+      "modelConfig": {
+        "name": "gpt-5-6-sol",
+        "provider": "OpenAI",
+        "model": "gpt-5.6-sol",
+        "apiFormat": "responses",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000/v1",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [
+        {
+          "source": { "oci": "ghcr.io/niravshah2705/symphony/ecc-plugin@sha256:4c2aebe2b9cdc5bf3411f879105b637c93c34681c60a9bb332fbe2511b2a51ef" },
+          "skills": []
+        }
+      ],
+      "context": { "contextWindow": 372000, "maxOutputTokens": 128000 },
+      "engine": { "expected": "codex", "mapped": true },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "apiFormat:responses is mandatory for the codex harness — the chart's own comment says codex rejects every other openAI setting beyond baseUrl, and its runtime never calls /v1/chat/completions.",
+        "renderRuntimeCrss emits openAI.baseUrl only, so the CR preview will report apiFormat as intent the rendered body does not carry. That gap is deliberate: changing the renderer here would rewrite every materialized ModelConfig in every tenant namespace."
+      ]
+    },
+    {
+      "id": "codex-sarvam",
+      "harness": "codex",
+      "label": "Codex on Sarvam",
+      "summary": "The codex engine routed to Sarvam instead of OpenAI — the India-resident configuration, on the same Responses wire format.",
+      "sovereign": "india",
+      "modelFamily": "sarvam",
+      "model": "sarvam-105b",
+      "materializable": true,
+      "node": {
+        "id": "codex-sarvam",
+        "kind": "agent",
+        "refId": "coding",
+        "name": "Codex on Sarvam",
+        "description": "Implements an approved change with Sarvam 105B, keeping the run's data in India.",
+        "backend": "kagent",
+        "harness": "codex",
+        "modelFamily": "sarvam",
+        "model": "sarvam-105b",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": ["github"]
+      },
+      "modelConfig": {
+        "name": "sarvam-105b",
+        "provider": "OpenAI",
+        "model": "sarvam-105b",
+        "apiFormat": "responses",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000/v1",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [
+        {
+          "source": { "oci": "ghcr.io/niravshah2705/symphony/ecc-plugin@sha256:4c2aebe2b9cdc5bf3411f879105b637c93c34681c60a9bb332fbe2511b2a51ef" },
+          "skills": []
+        }
+      ],
+      "context": { "contextWindow": 131072, "maxOutputTokens": 16384 },
+      "engine": { "expected": "codex", "mapped": true },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "The model id is the LiteLLM alias deploy/kagent/ecc-plugin/patch-litellm-sarvam.sh writes into the proxy's model_list, not a Sarvam vendor id: nothing on the ModelConfig path runs LiteLLM's prefix resolver.",
+        "That script is the prerequisite. It mounts SARVAM_KEY, proves the key authenticates AND has credit with one tiny upstream call, and only then adds the alias — a dead key written into the router config produces a 500 at the agent that hides whether the shape was ever right.",
+        "It probes /v1/responses rather than /v1/chat/completions because the codex harness is contracted to the responses wire format; a Sarvam route that only answers chat.completions still has to be reachable that way through the proxy.",
+        "The context budget is the route's CONTEXT_INPUT/CONTEXT_OUTPUT, not Sarvam's advertised window."
+      ]
+    },
+    {
+      "id": "gemini-cli",
+      "harness": "gemini-cli",
+      "label": "Gemini CLI",
+      "summary": "Google's Gemini CLI, reached through the tenant's LiteLLM on the generic kagent engine.",
+      "sovereign": "usa",
+      "modelFamily": "gemini",
+      "model": "gemini-2.5-pro",
+      "materializable": true,
+      "node": {
+        "id": "gemini-cli",
+        "kind": "agent",
+        "refId": "ideation",
+        "name": "Gemini CLI",
+        "description": "Explores problem spaces and drafts candidate directions for the Specs gate.",
+        "backend": "kagent",
+        "harness": "gemini-cli",
+        "modelFamily": "gemini",
+        "model": "gemini-2.5-pro",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": {
+        "name": "gemini-2-5-pro",
+        "provider": "OpenAI",
+        "model": "gemini-2.5-pro",
+        "apiFormat": "chatCompletions",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000/v1",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [],
+      "context": { "contextWindow": 1048576, "maxOutputTokens": 65536 },
+      "engine": { "expected": "byo", "mapped": false },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "gemini-cli has no HARNESS_ENGINES entry, so the Harness CR renders the generic kagent engine. The object still applies — this is reported as unmapped rather than failed, because a caller who shows the field a value that silently runs something else has to say so.",
+        "A byo engine would be the honest CRD value, but it is only valid with a pinned spec.workload.image and renderRuntimeCrss emits no workload block, so naming it here would produce a Harness kagent rejects."
+      ]
+    },
+    {
+      "id": "qoder",
+      "harness": "qoder",
+      "label": "Qoder",
+      "summary": "The Qoder harness dialling its own vendor, with the credential substituted at the egress gateway rather than held by the agent.",
+      "sovereign": "china",
+      "modelFamily": "qoder",
+      "model": "auto",
+      "materializable": true,
+      "node": {
+        "id": "qoder",
+        "kind": "agent",
+        "refId": "coding",
+        "name": "Qoder",
+        "description": "Implements an approved change with Qoder's server-selected model tier.",
+        "backend": "kagent",
+        "harness": "qoder",
+        "modelFamily": "qoder",
+        "model": "auto",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": ["github"]
+      },
+      "modelConfig": {
+        "name": "qoder-auto",
+        "provider": "OpenAI",
+        "model": "auto",
+        "apiFormat": "chatCompletions",
+        "baseUrl": "https://openapi.qoder.sh",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "QODER_API_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "qoder",
+          "destinations": [
+            {
+              "origin": "https://openapi.qoder.sh",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "QODER_API_KEY" }
+              }
+            },
+            {
+              "origin": "https://center.qoder.sh",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "QODER_API_KEY" }
+              }
+            },
+            { "origin": "https://*.qoder.sh" }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [],
+      "context": { "contextWindow": 200000, "maxOutputTokens": 32768 },
+      "engine": { "expected": "byo", "mapped": false },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "Qoder is the one harness that does NOT dial the tenant LiteLLM: it dials its own vendor, so the ModelConfig carries Qoder's baseUrl and the EgressPolicy substitutes QODER_API_KEY outside the sandbox. The agent only ever holds a placeholder.",
+        "The two exact origins carry the substituted credential and the wildcard grants the model hosts without one — kagent rejects a wildcard that carries authentication, so authentication is per-destination rather than per-policy.",
+        "The model id is a Qoder tier, not a LiteLLM alias; qodercli owns sampling and reasoning, so the preset exposes no temperature and no reasoning adapter."
+      ]
+    },
+    {
+      "id": "deepagent",
+      "harness": "deepagent",
+      "label": "Deep Agent",
+      "summary": "The platform's own deep-agent runtime, on an operator-supplied model.",
+      "sovereign": null,
+      "modelFamily": "byok",
+      "model": "meta-llama/Llama-3.3-70B-Instruct",
+      "materializable": true,
+      "node": {
+        "id": "deepagent",
+        "kind": "agent",
+        "refId": "ideation",
+        "name": "Deep Agent",
+        "description": "Explores problem spaces and drafts candidate directions on a bring-your-own model.",
+        "backend": "kagent",
+        "harness": "deepagent",
+        "modelFamily": "byok",
+        "model": "meta-llama/Llama-3.3-70B-Instruct",
+        "taskTier": "complex",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": {
+        "name": "llama-3-3-70b",
+        "provider": "OpenAI",
+        "model": "meta-llama/Llama-3.3-70B-Instruct",
+        "apiFormat": "chatCompletions",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000/v1",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [],
+      "context": { "contextWindow": 131072, "maxOutputTokens": 32768 },
+      "engine": { "expected": "byo", "mapped": false },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "No sovereign origin, because the byok family has none: the endpoint the operator picks decides residency. docs/litellm/harness_bindings.json records this runtime's primary model as qwencloud/qwen-coder with a CHINA model origin, and its own note says qwencloud is the international endpoint while dashscope is the CN one — a single origin here would make the filter lie.",
+        "The model here is the byok family's recommended preset so the designer's Model dropdown can actually offer it; the documented primary is qwencloud/qwen-coder.",
+        "deepagent has no HARNESS_ENGINES entry, so the Harness CR renders the generic kagent engine and is reported unmapped."
+      ]
+    },
+    {
+      "id": "opencode",
+      "harness": "opencode",
+      "label": "OpenCode",
+      "summary": "The OpenCode CLI on an operator-supplied Qwen coder model.",
+      "sovereign": null,
+      "modelFamily": "byok",
+      "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+      "materializable": true,
+      "node": {
+        "id": "opencode",
+        "kind": "agent",
+        "refId": "testing",
+        "name": "OpenCode",
+        "description": "Exercises functional, integration and regression expectations on an open-weight coder model.",
+        "backend": "kagent",
+        "harness": "opencode",
+        "modelFamily": "byok",
+        "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "taskTier": "medium",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": {
+        "name": "qwen2-5-coder-32b",
+        "provider": "OpenAI",
+        "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "apiFormat": "chatCompletions",
+        "baseUrl": "http://litellm.litellm.svc.cluster.local:4000/v1",
+        "apiKeySecret": "secrets-litellm",
+        "apiKeySecretKey": "LITELLM_MASTER_KEY",
+        "stream": true
+      },
+      "egress": [
+        {
+          "name": "litellm",
+          "destinations": [
+            {
+              "origin": "http://litellm.litellm.svc.cluster.local:4000",
+              "authentication": {
+                "header": "authorization",
+                "prefix": "Bearer ",
+                "secretKeyRef": { "name": "secrets-litellm", "key": "LITELLM_MASTER_KEY" }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [{ "kind": "mcp", "server": "webfetch", "tools": [] }],
+      "plugins": [],
+      "context": { "contextWindow": 131072, "maxOutputTokens": 32768 },
+      "engine": { "expected": "byo", "mapped": false },
+      "crKinds": ["Harness", "ModelConfig", "ConfigMap", "Agent"],
+      "notes": [
+        "No sovereign origin: harness_bindings.json records opencode's origin as \"CHINA (model origin; CLI is US/Spain)\" — the model and the tool are not from the same place, and the endpoint the operator picks decides where the data actually goes.",
+        "opencode has no HARNESS_ENGINES entry, so the Harness CR renders the generic kagent engine and is reported unmapped."
+      ]
+    },
+    {
+      "id": "openspec",
+      "harness": "openspec",
+      "label": "OpenSpec",
+      "summary": "A specification authoring harness with no kagent runtime behind it.",
+      "sovereign": null,
+      "modelFamily": "",
+      "model": "",
+      "materializable": false,
+      "node": {
+        "id": "openspec",
+        "kind": "agent",
+        "refId": "planning",
+        "name": "OpenSpec",
+        "description": "Authors and maintains specifications. No kagent runtime exists for this harness.",
+        "backend": "substrate",
+        "harness": "openspec",
+        "modelFamily": "",
+        "model": "",
+        "taskTier": "medium",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": null,
+      "egress": [],
+      "tools": [],
+      "plugins": [],
+      "context": null,
+      "engine": { "expected": null, "mapped": false },
+      "crKinds": [],
+      "notes": [
+        "openspec has no runtime image in go/harness/runtime-images.csv, no harness-catalog row, no HarnessRuntime and therefore no CR. The node is backend:substrate so renderWorkflowCrs skips it structurally — the preview must say \"this harness has no kagent CR\" rather than fabricate an Agent.",
+        "It is still offered in the designer because HARNESS_OPTIONS lists it; this template is what tells an operator that selecting it buys no cluster objects."
+      ]
+    },
+    {
+      "id": "github-actions",
+      "harness": "github-actions",
+      "label": "GitHub Actions",
+      "summary": "A CI runner, not an agent runtime — there is no kagent CR to render.",
+      "sovereign": null,
+      "modelFamily": "",
+      "model": "",
+      "materializable": false,
+      "node": {
+        "id": "github-actions",
+        "kind": "agent",
+        "refId": "deployment",
+        "name": "GitHub Actions",
+        "description": "Runs a CI/CD workflow. No kagent runtime exists for this harness.",
+        "backend": "substrate",
+        "harness": "github-actions",
+        "modelFamily": "",
+        "model": "",
+        "taskTier": "medium",
+        "systemPrompt": "",
+        "connectors": ["github"]
+      },
+      "modelConfig": null,
+      "egress": [],
+      "tools": [],
+      "plugins": [],
+      "context": null,
+      "engine": { "expected": null, "mapped": false },
+      "crKinds": [],
+      "notes": [
+        "github-actions has no runtime image, no harness-catalog row and no HarnessRuntime. A workflow that needs a CI run is an environment or gate step, not an Agent — this template exists so the Harness page can say so instead of silently omitting the row."
+      ]
+    },
+    {
+      "id": "otel",
+      "harness": "otel",
+      "label": "OpenTelemetry",
+      "summary": "A telemetry pipeline, not an agent runtime — it appears in HARNESS_OPTIONS but names an EgressPolicy.",
+      "sovereign": null,
+      "modelFamily": "",
+      "model": "",
+      "materializable": false,
+      "node": {
+        "id": "otel",
+        "kind": "agent",
+        "refId": "monitoring",
+        "name": "OpenTelemetry",
+        "description": "Emits and collects telemetry. No kagent runtime exists for this harness.",
+        "backend": "substrate",
+        "harness": "otel",
+        "modelFamily": "",
+        "model": "",
+        "taskTier": "easy",
+        "systemPrompt": "",
+        "connectors": []
+      },
+      "modelConfig": null,
+      "egress": [],
+      "tools": [],
+      "plugins": [],
+      "context": null,
+      "engine": { "expected": null, "mapped": false },
+      "crKinds": [],
+      "notes": [
+        "otel is listed in HARNESS_OPTIONS but names an EgressPolicy in the tenant values, not a runtime: there is no image, no catalog row and no HarnessRuntime behind it. Selecting it produces no cluster objects.",
+        "The monitoring this implies is already covered by the observability Agent profile and the EgressPolicy of the same name."
+      ]
+    }
+  ]
+}

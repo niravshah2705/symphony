@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "note": "Model families the ADLC workflow designer offers. This file is the source of truth: the gateway serves it through GET /api/workflows/catalog (modelFamilies), the designer populates Model family from it and filters the Model list by each family's providers, and the graph validator accepts exactly these ids (an unknown-but-well-formed id survives a save so removing a row never rewrites stored graphs). Add a row to add a family; set enabled:false to hide one from new selections. Every provider in agent/llm-presets.json must appear in exactly one family's providers (pinned by registry/model-families.test.js), except a provider listed in unassignedProviders below.",
+  "note": "Model families the ADLC workflow designer offers. This file is the source of truth: the gateway serves it through GET /api/workflows/catalog (modelFamilies), the designer populates Model family from it and filters the Model list by each family's providers, and the graph validator accepts exactly these ids (an unknown-but-well-formed id survives a save so removing a row never rewrites stored graphs). Add a row to add a family; set enabled:false to hide one from new selections. Every provider in agent/llm-presets.json must appear in exactly one family's providers (pinned by registry/model-families.test.js), except a provider listed in unassignedProviders below. `sovereign` is the data-residency origin an operator filters on (usa | eu | china | india); `litellmProviders` names the keys this family's models are reached under in registry/sovereign-providers.json, which is what the drift gate joins on to prove the hand-edited `sovereign` still matches the catalogue. A family whose models have no single origin (byok) carries neither.",
   "unassignedProviders": [],
   "families": [
     {
@@ -8,6 +8,8 @@
       "label": "Anthropic Claude",
       "icon": "anthropic",
       "providers": ["claude"],
+      "litellmProviders": ["anthropic"],
+      "sovereign": "usa",
       "order": 10
     },
     {
@@ -15,6 +17,8 @@
       "label": "OpenAI",
       "icon": "openai",
       "providers": ["codex"],
+      "litellmProviders": ["openai"],
+      "sovereign": "usa",
       "order": 20
     },
     {
@@ -22,6 +26,8 @@
       "label": "AWS Bedrock",
       "icon": "graph",
       "providers": [],
+      "litellmProviders": ["bedrock"],
+      "sovereign": "usa",
       "order": 30
     },
     {
@@ -29,6 +35,8 @@
       "label": "Google Vertex AI",
       "icon": "chart",
       "providers": [],
+      "litellmProviders": ["vertex_ai"],
+      "sovereign": "usa",
       "order": 40
     },
     {
@@ -36,6 +44,8 @@
       "label": "Google Gemini",
       "icon": "gemini",
       "providers": ["antigravity"],
+      "litellmProviders": ["gemini"],
+      "sovereign": "usa",
       "order": 50
     },
     {
@@ -43,6 +53,8 @@
       "label": "Qoder",
       "icon": "byom",
       "providers": ["qoder"],
+      "litellmProviders": ["qwencloud"],
+      "sovereign": "china",
       "order": 60
     },
     {
@@ -51,6 +63,15 @@
       "icon": "byom",
       "providers": ["huggingface"],
       "order": 70
+    },
+    {
+      "id": "sarvam",
+      "label": "Sarvam",
+      "icon": "sarvam",
+      "providers": ["sarvam"],
+      "litellmProviders": ["sarvam"],
+      "sovereign": "india",
+      "order": 80
     }
   ]
 }
