@@ -13,6 +13,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -53,6 +54,9 @@ const nodepoolWorkflow = read('.github', 'workflows', 'flexprice-nodepools.yml')
 const cleanupScript = read('deploy', 'gcp', 'flexprice-cleanup.sh');
 const recreateScript = read('deploy', 'gcp', 'flexprice-recreate.sh');
 const nodePoolTf = readTf('node_pool.tf');
+const valuesText = read('deploy', 'gcp', 'terraform-flexprice', 'values', 'base.yaml');
+const readmeText = read('deploy', 'gcp', 'terraform-flexprice', 'README.md');
+const seedScript = read('fleet-gcp', 'scripts', 'setup', 's08-flexprice-seed.sh');
 
 // --- The gate that keeps this off the money path ------------------------------
 
@@ -568,6 +572,62 @@ test('four owned secret containers plus one shared, no versions, no material in 
 test('the API key map is pointed at the seeded tenant, in docs and in CI', () => {  const TENANT = '00000000-0000-0000-0000-000000000000';
   assert.match(read('deploy', 'gcp', 'terraform-flexprice', 'APPLY.md'), new RegExp(TENANT));
   assert.match(workflow, new RegExp(TENANT), 'CI must refuse a key map that names no existing tenant');
+});
+
+test('flexprice-api-key-keys is keyed by sha256(raw key) in the seed, the chart and CI', () => {
+  const TENANT_ID = '00000000-0000-0000-0000-000000000000';
+  // A map keyed by tenant id authenticates nothing: the server hashes the incoming x-api-key
+  // and looks the digest up, so a perfectly healthy stack answers 401 to every meter write.
+  // This shipped until these assertions existed, and the tenant-literal grep above passed it.
+  assert.match(seedScript, /shasum -a 256/, 'the seed stopped hashing the key it is mapping, so the API would look up a digest and find nothing');
+  assert.match(seedScript, /tenant_id\\": \\"\$TENANT/, 'the seeded entry no longer carries the tenant id the server reads back');
+  assert.match(seedScript, /is_active\\": true/, 'a seeded key that is not active authenticates nothing');
+
+  // The chart documents the same map, and points at the section that explains it.
+  assert.match(valuesText, /sha256\(raw key\) -> \{tenant_id, user_id, name, is_active\}/,
+    'the values comment no longer describes the shape the seed produces');
+  assert.match(readmeText, /# Where the keys come from/, 'the section the values comment points at is gone');
+
+  // CI: the assertion is a shape check, not a grep for one tenant literal.
+  const gate = /jq -e '(.+?)' "\$DIR\/api-key-keys"/.exec(workflow);
+  assert.ok(gate, 'the seed job no longer asserts the api-key-keys shape');
+  assert.match(gate[1], /\^\[0-9a-f\]\{64\}\$/, 'the CI shape check no longer requires 64-hex keys, so a tenant-id-keyed map passes again');
+  assert.match(gate[1], /is_active == true/, 'CI stopped requiring an active key');
+
+  // Prove the filter with the data: what the seed now produces passes, and the shape that
+  // shipped by mistake is refused.
+  const rawKey = 'fk-0123456789abcdef0123456789abcdef';
+  const digest = crypto.createHash('sha256').update(rawKey).digest('hex');
+  assert.equal(digest.length, 64, 'the recipe assumes sha256 renders as 64 hex characters');
+  const good = JSON.stringify({ [digest]: { tenant_id: TENANT_ID, user_id: TENANT_ID, name: 'fleet-ingest', is_active: true } });
+  const wrong = JSON.stringify({ [TENANT_ID]: rawKey });
+
+  let jq = null;
+  try {
+    execFileSync('jq', ['--version'], { stdio: 'ignore' });
+    jq = true;
+  } catch {
+    jq = false;
+  }
+  if (!jq) {
+    // A pattern-only fallback: weaker, but the invariant above is the one a future edit breaks.
+    const keyPattern = /\^\[0-9a-f\]\{64\}\$/;
+    assert.ok(keyPattern.test(Object.keys(JSON.parse(good))[0]), 'the seeded key does not match the CI pattern');
+    assert.ok(!keyPattern.test(Object.keys(JSON.parse(wrong))[0]), 'the old shape would still satisfy the CI pattern');
+    return;
+  }
+  const run = (doc) => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'api-key-keys-')), 'doc.json');
+    fs.writeFileSync(file, doc);
+    try {
+      execFileSync('jq', ['-e', gate[1], file], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.equal(run(good), true, 'the seed recipe produces a document CI rejects — the two derivations disagree');
+  assert.equal(run(wrong), false, 'CI accepts the tenant-id-keyed shape that authenticates nothing');
 });
 
 // --- Values: the cloud twin of the kind file -----------------------------------
