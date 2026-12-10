@@ -114,6 +114,13 @@ locals {
       LANGFUSE_PUBLIC_KEY         = var.langfuse_public_key
       FLEXPRICE_ENVIRONMENT_ID    = var.flexprice_environment_id
       SECRETS_FIRESTORE_PROJECT   = var.secrets_firestore_project
+      # The substrate control plane on this cluster is `ate-setup`'s static manifests, not a
+      # helm release, so `helm get values substrate -n ate-system` — what fleet-local/kind
+      # reads for the credential-provider's read gate — answers `release: not found` here.
+      # The same list is the key `namespace-policy.yaml` of the ConfigMap
+      # k8s-credential-provider-namespace-policy in var.substrate_namespace's default
+      # namespace, which is what the base ConfigMap leaves unset.
+      SUBSTRATE_POLICY_BACKEND = "configmap"
     },
     # Operator escape hatch, applied last so it can correct anything above. Kept
     # as a map rather than a file so `terraform plan` shows the rendered ConfigMap
