@@ -62,7 +62,7 @@ already consumes across that same seam. kagent gets its own database, its own tw
 logins, and password authentication:
 
 - **nothing in `ate-system` is patched**, so nothing can be reverted by a substrate re-install.
-  This is the direct answer to `../terraform-substrate-gke/README.md:203-210`
+  This is the direct answer to `../terraform-substrate-gke/README.md:232-239`
   ("A Terraform owner for those releases would fight `helm upgrade` on every reconcile"): the
   object of that sentence — the substrate control plane — is not a Helm release on GKE at all
   (installed by `ate-setup` static manifests), and this root writes no object it does not own;

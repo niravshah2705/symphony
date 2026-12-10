@@ -401,7 +401,7 @@ test('three roots and one Deployment say the same namespace', () => {
 });
 
 test('the substrate-gke objection this root exists to answer is still quoted correctly', () => {
-  // ../terraform-substrate-gke/README.md:203-210 says a Terraform owner for the kagent releases
+  // ../terraform-substrate-gke/README.md:232-239 says a Terraform owner for the kagent releases
   // "would fight helm upgrade on every reconcile". versions.tf answers it; if that README changes
   // its mind, this root's justification has to change too.
   assert.match(gkeReadme, /would fight `helm upgrade` on every reconcile/);
@@ -576,7 +576,7 @@ test('the line-numbered cites in other files still point where this root says th
     assert.match(window(gcpDeploy, from, to), /kagent|publisher|Roles|destroy/i, `docs/GCP_DEPLOY.md:${from}-${to} no longer says what the citation claims`);
   }
   const gkeReadmeLines = lines(gkeReadme);
-  assert.match(window(gkeReadmeLines, 203, 210), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:203-210 is the objection this root answers');
+  assert.match(window(gkeReadmeLines, 232, 239), /would fight `helm upgrade` on every reconcile/, '../terraform-substrate-gke/README.md:232-239 is the objection this root answers');
   const deployLines = lines(deploy);
   // Anchor positions, not just window contents. #523 inserted 17 lines above both of these blocks,
   // and the window assertions here were the only thing that noticed — while the two prose cites of

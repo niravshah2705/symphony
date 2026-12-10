@@ -19,7 +19,7 @@
 # `deploy/kagent/values-base.yaml`); the cloud had the RBAC and none of the
 # runtime. That is the gap this root closes.
 #
-# Why a Terraform root is safe here, when ../terraform-substrate-gke/README.md:203-210
+# Why a Terraform root is safe here, when ../terraform-substrate-gke/README.md:232-239
 # refuses one for the substrate releases ("A Terraform owner for those releases
 # would fight `helm upgrade` on every reconcile"):
 #

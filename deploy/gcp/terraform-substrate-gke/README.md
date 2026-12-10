@@ -97,6 +97,35 @@ for what the pattern is and what this module deliberately does *not* install.
    `docs/GCP_DEPLOY.md` and `deploy/gcp/kagent-tenant-rbac.test.js` hold the
    reasoning and the contract.
 
+## The shared tenant (`shared_tenancy_enabled`)
+
+Every organisation created **without** a dedicated worker pool runs in one namespace
+(`tenant-common`) on one `WorkerPool` (`pool-common`, `sa-common`). fleet-local provisions those
+objects in `scripts/setup/s07b-shared-tenant.sh`; on GKE there is no setup step a browser can run,
+so `shared_tenant.tf` owns them — off by default, and `shared_tenant_worker_image` has no default
+because the pool must run the image the cluster actually runs (read it off a live pool:
+`kubectl -n <tenant-ns> get workerpool -o jsonpath='{.items[0].spec.workerImage}'`).
+
+The control plane **reads** this tenant and never writes it: the first org to tear down must not
+take the pool its neighbours are running on, so the namespace, pool and ServiceAccount carry
+`ai-fleet.internal/owner = deploy/gcp/terraform-substrate-gke` and the pool carries
+`helm.sh/resource-policy = keep`. Two things are deliberately absent:
+
+* **The credential-provider's read gate.** `ate-setup` writes
+  `ate-system/k8s-credential-provider-namespace-policy` and a re-install resets it to
+  `policies: []`, so declaring it here would either collide on the field manager or silently wipe
+  fleet's grants. The control plane appends its own entries through it instead — which is what
+  `SUBSTRATE_POLICY_BACKEND=configmap` selects in `terraform-fleet`.
+* **A per-tenant isolation claim.** A shared-mode org is a **capacity** decision, not a security
+  boundary: the publisher Role is namespace-wide, so it spans every org in it, and the
+  credential-provider's Secret names are fixed (`ghcr-pull-and-clone`, `openrouter-api-key`,
+  `image-registry-creds`) — two orgs syncing secrets into one namespace overwrite each other's
+  credential. Dedicated pools are the isolated path.
+
+`deploy/gcp/shared-tenant-infra.test.js` pins the names against `names.ts`, s07b, the kind
+manifests and the BFF configmap, and that the publisher Role covers the shared namespace without
+an extra CI argument.
+
 ## Usage
 
 ```bash

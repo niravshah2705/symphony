@@ -9,6 +9,7 @@ import type {
   Project,
   ReconciledCosts,
   Session,
+  SharedTenantStatus,
   States,
   ThreadTranscript,
   User,
@@ -120,7 +121,10 @@ async function readSSE(body: ReadableStream<Uint8Array>, onEvent: (event: string
 export const api = {
   models: (orgId: string, projectId: string) =>
     json<{ models: ModelOption[] }>(`/api/orgs/${orgId}/projects/${projectId}/models`),
-  me: () => json<{ user: User; orgs: Org[] }>('/api/me'),
+  // `capabilities` is absent from a BFF that predates the shared-tenant probe, so every
+  // consumer treats it as "unknown" rather than "unavailable".
+  me: () =>
+    json<{ user: User; orgs: Org[]; capabilities?: { sharedTenant?: SharedTenantStatus } }>('/api/me'),
   logout: () => json<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   listOrgs: () => json<{ orgs: Org[] }>('/api/orgs'),
   // No slug: the server mints the uuid that names every cluster object for this org.

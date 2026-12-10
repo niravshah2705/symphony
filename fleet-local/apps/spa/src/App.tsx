@@ -3,7 +3,7 @@ import { api, ApiError } from './api';
 import { initAuth, signIn, signOut, subscribeAuth } from './auth';
 import { isEmbedded } from './embed/mode';
 import { isConfigured, isHosted } from './transport';
-import type { Org, User } from './types';
+import type { Org, SharedTenantStatus, User } from './types';
 import { Login } from './components/Login';
 import { Shell } from './components/Shell';
 
@@ -11,7 +11,7 @@ type AuthState =
   | { status: 'loading' }
   | { status: 'unconfigured' }
   | { status: 'login'; error?: string }
-  | { status: 'ready'; user: User; orgs: Org[] };
+  | { status: 'ready'; user: User; orgs: Org[]; sharedTenant?: SharedTenantStatus };
 
 export function App() {
   const [state, setState] = useState<AuthState>(() =>
@@ -20,8 +20,8 @@ export function App() {
 
   const load = useCallback(async () => {
     try {
-      const { user, orgs } = await api.me();
-      setState({ status: 'ready', user, orgs });
+      const { user, orgs, capabilities } = await api.me();
+      setState({ status: 'ready', user, orgs, sharedTenant: capabilities?.sharedTenant });
     } catch (err) {
       // 401 is the normal unauthenticated path; anything else (BFF down, network)
       // is surfaced so local dev without the edge is diagnosable.
@@ -116,6 +116,7 @@ export function App() {
     <Shell
       user={state.user}
       orgs={state.orgs}
+      sharedTenant={state.sharedTenant}
       onRefresh={load}
       onLogout={async () => {
         if (isHosted()) {

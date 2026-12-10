@@ -8,6 +8,11 @@ dist/
 # public/adlc/** to the site root. Rebuilt by deploy-www.yml before each release.
 marketing/
 
+# The fleet embed bundle the deploy.yml build step stages at /fleet-embed/ for the
+# platform shell to mount (~27 MB of vite output). CI builds it into the image; the
+# tracked source is fleet-local/apps/spa, never this directory.
+/public/fleet-embed/
+
 # Local runtime data — secrets (API keys, OAuth tokens), config, jobs, logs.
 # Never commit; see docs/DEVELOPER_ONBOARDING.md.
 data/
