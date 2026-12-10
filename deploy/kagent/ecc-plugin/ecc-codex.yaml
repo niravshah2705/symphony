@@ -75,7 +75,7 @@ spec:
     trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/ecc-plugin@sha256:4c2aebe2b9cdc5bf3411f879105b637c93c34681c60a9bb332fbe2511b2a51ef'
+      oci: 'ghcr.io/niravshah2705/symphony/ecc-plugin@sha256:988030488d15174e1929c5de55a06be857c5d7e0382e145b94498e525313e576'
     skills:
     - 'configure-ecc'
     - 'agentic-engineering'
