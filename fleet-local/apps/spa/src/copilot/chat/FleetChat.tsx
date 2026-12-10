@@ -53,6 +53,11 @@ export function FleetChat() {
     <CopilotKitProvider
       runtimeUrl={copilotRuntimeUrl(org.id, projectId)}
       credentials={requestCredentials()}
+      // The AG-UI inspector docks itself against the DOCUMENT: it lazy-loads a ~1MB
+      // bundle whose applyDockStyles writes document.body.style.marginLeft and
+      // documentElement.style.overflowX. Inside the platform shell that would shove the
+      // host's own chrome sideways, and nothing in the fleet app uses the inspector.
+      enableInspector={false}
       // The mount reads the model from this header on every request it proxies,
       // so a run started by an interrupt resume carries the choice too. A builder
       // rather than a record because the provider keeps one stable wrapper and

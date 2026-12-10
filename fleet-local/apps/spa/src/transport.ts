@@ -17,14 +17,34 @@ type TokenProvider = (force?: boolean) => Promise<string>;
 let tokenProvider: TokenProvider | null = null;
 
 /** Registered by auth.ts once Firebase is initialised; before that there is no token. */
-export function setTokenProvider(provider: TokenProvider): void {
+export function setTokenProvider(provider: TokenProvider | null): void {
   tokenProvider = provider;
 }
 
+/**
+ * Values handed in by the host that mounted this app (src/embed.tsx). They win over the
+ * window globals: the platform page has already loaded /config.js through its own
+ * api.js, but a mount must not depend on the order in which two bundles read it.
+ */
+let overrides: { apiBase?: string; bffBase?: string; langfuseUi?: string } = {};
+
+export function configureTransport(next: { apiBase?: string; bffBase?: string; langfuseUi?: string }): void {
+  overrides = { ...overrides, ...next };
+}
+
 function global(name: '__API_BASE__' | '__FLEET_BFF__'): string {
+  const override = name === '__API_BASE__' ? overrides.apiBase : overrides.bffBase;
+  if (typeof override === 'string') return override.trim().replace(/\/+$/, '');
   if (typeof window === 'undefined') return '';
   const raw = window[name];
   return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+}
+
+/** Browser-reachable Langfuse UI; '' means it is not exposed for this deployment. */
+export function langfuseUi(): string {
+  if (typeof overrides.langfuseUi === 'string') return overrides.langfuseUi.trim();
+  const raw = typeof window === 'undefined' ? undefined : window.__FLEET_LANGFUSE_UI__;
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 export function isHosted(): boolean {

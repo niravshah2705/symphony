@@ -1,5 +1,8 @@
 node_modules/
 dist/
+# The microfrontend bundle the platform's Fleet view mounts (vite.embed.config.ts). Built and
+# staged by deploy-spa, never committed — `dist/` above does not cover it.
+dist-embed/
 .env
 .env.*
 *.pem

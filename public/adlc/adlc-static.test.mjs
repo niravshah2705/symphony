@@ -40,8 +40,6 @@ test('www marketing site serves the promoted tree on its own hosting site', () =
   assert.deepEqual(app.rewrites.map((rule) => [rule.source, rule.destination]), [
     ['/sitemap.xml', '/sitemap-platform.xml'],
     ['/.well-known/ai-catalog.json', '/ai-catalog.json'],
-    ['/fleet', '/fleet/index.html'],
-    ['/fleet/**', '/fleet/index.html'],
     ['**', '/index.html'],
   ], 'the SPA needs its catch-all, after the aliases it publishes');
   // www answers the legacy /adlc/ urls with a rewrite per promoted page, never a
