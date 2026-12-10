@@ -1,6 +1,16 @@
 import { clear, el, toast } from '../dom.js';
 import { icon } from '../icons.js';
 import {
+  CANVAS,
+  createCanvasController,
+  deepClone,
+  envRowsOf,
+  nodeDescription,
+  nodeKindLabel,
+  nodeLabel,
+  snap,
+} from '../workflow-canvas.mjs';
+import {
   activeWorkspaceOrganization,
   getWorkspaceContext,
 } from '../workspace-context.js';
@@ -8,7 +18,7 @@ import { api } from '../api.js';
 import { getAuthenticationState } from '../auth.js';
 import { createWorkflowSync } from '../workflow-sync.mjs';
 import * as workflowCaps from '../workflow-capabilities.mjs';
-import { gateConfigFrom, gateSummaryText, gateVerdict } from '../workflow-gate.mjs';
+import { gateConfigFrom, gateSummaryText } from '../workflow-gate.mjs';
 import { openGateReview } from './workflow-gate-modal.mjs';
 import * as designerModel from '../workflow-designer-model.mjs';
 import {
@@ -81,26 +91,10 @@ function describePublishFailure(error) {
   return `${(error && error.message) || 'The publish failed.'}${detail ? ` — ${detail}` : ''}`;
 }
 
-const CANVAS_WIDTH = 2500;
-const CANVAS_HEIGHT = 1040;
-const NODE_WIDTH = 310;
-// A decision gate is a waypoint on the lane, not a card: it is drawn as the
-// compact diamond so it fits the gutter between two agent cards.
-const GATE_NODE_WIDTH = 150;
-const NODE_ANCHOR_Y = 58;
-const GATE_NODE_ANCHOR_Y = 29;
-// Start and End are lane markers rather than steps: a compact pill, so the lane
-// reads as begin → work → done instead of three cards of identical weight.
-const MARKER_NODE_WIDTH = 178;
-const MARKER_NODE_ANCHOR_Y = 28;
-const GRID_SIZE = 20;
-const MIN_ZOOM = 0.3;
-const MAX_ZOOM = 1.4;
-const ZOOM_STEP = 0.1;
+// The stage geometry lives in workflow-canvas.mjs (CANVAS): the page that paints
+// the cards and the page that drops them must read one set of numbers. Only the
+// draft debounce — a persistence rule, not a layout rule — stays here.
 const SAVE_DELAY_MS = 280;
-const NODE_BINDING_ROWS_MAX = 4;
-const GATE_CRITERIA_MAX = 2;
-const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const APPROVER_ROLES = Object.freeze([
   ['ORG_ADMIN', 'Organization Admin'],
@@ -155,14 +149,6 @@ function browserStorage() {
   }
 }
 
-function clamp(value, minimum, maximum) {
-  return Math.min(maximum, Math.max(minimum, Number(value) || minimum));
-}
-
-function snap(value) {
-  return Math.round((Number(value) || 0) / GRID_SIZE) * GRID_SIZE;
-}
-
 function commaList(value) {
   return String(value || '').split(',').map((item) => item.trim()).filter(Boolean).slice(0, 20);
 }
@@ -174,17 +160,6 @@ function lines(value) {
 
 function lineList(value) {
   return String(value || '').split(/\r?\n/).map((item) => item.trim()).filter(Boolean).slice(0, 20);
-}
-
-function deepClone(value) {
-  if (typeof structuredClone === 'function') return structuredClone(value);
-  return JSON.parse(JSON.stringify(value));
-}
-
-function svgElement(name, attrs = {}) {
-  const node = document.createElementNS(SVG_NS, name);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
-  return node;
 }
 
 function field(label, control, help = '') {
@@ -214,184 +189,16 @@ function safeId(value) {
 }
 
 /**
- * The env rows a publish would actually carry. Everything else is already gone:
- * the model drops unnamed rows, reserved names and credential-shaped pairs on
- * normalize, so the editor must not offer back what the CRD will refuse.
- */
-function envRowsOf(node) {
-  const rows = node && node.kagentSpec && Array.isArray(node.kagentSpec.env) ? node.kagentSpec.env : [];
-  return rows.filter((row) => row && typeof row.name === 'string' && row.name);
-}
-
-/**
- * Card footer: which runtime a publish of this node would target. A node says
- * "Agent profile" without that and the canvas then looks identical whether it
- * will render kagent CRDs or a substrate actor — which is the one thing an
- * operator needs before clicking publish.
- */
-function agentRuntimeSummary(node) {
-  const parts = [node.backend === 'kagent' ? 'kagent' : 'substrate'];
-  if (node.backend === 'kagent' && node.harness) parts.push(node.harness);
-  parts.push(node.taskTier || 'medium');
-  return parts.join(' · ');
-}
-
-function nodeLabel(node, state) {
-  if (node.name) return node.name;
-  if (node.kind === 'agent') return findAgentProfile(node.refId, state)?.name || 'Agent';
-  if (node.kind === 'environment') return findContextProfile(node.refId, state)?.name || 'Context';
-  if (node.kind === 'start') return 'Start';
-  if (node.kind === 'end') return 'End';
-  return 'Human approval';
-}
-
-function nodeDescription(node, state) {
-  if (node.description) return node.description;
-  if (node.kind === 'agent') {
-    const profile = findAgentProfile(node.refId, state);
-    return profile?.description || profile?.purpose || 'Organization agent';
-  }
-  if (node.kind === 'environment') return findContextProfile(node.refId, state)?.description || 'Execution context';
-  if (node.kind === 'gate') return gateSummaryText(node.gateConfig?.cards);
-  if (node.kind === 'start') return 'Where this lane begins: the request that opens it.';
-  if (node.kind === 'end') return 'Where this lane is done: what it hands back.';
-  return Array.isArray(node.reviewCriteria) && node.reviewCriteria.length
-    ? node.reviewCriteria.join(' · ')
-    : 'Review evidence before downstream work continues.';
-}
-
-/** How close this gate is to letting the lane continue, counted on its card. */
-function gateBadge(node) {
-  const verdict = gateVerdict(node.gateConfig?.cards);
-  if (!verdict.total) return 'No assessment cards';
-  if (verdict.unassessed) return `${verdict.total} cards · ${verdict.unassessed} not assessed`;
-  return verdict.passed
-    ? `${verdict.total} cards met · ${verdict.overall}% overall`
-    : `${verdict.met}/${verdict.total} cards met`;
-}
-
-function isMarkerNode(node) {
-  return Boolean(node) && (node.kind === 'start' || node.kind === 'end');
-}
-
-function nodeWidth(node) {
-  if (!node) return NODE_WIDTH;
-  if (node.kind === 'gate') return GATE_NODE_WIDTH;
-  return isMarkerNode(node) ? MARKER_NODE_WIDTH : NODE_WIDTH;
-}
-
-function nodeAnchorY(node) {
-  if (!node) return NODE_ANCHOR_Y;
-  if (node.kind === 'gate') return GATE_NODE_ANCHOR_Y;
-  return isMarkerNode(node) ? MARKER_NODE_ANCHOR_Y : NODE_ANCHOR_Y;
-}
-
-/** What the gate actually scores — the caption lists the cards, not a restate of the verdict. */
-function gateCriteriaTitles(node) {
-  const titles = (node.gateConfig?.cards || [])
-    .map((card) => String(card.title || '').trim())
-    .filter(Boolean);
-  if (titles.length > GATE_CRITERIA_MAX) titles.splice(GATE_CRITERIA_MAX, 0, `+${titles.length - GATE_CRITERIA_MAX} more`);
-  return titles.slice(0, GATE_CRITERIA_MAX + 1);
-}
-
-function nodeKindLabel(node, state) {
-  if (node.kind === 'approval') return 'Human gate';
-  if (node.kind === 'gate') return 'Decision gate';
-  if (node.kind === 'environment') return 'Environment';
-  if (node.kind === 'start') return 'Start';
-  if (node.kind === 'end') return 'End';
-  return findAgentProfile(node.refId, state)?.category || 'Agent';
-}
-
-function nodeIconName(node) {
-  if (node.kind === 'approval') return 'check';
-  if (node.kind === 'gate') return 'board';
-  if (node.kind === 'environment') return 'sliders';
-  if (node.kind === 'start') return 'node-start';
-  if (node.kind === 'end') return 'node-end';
-  return 'spark';
-}
-
-/**
  * The served family record behind one saved value, for the label/icon the card
  * shows. Null when the catalog has not been read — the caller falls back to the
- * bare id rather than to a list this file no longer carries.
+ * bare id rather than to a list this file no longer carries. This one stays: it
+ * reads the module-level catalog singleton the canvas must not own.
  */
 function modelFamilyRecord(id) {
   if (!id) return null;
   const catalog = globalComponents.peek();
   const families = catalog && catalog.ok ? catalog.modelFamilies : [];
   return (Array.isArray(families) ? families : []).find((family) => family && family.id === id) || null;
-}
-
-/**
- * Header chip. Every card carries exactly one `.workflow-node-status`: the
- * canvas is scanned by the tests as "one status per node", so a second chip on
- * any card would make the count meaningless.
- */
-function nodeStatusChip(node, summary) {
-  if (summary.standaloneNodeIds.includes(node.id)) return 'Standalone';
-  if (node.kind === 'gate') {
-    const verdict = gateVerdict(node.gateConfig?.cards);
-    if (!verdict.total) return 'No cards';
-    if (verdict.unassessed) return 'Awaiting review';
-    return verdict.passed ? 'Gate met' : 'Below threshold';
-  }
-  if (node.kind === 'approval') return node.requiredRole || 'Human gate';
-  if (node.kind === 'environment') return 'Context';
-  if (node.kind === 'start') return 'Entry';
-  if (node.kind === 'end') return 'Exit';
-  const spec = node.kagentSpec || {};
-  return node.refId || spec.modelConfig || node.systemPrompt ? 'Configured' : 'Needs config';
-}
-
-/** Display name + pin for an immutable artifact source, for a card's binding row. */
-function artifactSourceLabel(source) {
-  if (!source || typeof source !== 'object') return null;
-  if (source.oci) {
-    const [image, digest = ''] = String(source.oci).split('@sha256:');
-    return { name: image.split('/').pop() || image, detail: digest ? digest.slice(0, 12) : '' };
-  }
-  if (source.git) {
-    const url = String(source.git.url || '');
-    return { name: url.split('/').pop()?.replace(/\.git$/, '') || url, detail: String(source.git.commit || '').slice(0, 12) };
-  }
-  const s3 = source.bucket && source.bucket.s3;
-  if (s3) {
-    const key = String(s3.key || '');
-    return { name: key.split('/').pop() || key, detail: String(s3.bucket || '') };
-  }
-  return null;
-}
-
-/**
- * The bindings a card lists under "Plugins & connectors": what the agent pulls,
- * what it may call, and which connectors it is wired to. Everything here is a
- * field the graph already persists — the card only reads it, never invents it,
- * so a row that shows is a row the publish will actually emit.
- */
-function nodeBindingRows(node) {
-  const spec = node.kagentSpec || {};
-  const rows = [];
-  for (const plugin of spec.plugins || []) {
-    const label = artifactSourceLabel(plugin.source);
-    if (!label) continue;
-    const skills = Array.isArray(plugin.skills) ? plugin.skills.length : 0;
-    rows.push({ icon: 'folder', kind: 'plugin', name: label.name, detail: [label.detail, skills ? `${skills} skills` : ''].filter(Boolean).join(' · ') });
-  }
-  for (const tool of spec.tools || []) {
-    if (tool.kind === 'mcp') {
-      rows.push({
-        icon: 'code', kind: 'mcp', name: tool.server,
-        detail: [`${(tool.tools || []).length} tools`, tool.requireApproval ? 'approval' : ''].filter(Boolean).join(' · '),
-      });
-    } else if (tool.kind === 'subAgent') {
-      rows.push({ icon: 'user', kind: 'subAgent', name: tool.name, detail: tool.templateRef || '' });
-    }
-  }
-  for (const name of node.connectors || []) rows.push({ icon: 'paperclip', kind: 'connector', name, detail: 'connector' });
-  return rows;
 }
 
 function workflowById(state, id) {
@@ -468,8 +275,7 @@ export async function renderWorkflows(view) {
   let connectSource = '';
   let paletteQuery = '';
   let persistTimer = null;
-  let scrollTimer = null;
-  let pendingViewportSave = null;
+  let canvasController = null;
   let designer = null;
   let paletteHost = null;
   let canvasHost = null;
@@ -711,13 +517,11 @@ export async function renderWorkflows(view) {
     }
   }
 
+  // The scroll position is canvas state, so the debounce lives in the controller.
+  // A save or a pagehide still has to flush it through this one door, because the
+  // pending write belongs to whichever graph the viewport last painted.
   function persistPendingViewport() {
-    if (scrollTimer) window.clearTimeout(scrollTimer);
-    scrollTimer = null;
-    const pending = pendingViewportSave;
-    pendingViewportSave = null;
-    if (!pending || currentWorkflow()?.id !== pending.workflowId) return;
-    updateViewport({ x: pending.x, y: pending.y }, { rerender: false });
+    canvasController?.flushViewport();
   }
 
   flushPendingDesignerSave = () => {
@@ -845,8 +649,8 @@ export async function renderWorkflows(view) {
     const workflow = currentWorkflow();
     const zoom = workflow.viewport?.zoom || 1;
     const suggested = position || {
-      x: snap(((viewport?.scrollLeft || 0) + (viewport?.clientWidth || 760) / 2) / zoom - NODE_WIDTH / 2),
-      y: snap(((viewport?.scrollTop || 0) + (viewport?.clientHeight || 560) / 2) / zoom - NODE_ANCHOR_Y),
+      x: snap(((viewport?.scrollLeft || 0) + (viewport?.clientWidth || 760) / 2) / zoom - CANVAS.NODE_WIDTH / 2),
+      y: snap(((viewport?.scrollTop || 0) + (viewport?.clientHeight || 560) / 2) / zoom - CANVAS.NODE_ANCHOR_Y),
     };
     let input;
     if (kind === 'agent') {
@@ -1037,294 +841,6 @@ export async function renderWorkflows(view) {
     );
   }
 
-  function drawEdges(svg, workflow) {
-    svg.replaceChildren();
-    const defs = svgElement('defs');
-    for (const [id, selectedMarker] of [['workflow-arrow', false], ['workflow-arrow-selected', true]]) {
-      const marker = svgElement('marker', {
-        id, viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse',
-      });
-      marker.append(svgElement('path', {
-        d: 'M 0 0 L 10 5 L 0 10 z',
-        class: `workflow-edge-arrow${selectedMarker ? ' is-selected' : ''}`,
-      }));
-      defs.append(marker);
-    }
-    svg.append(defs);
-    const nodes = new Map(workflow.nodes.map((node) => [node.id, node]));
-    for (const edge of workflow.edges) {
-      const source = nodes.get(edge.source);
-      const target = nodes.get(edge.target);
-      if (!source || !target) continue;
-      const x1 = source.x + nodeWidth(source);
-      const y1 = source.y + nodeAnchorY(source);
-      const x2 = target.x;
-      const y2 = target.y + nodeAnchorY(target);
-      const bend = Math.max(70, Math.abs(x2 - x1) * 0.42);
-      const direction = x2 >= x1 ? 1 : -1;
-      const d = `M ${x1} ${y1} C ${x1 + bend * direction} ${y1}, ${x2 - bend * direction} ${y2}, ${x2} ${y2}`;
-      const isSelected = selected.kind === 'edge' && selected.id === edge.id;
-      const group = svgElement('g', {
-        class: `workflow-edge-group${isSelected ? ' is-selected' : ''}`,
-        'data-edge-id': edge.id,
-      });
-      const visible = svgElement('path', {
-        d,
-        class: 'workflow-edge',
-        'marker-end': `url(#workflow-arrow${isSelected ? '-selected' : ''})`,
-      });
-      const hit = svgElement('path', {
-        d, class: 'workflow-edge-hit', tabindex: '0', role: 'button',
-        'aria-label': `Connection from ${nodeLabel(source, state)} to ${nodeLabel(target, state)}`,
-      });
-      const choose = (restoreFocus = false) => {
-        selectItem('edge', edge.id);
-        if (restoreFocus) restoreCanvasFocus('edge', edge.id);
-      };
-      hit.addEventListener('click', () => choose());
-      hit.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(true); }
-      });
-      group.append(visible, hit);
-      if (edge.outcome) {
-        const text = svgElement('text', {
-          x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) - 8, class: 'workflow-edge-label', 'text-anchor': 'middle',
-        });
-        text.textContent = edge.outcome;
-        group.append(text);
-      }
-      svg.append(group);
-    }
-  }
-
-  function attachNodeDrag(nodeElement, node, workflow, svg) {
-    const handle = nodeElement.querySelector('.workflow-node-header');
-    if (!handle || !canEdit) return;
-    handle.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || event.target.closest('button')) return;
-      event.preventDefault();
-      selected = { kind: 'node', id: node.id };
-      const working = deepClone(workflow);
-      const moving = working.nodes.find((candidate) => candidate.id === node.id);
-      const zoom = workflow.viewport?.zoom || 1;
-      const start = { x: event.clientX, y: event.clientY, nodeX: moving.x, nodeY: moving.y };
-      nodeElement.classList.add('is-dragging');
-      document.body.classList.add('workflow-dragging');
-      const onMove = (moveEvent) => {
-        moving.x = clamp(snap(start.nodeX + (moveEvent.clientX - start.x) / zoom), 0, CANVAS_WIDTH - nodeWidth(node));
-        moving.y = clamp(snap(start.nodeY + (moveEvent.clientY - start.y) / zoom), 0, CANVAS_HEIGHT - 150);
-        nodeElement.style.left = `${moving.x}px`;
-        nodeElement.style.top = `${moving.y}px`;
-        drawEdges(svg, working);
-      };
-      const onUp = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        document.body.classList.remove('workflow-dragging');
-        const result = moveNode(workflow, node.id, { x: moving.x, y: moving.y });
-        if (result.ok) acceptWorkflow(result.workflow, { inspector: true, controls: false });
-        else renderCanvas();
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp, { once: true });
-    });
-  }
-
-  /**
-   * The agent card's body blocks, in the order an operator reads them: which
-   * harness runs it, which model family it draws on, how hard a tier it is
-   * cleared for, what it is wired to, and the instruction it carries. Each block
-   * is omitted when the field is empty — a card must not imply a binding the
-   * saved graph does not have.
-   */
-  function agentCardSections(node) {
-    const spec = node.kagentSpec || {};
-    const out = [];
-    const metaRow = (label, value, iconName) => el('div', { class: 'workflow-node-field' }, [
-      el('span', { class: 'workflow-node-field-label' }, label),
-      el('span', { class: 'workflow-node-pill' }, [iconName ? icon(iconName, { size: 12 }) : null, el('span', {}, value)]),
-    ]);
-
-    if (node.harness) out.push(metaRow('Harness', node.harness, node.harness === 'deepagent' ? 'deepagent' : 'code'));
-    if (node.modelFamily) {
-      const family = modelFamilyRecord(node.modelFamily);
-      out.push(metaRow('Model family', family ? family.label : node.modelFamily, (family && family.icon) || 'byom'));
-    }
-    if (node.taskTier) {
-      out.push(el('div', { class: 'workflow-node-field workflow-node-field--tiers' }, [
-        el('span', { class: 'workflow-node-field-label' }, 'Task tier'),
-        el('div', { class: 'workflow-node-tiers' }, designerModel.TASK_TIERS.map((tier) => el('span', {
-          class: `workflow-node-tier${tier === node.taskTier ? ' is-active' : ''}`,
-        }, tier))),
-      ]));
-    }
-
-    const advanced = [
-      (spec.tools || []).length ? `${spec.tools.length} tool${spec.tools.length === 1 ? '' : 's'}` : '',
-      envRowsOf(node).length ? `${envRowsOf(node).length} env var${envRowsOf(node).length === 1 ? '' : 's'}` : '',
-      (spec.egressPolicyRefs || []).length ? `${spec.egressPolicyRefs.length} egress polic${spec.egressPolicyRefs.length === 1 ? 'y' : 'ies'}` : '',
-    ].filter(Boolean);
-    if (advanced.length) {
-      out.push(el('button', {
-        type: 'button', class: 'workflow-node-advanced', disabled: !canEdit,
-        'aria-label': `Open the advanced configuration for ${nodeLabel(node, state)}`,
-      }, [icon('sliders', { size: 13 }), el('span', {}, 'Advanced config'), el('span', { class: 'workflow-node-advanced-count' }, advanced.join(', ')), icon('chevron', { size: 13 })]));
-      out[out.length - 1].addEventListener('click', (event) => {
-        event.stopPropagation();
-        selectItem('node', node.id);
-      });
-    }
-
-    const rows = nodeBindingRows(node);
-    if (rows.length) {
-      const shown = rows.slice(0, NODE_BINDING_ROWS_MAX);
-      out.push(el('div', { class: 'workflow-node-bindings' }, [
-        el('span', { class: 'workflow-node-field-label' }, 'Plugins & connectors'),
-        ...shown.map((row) => el('div', { class: `workflow-node-binding workflow-node-binding--${row.kind}` }, [
-          icon(row.icon, { size: 12 }),
-          el('span', { class: 'workflow-node-binding-name' }, row.name),
-          row.detail ? el('span', { class: 'workflow-node-binding-detail' }, row.detail) : null,
-        ])),
-        rows.length > shown.length ? el('span', { class: 'workflow-node-binding-more' }, `+${rows.length - shown.length} more`) : null,
-      ]));
-    }
-
-    if (node.systemPrompt) {
-      out.push(el('div', { class: 'workflow-node-prompt' }, [
-        el('span', { class: 'workflow-node-field-label' }, 'System prompt'),
-        el('p', { class: 'workflow-node-prompt-text', title: node.systemPrompt }, node.systemPrompt),
-      ]));
-    }
-    return out;
-  }
-
-  function renderNode(node, workflow, summary, svg) {
-    const standalone = summary.standaloneNodeIds.includes(node.id);
-    const active = selected.kind === 'node' && selected.id === node.id;
-    const inputPort = el('button', {
-      type: 'button', class: 'workflow-port workflow-port--input',
-      disabled: !canEdit || !connectSource || connectSource === node.id,
-      'aria-label': connectSource ? `Connect selected node to ${nodeLabel(node, state)}` : `Input port for ${nodeLabel(node, state)}`,
-      title: connectSource ? 'Complete connection' : 'Select another node output first',
-    });
-    inputPort.addEventListener('click', (event) => { event.stopPropagation(); finishConnection(node.id); });
-    const outputPort = el('button', {
-      type: 'button', class: 'workflow-port workflow-port--output', disabled: !canEdit,
-      'aria-label': `Start connection from ${nodeLabel(node, state)}`,
-      'aria-pressed': connectSource === node.id ? 'true' : 'false', title: 'Start connection',
-    });
-    outputPort.addEventListener('click', (event) => { event.stopPropagation(); beginConnection(node.id); });
-    const egressRefs = (node.kagentSpec && node.kagentSpec.egressPolicyRefs) || [];
-    const profile = node.kind === 'agent' ? findAgentProfile(node.refId, state) : null;
-    const gateTitles = node.kind === 'gate' ? gateCriteriaTitles(node) : [];
-    const article = el('article', {
-      class: `workflow-node workflow-node--${node.kind}${active ? ' is-selected' : ''}${standalone ? ' is-standalone' : ''}${canEdit ? '' : ' is-readonly'}`,
-      style: `left:${node.x}px;top:${node.y}px`, tabindex: '0', role: 'group',
-      title: node.kind === 'gate' ? 'Double-click to review the assessment cards' : undefined,
-      'aria-label': `${nodeLabel(node, state)}, ${nodeKindLabel(node, state)}${standalone ? ', standalone' : ''}`,
-      dataset: {
-        nodeId: node.id,
-        nodeKind: node.kind,
-        selected: String(active),
-        standalone: String(standalone),
-        readonly: String(!canEdit),
-      },
-    }, [
-      inputPort,
-      // A gate is a waypoint between two lanes, so it is drawn as the diamond
-      // plus a caption that names what it scores; the full assessment lives in
-      // the review dialog that a double-click opens.
-      node.kind === 'gate' ? el('div', { class: 'workflow-node-header workflow-node-gate-diamond' }, [
-        el('span', { class: 'workflow-node-gate-mark' }, '?'),
-        el('span', { class: 'workflow-node-gate-ping' }),
-      ]) : null,
-      node.kind === 'gate' ? el('div', { class: 'workflow-node-gate' }, [
-        el('span', { class: 'workflow-node-kind' }, nodeKindLabel(node, state)),
-        el('strong', { class: 'workflow-node-title' }, nodeLabel(node, state)),
-        el('div', { class: 'workflow-node-gate-criteria' }, gateTitles.length
-          ? gateTitles.map((title) => el('span', {}, title))
-          : [el('span', {}, 'No assessment cards yet')]),
-        el('div', { class: 'workflow-node-gate-foot' }, [
-          el('span', { class: 'workflow-node-status' }, nodeStatusChip(node, summary)),
-          canEdit ? el('button', {
-            type: 'button', class: 'workflow-node-configure', 'aria-label': `Configure the ${nodeLabel(node, state)} gate`,
-          }, 'Click to configure') : null,
-        ]),
-      ]) : null,
-      // Start and End bound the lane instead of doing work in it, so they render
-      // as the compact marker pill: one row of icon, name and status.
-      node.kind === 'gate' ? null : el('div', { class: `workflow-node-header${isMarkerNode(node) ? ' workflow-node-marker' : ''}` }, [
-        el('span', { class: 'workflow-node-icon' }, icon(nodeIconName(node), { size: 16 })),
-        el('div', { class: 'workflow-node-copy' }, [
-          el('span', { class: 'workflow-node-kind' }, nodeKindLabel(node, state)),
-          el('strong', { class: 'workflow-node-title' }, nodeLabel(node, state)),
-        ]),
-        el('span', { class: 'workflow-node-status' }, nodeStatusChip(node, summary)),
-      ]),
-      node.kind === 'gate' ? null : el('p', { class: `workflow-node-body${isMarkerNode(node) ? ' workflow-node-marker-body' : ''}` }, nodeDescription(node, state)),
-      node.kind === 'agent' ? el('div', { class: 'workflow-node-spec' }, agentCardSections(node)) : null,
-      // The graph refuses cycles, so a lane that returns to an earlier step
-      // cannot be drawn as an edge. Where an approval gate names where rejected
-      // work goes, that is the loopback — shown on the card, not left in a field
-      // the canvas otherwise never reads.
-      node.kind === 'approval' && String(node.rejectionHandling || '').trim()
-        ? el('div', { class: 'workflow-node-return' }, [
-          icon('history', { size: 12 }), el('span', {}, node.rejectionHandling),
-        ])
-        : null,
-      isMarkerNode(node) ? null : el('footer', { class: 'workflow-node-footer' }, [
-        node.kind === 'approval' ? el('span', {}, node.requiredRole || 'Human reviewer') : null,
-        node.kind === 'gate' ? el('span', {}, gateBadge(node)) : null,
-        node.kind === 'environment' ? el('span', {}, 'Execution context') : null,
-        node.kind === 'agent' ? el('span', { class: 'workflow-node-runtime' }, agentRuntimeSummary(node)) : null,
-        egressRefs.length ? el('span', { class: 'workflow-node-egress' }, [
-          icon('external', { size: 12 }), egressRefs.slice(0, 2).join(', '),
-          egressRefs.length > 2 ? ` +${egressRefs.length - 2}` : '',
-        ]) : null,
-        profile ? el('button', {
-          type: 'button', class: 'workflow-node-profile', disabled: !canEdit,
-          'aria-label': `Open the agent profile for ${nodeLabel(node, state)}`,
-        }, [el('span', {}, 'Agent profile'), icon('external', { size: 12 })]) : null,
-      ]),
-      outputPort,
-    ]);
-    const configure = article.querySelector('.workflow-node-configure');
-    if (configure) configure.addEventListener('click', (event) => { event.stopPropagation(); openGateReviewFor(node); });
-    const profileButton = article.querySelector('.workflow-node-profile');
-    if (profileButton) profileButton.addEventListener('click', (event) => { event.stopPropagation(); selectItem('agent-profile', node.refId); });
-    article.addEventListener('click', (event) => {
-      if (event.target.closest('button')) return;
-      selectItem('node', node.id);
-    });
-    if (node.kind === 'gate') {
-      // A single click selects, like every other node; the review is a
-      // deliberate second act, so it is double-click or the inspector button.
-      article.addEventListener('dblclick', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        openGateReviewFor(node);
-      });
-    }
-    article.addEventListener('keydown', (event) => {
-      if (event.target !== article) return;
-      const directions = { ArrowLeft: [-GRID_SIZE, 0], ArrowRight: [GRID_SIZE, 0], ArrowUp: [0, -GRID_SIZE], ArrowDown: [0, GRID_SIZE] };
-      if (directions[event.key] && canEdit) {
-        event.preventDefault();
-        moveSelectedNode(node.id, ...directions[event.key]);
-      } else if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        selectItem('node', node.id);
-        restoreCanvasFocus('node', node.id);
-      } else if ((event.key === 'Delete' || event.key === 'Backspace') && canEdit) {
-        event.preventDefault();
-        selected = { kind: 'confirm-node-delete', id: node.id };
-        renderInspector();
-      }
-    });
-    attachNodeDrag(article, node, workflow, svg);
-    return article;
-  }
-
   function updateViewport(patch, { rerender = true } = {}) {
     const workflow = deepClone(currentWorkflow());
     workflow.viewport = { ...workflow.viewport, ...patch };
@@ -1336,107 +852,48 @@ export async function renderWorkflows(view) {
     });
   }
 
+  /**
+   * The canvas is the extracted renderer; this page keeps the interaction state.
+   * Everything the renderer needs is handed over as a getter or a callback, so a
+   * second page could build its own controller over the same module, and nothing
+   * here reaches into the canvas DOM.
+   */
+  function mountCanvas() {
+    canvasController = createCanvasController({
+      host: canvasHost,
+      getWorkflow: currentWorkflow,
+      getState: () => state,
+      getSelected: () => selected,
+      getConnectSource: () => connectSource,
+      getCanEdit: () => canEdit,
+      modelFamilyRecord,
+      updateViewport,
+      onCommit: (workflow, opts) => acceptWorkflow(workflow, opts),
+      onSelect: selectItem,
+      markSelected: (kind, id) => { selected = { kind, id }; },
+      onRestoreFocus: restoreCanvasFocus,
+      onBeginConnection: beginConnection,
+      onFinishConnection: finishConnection,
+      onOpenGateReview: openGateReviewFor,
+      onMoveSelected: moveSelectedNode,
+      onDeleteRequest: (id) => { selected = { kind: 'confirm-node-delete', id }; renderInspector(); },
+      onClearConnection: () => { connectSource = ''; renderCanvas(); renderInspector(); },
+      onTogglePalette: () => {
+        if (!designer) return;
+        designer.classList.remove('is-inspector-open');
+        designer.classList.toggle('is-palette-open');
+      },
+      onToggleInspector: () => {
+        if (!designer) return;
+        designer.classList.remove('is-palette-open');
+        designer.classList.toggle('is-inspector-open');
+      },
+      onDrop: (payload, position) => addNodeFromPalette(payload.kind, payload.refId, position),
+    });
+  }
+
   function renderCanvas() {
-    if (!canvasHost) return;
-    const workflow = currentWorkflow();
-    if (!workflow) return;
-    const summary = graphSummary(workflow);
-    const zoom = clamp(workflow.viewport?.zoom || 1, MIN_ZOOM, MAX_ZOOM);
-    const paletteToggle = el('button', { type: 'button', class: 'workflow-panel-toggle', 'aria-label': 'Open agent palette' }, [icon('menu', { size: 15 }), ' Agents']);
-    paletteToggle.addEventListener('click', () => {
-      if (!designer) return;
-      designer.classList.remove('is-inspector-open');
-      designer.classList.toggle('is-palette-open');
-    });
-    const inspectorToggle = el('button', { type: 'button', class: 'workflow-panel-toggle', 'aria-label': 'Open inspector' }, [icon('panel', { size: 15 }), ' Inspector']);
-    inspectorToggle.addEventListener('click', () => {
-      if (!designer) return;
-      designer.classList.remove('is-palette-open');
-      designer.classList.toggle('is-inspector-open');
-    });
-    const zoomOut = el('button', { type: 'button', class: 'workflow-icon-button', 'aria-label': 'Zoom out', disabled: zoom <= MIN_ZOOM }, el('span', { 'aria-hidden': 'true' }, '−'));
-    zoomOut.addEventListener('click', () => updateViewport({ zoom: clamp(zoom - ZOOM_STEP, MIN_ZOOM, MAX_ZOOM) }));
-    const zoomIn = el('button', { type: 'button', class: 'workflow-icon-button', 'aria-label': 'Zoom in', disabled: zoom >= MAX_ZOOM }, el('span', { 'aria-hidden': 'true' }, '+'));
-    zoomIn.addEventListener('click', () => updateViewport({ zoom: clamp(zoom + ZOOM_STEP, MIN_ZOOM, MAX_ZOOM) }));
-    const fit = el('button', { type: 'button' }, 'Fit');
-    const viewport = el('div', {
-      class: 'workflow-canvas-viewport', tabindex: '0',
-      'aria-label': `${workflow.name} workflow canvas. Use arrow keys on a focused node to move it.`,
-    });
-    fit.addEventListener('click', () => {
-      const nextZoom = clamp(Math.min((viewport.clientWidth - 36) / CANVAS_WIDTH, (viewport.clientHeight - 36) / CANVAS_HEIGHT), MIN_ZOOM, 1);
-      updateViewport({ zoom: nextZoom, x: 0, y: 0 });
-    });
-    const cancelConnection = el('button', { type: 'button', hidden: !connectSource }, 'Cancel connection');
-    cancelConnection.addEventListener('click', () => { connectSource = ''; renderCanvas(); renderInspector(); });
-    const toolbar = el('div', { class: 'workflow-canvas-toolbar' }, [
-      el('div', { class: 'workflow-canvas-tools-start' }, [paletteToggle, el('span', { class: 'workflow-canvas-summary' }, `${summary.componentCount} ${summary.componentCount === 1 ? 'lane' : 'lanes'} · ${summary.standaloneNodeIds.length} standalone`), cancelConnection]),
-      el('div', { class: 'workflow-zoom' }, [zoomOut, el('output', { class: 'workflow-zoom-output', 'aria-label': 'Canvas zoom' }, `${Math.round(zoom * 100)}%`), zoomIn, fit, inspectorToggle]),
-    ]);
-    const stage = el('div', { class: 'workflow-canvas-stage', style: `width:${CANVAS_WIDTH * zoom}px;height:${CANVAS_HEIGHT * zoom}px` });
-    const canvas = el('div', {
-      class: 'workflow-canvas', style: `width:${CANVAS_WIDTH}px;height:${CANVAS_HEIGHT}px;transform:scale(${zoom})`,
-      dataset: { workflowCanvas: 'true' },
-    });
-    const svg = svgElement('svg', {
-      class: 'workflow-edge-layer', width: CANVAS_WIDTH, height: CANVAS_HEIGHT, viewBox: `0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}`,
-      'aria-label': 'Workflow connections', role: 'group',
-    });
-    drawEdges(svg, workflow);
-    canvas.append(svg, ...workflow.nodes.map((node) => renderNode(node, workflow, summary, svg)));
-    stage.append(canvas);
-    viewport.append(stage);
-    viewport.addEventListener('dragover', (event) => {
-      if (!canEdit) return;
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-    });
-    viewport.addEventListener('drop', (event) => {
-      if (!canEdit || !event.dataTransfer) return;
-      event.preventDefault();
-      try {
-        const payload = JSON.parse(event.dataTransfer.getData('application/x-ai-fleet-workflow-node'));
-        const rect = canvas.getBoundingClientRect();
-        addNodeFromPalette(payload.kind, payload.refId, {
-          x: clamp(snap((event.clientX - rect.left) / zoom - NODE_WIDTH / 2), 0, CANVAS_WIDTH - NODE_WIDTH),
-          y: clamp(snap((event.clientY - rect.top) / zoom - NODE_ANCHOR_Y), 0, CANVAS_HEIGHT - 150),
-        });
-      } catch (_) {
-        toast('That palette item could not be added.', 'err');
-      }
-    });
-    let pan = null;
-    viewport.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || event.target.closest('.workflow-node, .workflow-edge-hit, button')) return;
-      pan = { x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
-      viewport.classList.add('is-panning');
-      const onMove = (moveEvent) => {
-        viewport.scrollLeft = pan.left - (moveEvent.clientX - pan.x);
-        viewport.scrollTop = pan.top - (moveEvent.clientY - pan.y);
-      };
-      const onUp = () => {
-        viewport.classList.remove('is-panning');
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp, { once: true });
-    });
-    const renderedWorkflowId = workflow.id;
-    viewport.addEventListener('scroll', () => {
-      if (scrollTimer) window.clearTimeout(scrollTimer);
-      pendingViewportSave = {
-        workflowId: renderedWorkflowId,
-        x: viewport.scrollLeft,
-        y: viewport.scrollTop,
-      };
-      scrollTimer = window.setTimeout(() => persistPendingViewport(), 180);
-    }, { passive: true });
-    clear(canvasHost).append(toolbar, viewport);
-    window.requestAnimationFrame(() => {
-      viewport.scrollLeft = Number(workflow.viewport?.x) || 0;
-      viewport.scrollTop = Number(workflow.viewport?.y) || 0;
-    });
+    canvasController?.render();
   }
 
   function inspectorHeader(title, subtitle = '') {
@@ -2595,6 +2052,7 @@ export async function renderWorkflows(view) {
     syncEditability();
     renderWorkflowOptions();
     renderPalette();
+    mountCanvas();
     renderCanvas();
     renderInspector();
     updateSummary();
