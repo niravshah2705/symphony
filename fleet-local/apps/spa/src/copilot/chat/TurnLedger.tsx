@@ -93,6 +93,23 @@ export function TurnLedger({
 }) {
   const lastReasoning = turn.reasoning.length - 1;
   const idle = live && turn.toolCalls.length === 0 && turn.texts.length === 0 && turn.reasoning.length === 0;
+
+  // A parked turn holds exactly one card: the yes/no (or choice) surface MessageList renders in the
+  // interrupts slot just below this record. Until then the working detail — the step trail, the tool
+  // table, the scratchpad, and the narration that announced the dialog — only duplicates and crowds
+  // the single decision the person is being asked for, so the turn collapses to its header and the
+  // card answers alone.
+  if (waiting) {
+    return (
+      <article className="border-l-2 border-cobalt-accent pl-gutter-md flex flex-col gap-gutter-sm">
+        <header className="flex flex-wrap items-baseline gap-gutter-md">
+          <span className="font-headline text-headline-md text-on-surface">{agentLabel}</span>
+          <span className="font-label text-label-sm text-warning">Waiting for your decision</span>
+        </header>
+      </article>
+    );
+  }
+
   return (
     <article className="border-l-2 border-cobalt-accent pl-gutter-md flex flex-col gap-gutter-sm">
       <header className="flex flex-wrap items-baseline gap-gutter-md">
@@ -111,7 +128,7 @@ export function TurnLedger({
         />
       ))}
 
-      {turn.toolCalls.length > 0 ? <ToolLedger calls={turn.toolCalls} waiting={waiting} /> : null}
+      {turn.toolCalls.length > 0 ? <ToolLedger calls={turn.toolCalls} /> : null}
 
       {turn.texts.map((text, index) => (
         <p key={index} className="max-w-reading font-body text-body-md text-on-surface whitespace-pre-wrap [text-wrap:pretty]">
@@ -197,18 +214,8 @@ function Reasoning({ text, seconds, running }: { text: string; seconds?: number;
 
 // The signature: every call the turn made as a row of one table, rules only,
 // the machine values in mono with tabular figures, the status as a word.
-function ToolLedger({ calls, waiting }: { calls: Turn['toolCalls']; waiting: boolean }) {
+function ToolLedger({ calls }: { calls: Turn['toolCalls'] }) {
   const completed = calls.filter((call) => call.result !== undefined).length;
-  // A parked turn holds exactly one unanswered call: the CLI blocks on the person, so the last row
-  // without a result is the call the card above is about. Everything else in the row list already
-  // returned.
-  let parked = -1;
-  for (let i = calls.length - 1; i >= 0; i -= 1) {
-    if (calls[i]?.result === undefined) {
-      parked = i;
-      break;
-    }
-  }
   return (
     <details open className="group">
       <summary className="hit flex items-center gap-gutter-sm py-gutter-xs cursor-pointer list-none [&::-webkit-details-marker]:hidden">
@@ -236,14 +243,14 @@ function ToolLedger({ calls, waiting }: { calls: Turn['toolCalls']; waiting: boo
           </tr>
         </thead>
         <tbody>
-          {calls.map((call, index) => (
+          {calls.map((call) => (
             <tr key={call.id} className="border-b border-outline-variant last:border-b-0 align-top">
               <th scope="row" className={`py-gutter-xs pr-gutter-sm font-normal ${num} text-on-surface whitespace-nowrap`}>
                 {call.name}
               </th>
               <td className={`py-gutter-xs pr-gutter-sm ${num} text-on-surface-variant`}>{argsSketch(call.argsText) || 'none'}</td>
               <td className={`py-gutter-xs pr-gutter-sm ${num} text-on-surface-variant`}>
-                {call.result === undefined ? (waiting && index === parked ? 'awaiting you' : 'not returned') : resultSketch(call.result)}
+                {call.result === undefined ? 'not returned' : resultSketch(call.result)}
               </td>
               <td
                 className={`py-gutter-xs text-right font-label text-label-sm ${
@@ -251,11 +258,9 @@ function ToolLedger({ calls, waiting }: { calls: Turn['toolCalls']; waiting: boo
                 }`}
               >
                 {call.result === undefined
-                  ? waiting && index === parked
-                    ? 'Waiting for you'
-                    : call.elapsedS !== undefined
-                      ? `Running ${Math.round(call.elapsedS)}s`
-                      : 'Running'
+                  ? call.elapsedS !== undefined
+                    ? `Running ${Math.round(call.elapsedS)}s`
+                    : 'Running'
                   : 'Returned'}
               </td>
             </tr>
