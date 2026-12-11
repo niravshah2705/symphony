@@ -35,8 +35,10 @@ variable "system_node_pool_name" {
   type = string
   # The front's Envoy pods belong on the ingress pool, not on a workload pool:
   # one Envoy per front with the cluster's other fronts, and a data plane that
-  # keeps working when a workload pool is busy or draining.
-  description = "Existing pool that hosts Envoy Gateway data planes."
+  # keeps working when a workload pool is busy or draining. The BFF pins there
+  # too: it is the cluster-admin control plane, and an unpinned pod can be
+  # scheduled onto the tenant pool and moved by its autoscaling.
+  description = "Existing pool that hosts Envoy Gateway data planes and the fleet BFF."
   default     = "substrate-system-node-pool"
 }
 
