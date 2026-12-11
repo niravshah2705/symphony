@@ -10,6 +10,7 @@ real vector from secrets/crypto.mjs, so the server decrypt path is exercised too
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from app.api.v1.routes_internal import derive_org_internal_token
 from app.core import secret_manager
 from app.core.firestore import get_db
 from app.models.enums import OrgRole
+from app.services import secret_share
 from tests.helpers import auth, make_user
 
 pytestmark = pytest.mark.asyncio
@@ -234,3 +236,62 @@ async def test_delete_clears_tenant_and_reverts_to_common(client, monkeypatch):
 
 async def _noop(*_a, **_k):
     return None
+
+
+async def test_padded_share_value_is_trimmed_before_secret_manager_write(
+    client, monkeypatch
+):
+    """A pasted credential carrying a trailing newline must not be stored verbatim:
+    upstreams reject the padding (a padded Qoder PAT answers 403 "Signature
+    invalid"). The trim lives in ``add_version`` itself, so this drives the real
+    function with only its sync writer faked."""
+    org = uuid.uuid4()
+    _u, token = await make_user(email="admin@a.com", org_id=org, org_role=OrgRole.ORG_ADMIN)
+    stored: list[tuple[str, str]] = []
+
+    async def fake_consume(db, share_id, key_material):
+        return "  jt-padded-pat-123\n\n"
+
+    def fake_sync(project_id, secret_id, plaintext, timeout):
+        stored.append((secret_id, plaintext))
+
+    monkeypatch.setattr(secret_share, "consume", fake_consume)
+    monkeypatch.setattr(secret_manager, "ensure_secret", lambda *a, **k: _noop())
+    monkeypatch.setattr(
+        secret_manager, "get_settings", lambda: SimpleNamespace(gcp_project_id="proj")
+    )
+    monkeypatch.setattr(secret_manager, "_add_version_sync", fake_sync)
+
+    resp = await client.post(
+        "/api/v1/settings/org/secure-token",
+        headers=auth(token),
+        json={"provider": "qoder", "shareId": SHARE_ID, "keyMaterial": KEY_MATERIAL},
+    )
+    assert resp.status_code == 200, resp.text
+    assert stored == [(f"archagentix--qoder-token--{str(org).lower()}", "jt-padded-pat-123")]
+
+
+async def test_blank_share_value_is_rejected(client, monkeypatch):
+    """Whitespace-only decrypts as a valid share but is not a credential; the write
+    gate reads the same stripped value the resolver will later hand the proxy."""
+    org = uuid.uuid4()
+    _u, token = await make_user(email="admin@a.com", org_id=org, org_role=OrgRole.ORG_ADMIN)
+    stored: list[str] = []
+
+    async def fake_consume(db, share_id, key_material):
+        return " \n\t "
+
+    async def fake_add(secret_id, plaintext, **_kw):
+        stored.append(secret_id)
+
+    monkeypatch.setattr(secret_share, "consume", fake_consume)
+    monkeypatch.setattr(secret_manager, "ensure_secret", lambda *a, **k: _noop())
+    monkeypatch.setattr(secret_manager, "add_version", fake_add)
+
+    resp = await client.post(
+        "/api/v1/settings/org/secure-token",
+        headers=auth(token),
+        json={"provider": "qoder", "shareId": SHARE_ID, "keyMaterial": KEY_MATERIAL},
+    )
+    assert resp.status_code == 422
+    assert stored == []
