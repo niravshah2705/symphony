@@ -345,6 +345,50 @@
 .harness-notes summary { cursor: pointer; color: var(--muted); }
 .harness-notes ul { margin: 7px 0 0; padding-left: 18px; line-height: 1.55; }
 
+/* --- the preview target ----------------------------------------------------- */
+
+/* Two free-text fields in a toolbar built out of selects. They are stacked with their label rather
+   than inline because the toolbar's other group is buttons: an unlabeled box beside them reads as a
+   search field, and this one names the tenant a manifest is rendered for. */
+.harness-target-group {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.harness-target-group label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.harness-target-input {
+  width: min(188px, 34vw);
+  min-height: 32px;
+  padding-block: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* The placeholder is the value the renderer reported, so a blank field has to look blank-but-known
+   rather than empty: same dimming as the designer's disabled select, not a greyed-out control. */
+.harness-target-input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
+
+.harness-download { white-space: nowrap; }
+.harness-download:disabled {
+  opacity: .55;
+  cursor: progress;
+  background: var(--panel-sunken);
+  color: var(--muted);
+}
+
 @media (max-width: 760px) {
   .harness-config { grid-template-columns: 1fr; gap: 2px 0; }
   .harness-config dt { margin-top: 6px; }

@@ -4,6 +4,37 @@ All notable changes to Software Factory (tech-symphony). Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project is not yet
 tagged by semver, so entries are grouped by the date they landed on `main`.
 
+## 2026-12-11
+
+### Added
+
+- **The Harness page downloads its own manifests.** `Download harnesses` collects every card the
+  origin filter leaves in view into one multi-document YAML file — Harness, ModelConfig, Agent,
+  ConfigMap — and the text is byte-identical to what the aside printed, because nothing re-serializes
+  it: `crPreview` already hands each document as a rendered string, the inspector puts that string in
+  a `<pre>`, and `public/js/harness-bundle.mjs` concatenates the same cached strings. It is a data-in
+  / text-out module with no DOM, network or clock, so the identity claim is unit-testable
+  (`harness-bundle.test.mjs` runs the real renderer and asserts each served document survives).
+  - **Two header fields name the tenant.** `#/harness` gained a `Tenant namespace` and a
+    `Worker pool` input; both ride the query parameters the preview route already accepted
+    (`?namespace=&workerPool=`), so the aside and the file move together instead of the download
+    re-rendering somewhere else. A value `cleanContextId` would reject snaps back in the field rather
+    than reaching a request.
+  - **The report says which pool it used.** `crPreview` now echoes `workerPool` and
+    `snapshotLocation` alongside `namespace`. A bundle header stamped from a browser-side default
+    would be wrong the day an operator overrides the pool, and that file is what they take to the
+    cluster; the fields' placeholders and the summary line carry the renderer's answer, not the
+    page's guess.
+  - **Gaps are comments, not silence.** A template that renders no CR (`openspec`,
+    `github-actions`, `otel`) contributes a section quoting the report's own `noKagentCr` reason, a
+    preview that failed says it failed, and the header counts both plus the two things the materialize
+    path does not emit at all — the declared `EgressPolicy` objects and `modelConfig.apiFormat`
+    (`docs/HARNESS_CAPABILITY_MATRIX.md`). A bundle that quietly dropped a harness reads as a
+    complete one.
+  - **It is still a read.** Every request is the same GET the page was already making; the page
+    issued no write before or after the download, which `e2e/harness-page.spec.js` now checks against
+    the captured Blob.
+
 ## 2026-12-10
 
 ### Changed
