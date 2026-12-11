@@ -69,7 +69,7 @@ spec:
     file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/a2ui-ui-kit-plugin@sha256:3f5435f1791e69f19e5916d09a9fa2a6cd56d0df7cd3f3cea26ba641bd1d10be'
+      oci: 'ghcr.io/niravshah2705/symphony/a2ui-ui-kit-plugin@sha256:8ed174de9ddbe67c0fbf445e64028018f38f3a15d8b52f8de9df777a951efc3e'
     skills:
     - 'interactive-ui'
 ---
