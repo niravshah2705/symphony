@@ -122,6 +122,16 @@ test('no ADC key path survives into the GKE workload', () => {
   assert.match(codeOnly(iamTf), /roles\/iam\.workloadIdentityUser/);
 });
 
+test('the BFF pod is pinned to the system pool, like every other singleton', () => {
+  const workload = codeOnly(workloadTf);
+  assert.match(workload, /node_selector\s*=\s*\{\s*\n\s*"cloud\.google\.com\/gke-nodepool"\s*=\s*var\.system_node_pool_name/,
+    'an unpinned cluster-admin pod can be scheduled onto the tenant or substrate worker pool, and a pool scale-down moves the control plane');
+  assert.doesNotMatch(workload, /tolerations/,
+    'the system pool is untainted; a toleration only widens where this pod may land');
+  // Same pool the front's Envoy pods use — one placement source for the whole root.
+  assert.match(codeOnly(frontTf), /var\.system_node_pool_name/);
+});
+
 test('the in-cluster telemetry defaults name telemetry, never the kind otel-system', () => {
   const otlp = tfDefault('otlp_endpoint');
   const prom = tfDefault('prometheus_url');
