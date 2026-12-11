@@ -145,7 +145,15 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   k -n "$ns" get secret "$secret" >/dev/null
   have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" | tr -d '\n')
   if [ -n "${QODER_TOKEN:-}" ]; then
-    printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN" | base64 | tr -d '\n')" \
+    # Trim before the write, the #548 rule at this second choke point: a pasted PAT
+    # with edge whitespace exchanges 400s and any direct use answers 403 "Signature
+    # invalid". A whitespace-only value is treated as unset (skip, not seed-blank).
+    QODER_TOKEN_TRIMMED=$(printf '%s' "$QODER_TOKEN" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ -z "$QODER_TOKEN_TRIMMED" ]; then
+      echo "  SKIP: QODER_TOKEN is whitespace-only — treat as unset and seed a real PAT"
+      continue
+    fi
+    printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN_TRIMMED" | base64 | tr -d '\n')" \
       | k -n "$ns" patch secret "$secret" --type merge --patch-file=/dev/stdin >/dev/null
     echo "  secret $secret: $PATKEY seeded from QODER_TOKEN"
   elif [ -z "$have" ]; then

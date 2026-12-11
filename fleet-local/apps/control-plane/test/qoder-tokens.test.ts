@@ -83,6 +83,37 @@ test('a live job token well inside its lifetime is left alone', async () => {
   assert.equal(h.refreshes.length, 0);
 });
 
+// The #548 data-repair half: the settings-service trim only covers NEW writes, so a
+// PAT seeded before it keeps its trailing newline in the tenant Secret. The tick
+// patches the stored value back trimmed on sight — Qoder answers 400 for a padded
+// exchange and 403 "Signature invalid" for any direct use of it.
+test('a padded stored PAT is repaired on the tick, even when the token is fresh', async () => {
+  const h = harness(
+    secretWith({ [PAT_KEY]: b64('pt-secretvalue\n'), [TOKEN_KEY]: b64('jt-existing') }, {
+      'fleet.local/qoder-token-expires-at': String(NOW_S + 43200),
+    }),
+  );
+  assert.deepEqual(await ensureQoderToken(ref, h.deps), { ...ref, action: 'fresh' });
+  assert.equal(h.writes.length, 1, 'the sweep writes once, not every tick after the repair');
+  assert.deepEqual(Object.keys(h.writes[0].data), [PAT_KEY], 'the patch re-emit only the repaired key');
+  assert.equal(Buffer.from(h.writes[0].data[PAT_KEY], 'base64').toString(), 'pt-secretvalue');
+  assert.equal(h.secret.data[TOKEN_KEY], b64('jt-existing'), 'the live job token is untouched by the sweep');
+  assert.equal(h.exchanges.length, 0);
+});
+
+test('the mint receives the PAT trimmed, and the stored copy is repaired alongside it', async () => {
+  const h = harness(secretWith({ [PAT_KEY]: b64(' pt-secretvalue \n') }));
+  assert.equal((await ensureQoderToken(ref, h.deps)).action, 'exchanged');
+  assert.deepEqual(h.exchanges, ['pt-secretvalue']);
+  assert.equal(Buffer.from(h.secret.data[PAT_KEY], 'base64').toString(), 'pt-secretvalue');
+});
+
+test('a whitespace-only stored PAT is treated as absent, not minted from an empty string', async () => {
+  const h = harness(secretWith({ [PAT_KEY]: b64(' \n') }));
+  assert.deepEqual(await ensureQoderToken(ref, h.deps), { ...ref, action: 'skipped', reason: 'no_pat' });
+  assert.equal(h.writes.length, 0, 'nothing to trim to: the blank value is left for the operator to reseed');
+});
+
 test('inside the rotation skew, the token is renewed', async () => {
   const h = harness(
     secretWith({ [TOKEN_KEY]: b64('jt-existing'), [REFRESH_KEY]: b64('jrt-old') }, {
