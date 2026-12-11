@@ -20,6 +20,11 @@ import { api } from '../api.js';
 import * as workflowCaps from '../workflow-capabilities.mjs';
 import { gateConfigFrom } from '../workflow-gate.mjs';
 import { openGateReview } from './workflow-gate-modal.mjs';
+import { buildHarnessBundle } from '../harness-bundle.mjs';
+
+// The gateway validates both query params with cleanContextId (packages/shared-core/src/messaging/events.js);
+// matching it here only saves a round trip, it is not a boundary.
+const TARGET_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
 
 // One reader for the module: the served catalog does not change while the tab is open.
 const globalComponents = workflowCaps.createCatalogReader({
@@ -263,6 +268,11 @@ export async function renderHarness(view) {
   let canvasController = null;
   let activeGateReview = null;
   const previews = new Map();
+  // What the operator asked the renderer for, and what the renderer reported back. They differ
+  // until the first preview resolves — the page has no namespace before then — and they differ
+  // permanently whenever a field is left blank, because blank means "the server default".
+  const target = { namespace: '', workerPool: '' };
+  const resolved = { namespace: '', workerPool: '' };
   const hosts = {
     palette: null,
     canvas: null,
@@ -270,6 +280,9 @@ export async function renderHarness(view) {
     status: null,
     summary: null,
     filters: null,
+    namespaceInput: null,
+    workerPoolInput: null,
+    download: null,
   };
   let designer = null;
   applyOriginFilter(graph.nodes, filter);
@@ -406,20 +419,146 @@ export async function renderHarness(view) {
 
   // --- CR preview -------------------------------------------------------------
 
+  /**
+   * Renders one template's manifests and caches the served document strings. Returns the promise so
+   * the bundle download can wait for every card in view; a card already settled or in flight is not
+   * re-requested.
+   */
   function requestPreview(nodeId) {
     const template = templateOf(nodeId);
-    if (!template || previews.has(template.id)) return;
-    previews.set(template.id, { status: 'loading' });
-    renderInspector();
-    api.crPreviewHarnessTemplate(template.id)
-      .then((payload) => previews.set(template.id, { status: 'ready', payload }))
+    if (!template) return Promise.resolve();
+    const existing = previews.get(template.id);
+    if (existing) return existing.pending || Promise.resolve();
+    const pending = api.crPreviewHarnessTemplate(template.id, { ...target })
+      .then((payload) => {
+        previews.set(template.id, { status: 'ready', payload, pending });
+        rememberTarget(payload);
+      })
       .catch((cause) => previews.set(template.id, {
         status: 'error',
         message: String((cause && cause.message) || cause),
+        pending,
       }))
       .finally(() => {
         if (selected.kind === 'node' && selected.id === nodeId) renderInspector();
       });
+    previews.set(template.id, { status: 'loading', pending });
+    renderInspector();
+    return pending;
+  }
+
+  /**
+   * The names the renderer used, echoed back into the fields' placeholders. The bundle header prints
+   * these rather than what was typed, so a blank field cannot make the file claim an empty namespace.
+   */
+  function rememberTarget(report) {
+    if (!report || !Array.isArray(report.issues)) return;
+    resolved.namespace = report.namespace || resolved.namespace;
+    resolved.workerPool = report.workerPool || resolved.workerPool;
+    hosts.namespaceInput.placeholder = resolved.namespace || 'namespace pending';
+    hosts.workerPoolInput.placeholder = resolved.workerPool || 'pool pending';
+    updateSummary();
+  }
+
+  function setTarget(key, field, raw) {
+    const value = String(raw || '').trim();
+    if (value && !TARGET_PATTERN.test(value)) {
+      field.value = target[key];
+      toast(`${key === 'namespace' ? 'The namespace' : 'The worker pool'} must be letters, digits, dot, dash, underscore or colon, up to 160 characters.`, 'err');
+      return;
+    }
+    if (value === target[key]) return;
+    target[key] = value;
+    // Every cached report was rendered for the previous tenant namespace or pool, so none of it is
+    // the page's truth anymore. The selected card refetches; the rest refetch when opened or bundled.
+    previews.clear();
+    requestPreview(selected.id);
+    updateSummary();
+    status(value
+      ? `Re-rendering for ${key === 'namespace' ? value : `pool ${value}`}`
+      : `Reverted ${key} to the platform default`, 'saved');
+  }
+
+  function targetField(key, label, id) {
+    const input = el('input', {
+      type: 'text',
+      class: 'harness-target-input',
+      id,
+      name: id,
+      spellcheck: 'false',
+      autocomplete: 'off',
+      maxlength: '160',
+      'aria-label': label,
+      placeholder: 'pending',
+    });
+    input.addEventListener('change', () => setTarget(key, input, input.value));
+    hosts[`${key}Input`] = input;
+    return el('label', {}, [label, input]);
+  }
+
+  /** The templates the origin filter leaves in view, in the order the cards are placed on the canvas. */
+  function visibleTemplates() {
+    const order = Object.keys(PLACEMENT);
+    const rank = (id) => {
+      const at = order.indexOf(id);
+      return at < 0 ? order.length : at;
+    };
+    return templates.filter((template) => !isDimmed(template)).sort((a, b) => rank(a.id) - rank(b.id));
+  }
+
+  function saveYaml(fileName, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/yaml;charset=utf-8' }));
+    const link = el('a', { href: url, download: fileName });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  /**
+   * Bundles every card in view. The manifests come from the same cached strings the aside prints, so
+   * the downloaded file and the page cannot disagree — but only for a preview that has resolved, which
+   * is why the whole visible set is awaited first. Nothing here posts: the route is GET-only.
+   */
+  async function downloadBundle() {
+    const shown = visibleTemplates();
+    if (!shown.length) {
+      toast('No card is in view, so there is nothing to bundle. Clear the origin filter first.', 'err');
+      return;
+    }
+    hosts.download.disabled = true;
+    status(`Rendering ${shown.length} harness manifests…`);
+    try {
+      await Promise.all(shown.map((template) => requestPreview(template.id)));
+      const bundle = buildHarnessBundle({
+        templates: shown.map((template) => ({
+          ...template,
+          stage: PLACEMENT[template.id]?.stage || '',
+          lane: PLACEMENT[template.id]?.lane || '',
+        })),
+        previews,
+        organization,
+        fallback: resolved,
+      });
+      if (!bundle.objects) {
+        status(`${bundle.commented} harnesses in view render no CR`, 'error');
+        toast(`None of the ${shown.length} harnesses in view renders a kagent object, so there is no manifest to download.`, 'err');
+        return;
+      }
+      const tenant = String(resolved.namespace || 'tenant').replace(/[^A-Za-z0-9._-]/g, '_');
+      saveYaml(`kagent-harnesses-${tenant}-${bundle.included}-${new Date().toISOString().slice(0, 10)}.yaml`, bundle.text);
+      const gaps = [
+        bundle.commented ? `${bundle.commented} render no CR` : '',
+        bundle.missing ? `${bundle.missing} did not resolve` : '',
+      ].filter(Boolean).join(' · ');
+      status(`${bundle.objects} manifests · ${bundle.included} of ${shown.length} harnesses${gaps ? ` · ${gaps}` : ''}`, 'saved');
+      toast(`Downloaded ${bundle.objects} manifests from ${bundle.included} harnesses${gaps ? ` (${gaps})` : ''}.`, 'ok');
+    } catch (cause) {
+      status('The bundle could not be rendered', 'error');
+      toast(`Download failed: ${String((cause && cause.message) || cause)}`, 'err');
+    } finally {
+      hosts.download.disabled = false;
+    }
   }
 
   function retryPreview(templateId) {
@@ -760,7 +899,10 @@ export async function renderHarness(view) {
     const materializable = templates.filter((template) => template.materializable).length;
     const shown = graph.nodes.filter((node) => node.kind === 'agent' && !node.dimmed).length;
     hosts.summary.textContent = `${templates.length} templates · ${materializable} materialize on kagent`
-      + `${filter === 'all' ? '' : ` · ${shown} of ${templates.length} cards from this origin`}`;
+      + `${filter === 'all' ? '' : ` · ${shown} of ${templates.length} cards from this origin`}`
+      // Stated because the manifests below are for one tenant namespace and one pool, and an operator
+      // who typed neither still needs to see which ones the renderer used.
+      + ` · ${resolved.namespace || 'namespace pending'} · pool ${resolved.workerPool || 'pending'}`;
   }
 
   function status(text, state = '') {
@@ -770,6 +912,14 @@ export async function renderHarness(view) {
 
   function mount() {
     hosts.filters = el('div', { class: 'harness-filters', role: 'group', 'aria-label': 'Filter cards by sovereign origin' });
+    const namespaceField = targetField('namespace', 'Tenant namespace', 'harness-tenant-namespace');
+    const workerPoolField = targetField('workerPool', 'Worker pool', 'harness-worker-pool');
+    hosts.download = el('button', {
+      type: 'button',
+      class: 'btn harness-download',
+      title: 'Downloads one YAML file holding every manifest shown above, for the tenant namespace and worker pool the previews were rendered against. GET requests only; nothing is applied.',
+    }, 'Download harnesses');
+    hosts.download.addEventListener('click', () => { downloadBundle(); });
     hosts.summary = el('span', { class: 'workflow-summary' });
     hosts.status = el('span', { class: 'workflow-toolbar-status', role: 'status', 'aria-live': 'polite' }, 'Read-only');
     hosts.palette = el('aside', { class: 'workflow-panel workflow-palette', 'aria-label': 'Harness legend and template index' });
@@ -792,7 +942,11 @@ export async function renderHarness(view) {
         hosts.summary,
       ]),
       el('div', { class: 'workflow-toolbar' }, [
-        el('div', { class: 'workflow-toolbar-group' }, [el('a', { class: 'btn', href: '#/workflows' }, 'Open the designer')]),
+        el('div', { class: 'workflow-toolbar-group harness-target-group' }, [namespaceField, workerPoolField]),
+        el('div', { class: 'workflow-toolbar-group' }, [
+          el('a', { class: 'btn', href: '#/workflows' }, 'Open the designer'),
+          hosts.download,
+        ]),
         hosts.status,
       ]),
     ]);

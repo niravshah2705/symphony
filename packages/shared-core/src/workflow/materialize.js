@@ -718,6 +718,11 @@ function crPreview({ graph, projectId, organizationId = null, namespace = null, 
     apiVersion: API_VERSION,
     namespace: rendered.namespace,
     prefix: rendered.prefix,
+    // The names `renderRuntimeCrss` actually wrote, not the ones the caller hoped for: a manifest
+    // bundle that stamps "kagent-default" from a browser-side guess is wrong the day an operator
+    // overrides the pool, and the file is what they take to the cluster.
+    workerPool: workerPool || DEFAULT_WORKER_POOL,
+    snapshotLocation: snapshotLocation || DEFAULT_SNAPSHOT_LOCATION,
     runtime: (rendered.runtime || []).map(body),
     agents,
     harnessEngines,
