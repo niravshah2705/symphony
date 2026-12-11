@@ -111,7 +111,8 @@ spec:
     - mcp:
         server:
           kind: RemoteMCPServer
-          apiGroup: api.kagent.dev
+          # No `apiGroup`: the AgentTemplate CRD rejects it here ("apiGroup must be
+          # omitted") — the reference is resolved within api.kagent.dev by `kind`.
           name: a2ui-tools
           namespace: kagent
         tools: [render_choices, render_confirmation]

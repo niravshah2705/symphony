@@ -96,7 +96,13 @@ Prerequisites (all true inside a fleet-local tenant):
   it first or the AgentTemplate's `tools[].mcp.server` reference stalls on
   ResolvedRefs;
 - the `kagent-default` **WorkerPool** and the `ate-snapshots` bucket are present
-  (the usual Substrate Ready gates).
+  (the usual Substrate Ready gates);
+- a **`litellm-secrets`** Secret carrying `LITELLM_MASTER_KEY` exists in the `kagent`
+  namespace (the ModelConfig's `apiKeySecret` must name a Secret in the ModelConfig's
+  own namespace). fleet-local tenants already render it; a cluster that only runs the
+  LiteLLM proxy in its own `litellm` namespace (e.g. the flexprice kind cluster) does
+  not — copy the master key across before applying, or the Agent stalls on
+  `ResolvedRefs` with `secret litellm-secrets not found`.
 
 ## Where the pieces live
 
