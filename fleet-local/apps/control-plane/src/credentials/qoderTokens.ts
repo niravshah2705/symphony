@@ -65,8 +65,21 @@ export async function ensureQoderToken(
   const secret = await deps.readSecret(ref);
   if (!secret) return { ...ref, action: 'skipped', reason: 'no_secret' };
 
-  const pat = decode(secret.data[config.qoderPatSecretKey]);
+  const patKey = config.qoderPatSecretKey;
+  const rawPat = secret.data[patKey] ? Buffer.from(secret.data[patKey], 'base64').toString('utf8') : '';
+  const pat = rawPat.trim();
   if (!pat) return { ...ref, action: 'skipped', reason: 'no_pat' };
+
+  // Repair a padded stored PAT on the spot: #548 trims only on new writes, so a value
+  // seeded before it survives edge whitespace, and Qoder rejects that exchange with
+  // 400 (and any direct use with 403 "Signature invalid"). One merge-patch of the
+  // trimmed value, then the tick proceeds as if the paste had been clean.
+  if (rawPat !== pat) {
+    await deps.writeSecret(ref, {
+      data: { [patKey]: Buffer.from(pat).toString('base64') },
+      annotations: {},
+    });
+  }
 
   // DISABLE IS A GATE, NOT A TEARDOWN: a disabled org stops rotating but keeps its
   // Secret, and an offboarding/deleted org is torn down by the offboarding machine.
