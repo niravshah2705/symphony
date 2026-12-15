@@ -9,3 +9,8 @@ dist-embed/
 *.key
 deploy/oauth2-proxy/secret.yaml
 deploy/langfuse/secret.yaml*/*.tsbuildinfo
+# Disposable render output: scripts/kagent-sandbox-local.sh stamps org values into
+# deploy/kagent-sandbox/sandbox-git.yaml and writes fleet-local/build/kagent-sandbox/*.yaml,
+# which is what gets applied. Per-run scratch (references the org secret by name, no token
+# value), never committed.
+build/
