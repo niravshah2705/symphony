@@ -181,6 +181,29 @@ The repo's proven MCP run in [`SUBSTRATE_KAGENT_LOCAL.md`](./SUBSTRATE_KAGENT_LO
 **model-only** agent (`org-nirav-worker` → LiteLLM mock); it never called `create_sandbox`, so a
 passing §7 does NOT imply the sandbox-tool path is wired.
 
+### 7a. This agent is deliberately NOT in the fleet SPA — and labels cannot fix that
+
+Drive it from the **kagent UI** (`svc/kagent-ui`), not the Fleet product UI. The Fleet "agents/models"
+picker is *never* a `kubectl get agents` by label: `GET /api/orgs/:orgId/projects/:projectId/models`
+(`apps/control-plane/src/routes/chat.ts`) renders `chatModels` = the live `config.modelCatalog`
+∩ non-`experimental` rows ∩ the model ids parsed back out of the **onboarding record**
+(`onboarding_states.agent.result.agentNames`, via `agentModel(name)`, which only understands the
+shape `agent-<model>-worker[-<token8>]`). See `apps/control-plane/src/onboarding/availability.ts`,
+`steps/agent.ts`, and `names.ts:167,206-229`. Tenancy labels (`fleet.local/org-id`,
+`kagent.dev/tenant`, …) are stamped by the `kagent-tenant` Helm chart and are used elsewhere (Secrets
+/egress status), but **no listing path selects Agents by them** — so adding labels to a hand-created
+Agent does not make it appear.
+
+Consequence: this script's `code-runner-qoder-1e4d68f4` — created out-of-band, no `agent-*-*worker*`
+name, no catalog row, not in the onboarding record — is invisible to the Fleet SPA by construction, and
+that is intended for a demo. To make a sandbox/code-runner agent a *first-class* tenant agent you must
+go through the product path, not `kubectl apply`: (1) add a non-experimental `FLEET_MODELS` row
+(`deploy/bff/configmap.yaml`) with a unique `id` + valid `runtime`/`model`; (2) let the `kagent-tenant`
+chart render `agent-<id>-worker-<token8>` (the chart only wires webfetch/a2ui-tools/claude-mem MCP
+today — sandbox tools would need the `kagent-api` server added to `tenant-values.ts` `mcp`/`templates`);
+(3) re-run the workflow+agent onboarding steps so the record is written; (4) still resolve the §7
+trusted-proxy tool-binding gap. That is a multi-tenant onboarding change, so it is scoped out here.
+
 ## 8. Teardown
 
 ```bash
