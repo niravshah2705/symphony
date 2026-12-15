@@ -192,8 +192,12 @@ Notes:
   must echo the parked request id with `{"answers":[{"answer":[…]}]}` in question order — which is
   what `interrupt.metadata.hitl` carries to the browser and `structuredResume` turns back into the
   `tool_result`. Free text stays the fallback for any pause whose payload will not parse.
-- Nothing on the `byo` door wires an MCP server into the CLI config, so `ask` rules of the form
-  `mcp__<server>__*` have nothing to gate there, and `templates[].mcp.requireApproval` is marked only
+- The qoder `byo` door wires MCP: `config.FromADK` turns the bundle's `agent.http_tools` into a
+  `--mcp-config` document (server name = the URL's first DNS label, so it matches the
+  `RemoteMCPServer` CR), which is what gives a `mcp__<server>__*` `ask` rule something to gate there.
+  The ADK message carries no server name and the CLI config schema has no tool allowlist, so the whole
+  bound server is exposed. On a door that wires nothing, `ask` rules of that form have nothing to
+  gate, and `templates[].mcp.requireApproval` is marked only
   for a `durable` row: `requireApproval` is read by the `claude` harness alone
   (`go/harness/claude/internal/adapter` `approvalServerNames`), so a `live` row that advertised it was
   a flag no harness would honor. The catalog claim is per mode — `HITL_CAPABLE_RUNTIMES` in
