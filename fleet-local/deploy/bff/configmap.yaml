@@ -69,6 +69,14 @@ data:
   # chat picker offers it. Set "experimental":true on a row to render the agent
   # without waiting on it and without offering it (see scripts/fixes/t32-qoder-harness.sh
   # for the canary that has to pass before an entry is un-flagged).
+  # "decisionHook":true on a row adds the Laya delegation: that row's template gains a
+  # decision-specialist subAgent (fleet-local/deploy/laya + fleet-local/deploy/decision-mcp), and
+  # the org's LiteLLM key gains the laya-decision alias. Fleet-local only — the services/* control
+  # plane has no equivalent hook.
+  #
+  # Keep comments OUT of the value below: this is a folded scalar, so a '#' line here is literal
+  # text inside FLEET_MODELS and parseModelCatalog() fails the JSON on it — the pod then refuses to
+  # boot rather than reporting a bad catalog.
   FLEET_MODELS: >-
     [{"id":"mock","label":"Mock GPT (offline)","model":"mock-gpt","default":true},
      {"id":"claude","label":"Claude Sonnet 4.6","model":"claude-sonnet-4"},
@@ -79,7 +87,9 @@ data:
      {"id":"nemotron-codex","label":"Nemotron 550B (Codex runtime)",
       "model":"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free","runtime":"codex"},
      {"id":"qoder","label":"Qwen3.8 Flash (Qoder runtime)",
-      "model":"qwen3.8-flash","runtime":"qoder"}]
+      "model":"qwen3.8-flash","runtime":"qoder"},
+     {"id":"qoder-decision","label":"Qwen3.8 Flash + Laya decision hook",
+      "model":"qwen3.8-flash","runtime":"qoder","decisionHook":true}]
   # Qoder BYO harness image. Empty = no qoder objects are rendered for anyone.
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
   # config.ts refuses to boot on one. This is the index digest that

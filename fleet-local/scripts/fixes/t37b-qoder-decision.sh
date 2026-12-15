@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# T-37b: the qoder half of the decision hook — the catalog row, the org's selection, the rendered
+# subAgent binding, and one real turn that leaves a row behind. Run t37 first: this script wires an
+# agent to a decision MCP that must already answer.
+#
+# What it changes, and why the steps are in this order:
+#   1) cm/fleet-bff-config gains the qoder-decision row and the BFF image gains the code that reads
+#      decisionHook. Both are needed before ANY render: the render runs INSIDE the BFF pod (t26
+#      calls dist/tools/render-tenant-values.js), so a host-side commit is invisible to the cluster
+#      until the image is rebuilt.
+#   2) orgs.agent_ids += 'qoder-decision'. agent_ids is a RESTRICTION, which is what makes step 1
+#      safe to run fleet-wide: a row no org selects renders nothing anywhere.
+#   3) t26 (ORG_FILTER-scoped) for the LiteLLM team+key grant of the laya-decision alias, then
+#      t36-harness-keys for the render itself — qoder is a BYO runtime, and t26 never renders those
+#      objects, so it alone would upgrade a tenant that still has no decision binding. t36 owns the
+#      merge-not-replace of the release values, the helm pre-flight and upgrade. Re-implementing
+#      either here would be a second path past the control plane, and second paths are how tenants
+#      end up holding values helm never wrote.
+#   4) the rendered objects are asserted from the CLUSTER, not from the values file. The bug this
+#      guards is the values flag, the specialist template, and the binding's templateRef being three
+#      spellings of one intent that can disagree.
+#   5) one headless turn on the new Agent, verified by a NEW agent_answers row rather than by the
+#      reply text: a model can print "ship" without ever calling the tool.
+#
+# Usage: bash scripts/fixes/t37b-qoder-decision.sh
+#        KCTX=<ctx> ORG_NAME=qoder ROW=qoder-decision SKIP_BFF=1 SKIP_PROBE=1 WIRE=<messages|responses>
+set -euo pipefail
+CTX=${KCTX:-kind-flexprice-local}
+k() { kubectl --context "$CTX" "$@"; }
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=./_naming.sh
+. "$(dirname "$0")/_naming.sh"
+
+ORG_NAME=${ORG_NAME:-qoder}
+ROW=${ROW:-qoder-decision}
+# The LiteLLM alias from names.ts LITELLM_LAYA_MODEL. Spelled again here because a check script
+# that imports the constant would have to build TypeScript; the test in
+# apps/control-plane/test/chart-decision.test.ts is what keeps the two in step.
+LAYA_ALIAS=${LAYA_ALIAS:-laya-decision}
+
+PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
+fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+  psql -U flexprice -d fleet_control -tAc "$1"; }
+
+ORG_ID=$(fp "select id from orgs where name='$ORG_NAME' or slug='$ORG_NAME' limit 1;")
+[ -n "$ORG_ID" ] || { echo "no org '$ORG_NAME' in fleet_control" >&2; exit 1; }
+PROJ=$(fp "select p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'') from orgs o join projects p on p.org_id=o.id
+            where o.id='$ORG_ID' order by p.created_at limit 1;")
+[ -n "$PROJ" ] || { echo "org $ORG_NAME has no project row — onboard it first" >&2; exit 1; }
+PROJ_SLUG=$(cut -d'|' -f2 <<<"$PROJ"); PROJ_NS=$(cut -d'|' -f3 <<<"$PROJ")
+DEDICATED=$(fp "select dedicated_pool from orgs where id='$ORG_ID';")
+resolve_tenant_names "$ORG_ID" "$(fp "select slug from orgs where id='$ORG_ID';")" "$DEDICATED" "$PROJ_SLUG" "$PROJ_NS"
+NS=$TENANT_NS
+DEC_TEMPLATE=$(tenant_template "$ROW")
+SPECIALIST=$(tenant_obj template decision-specialist)
+DEC_MCP=$(tenant_mcp decision)
+DEC_AGENT=$(tenant_agent "$ROW")
+echo "== org $ORG_NAME ($ORG_ID) — mode $TENANT_MODE, ns $NS =="
+echo "   agent=$DEC_AGENT  template=$DEC_TEMPLATE  specialist=$SPECIALIST  mcp=$DEC_MCP"
+
+if [ -z "${SKIP_BFF:-}" ]; then
+  echo "== 1) catalog row + BFF image =="
+  # 50-bff-spa.sh applies deploy/bff/configmap.yaml AND rebuilds/reloads the image, so one call
+  # covers both halves of "the render tool sees the flag".
+  bash "$ROOT/scripts/50-bff-spa.sh"
+fi
+
+# Fail here rather than after a helm upgrade that renders the old shape: the pod's catalog is what
+# every step below assumes.
+CATALOG=$(k -n fleet-system exec -i deploy/fleet-bff -- node /app/apps/control-plane/dist/tools/render-tenant-values.js <<< '{"deployCatalog":true}')
+jq -e --arg id "$ROW" 'map(select(.id == $id and .decisionHook == true)) | length == 1' <<<"$CATALOG" >/dev/null || {
+  echo "the running BFF's catalog has no \"$ROW\" row with decisionHook — cm/fleet-bff-config and the image must BOTH carry it" >&2
+  exit 1
+}
+echo "  catalog carries $ROW with decisionHook=true"
+
+echo "== 2) orgs.agent_ids += $ROW =="
+fp "update orgs set agent_ids = array_append(agent_ids, '$ROW')
+      where id = '$ORG_ID' and not ('$ROW' = any (agent_ids)) returning 1;" >/dev/null || true
+echo "  selected: $(fp "select array_to_string(agent_ids, ',') from orgs where id='$ORG_ID';")"
+
+echo "== 3) LiteLLM grant, then the render that includes the BYO half =="
+# Two scripts, because no one of them writes both halves. t26 owns the team+key model lists — its
+# LMODELS comes from litellmModelList(), which is the hook-aware spelling that adds `laya-decision`
+# to the tenant key; without it the decision leg would dial Laya's in-cluster URL past the metering,
+# the budget and the trace. It deliberately renders with excludeByo:true, and qoder IS a byo runtime
+# — so a t26-only run leaves this org exactly as it found it and step 4 would assert against objects
+# that were never created. t36-harness-keys is the script that does own that half: it renders
+# excludeByo:false, keeps a harness image pin the release already carries, merges over
+# `helm get values`, pre-flights with helm template, upgrades, waits, and rolls back on a stuck Agent.
+# ORG_FILTER matches o.slug; with uuid slugs the slug IS the org id, so it is read back, never
+# assumed from ORG_NAME.
+ORG_SLUG=$(fp "select slug from orgs where id='$ORG_ID';")
+ORG_FILTER="$ORG_SLUG" bash "$ROOT/scripts/fixes/t26-tenant-model-catalog.sh"
+ORG_FILTER="$ORG_SLUG" bash "$ROOT/scripts/fixes/t36-harness-keys.sh"
+
+echo "== 4) what the cluster actually holds =="
+k -n "$NS" get remotemcpserver "$DEC_MCP" \
+  -o jsonpath='  RemoteMCPServer {.metadata.name} → {.spec.url} ({.spec.protocol}){"\n"}'
+# The delegation, read off the parent — a flag that never reached spec.tools is the failure this
+# whole script exists to catch, and the values file would happily claim it did.
+k -n "$NS" get agenttemplate "$DEC_TEMPLATE" -o json |
+  jq -er '.spec.tools[] | select(.subAgent) | "  subAgent \(.subAgent.name) → templateRef \(.subAgent.templateRef.name)"' |
+  { grep -q "$SPECIALIST" && echo "  binding points at $SPECIALIST" || { echo "FAIL: $DEC_TEMPLATE has no subAgent binding on $SPECIALIST" >&2; exit 1; }; }
+# No ModelConfig on the specialist: a subagent is compiled into its PARENT's runtime, and a BYO
+# parent takes its model from the CLI env — an unreferenced ModelConfig would be a dead credential
+# surface, which is the same reason the chart refuses an unreferenced egress.
+if k -n "$NS" get agenttemplate "$SPECIALIST" -o json | jq -e '.spec | has("modelConfig") | not' >/dev/null; then
+  echo "  $SPECIALIST carries no ModelConfig (as intended)"
+else
+  echo "FAIL: $SPECIALIST has a spec.modelConfig" >&2; exit 1
+fi
+# And the specialist is not addressable: an Agent on it would open a second WorkerPool subscription
+# for an agent nobody dials.
+if k -n "$NS" get agent -o json | jq -e --arg t "$SPECIALIST" \
+     'any(.items[]; .spec.template.ref.name == $t)' >/dev/null; then
+  echo "FAIL: an Agent is bound to $SPECIALIST" >&2; exit 1
+else
+  echo "  no Agent is bound to the specialist (as intended)"
+fi
+# The tenant key must be able to NAME the alias, or the decision leg dials Laya's in-cluster URL
+# past the metering, the budget and the trace. The key travels on stdin, exactly as in t26: argv
+# would put a live credential in the pod's process list.
+k -n "$NS" get secret "$TENANT_SECRET" -o jsonpath='{.data.key}' | base64 -d | tr -d '\n' |
+k -n fleet-system exec -i deploy/fleet-bff -- node -e '
+  const [alias] = process.argv.slice(1);
+  const token = require("fs").readFileSync(0, "utf8").trim();
+  const base = process.env.LITELLM_URL || "http://litellm.litellm.svc.cluster.local:4000";
+  (async () => {
+    if (!token) return console.log("  WARN: empty tenant key secret (grant not verified)");
+    const r = await fetch(base + "/key/info?key=" + encodeURIComponent(token),
+                          { headers: { Authorization: "Bearer " + process.env.LITELLM_MASTER_KEY } });
+    if (!r.ok) return console.log("  WARN: /key/info -> " + r.status + " (grant not verified)");
+    const info = (await r.json()).info ?? {};
+    console.log((info.models ?? []).includes(alias)
+      ? "  the tenant key grants " + alias
+      : "  FAIL: the tenant key does not grant " + alias + " — it holds " + (info.models ?? []).join(","));
+    process.exit((info.models ?? []).includes(alias) ? 0 : 1);
+  })().catch((e) => { console.log("  WARN: key/info unreadable: " + String(e).slice(0, 160)); });
+' "$LAYA_ALIAS"
+
+echo "  waiting for $DEC_AGENT to be Ready (a new Agent builds its substrate golden snapshot)"
+k -n "$NS" wait --for=condition=Ready "agent/$DEC_AGENT" --timeout=900s
+
+if [ -n "${SKIP_PROBE:-}" ]; then
+  echo "T37b OK (probe skipped) — $DEC_AGENT is Ready with the decision delegation"
+  exit 0
+fi
+
+echo "== 5) one real turn, verified by the row it writes =="
+BEFORE=$(fp "select count(*) from agent_answers;")
+# The tool is named in the prompt for the same reason t35 names render_choices: a model that HAS a
+# tool still has to be asked to use it for the probe to be about the wiring.
+NS="$NS" EXPECT=T37-DECISION-OK WIRE="${WIRE:-messages}" \
+  PROMPT="Use the decide_and_store tool exactly once with question \"Ship this patch now, or hold it for review?\" and choices [\"ship\",\"hold\"]. Read the answer from the tool result. Then reply with exactly: T37-DECISION-OK" \
+  bash "$ROOT/scripts/fixes/t28-claude-harness-probe.sh" "$DEC_AGENT"
+AFTER=$(fp "select count(*) from agent_answers;")
+echo "  agent_answers rows: $BEFORE → $AFTER"
+fp "select id, coalesce(org_id,'(none)') as org, session_id, question, answer, decision->>'route' as route, created_at \
+      from agent_answers order by created_at desc limit 3;"
+[ "$AFTER" -gt "$BEFORE" ] || {
+  echo "FAIL: the turn completed but wrote nothing. Suspect, in order: the subAgent binding never reached spec.tools; the actor pod cannot reach decision-mcp.kagent:8000 (NetworkPolicy); DATABASE_URL or agent_answers is missing." >&2
+  exit 1
+}
+echo "T37b OK — $DEC_AGENT delegates to $SPECIALIST and the answer is in agent_answers"
+echo "Browser path: pick \"$ROW\" for org $ORG_NAME in the agent picker, or dial"
+echo "  POST /agents/$NS/$DEC_AGENT (A2A) — the same address t28 used."

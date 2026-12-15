@@ -157,6 +157,12 @@ export interface ModelCatalogEntry {
   // shows token counts without a percentage; present is what turns the per-turn
   // usage event into the ctx-fill readout.
   contextWindow?: number;
+  // This row's AgentTemplate delegates judgement calls to the fleet's Laya decision
+  // subagent: the render adds one shared subagent template bound to the decision-mcp
+  // tool, which asks Laya and records the question/answer in the same call. Absent (every
+  // row that predates the hook) renders no delegation at all, so an unrelated tenant's
+  // release stays byte-identical.
+  decisionHook?: boolean;
 }
 
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
@@ -195,6 +201,11 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     }
     if (m.experimental !== undefined && typeof m.experimental !== 'boolean') {
       throw new Error(`FLEET_MODELS entry experimental must be a boolean: ${JSON.stringify(m)}`);
+    }
+    // Read with `=== true` on the render side, so a stray string here would otherwise be a
+    // row that claims the hook and silently gets none.
+    if (m.decisionHook !== undefined && typeof m.decisionHook !== 'boolean') {
+      throw new Error(`FLEET_MODELS entry decisionHook must be a boolean: ${JSON.stringify(m)}`);
     }
     if (m.contextWindow !== undefined && (!Number.isInteger(m.contextWindow) || m.contextWindow <= 0)) {
       throw new Error(`FLEET_MODELS entry contextWindow must be a positive integer: ${JSON.stringify(m)}`);

@@ -199,6 +199,19 @@ templates:
     # which pauses the run before every call of that server's tools (see the
     # approvalServerNames filter in go/harness/claude/internal/adapter/adapter.go).
     mcp: []
+    # Entries from `templates` above; each renders one tools[].subAgent binding. This is
+    # the only delegation the CRD offers (ToolBinding accepts exactly `mcp` or `subAgent`,
+    # and AgentTemplateSpec has no hook/interceptor field), so "every decision question goes
+    # through the decision model AND gets recorded" has to live inside the delegate.
+    # Required by the CRD on every entry: name (the tool name the parent's model sees),
+    # description (its only routing hint), template (an entry above, rendered through
+    # objectName — so it names the tenant's object, not a bare catalog id).
+    # Render-time gates in _helpers.tpl: the target exists, no entry self-delegates, and no
+    # ring reaches back to its start.
+    subAgents: []
+      # - name: decision-specialist
+      #   description: Ask this for any judgement call; it answers from the decision model.
+      #   template: decision-specialist
     skills: []
     plugins: []
 
