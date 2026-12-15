@@ -1,11 +1,12 @@
-# kagent Git-backed sandbox on the local kind cluster — apply, test, and the two gates that block it
+# kagent Git-backed sandbox on the local kind cluster — apply, test, and the gates (two reach `Ready`, a third blocks the E2E)
 
 Reproduced on `kind-flexprice-local` on 2026-12-15: a `code-runner` Agent that, per request,
-creates a kagent **Sandbox** from a digest-pinned gVisor pool, clones a private GitHub repo
-into `/data/workspace`, runs commands, and tears the sandbox down — built on the org's existing
+is meant to create a kagent **Sandbox** from a digest-pinned gVisor pool, clone a private GitHub
+repo into `/data/workspace`, run commands, and tear the sandbox down — built on the org's existing
 qoder Harness (`qoder-runtime@sha256:b0ee1bc8…`) and qoder `ModelConfig`. Every object reaches
-`Ready`; the **sandbox control-plane tool-binding is blocked by trusted-proxy auth on this
-cluster** (§7) — that gap is stated, not papered over.
+`Ready` and the CR layer is fully resolved. **The E2E clone does not run on this cluster**: the 9
+sandbox tools never bind to the agent because the BYO qoder runtime never dials the controller's
+`/mcp` (§7, log-measured) — the agent runs model-only here. That gap is stated, not papered over.
 
 Everything is driven by two files:
 
@@ -162,20 +163,39 @@ curl -s -X POST http://localhost:8083/mcp -H 'content-type: application/json' \
 # then invoke_agent with {"session_id":"<string>","message":"…"}
 ```
 
-> **Caveat, measured 2026-12-15.** Driving `invoke_agent` via the CLI above runs the model turn
-> correctly, but the agent reported **0 MCP tools**, so `create_sandbox` / `start_sandbox_process`
-> never bound and the git-clone step could not execute. Root cause: the same trusted-proxy gate —
-> `kagent-controller/mcp` refuses any caller without a forwarded JWT, including (a) the actor's
-> runtime callback that is supposed to resolve the `RemoteMCPServer/kagent-api` tools and (b) the
-> controller's own server-side discovery. Enabling discovery (`kagent.dev/discovery` off) makes
-> the failure explicit: `DiscoveryFailed … calling "initialize": Unauthorized`. That is why the
-> shipped `kagent-api` (in namespace `kagent` and the org copy) keeps `kagent.dev/discovery=disabled`
-> and defers tool resolution to the agent runtime. **So on this cluster the E2E clone-in-sandbox is
-> blocked at the agent→controller MCP auth hop, not at the CR layer** — every CR is `Ready`, the
-> pool boots, the sandbox template compiles, the snapshot is prepared. To close it, the actor needs
-> an authenticated callback path to the controller MCP (a trusted-proxy token injected into the
-> harness, or a controller-side allowance for its own loopback MCP). Until then, try the UI path
-> first; if the UI also shows 0 tools, the gap is identical and needs that auth wiring.
+> **Caveat, re-measured with logs on 2026-12-15.** Driving `invoke_agent` via the CLI above runs
+> the model turn correctly, but the agent has **0 sandbox tools**, so `create_sandbox` /
+> `start_sandbox_process` never bind and the git-clone step cannot execute. The earlier draft blamed
+> the trusted-proxy auth hop; the egress-gateway and controller logs **disprove that** and pin the
+> real cause.
+>
+> During a turn the qoder actor dials `kagent-controller.kagent.svc:8083` through the
+> `substrateEgress` gateway, and the gateway logs the calls as **HTTP 200** — but only for
+> `/kagent.runtime.v1.TaskStoreService/{UpdateTask,SettleTask}`. **There is no `/mcp` request from
+> the actor at all** (not a 401, not any attempt). The model's own tool enumeration confirms it: the
+> live list carries its local MCP meta-tools (`mcp_list`, `mcp_get`, `mcp_call`) and the standard
+> agent-builder set, and explicitly *none* of the 9 `*_sandbox` tools the Agent's
+> `tools[].mcp.server: kagent-api` references. So the failure is not "the actor reached `/mcp` and
+> was rejected" — it is that **the qoder BYO runtime never initiates control-plane MCP discovery**,
+> and the only other path (controller-side discovery, which would push the tool list down) is
+> `kagent.dev/discovery=disabled` precisely because the controller dialing its own loopback `/mcp`
+> carries no forwarded JWT → `DiscoveryFailed … calling "initialize": Unauthorized` (measured).
+> Neither half binds the tools, and this is a **kagent-1.0.0 seam between a trusted-proxy controller
+> and a BYO harness**, not a CR misconfiguration: the CR layer is fully healthy — every condition is
+> `True` including `ResolvedRefs` (the controller resolved the `kagent-api` reference and all 9 tool
+> names) and `Ready` (golden snapshot), the pool boots, the template compiles.
+>
+> **What would actually close it (both out of scope for a single-org demo):** (a) make the controller
+> trust its own loopback `/mcp` so server-side discovery succeeds — a *shared* `kagent-controller`
+> auth change that affects every tenant; or (b) hand the BYO harness a dialable `kagent-api` MCP
+> server entry whose `Authorization` the substrate egress injects with an actor JWT the controller
+> `/mcp` accepts (an `actorJwt.audiences`/harness-config change — the CRD reserves only
+> `kagent-runtime`, so `kagent-bootstrap`/`substrate-gateway` are legal audience values, but the qoder
+> runtime still has to be told to dial the server, which is a runtime-image/harness change). Adding
+> `spec.actorJwt` to our own `tenant-common/kagent-api` alone does not help: with discovery disabled
+> the runtime receives no server entry to attach the token to, and the logs show it never dials
+> `/mcp` regardless. Until one of those lands, this sandbox runs **model-only** on this cluster — the
+> agent reasons and can shell inside its own worker, but cannot drive the sandbox tool surface.
 
 The repo's proven MCP run in [`SUBSTRATE_KAGENT_LOCAL.md`](./SUBSTRATE_KAGENT_LOCAL.md) §7 drove a
 **model-only** agent (`org-nirav-worker` → LiteLLM mock); it never called `create_sandbox`, so a
@@ -193,6 +213,15 @@ shape `agent-<model>-worker[-<token8>]`). See `apps/control-plane/src/onboarding
 `kagent.dev/tenant`, …) are stamped by the `kagent-tenant` Helm chart and are used elsewhere (Secrets
 /egress status), but **no listing path selects Agents by them** — so adding labels to a hand-created
 Agent does not make it appear.
+
+The direction of the filter is what makes a DB-only fix impossible: `chat.ts:52` passes
+`config.modelCatalog` as the universe and the tenant's `available` set only **intersects** it
+(`catalog.filter(...).filter(m => installed.has(m.id))`). `available` can *remove* rows, never *add*
+one. So no edit to `onboarding_states`, the org row, or the cluster can surface a model the global
+`FLEET_MODELS` catalog does not already list — the picker's domain is fixed at BFF boot. A
+"targeted, single-org, don't-touch-the-shared-catalog" route therefore **cannot** reach the Fleet SPA:
+visibility there necessarily requires a (shared, checked-in) `FLEET_MODELS` row. The intended demo
+answer is the **kagent UI** (which *is* a plain per-namespace `kubectl get agents`), not the Fleet SPA.
 
 Consequence: this script's `code-runner-qoder-1e4d68f4` — created out-of-band, no `agent-*-*worker*`
 name, no catalog row, not in the onboarding record — is invisible to the Fleet SPA by construction, and
