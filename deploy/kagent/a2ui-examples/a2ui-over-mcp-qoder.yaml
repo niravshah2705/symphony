@@ -1,5 +1,6 @@
 # Example 2 — Agent responds with A2UI delivered OVER MCP (blog Pattern 1, "A2UI
-# over MCP servers"), on the same qoder tenant + BYO harness as Example 1.
+# over MCP servers"), as a row in the app.fleet.dev agent picker, in the same
+# tenant-common namespace as Example 1.
 #
 # Based on https://developers.googleblog.com/a2ui-and-mcp-apps/. The difference from
 # a2ui-over-a2a-qoder.yaml is WHERE the generative UI comes from: here the A2UI
@@ -17,20 +18,32 @@
 #      "mimeType":"application/a2ui+json","text":"[{\"version\":\"v0.9\"|\"1.0\",…}]"}}
 #     An A2UI-capable host routes any application/a2ui+json part to its native renderer.
 #
-# HAND-WRITTEN on purpose; shares its idling CRs (Namespace, Secret, ModelConfig,
-# Harness, RemoteMCPServer, EgressPolicies) VERBATIM with a2ui-over-a2a-qoder.yaml, so
-# applying both files is idempotent and either one applies standalone. See that file's
-# header for prerequisites: the a2ui-tools Deployment in ns kagent, the tenant
-# WorkerPool/ServiceAccount created here, the k8s-credential-provider-namespace-policy
-# entry for this atespace (atenet-egress restart after editing), and the Secret holding
-# the DERIVED jt- token (exchange the pt- PAT first; a raw pt- bearer 403s).
+# ── UI VISIBILITY: the same five conditions as Example 1, with modelId = qoder-a2ui-mcp ─
+# The SPA lists no CRs; the picker is FLEET_MODELS ∩ the model ids parsed out of the
+# onboarding `agent` step's recorded names, in the project's agent_namespace
+# (apps/control-plane/src/routes/chat.ts:46-53, src/onboarding/availability.ts:31-45,
+# src/onboarding/steps/agent.ts:29, src/a2a/facade.ts:100-106) — and openTurn additionally
+# resolves the id against orgs.agent_ids (facade.ts:137-140,232-241). So: namespace
+# tenant-common, Agent named agent-qoder-a2ui-mcp-worker-1e4d68f4, a FLEET_MODELS row
+# with id "qoder-a2ui-mcp", that name appended to onboarding_runs(step='agent')
+# .result_json.agentNames, and 'qoder-a2ui-mcp' in orgs.agent_ids. Example 1's header
+# carries the reasoning, the configmap row, the SQL, and the verification curl verbatim —
+# swap the id/name tokens for the -mcp variant.
+#
+# This file reuses the platform's tenant objects rather than declaring its own:
+# ModelConfig model-qoder-1e4d68f4, RemoteMCPServer mcp-a2ui-tools-1e4d68f4,
+# EgressPolicy egress-qoder-1e4d68f4 + egress-otel-1e4d68f4, WorkerPool pool-common,
+# and the Secret secrets-litellm-1e4d68f4 that already holds the org's QODER_API_KEY.
+# The Harness doc below is byte-identical to Example 1's, so applying both files is
+# idempotent and either applies standalone; only the AgentTemplate and Agent differ.
 #
 # APPLY:
-#   kubectl --context kind-kind apply -f deploy/kagent/a2ui-examples/a2ui-over-mcp-qoder.yaml
-#   kubectl --context kind-kind wait agent/qoder-mcp-ui-agent -n tenant-qoder-a2ui --for=condition=Ready --timeout=10m
+#   kubectl --context kind-flexprice-local apply -f deploy/kagent/a2ui-examples/a2ui-over-mcp-qoder.yaml
+#   kubectl --context kind-flexprice-local -n tenant-common wait \
+#     agent/agent-qoder-a2ui-mcp-worker-1e4d68f4 --for=condition=Ready --timeout=10m
 #
 # TEST A — the MCP half WITHOUT any agent (proves the server emits A2UI over MCP):
-#   kubectl --context kind-kind -n kagent port-forward svc/a2ui-tools 8000:8000
+#   kubectl --context kind-flexprice-local -n kagent port-forward svc/a2ui-tools 8000:8000
 #   curl -s -X POST http://127.0.0.1:8000/mcp \
 #     -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
 #     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
@@ -39,6 +52,7 @@
 #               {"id":"staging","label":"Staging"},
 #               {"id":"prod","label":"Production","description":"destructive"}]}}}'
 #   EXPECTED: result.content[0].text = "Rendered 2 choices…" (what the LLM sees) AND
+#   result.content[1] = the application/a2ui+json embedded resource AND
 #   result._meta.a2ui.messages[0].createSurface with catalogId
 #   https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json (what the host renders).
 #   (Streamable-HTTP may require an initialize + Mcp-Session-Id handshake first; the
@@ -50,91 +64,22 @@
 # choices…" summary PLUS the application/a2ui+json embedded resource (the
 # qodercli bridge forwards content[] but drops result._meta, so the resource is
 # what reaches the stream) — an agent whose UI answer originates from an MCP
-# server response.
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: tenant-qoder-a2ui
-  labels:
-    substrate.ate.dev/atespace: "true"
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-    app.kubernetes.io/part-of: kagent
-  annotations:
-    ai-fleet.internal/organization-id: "1e4d68f4-4434-43f0-a970-4634fcde0723"
----
-# Placeholder only — seed the real Qoder PAT out of band (kubectl create secret),
-# same key name as the platform's per-tenant `litellm-<tenant>-default` secret.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: qoder-example-secrets
-  namespace: tenant-qoder-a2ui
-type: Opaque
-stringData:
-  QODER_API_KEY: REPLACE_ME_OUT_OF_BAND
----
-# Per-tenant substrate identity + WorkerPool: kagent resolves
-# substrate.workerPoolRef WITHIN the tenant namespace (a kagent-default pool in ns
-# kagent is not visible here — ResolvedRefs=WorkerPoolNotFound), same shape as the
-# pool-<org> / sa-<org> pair the tenant chart renders per org.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: sa-1e4d68f4-4434-43f0-a970-4634fcde0723
-  namespace: tenant-qoder-a2ui
-  labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
----
-apiVersion: ate.dev/v1
-kind: WorkerPool
-metadata:
-  name: pool-1e4d68f4-4434-43f0-a970-4634fcde0723
-  namespace: tenant-qoder-a2ui
-  labels:
-    fleet.local/org-id: 1e4d68f4-4434-43f0-a970-4634fcde0723
-    kagent.dev/worker-pool-name: pool-1e4d68f4-4434-43f0-a970-4634fcde0723
-    kagent.dev/worker-pool-namespace: tenant-qoder-a2ui
-spec:
-  replicas: 1
-  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0
-  sandboxClasses:
-    - name: gvisor
-      configRef:
-        name: gvisor-default
-  template:
-    serviceAccountName: sa-1e4d68f4-4434-43f0-a970-4634fcde0723
----
-apiVersion: api.kagent.dev/v1alpha3
-kind: ModelConfig
-metadata:
-  name: qoder-model
-  namespace: tenant-qoder-a2ui
-  labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-    app.kubernetes.io/part-of: kagent
-spec:
-  provider: OpenAI
-  model: qwen3.8-flash
-  apiKeySecret: qoder-example-secrets
-  apiKeySecretKey: QODER_API_KEY
-  openAI:
-    baseUrl: https://api.qoder.sh
-    apiFormat: chatCompletions
-  stream: true
-  defaultHeaders:
-    x-fleet-org-id: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-  allowedNamespaces:
-    from: Same
+# server response. For the card to render in the SPA the running BFF must parse
+# that text form — see Example 1's "THE CARD ITSELF" section.
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
-  name: qoder-byo
-  namespace: tenant-qoder-a2ui
+  name: harness-qoder-a2ui-1e4d68f4
+  namespace: tenant-common
   labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
     app.kubernetes.io/part-of: kagent
+    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    kagent.dev/tenant-namespace: tenant-common
+    fleet.local/org-id: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    fleet.local/project-id: "24006864-04da-4c60-85bd-da069f9d92ca"
+  annotations:
+    kagent.dev/display-name: Qoder BYO runtime with the MCP bridge (A2UI examples)
 spec:
   byo: {}
   workload:
@@ -142,6 +87,8 @@ spec:
     command:
       - /usr/local/bin/qoder-runtime
   env:
+    # Inert only. A real jt-/jrt-/pt- value here is frozen into the Actor snapshot; the
+    # live credential is substituted at the egress gateway by egress-qoder-1e4d68f4.
     - name: QODER_JOB_TOKEN
       value: '{"token":"kagent-egress-placeholder","expireTime":4102444800}'
     - name: OTEL_PROPAGATORS
@@ -152,66 +99,11 @@ spec:
       value: fleet.org_id=1e4d68f4-4434-43f0-a970-4634fcde0723
   substrate:
     workerPoolRef:
-      name: pool-1e4d68f4-4434-43f0-a970-4634fcde0723
+      name: pool-common
     snapshotPolicy:
       # Trailing slash kept: Substrate appends atespaces/<atespace>/actors/….
       # On GKE the root is gs:// instead of s3://.
-      location: s3://ate-snapshots/tenant-qoder-a2ui/
----
-apiVersion: api.kagent.dev/v1alpha3
-kind: RemoteMCPServer
-metadata:
-  name: a2ui-tools
-  namespace: tenant-qoder-a2ui
-  labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-    app.kubernetes.io/part-of: kagent
-spec:
-  description: "A2UI v1.0 surface generator (render_choices / render_confirmation), streamable-HTTP MCP"
-  url: http://a2ui-tools.kagent.svc.cluster.local:8000/mcp
-  protocol: STREAMABLE_HTTP
-  timeout: 30s
----
-apiVersion: api.kagent.dev/v1alpha3
-kind: EgressPolicy
-metadata:
-  name: qoder-egress
-  namespace: tenant-qoder-a2ui
-  labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-    app.kubernetes.io/part-of: kagent
-spec:
-  destinations:
-    - origin: "https://openapi.qoder.sh"
-      authentication:
-        header: authorization
-        prefix: "Bearer "
-        secretKeyRef: { name: qoder-example-secrets, key: QODER_API_KEY }
-    - origin: "https://center.qoder.sh"
-      authentication:
-        header: authorization
-        prefix: "Bearer "
-        secretKeyRef: { name: qoder-example-secrets, key: QODER_API_KEY }
-    # api.qoder.sh stays a PLAIN grant: the CLI authenticates model calls there with
-    # a locally-signed "Bearer COSY.<envelope>" derived from the substituted jt; a
-    # header rewrite on that origin invalidates the signature (HTTP 403
-    # "Signature invalid"). kagent still injects the ModelConfig credential for
-    # userinfo via the credential provider — verified end-to-end 2026-12.
-    - origin: "https://api.qoder.sh"
-    - origin: "https://*.qoder.sh"
-    - origin: "https://*.qoder.com"
----
-apiVersion: api.kagent.dev/v1alpha3
-kind: EgressPolicy
-metadata:
-  name: otel-egress
-  namespace: tenant-qoder-a2ui
-  labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
-    app.kubernetes.io/part-of: kagent
-spec:
-  destinations:
-    - origin: "http://opentelemetry-collector.otel-system.svc.cluster.local:4318"
+      location: s3://ate-snapshots/1e4d68f4-4434-43f0-a970-4634fcde0723/
 ---
 # A2UI-over-MCP template: the UI answer is GENERATED BY THE MCP SERVER and relayed.
 # Per the blog, this pattern's dynamism is bounded by the tool's input parameters —
@@ -220,11 +112,14 @@ spec:
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
-  name: qoder-mcp-ui-template
-  namespace: tenant-qoder-a2ui
+  name: template-qoder-a2ui-mcp-coding-1e4d68f4
+  namespace: tenant-common
   labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
     app.kubernetes.io/part-of: kagent
+    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    kagent.dev/tenant-namespace: tenant-common
+    fleet.local/org-id: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    fleet.local/project-id: "24006864-04da-4c60-85bd-da069f9d92ca"
 spec:
   description: >-
     Qoder (BYO runtime) agent answering with A2UI payloads retrieved from the
@@ -233,7 +128,7 @@ spec:
     application/a2ui+json embedded resource). UI logic lives in the MCP server;
     the agent only supplies the tool arguments.
   modelConfig:
-    name: qoder-model
+    name: model-qoder-1e4d68f4
   systemPrompt: >-
     You are an agent running on Agent Substrate with the Qoder runtime, wired to the
     a2ui-tools MCP server. For any request that needs a selectable form, a choice
@@ -241,32 +136,40 @@ spec:
     let the A2UI payload that MCP tool returns be the user-facing answer: do not
     invent UI JSON yourself and do not restate the card's contents as text. After the
     tool renders, end your turn and wait for the client's choice_submit or
-    confirm_submit action. Reserve plain-text replies for questions no surface fits.
+    confirm_submit action: make no further tool calls — no shell command, no
+    verification step — and add no more text (a nested CLI invocation after the render
+    crosses the actor's memory ceiling and loses the card; see Example 1). Reserve
+    plain-text replies for questions no surface fits.
     Never write a credential into a file, an echoed command, or a trace you export.
   tools:
     - mcp:
         server:
           kind: RemoteMCPServer
-          name: a2ui-tools
+          name: mcp-a2ui-tools-1e4d68f4
         tools: [render_choices, render_confirmation]
         requireApproval: false
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:
-  name: qoder-mcp-ui-agent
-  namespace: tenant-qoder-a2ui
+  # The name IS the picker row: agentModel() reads "qoder-a2ui-mcp" out of it, so the
+  # FLEET_MODELS entry must use that id. Keep the "-worker" literal in place.
+  name: agent-qoder-a2ui-mcp-worker-1e4d68f4
+  namespace: tenant-common
   labels:
-    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
     app.kubernetes.io/part-of: kagent
+    kagent.dev/tenant: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    kagent.dev/tenant-namespace: tenant-common
+    fleet.local/org-id: "1e4d68f4-4434-43f0-a970-4634fcde0723"
+    fleet.local/project-id: "24006864-04da-4c60-85bd-da069f9d92ca"
   annotations:
-    kagent.dev/display-name: Qoder A2UI-over-MCP agent (tenant 1e4d68f4)
+    kagent.dev/display-name: Qwen3.8 Flash (A2UI over MCP)
 spec:
   template:
     ref:
-      name: qoder-mcp-ui-template
+      name: template-qoder-a2ui-mcp-coding-1e4d68f4
   harnessRef:
-    name: qoder-byo
+    name: harness-qoder-a2ui-1e4d68f4
   egressPolicyRefs:
-    - name: qoder-egress
-    - name: otel-egress
+    - name: egress-qoder-1e4d68f4
+    - name: egress-otel-1e4d68f4
