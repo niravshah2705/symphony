@@ -424,6 +424,32 @@ test('a surface tool call whose result lost its _meta still yields the args', ()
   assert.deepEqual((metaFirst[0]?.value as { messages?: unknown }).messages, A2UI_MESSAGES);
 });
 
+test('an mcp-prefixed surface call is matched and re-spoken under its bare tool name', () => {
+  // The qoder harness reports the binding, not the tool: `mcp__a2ui-tools__render_choices`.
+  // A prefixed name matched nothing in A2UI_TOOL_NAMES (no args-fallback event at all) and
+  // nothing in the SPA's toolSurface.ts (the rebuild keys on the bare tool) — the card was
+  // silently lost on every live qoder run. Both paths must now carry the bare name.
+  const args = { prompt: 'Pick a board size', options: [{ id: 'small', label: 'Small' }] };
+  const viaArgs = ended(
+    [
+      toolCallFrame('q1', 'mcp__a2ui-tools__render_choices', args),
+      { view: 'artifact-update', toolCalls: [{ kind: 'function_response', id: 'q1', name: 'mcp__a2ui-tools__render_choices', response: { output: 'Rendered 1 choice to the user. Wait for their selection.' } }] },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const surfaces = a2uiEvents(viaArgs);
+  assert.equal(surfaces.length, 1, 'the args fallback fires for the prefixed call');
+  assert.deepEqual(surfaces[0]?.value, { toolCallId: 'q1', toolName: 'render_choices', args });
+
+  const viaMeta = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'q2', name: 'mcp__a2ui-tools__render_confirmation', response: { summary: 'rendered' }, meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } } }],
+  });
+  const metaSurfaces = a2uiEvents(viaMeta);
+  assert.equal(metaSurfaces.length, 1);
+  assert.deepEqual(metaSurfaces[0]?.value, { toolCallId: 'q2', toolName: 'render_confirmation', messages: A2UI_MESSAGES });
+});
+
 test('a HITL request payload rides out on the interrupt metadata', () => {
   const hitl = { type: 'tool_approval_request', tools: [{ id: 'call-1', call_id: 'call-1', name: 'bash' }] };
   const events = ended(
@@ -545,6 +571,18 @@ test('an undeclared HITL answer says to answer with the card', () => {
   assert.ok(message.startsWith(reason), "the controller's words lead");
   assert.ok(/approval or question card/.test(message), message);
   assert.equal(message.includes('Credentials'), false, 'an undeclared decision is not a key problem');
+});
+
+// kagent's bare ErrConflict sentinel: the session still holds the previous turn, and the only
+// thing a user can do is end it. Same advice-on-message rule as the two above — settlement.reason
+// stays the raw text.
+test('a resource conflict says to cancel the turn still holding the session', () => {
+  const reason = 'rpc error: code = ABORTED desc: resource conflict';
+  const events = ended([status('failed', reason)], { settlement: settle('failed', reason), state: 'failed' });
+  const message = events.at(-1)?.message ?? '';
+  assert.ok(message.startsWith(reason), "the controller's words lead");
+  assert.match(message, /previous turn is still running/);
+  assert.equal(message.includes('Credentials'), false, 'a conflict is not a key problem');
 });
 
 test('a platform fault settles as upstream_error and still ends the run', () => {
