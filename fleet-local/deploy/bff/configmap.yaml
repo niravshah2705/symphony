@@ -82,22 +82,28 @@ data:
       "model":"qwen3.8-flash","runtime":"qoder"}]
   # Qoder BYO harness image. Empty = no qoder objects are rendered for anyone.
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
-  # config.ts refuses to boot on one. This is the index digest that
-  # .github/workflows/build-runtime-images.yml published for
-  # ghcr.io/niravshah2705/symphony/qoder-runtime:1.1.97 on the push of 566220f6,
-  # i.e. the first build carrying #394 — validateRequest accepts a text part
-  # beside a file part and maps the file onto runtime.Turn.Attachments. The
-  # digest before it (1.1.92 / 4f8d7f09) rejected any message that was not
-  # exactly one text part *and* published no status.message, so an attachment
-  # turn died as a bare TASK_STATE_FAILED and the BFF could only write it off as
-  # "refused before it started". It also carries #380's rejection sentence and
-  # the claude-mem hook layer in the qoder image.
+  # config.ts refuses to boot on one.
+  #
+  # TRANSITIONAL LOCAL BUILD — not a release artifact. The manifest row is rolled back to
+  # qodercli 1.1.92 (T-29: 1.1.97 deleted center.qoder.sh and api1|api2|api3 from its bundle, so
+  # the CLI cannot dial any origin the EgressPolicy substitutes). This digest was built locally from
+  # d2d75f81 with `docker buildx build --platform linux/arm64 -f go/harness/qoder/Dockerfile
+  # --build-arg RUNTIME_VERSION=1.1.92 --push go`, i.e. the CURRENT Go adapter plus the 1.1.92 CLI.
+  # Verify any replacement the same way before pinning: `qodercli --version` must report 1.1.92 and
+  # the adapter must contain `permission-prompt-tool` (#401) — a stale 1.1.92 build does not.
+  #
+  # TWO THINGS THIS DIGEST IS NOT:
+  #   1. NOT multi-arch — arm64 only, so it is valid for kind and INVALID for the amd64 GKE nodes.
+  #   2. NOT the CI artifact — .github/workflows/build-runtime-images.yml must publish a real
+  #      linux/amd64 + linux/arm64 :1.1.92 from the merged row, and that digest replaces this one
+  #      before anything beyond a local canary. Do not offboard this value into a cloud deploy.
+  # The digest this replaces (8dbd5232 / d7741dc6) is a 1.1.97-CLI build and is the broken pin.
   # Confirmed against the registry: an OCI image index with linux/amd64 and
   # linux/arm64 sub-manifests. NOT re-booted locally — the ADK bundle arrives over
   # a controller descriptor, so the boot path is covered by go/harness/qoder/config
   # tests until the in-cluster canary turn closes it.
   # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
-  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:8dbd52327b868dd90e114712f68c26bc91c05e1f0eba1dbc8b11409746538500"
+  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:b0ee1bc8d0d9694c84d36a6be4179960f2486d21842affdbf198fba59ee1a15a"
   # Which qoder tool calls wait for a human. A comma-separated list of qodercli permission rules,
   # rendered onto the qoder harness env only (never a valueFrom: the harness env carries an inert
   # PAT, and this is a policy knob, not a credential) and read by the harness itself

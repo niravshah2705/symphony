@@ -20,7 +20,13 @@ const (
 	// PinnedQoderVersion is the qodercli release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedQoderVersion = "1.1.97"
+	// Rolled back from 1.1.97 (2cb922ad): 1.1.97 dials api.qoder.sh for the whole turn, so
+	// it never visits openapi.qoder.sh or center.qoder.sh — the only origins the EgressPolicy
+	// substitutes — and never runs the region election that elects the api1|api2|api3 hosts
+	// the COSY signature is built against. 1.1.92 is the bundle the substitution design was
+	// verified against (fleet-local/apps/control-plane/src/config.ts:234-247) and the last one
+	// with a known-good capture (fleet-local/docs/SETUP-ENVIRONMENT.md:505). See T-29.
+	PinnedQoderVersion = "1.1.92"
 	// AskToolsEnvName is the deployment's override of the ask list. The ADK bundle a BYO
 	// Harness compiles has no field for it, so without this name the question tool would never
 	// park and the CLI would answer its own AskUserQuestion call with an error.
