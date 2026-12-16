@@ -308,7 +308,7 @@ CLI the image installs. Pinned versions / packages:
 |---|---|---|
 | OpenCode | npm `opencode-ai` | 1.19.6 |
 | Gemini CLI | npm `@google/gemini-cli` | 0.71.1 |
-| Qoder | npm `@qoder-ai/qodercli` (provides the `qodercli` bin) | 1.1.97 |
+| Qoder | npm `@qoder-ai/qodercli` (provides the `qodercli` bin) | 1.1.92 |
 
 What is still **not** asserted: `runtime_telemetry.runtime` stays empty on each scaffold (the weaver
 registry has no entry for these runtimes, so a span would emit an unknown runtime string), and the

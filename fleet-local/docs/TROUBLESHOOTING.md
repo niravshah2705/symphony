@@ -2141,3 +2141,264 @@ docker build -f deploy/bff/Dockerfile -t fleet-bff:local . \
 # Onboarding state per org
 kubectl -n fleet-system exec deploy/fleet-bff -- node -e "..."   # or via /api/orgs/:id/onboarding
 ```
+
+## T-28 A Qoder turn is refused on the first call, but the Agent reports `Ready=True`
+
+**Symptom:** `agent-qoder-worker-<token>` is `Accepted / EgressPoliciesApplied /
+ResolvedRefs / Compatible / Ready = True`, the ModelConfig, Harness, AgentTemplate and
+EgressPolicy all exist, yet every run dies at the first model call. In the BFF logs, once per
+`QODER_TOKEN_INTERVAL_SECONDS` (300):
+
+```
+qoder token rotation failed for tenant-common/secrets-litellm-<token>: qoder exchange failed: HTTP 400
+```
+
+**Cause: the kagent plane is fine — only the credential is dead.** `QODER_PAT` in the tenant
+Secret is a revoked or expired `pt-`, so the exchange never runs, so the derived 24h job token
+in `QODER_API_KEY` is never refreshed. The `EgressPolicy` keeps substituting that dead `jt-` into
+`Authorization: Bearer …` on `openapi.qoder.sh` / `center.qoder.sh`, and Qoder refuses the turn.
+Readiness never notices: the Harness references a Secret *key*, not a *valid value*, so nothing
+reconciles on expiry.
+
+Check the expiry annotation against the clock — that is the whole diagnosis:
+
+```bash
+kubectl -n <ns> get secret secrets-litellm-<token> -o json \
+ | jq -r '(.metadata.annotations["fleet.local/qoder-token-expires-at"]|tonumber) as $e
+   | "expired_ago_h=" + (((now - $e)/3600)|floor|tostring)'
+```
+
+**This is NOT the padding bug.** #548/#550 (d2d75f81) repaired a PAT with edge whitespace —
+also a 400 on exchange, also a 403 "Signature invalid" on use. Rule it out first by looking at
+the raw bytes; `qoderTokens.ts:77-82` self-heals a padded value on the next tick, so a padded
+PAT cannot keep failing for three days.
+
+```bash
+kubectl -n <ns> get secret secrets-litellm-<token> -o jsonpath='{.data.QODER_PAT}' | base64 -d | xxd | head -1
+```
+
+**Fix (one tenant).** Seed a valid PAT, blank the derived token so the freshness gate at
+`qoderTokens.ts:96` cannot pass, and blank the old refresh token so the loop exchanges the new
+PAT instead of spending a tick on the revoked lineage
+(`fleet-local/data/qoder-tenant-fix-1e4d68f4-secret-patch.yaml` is a worked example; keep it in
+the gitignored `fleet-local/data/`):
+
+```bash
+kubectl -n <ns> patch secret secrets-litellm-<token> --type merge --patch-file <patch.yaml>
+```
+
+Then mint immediately rather than waiting for the tick, and prove the credential on the exact
+call a bad `jt-` fails (`/api/v1/userinfo` answers `TOKEN_EXPIRE` — see the note at
+`fleet-local/apps/control-plane/src/config.ts:234-242`):
+
+```bash
+kubectl -n fleet-system exec -i deploy/fleet-bff -- node --input-type=module <<'EOF'
+const m = await import('/app/apps/control-plane/dist/credentials/qoderTokens.js');
+console.log((await m.mintQoderToken({ namespace: '<ns>', secretName: 'secrets-litellm-<token>',
+  orgId: '<org-uuid>' })).action);   // expect: exchanged
+EOF
+```
+
+**`kubectl apply` on this Secret deletes the tenant's billing key.** The live object carries a
+`kubectl.kubernetes.io/last-applied-configuration` naming only `key`, so a three-way merge
+against a manifest holding just the `QODER_*` keys prunes `key`, `key-<runtime>` × 7, and
+`MEMORY_GUARD_TOKEN`. Always `patch --type merge` here, never `apply`.
+
+### `t32` silently downgrades the Harness image
+
+`scripts/fixes/t32-qoder-harness.sh` reads `QODER_RUNTIME_IMAGE` from `cm/fleet-bff-config`, and
+its own guard at line 105 insists that digest "contains the ADK-boot fix (config.Load)". Tenants
+onboarded after a re-publish can therefore be running a *newer* image than the ConfigMap claims,
+and a `t32` run walks them back. Compare the build dates before running it — the digest is not
+derivable from git, so ask the registry:
+
+```bash
+for d in <configmap-digest> <live-harness-digest>; do
+  m=$(docker buildx imagetools inspect --raw \
+        ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:$d \
+      | jq -r '.manifests[]|select(.platform.architecture=="arm64").digest'|cut -d: -f2)
+  docker buildx imagetools inspect \
+    ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:$m --format '{{json .Image}}' | jq -r .created
+done
+```
+
+Measured 2026-12-15: the ConfigMap pinned `8dbd5232…` (built **2026-12-03**) while three tenants
+were already on `d7741dc6…` (built **2026-12-08**, carrying #442 / #449 / #451 — the attended-turn
+and `QODER_ASK_TOOLS` fixes). Both postdate `config.Load` (`2fd1be9f`, #362), so the guard's
+concern was satisfied and the correct move was to leave the image alone. Re-pin the ConfigMap
+first if you do want `t32` to change it.
+
+Also note `docs/RUNTIME_IMAGES.md:126-131`: a Go adapter change publishes nothing on its own —
+you dispatch `rebuild: all` with `runtime=<name>` and re-pin the digest it returns.
+
+### What "fixed" looks like
+
+* `QODER_API_KEY` is a `jt-` and `fleet.local/qoder-token-expires-at` is > now +
+  `QODER_TOKEN_SKEW_SECONDS` (21600)
+* the next tick logs nothing for that Secret; other unfixed tenants keep their 400s, which is
+  correct — `t32` requires `ORG_FILTER` precisely so one operator PAT never becomes every
+  tenant's credential
+* the PAT itself is rotated away afterwards: it moved through a chat transcript and a local file
+
+## T-29 `403 {"code":"101","message":"Signature invalid"}` on `/algo/...` with a VALID credential
+
+**Do not confuse this with T-28.** Here the credential is fine and the turn still fails, so every
+PAT-rotation fix in the world changes nothing.
+
+**Symptom:** from inside an Actor the Qoder legs split by auth scheme:
+
+| Call | Status |
+|---|---|
+| `/api/v1/userinfo` | 200 |
+| `/algo/api/v1/ping` | 200 (sends no credential) |
+| `/algo/api/v2/model/list` | **403 `code=101` "Signature invalid"** |
+| `/algo/api/v2/agent_chat_generation` | **never dialed** — the turn dies before the model |
+
+Read it with the one-liner from `SETUP-ENVIRONMENT.md`:
+
+```bash
+kubectl -n ate-system logs deploy/atenet-egress --tail=20000 \
+ | grep "atespace=<ns>" | grep -oE 'http\.host=[^ ]+ http\.path=[^ ]+ http\.version=HTTP/1\.1 http\.status=[0-9]+' \
+ | sed -E 's/ http\.version=HTTP\/1\.1//' | sort | uniq -c | sort -rn
+```
+
+**How to prove the credential is NOT the cause.** Check a second tenant that never went through the
+substitution at all. Observed 2026-12-15: `demo-blue`'s actors hold a real PAT, exchange it
+in-actor successfully (HTTP 200 on `/api/v1/jobToken/exchange`), and have **no** Qoder
+`EgressPolicy` whatsoever — and they hit the identical 403 on `model/list`. A failure that
+reproduces with a directly-held credential and with no substitution policy is not a substitution
+failure.
+
+### What `code=101` actually means — probe it by host
+
+Sending a plain `Bearer jt-…` at any `/algo/*` endpoint returns `403 code=101` **by design**;
+those routes demand the locally-signed `Bearer COSY.<envelope>`. A 403 there is the *expected*
+answer to the wrong scheme and proves nothing about the credential's validity:
+
+| host | `/algo/api/v2/model/list` | `/algo/api/v5/service/region/endpoints` |
+|---|---|---|
+| `api.qoder.sh` | 404 (path not served) | 404 |
+| `api1.qoder.sh` | 403 `code=101` | 404 |
+| `api2.qoder.sh` | 403 `code=101` | 404 |
+| `center.qoder.sh` | 403 `code=101` | **200** |
+| `openapi.qoder.sh` | 403 `code=101` | — |
+
+So `/algo/*` is served by `api1|2|3` (elected) and the election itself lives only on
+**`center.qoder.sh`** — which is exactly one of the two substituted origins. `userinfo` on
+`openapi.qoder.sh` returns 200 for the same `jt-`, which is what confirms the token is live.
+
+### The real anomaly in the actor trace
+
+Against that table, the actor's job is to dial `center.qoder.sh` for the election, then
+`api1|api2|api3` for the `/algo/*` legs. In the 2026-12-15 capture it does **neither**: it dials
+`api.qoder.sh` for everything, and `openapi.qoder.sh` / `center.qoder.sh` — the only origins the
+policy substitutes — appear **zero times** in the whole egress buffer. The substitution never
+fires because the CLI never visits an origin it covers.
+
+**This is not us steering it.** The CLI is handed no URL: the qoder branch of
+`tenant-values.ts:401-414` is reached via `byoDialsTenantLitellm(runtime) == false`, so
+`byoModelEnv` (`tenant-values.ts:251-254`, the thing that writes `spec.modelBaseUrlEnv`) never
+runs for qoder, and `Runtime.ControlPlaneURL` (`go/harness/qoder/config/config.go:146`) has no
+producer in the fleet-local renderer at all — grep finds no `controlPlaneUrl` in
+`onboarding/*.ts`. The live `harness-qoder-1e4d68f4` env confirms it: only `OTEL_*`,
+`QODER_JOB_TOKEN`, `QODER_ASK_TOOLS`, `CLAUDE_MEM_*`. `QODER_MODEL_BASE_URL=https://api.qoder.sh`
+only configures kagent's own ModelConfig leg and has been unchanged since `03ec8a42` (2026-11-27),
+before the last known-good capture.
+
+**Root cause, settled 2026-12-15: the CLI pin, not the harness code.** The two npm bundles can be
+compared directly — no rebuild, no cluster needed. Count the host literals in
+`package/bundle/qodercli.js` of each:
+
+```bash
+for v in 1.1.92 1.1.97; do
+  d=$(curl -s "https://registry.npmjs.org/@qoder-ai%2Fqodercli/$v" | jq -r .dist.tarball)
+  rm -rf "/tmp/q-$v" && mkdir -p "/tmp/q-$v" && curl -sL "$d" | tar -xz -C "/tmp/q-$v"
+  printf '== %s ==\n' "$v"
+  for h in api.qoder.sh openapi.qoder.sh center.qoder.sh api1.qoder.sh api2.qoder.sh api3.qoder.sh service/region/endpoints; do
+    printf '  %-26s %s\n' "$h" "$(grep -o "$h" "/tmp/q-$v/package/bundle/qodercli.js" | wc -l | tr -d ' ')"
+  done
+done
+```
+
+| | `api.` | `openapi.` | `center.` | `api1.` | `api2.` | `api3.` | `region/endpoints` |
+|---|---|---|---|---|---|---|---|
+| 1.1.92 | 11 | 11 | 2 | 1 | 4 | 1 | present |
+| 1.1.97 | **19** | 2 | **0** | **0** | **0** | **0** | **0** |
+
+qodercli 1.1.97 **deleted the region election and the per-region hosts** and consolidated onto
+`api.qoder.sh`. That is not an inference about behaviour — `center.qoder.sh` and `api1|api2|api3`
+are absent from the shipped bundle, so the CLI cannot dial them. It explains the trace exactly: the
+actor visits `api.qoder.sh` for everything, and the two substituted origins are *not origins that
+version has*, so the `jt-` is never injected anywhere the CLI consults. The credential fix in T-28
+was necessary and is correct, but under 1.1.97 it cannot reach the request.
+
+Consequences to keep straight:
+
+* `https://api.qoder.sh` is served a different `/algo/*` surface — `/algo/api/v2/model/list` is 404
+  there, 403 `code=101` on the elected hosts — so there is no origin we can add to
+  `QODER_BEARER_ORIGINS` that would make 1.1.97 work. Its `/algo/*` Authorization is
+  signature-derived, and overwriting it with a `jt-` is what the bearer-vs-grant split exists to
+  prevent (`config.ts:245-247`).
+* Any upgrade of this pin must re-derive the bearer/grant origin lists from the new bundle with the
+  probe above *before* shipping. `PinnedQoderVersion` and `QODER_BEARER_ORIGINS` /
+  `QODER_GRANT_ORIGINS` are one contract, and nothing in CI currently checks that.
+
+**The fix is the pin rollback** (`PinnedQoderVersion`, `go/harness/qoder/Dockerfile`,
+`go/harness/runtime-images.csv` → `1.1.92`), rebuilt from **current** `main` with
+`workflow_dispatch` `rebuild: all`, `runtime=qoder` (`docs/RUNTIME_IMAGES.md:118-131`). Verified
+before committing to it that the rollback costs nothing on the attended path: 1.1.92's bundle still
+contains both `AskUserQuestion` and `can_use_tool`, so the permission-channel fixtures in
+`go/harness/qoder/internal/driver/ask_test.go` — captured from a live 1.1.97 run — remain
+representative. #394 / #442 / #449 / #451 are Go-side and survive; only the npm CLI reverts.
+Then re-pin `QODER_RUNTIME_IMAGE` in `deploy/bff/configmap.yaml` to the published digest and re-sync
+the tenant (`scripts/fixes/t32-qoder-harness.sh`, which reads that key).
+
+**Verify any 1.1.92 digest before pinning it — the version alone is not enough.** An image can be
+old on *both* axes at once. Checking `sha256:73265c09…` (a Dec-3 build offered as a candidate) found
+`qodercli --version` = 1.1.92 but a Dec-3 `qoder-runtime`, and `grep -ac permission-prompt-tool` on
+that binary returned **0** versus **1** on the live Dec-8 build — i.e. it predates #401's attended
+turn, so pinning it would have traded `Signature invalid` for a silently dead AskUserQuestion park.
+The same two greps on the replacement confirm both halves. (`QODER_ASK_TOOLS` greps 0 in *both*
+builds, so it is a grep artifact on this binary, not evidence of absence — use
+`permission-prompt-tool` as the marker.)
+
+**`ORG_FILTER` is a silent-no-op trap.** `t32-qoder-harness.sh` compares it against `orgs.slug`, and
+a tenant created without a name has its **uuid** as its slug. Passing a readable word matches
+nothing, prints `skip org …` for every row, and still exits 0 with `T32 DONE`. Filter on the uuid and
+read the skips:
+
+```bash
+kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+  psql -U flexprice -d fleet_control -tAc "select slug,id from orgs;"
+```
+
+After the re-pin, `t32` leaves the Agent at `Ready=False ActorTemplatePending` for a few minutes: the
+substrate is rebuilding the ActorTemplate snapshot from the new image. Wait for `Ready=True` before
+concluding anything about the turn — a refusal during that window is not the bug you are chasing.
+
+**`Ready=True` is NOT proof the turn ran the new image — an existing chat is pinned to its old
+snapshot.** Observed directly: after the agent reported `Ready=True` with
+`status.workloadImage = b0ee1bc8…` and `desiredRevision == latestSuccessfulRevision`, a turn in a
+**pre-existing** conversation still restored the old CLI. The `Restore` request in
+`kubectl -n ate-system logs ds/atelet` carries the whole container spec, and it said
+`image: …@sha256:d7741dc6…` with `"ate.actor.operation.name":"resume"` — the actor snapshot
+(`s3://ate-snapshots/<org-id>/atespaces/<ns>/actors/<uid>/snapshots/<uuid>`, generation N) bakes the
+spec at creation, so resuming that session re-runs the old image indefinitely.
+
+So after any Harness image change:
+
+* open a **new** chat — continuing the old thread tests the old CLI, and the egress log will look
+  exactly like the unfixed case;
+* confirm the new image actually booted before reading any failure as a diagnosis:
+  ```bash
+  kubectl -n ate-system logs ds/atelet --all-containers --since=5m | grep -c "<new-digest-12>"
+  ```
+  Zero means no actor has run the new image yet and the turn proves nothing either way;
+* the same log is also how you read the pinned spec when the substrate exposes no ActorTemplate CRD
+  (there is none — grep `api-resources` for `actor` returns nothing; the record lives in the
+  substrate's own store, reached over gRPC).
+
+**Still-unexplained sibling, file it separately if it bites:** those `demo-blue`
+`/api/v1/jobToken/exchange` lines violate the invariant at `SETUP-ENVIRONMENT.md:517` ("a `jt-…`
+never exchanges, and seeing that line means the actor is holding a PAT again"). `tenant-common`
+was clean, so it is a `demo-blue`-side leak, not a universal one.
