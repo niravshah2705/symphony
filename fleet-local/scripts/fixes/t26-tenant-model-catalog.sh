@@ -63,9 +63,8 @@ BFF_TARGET=deploy/fleet-bff
 # shellcheck source=./_catalog.sh
 . "$(dirname "$0")/_catalog.sh"
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 
 RENDER_TOOL=/app/apps/control-plane/dist/tools/render-tenant-values.js
 render() { k "${BFF[@]}" exec -i "$BFF_TARGET" -- node "$RENDER_TOOL"; }

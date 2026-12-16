@@ -50,13 +50,12 @@ MCP_URL=http://decision-mcp.kagent.svc.cluster.local:8000/mcp
 LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 ORG_NAME=${ORG_NAME:-qoder}
 
-# fleet_control access the same way t36 does: the password is read from the Secret into a shell
-# variable and handed to psql in-pod, so it never appears in a log line and never crosses a
-# namespace as an argument. It stays set for the whole run because fp() is also the verification
-# step's reader; it is dropped at the end rather than after the Secret is minted.
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# fleet_control access via _fleetdb.sh: PGPW/PGPOD/fp(). PGPW stays set for the whole run because
+# fp() is also the verification step's reader; it is dropped at the end rather than after the Secret
+# is minted.
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
+echo "-- fleet_control via pod $PGPOD"
 
 echo "== 1) build + load $LAYA_IMAGE =="
 # ~6 GB: torch (CPU wheels) plus three baked checkpoints, which is what lets the pod run with
@@ -100,7 +99,7 @@ echo "== 3) agent_answers in fleet_control =="
 # schema.sql is idempotent by construction (every statement is CREATE ... IF NOT EXISTS), which is
 # why applying it whole beats pasting a copy of one table into a shell script: the copy is the
 # second spelling that drifts.
-k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+k -n flexprice exec -i "$PGPOD" -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d fleet_control -v ON_ERROR_STOP=1 -f - <"$ROOT/apps/control-plane/src/db/schema.sql" >/dev/null
 fp "select 'agent_answers columns=' || count(*) from information_schema.columns where table_name='agent_answers';"
 

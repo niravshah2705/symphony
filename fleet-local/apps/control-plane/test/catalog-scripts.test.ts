@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   BYO_RUNTIMES,
@@ -252,4 +252,27 @@ test('t26 reads the LiteLLM allow-list from litellmModelList instead of re-spell
   assert.match(script, /LMODELS=\$\(lm_models "\$CATALOG"\)/);
   assert.match(script, /litellmModelList\(JSON\.parse\(catalog\)\)/);
   assert.equal(/^LMODELS=\$\(jq/m.test(script), false, 'LMODELS is spelled in jq again — the alias grant will drift');
+});
+
+// The same class of drift, in the database path. `flexprice-postgresql` is the compat psql CLIENT
+// SHELL (container `psql`, PGHOST -> the server) that scripts/setup/s03-litellm.sh creates, and it is
+// the first thing an operator scales to 0 when the node runs short — it costs 1Gi and stores nothing.
+// Nine scripts exec'd it by pod name, so one scale-down broke the whole t* family at once. They now
+// source _fleetdb.sh, which resolves the server by container name; this test keeps a new script from
+// reaching for the alias again.
+test('no fixes script execs the compat psql shell by pod name', () => {
+  const dir = join(import.meta.dirname, '../../../scripts/fixes');
+  const offenders = readdirSync(dir)
+    .filter((f) => f.endsWith('.sh') && f !== '_fleetdb.sh')
+    .filter((f) => /exec[^\n]*flexprice-postgresql-0/.test(readFileSync(join(dir, f), 'utf8')));
+  assert.deepEqual(offenders, [], `${offenders.join(', ')} name the alias pod — source _fleetdb.sh and use "$PGPOD"`);
+});
+
+test('_fleetdb.sh resolves the server, not the psql client shell', () => {
+  const helper = readFileSync(join(import.meta.dirname, '../../../scripts/fixes/_fleetdb.sh'), 'utf8');
+  // The container-name filter is the whole point: both pods carry component=postgres.
+  assert.match(helper, /index\("psql"\) \| not/);
+  assert.match(helper, /pg_isready -U flexprice/);
+  // The password goes to psql through the pod's env, never argv.
+  assert.match(helper, /env PGPASSWORD="\$PGPW"/);
 });

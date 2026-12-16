@@ -28,8 +28,12 @@ set -euo pipefail
 CTX=${KCTX:-kind-flexprice-local}
 k() { kubectl --context "$CTX" "$@"; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# The control plane's own renderer, run where its config lives (t26/t36 call it the same way).
+RENDER_TOOL=/app/apps/control-plane/dist/tools/render-tenant-values.js
 # shellcheck source=./_naming.sh
 . "$(dirname "$0")/_naming.sh"
+# shellcheck source=./_catalog.sh
+. "$(dirname "$0")/_catalog.sh"
 
 ORG_NAME=${ORG_NAME:-qoder}
 ROW=${ROW:-qoder-decision}
@@ -38,9 +42,8 @@ ROW=${ROW:-qoder-decision}
 # apps/control-plane/test/chart-decision.test.ts is what keeps the two in step.
 LAYA_ALIAS=${LAYA_ALIAS:-laya-decision}
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 
 ORG_ID=$(fp "select id from orgs where name='$ORG_NAME' or slug='$ORG_NAME' limit 1;")
 [ -n "$ORG_ID" ] || { echo "no org '$ORG_NAME' in fleet_control" >&2; exit 1; }
@@ -49,7 +52,9 @@ PROJ=$(fp "select p.id||'|'||p.slug||'|'||coalesce(p.agent_namespace,'') from or
 [ -n "$PROJ" ] || { echo "org $ORG_NAME has no project row — onboard it first" >&2; exit 1; }
 PROJ_SLUG=$(cut -d'|' -f2 <<<"$PROJ"); PROJ_NS=$(cut -d'|' -f3 <<<"$PROJ")
 DEDICATED=$(fp "select dedicated_pool from orgs where id='$ORG_ID';")
-resolve_tenant_names "$ORG_ID" "$(fp "select slug from orgs where id='$ORG_ID';")" "$DEDICATED" "$PROJ_SLUG" "$PROJ_NS"
+ORG_SLUG=$(fp "select slug from orgs where id='$ORG_ID';")
+PROJ_ID=$(cut -d'|' -f1 <<<"$PROJ")
+resolve_tenant_names "$ORG_ID" "$ORG_SLUG" "$DEDICATED" "$PROJ_SLUG" "$PROJ_NS"
 NS=$TENANT_NS
 DEC_TEMPLATE=$(tenant_template "$ROW")
 SPECIALIST=$(tenant_obj template decision-specialist)
@@ -66,13 +71,35 @@ if [ -z "${SKIP_BFF:-}" ]; then
 fi
 
 # Fail here rather than after a helm upgrade that renders the old shape: the pod's catalog is what
-# every step below assumes.
-CATALOG=$(k -n fleet-system exec -i deploy/fleet-bff -- node /app/apps/control-plane/dist/tools/render-tenant-values.js <<< '{"deployCatalog":true}')
-jq -e --arg id "$ROW" 'map(select(.id == $id and .decisionHook == true)) | length == 1' <<<"$CATALOG" >/dev/null || {
-  echo "the running BFF's catalog has no \"$ROW\" row with decisionHook — cm/fleet-bff-config and the image must BOTH carry it" >&2
+# every step below assumes. t36 renders from the same config but reads config.modelCatalog, which is
+# FLEET_MODELS plus the BYO rows a pinned image brings — so the check mirrors that: the hook row must
+# be present either in the pod's catalog or as a BYO runtime row the deployment actually carries.
+CATALOG=$(k -n fleet-system exec -i deploy/fleet-bff -- node "$RENDER_TOOL" <<< '{"deployCatalog":true}')
+# BYO_RUNTIMES comes from _catalog.sh, the tested bash mirror of packages/shared's constant — the
+# image has no importable @fleet-local path to read it from.
+jq -e --arg id "$ROW" --argjson byo "$BYO_RUNTIMES" '
+  (map(select(.id == $id)) | first) as $row |
+  ($row != null) and ($row.decisionHook == true) and (($byo | index($row.runtime // "")) != null)' \
+  <<<"$CATALOG" >/dev/null || {
+  echo "the running BFF's catalog has no \"$ROW\" row with decisionHook on a byo runtime — cm/fleet-bff-config and the image must BOTH carry it" >&2
   exit 1
 }
 echo "  catalog carries $ROW with decisionHook=true"
+# The row is DATA and the hook is CODE, and they deploy separately: cm/fleet-bff-config can carry
+# qoder-decision while the running image predates decisionHook entirely (it happens the moment
+# another worktree rebuilds fleet-bff:local — the tag is shared). That failure is silent: the
+# renderer just omits the specialist, the MCP and the binding, and the upgrade "succeeds".
+# So ask the pod to render the hook row alone and require the three objects it must produce.
+PROBE=$(k -n fleet-system exec -i deploy/fleet-bff -- node "$RENDER_TOOL" <<< "$(jq -cn --arg orgId "$ORG_ID" --arg orgSlug "$ORG_SLUG" --arg projectId "$PROJ_ID" --arg projectSlug "$PROJ_SLUG" --arg row "$ROW" '{orgId:$orgId,orgSlug:$orgSlug,projectId:$projectId,projectSlug:$projectSlug,dedicatedPool:false,agentIds:[$row]}')")
+jq -e --arg row "$ROW" '
+  ([.mcp[].name] | index("decision")) != null and
+  ([.templates[].name] | index("decision-specialist")) != null and
+  ([.templates[] | select(.name == ($row + "-coding")) | .subAgents[0].template] | index("decision-specialist")) != null' \
+  <<<"$PROBE" >/dev/null || {
+  echo "FAIL: the running image renders NO decision hook for $ROW — fleet-bff:local predates tenant-values' decisionOn. Rebuild from this worktree (drop SKIP_BFF) before continuing." >&2
+  exit 1
+}
+echo "  the running image renders the specialist, the MCP and the binding"
 
 echo "== 2) orgs.agent_ids += $ROW =="
 fp "update orgs set agent_ids = array_append(agent_ids, '$ROW')

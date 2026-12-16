@@ -102,9 +102,11 @@ else
   echo "reusing FLEXPRICE_UI_PASSWORD from fleet-local/.env"
 fi
 PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 # exec -i (without it psql reads empty stdin and exits 0 — silent no-op, T-16.7).
 # psql variable :'PW' keeps the password out of the SQL string literal.
-k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+k -n flexprice exec -i "$PGPOD" -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d flexprice -v PW="$UIPW" -tA <<'EOSQL'
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 UPDATE public.auths
@@ -123,7 +125,7 @@ echo "== 5) super_admin role + onboarding values (skip the wizard) =="
 # (internal/types/user.go:9-16 accepts user|service_account), and the dashboard
 # passes user.type to GET /v1/rbac/roles?user_type=..., which then 400s with
 # "User type must be 'user' or 'service_account'".
-k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+k -n flexprice exec -i "$PGPOD" -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d flexprice -tA <<'EOSQL'
 UPDATE public.users
    SET roles = '["super_admin"]'::jsonb, updated_at = CURRENT_TIMESTAMP
