@@ -1,5 +1,4 @@
 import Fastify from 'fastify';
-import fastifyStatic from '@fastify/static';
 import { config } from './config.ts';
 import authPlugin from './auth/plugin.ts';
 import { authRoutes } from './routes/auth.ts';
@@ -10,6 +9,7 @@ import { aguiRoutes } from './routes/agui.ts';
 import { usageGateRoutes } from './routes/usage-gate.ts';
 import { copilotKitMount } from './copilot/mount.ts';
 import { registerCors } from './http/cors.ts';
+import { registerSpa } from './http/spa.ts';
 import { migrate, close } from './db/client.ts';
 import { startSweeper } from './metering/sweeper.ts';
 import { startApprovalTimeoutSweep } from './hitl/timeout.ts';
@@ -55,13 +55,7 @@ async function build() {
   await app.register(copilotKitMount);
 
   if (config.spaRoot) {
-    await app.register(fastifyStatic, { root: config.spaRoot, prefix: '/' });
-    app.setNotFoundHandler((request, reply) => {
-      if (request.method === 'GET' && !request.url.startsWith('/api')) {
-        return reply.sendFile('index.html');
-      }
-      reply.code(404).send({ error: 'not found' });
-    });
+    await registerSpa(app, config.spaRoot);
   }
 
   return app;
