@@ -25,6 +25,16 @@ export const AGENT_CHOICES: readonly AgentChoice[] = [
     note: 'Dials Qoder with the organisation token, substituted per call at the egress gateway.',
   },
   {
+    id: 'qoder-a2ui',
+    label: 'Qwen3.8 Flash (Qoder A2UI surfaces)',
+    note: 'The qoder model rendered with interactive A2UI choice/confirmation surfaces over A2A. Today a hand-applied example (deploy/kagent/a2ui-examples), not provisioned by onboarding; the org must also carry `qoder-a2ui` in its agent_ids or a turn is refused with unknown_model even though the picker lists it. Ticking it on a re-onboard makes helm render its own pair under the same name — delete the example objects first.',
+  },
+  {
+    id: 'qoder-a2ui-mcp',
+    label: 'Qwen3.8 Flash (A2UI over MCP)',
+    note: 'The same A2UI surfaces delivered through the MCP tool path instead of A2A. Hand-applied example agent; like qoder-a2ui it needs the id in the org agent_ids to be runnable, and a re-onboard collides by name with the example unless those objects are removed first.',
+  },
+  {
     id: 'claude',
     label: 'Claude Sonnet 4',
     note: 'Anthropic provider on the kagent runtime.',

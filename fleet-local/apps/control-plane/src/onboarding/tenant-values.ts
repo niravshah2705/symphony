@@ -62,6 +62,19 @@ export const A2UI_TOOLS_MCP = {
   url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
 };
 
+// The system prompt a catalog row with `surfaces: 'a2ui'` is rendered with, so its agent
+// actually routes decisions/choices through the a2ui-tools surface tools rather than only
+// narrating them. Every template already binds A2UI_TOOLS_MCP (see the render contract's
+// `mcp` list) and the surface encoder turns those tool calls into A2UI v1.0 surfaces on the
+// wire; this prompt is what makes an a2ui agent use them deliberately, distinguishing it from
+// its plain-qoder twin. Kept here (not inline in the configmap) so the render stays a pure
+// function and the text is byte-stable across tenants.
+export const A2UI_SYSTEM_PROMPT =
+  'You are a concise coding agent. Plan, then act.\n' +
+  'When a step needs the user to choose between options or confirm an action, do not ask in ' +
+  'plain text: call the a2ui-tools `render_choices` (for a selection) or `render_confirmation` ' +
+  '(for a yes/no) tool so the answer arrives as an interactive surface.\n';
+
 // P7: claude-harness release for the installed controller contract; the Harness
 // CRD rejects tag references, so this is pinned to the manifest-list digest.
 export const CLAUDE_HARNESS_IMAGE =
@@ -532,7 +545,7 @@ export function buildTenantValues(input: TenantValuesInput) {
       name: `${m.id}-coding`,
       modelConfig: m.id,
       description: `Fleet coding workflow (${m.label})`,
-      systemPrompt: 'You are a concise coding agent. Plan, then act.\n',
+      systemPrompt: m.surfaces === 'a2ui' ? A2UI_SYSTEM_PROMPT : 'You are a concise coding agent. Plan, then act.\n',
       // An approvals row marks the servers whose calls must pause for a human — but only for the
       // mode that pauses that way. `requireApproval` is read by exactly one harness: the claude
       // adapter compiles it into the protected-server list of its settings document

@@ -6,4 +6,4 @@ deepseek,go/harness/deepseek/Dockerfile,ghcr.io/niravshah2705/symphony/deepseek-
 deepseek-2,go/harness/deepseek-2/Dockerfile,ghcr.io/niravshah2705/symphony/deepseek-2-runtime,0.2.0-rc.2,,,true
 opencode,go/harness/opencode/Dockerfile,ghcr.io/niravshah2705/symphony/opencode-runtime,1.19.6,,,true
 gemini,go/harness/gemini/Dockerfile,ghcr.io/niravshah2705/symphony/gemini-runtime,0.71.1,,,true
-qoder,go/harness/qoder/Dockerfile,ghcr.io/niravshah2705/symphony/qoder-runtime,1.1.97,,,true
+qoder,go/harness/qoder/Dockerfile,ghcr.io/niravshah2705/symphony/qoder-runtime,1.1.92,,,true

@@ -450,6 +450,81 @@ test('an mcp-prefixed surface call is matched and re-spoken under its bare tool 
   assert.deepEqual(metaSurfaces[0]?.value, { toolCallId: 'q2', toolName: 'render_confirmation', messages: A2UI_MESSAGES });
 });
 
+// The qodercli mcp_call bridge flattens the CallToolResult content[] into one text
+// field and drops result._meta, so the surface reaches the BFF only as the
+// blog-canonical embedded resource: "<summary>\n[Resource from a2ui-tools at
+// a2ui://dynamic-ui/<id>] [{version,createSurface…}]". Without reading that text the
+// UI shows the summary sentence and no card, and the args-rebuild path above cannot
+// cover it because the bridge reports a generic wrapper name, not render_choices.
+test('an embedded a2ui:// resource in the result text speaks a surface', () => {
+  const resource = (messages: unknown): string =>
+    `Rendered 4 choices to the user. Wait for their selection.\n[Resource from a2ui-tools at a2ui://dynamic-ui/choice-1] ${JSON.stringify(messages)}`;
+
+  const viaField = ended(
+    [
+      toolCallFrame('u10', 'mcp_call', { tool: 'render_choices', args: { prompt: 'Which environment?' } }),
+      toolResultFrame('u10', 'mcp_call', { result: resource([{ version: '1.0', ...A2UI_MESSAGES[0] }, { version: '1.0', ...A2UI_MESSAGES[1] }]) }),
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  const surfaces = a2uiEvents(viaField);
+  assert.equal(surfaces.length, 1);
+  assert.deepEqual(surfaces[0]?.value, {
+    toolCallId: 'u10',
+    toolName: 'mcp_call',
+    messages: [{ version: '1.0', ...A2UI_MESSAGES[0] }, { version: '1.0', ...A2UI_MESSAGES[1] }],
+  });
+  assert.ok(types(viaField).indexOf('TOOL_CALL_RESULT') < types(viaField).indexOf('CUSTOM'));
+
+  // The same text as the whole response, and with trailing content after the array —
+  // the scanner takes the balanced list, not the remainder.
+  const viaString = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u11', name: 'mcp_call', response: resource([{ version: '1.0', ...A2UI_MESSAGES[0] }]) + '\n\nis_error: false' }],
+  });
+  assert.equal(a2uiEvents(viaString).length, 1);
+
+  // A resource that does not state 1.0, prose that merely mentions a2ui://, and an
+  // unbalanced array all render nothing rather than a card the processor rejects.
+  const v09 = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u12', name: 'mcp_call', response: { result: resource([{ version: 'v0.9', ...A2UI_MESSAGES[0] }]) } }],
+  });
+  assert.equal(a2uiEvents(v09).length, 0);
+  const prose = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u13', name: 'mcp_call', response: { result: 'see a2ui://dynamic-ui/choice-1 for the layout' } }],
+  });
+  assert.equal(a2uiEvents(prose).length, 0);
+  const truncated = streamed({
+    view: 'artifact-update',
+    toolCalls: [{ kind: 'function_response', id: 'u14', name: 'mcp_call', response: { result: resource([{ version: '1.0', ...A2UI_MESSAGES[0] }]).slice(0, -4) } }],
+  });
+  assert.equal(a2uiEvents(truncated).length, 0);
+
+  // When the harness does keep _meta, the data form wins and the card is not doubled.
+  const both = ended(
+    [
+      toolCallFrame('u15', 'mcp_call'),
+      {
+        view: 'artifact-update',
+        toolCalls: [
+          {
+            kind: 'function_response',
+            id: 'u15',
+            name: 'mcp_call',
+            response: { result: resource([{ version: '1.0', ...A2UI_MESSAGES[0] }]) },
+            meta: { a2ui: { version: '1.0', messages: A2UI_MESSAGES } },
+          },
+        ],
+      },
+    ],
+    { settlement: settle('completed'), state: 'completed' },
+  );
+  assert.equal(a2uiEvents(both).length, 1);
+  assert.deepEqual((a2uiEvents(both)[0]?.value as { messages?: unknown }).messages, A2UI_MESSAGES);
+});
+
 test('a HITL request payload rides out on the interrupt metadata', () => {
   const hitl = { type: 'tool_approval_request', tools: [{ id: 'call-1', call_id: 'call-1', name: 'bash' }] };
   const events = ended(
