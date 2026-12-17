@@ -19,9 +19,15 @@ interface Props {
   queue: ReactNode;
   /** Interrupt cards (live or restored), placed at the foot of the transcript. */
   interrupts: ReactNode;
+  /** The a2ui-tools surface cards (fleet.dev/a2ui), rendered above the interrupt
+   *  they belong to — the ledger hides the MCP call, this shows its card. */
+  a2ui: ReactNode;
+  /** True while an unanswered surface card is on screen: the parked-turn collapse
+   *  stands down, because its card is not in the interrupts slot. */
+  surfaceOpen: boolean;
 }
 
-export function MessageList({ messages, running, store, seeding, errorText, agentLabel, queue, interrupts }: Props) {
+export function MessageList({ messages, running, store, seeding, errorText, agentLabel, queue, interrupts, a2ui, surfaceOpen }: Props) {
   const items = buildTurns(messages);
   const lastTurnKey = [...items].reverse().find((item) => 'key' in item)?.key;
   const pane = useRef<HTMLDivElement | null>(null);
@@ -63,7 +69,7 @@ export function MessageList({ messages, running, store, seeding, errorText, agen
               key={item.key}
               turn={item}
               live={running && item.key === lastTurnKey}
-              waiting={interrupts !== null && item.key === lastTurnKey}
+              waiting={interrupts !== null && !surfaceOpen && item.key === lastTurnKey}
               thinkingSeconds={store.thinkingSeconds}
               agentLabel={agentLabel}
             />
@@ -73,6 +79,7 @@ export function MessageList({ messages, running, store, seeding, errorText, agen
         )}
 
         {store.files.length > 0 || store.sources.length > 0 ? <Artifacts store={store} /> : null}
+        {a2ui}
         {queue}
         {interrupts}
         {errorText ? (

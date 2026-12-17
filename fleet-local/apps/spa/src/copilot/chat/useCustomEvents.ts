@@ -8,6 +8,11 @@ import type { AbstractAgent, CustomEvent, ReasoningMessageEndEvent, ReasoningMes
 const FILE_CUSTOM_EVENT = 'fleet.dev/file';
 const SOURCES_CUSTOM_EVENT = 'fleet.dev/sources';
 const USAGE_CUSTOM_EVENT = 'fleet.dev/usage';
+// Twin of A2UI_CUSTOM_EVENT in packages/shared/src/agui.ts and in
+// assistant-ui/a2ui/A2uiToolSurface.tsx: the a2ui-tools surface the encoder
+// speaks after a tool result. The assistant-ui thread mounts it as a data part;
+// this view has no data parts, so the store holds it and A2uiSurfaces renders it.
+export const A2UI_CUSTOM_EVENT = 'fleet.dev/a2ui';
 
 export interface FileEventView {
   name?: string;
@@ -26,9 +31,17 @@ export interface UsageView {
   totalTokens: number;
 }
 
+/** One fleet.dev/a2ui event, kept raw: A2uiSurfaces validates and rebuilds it
+ *  through the same readSurface the assistant-ui card uses. */
+export interface A2uiEventView {
+  toolCallId: string;
+  value: unknown;
+}
+
 export interface FleetEventStore {
   files: FileEventView[];
   sources: SourceView[];
+  a2ui: A2uiEventView[];
   /** Summed across every run of this thread; the telemetry strip reads it. */
   usage: UsageView | null;
   /** The latest fleet.dev/usage value — the current run's cumulative totals,
@@ -38,7 +51,7 @@ export interface FleetEventStore {
   thinkingSeconds: Record<string, number>;
 }
 
-const EMPTY: FleetEventStore = { files: [], sources: [], usage: null, lastRun: null, thinkingSeconds: {} };
+const EMPTY: FleetEventStore = { files: [], sources: [], a2ui: [], usage: null, lastRun: null, thinkingSeconds: {} };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -100,6 +113,16 @@ export function useCustomEvents(agent: AbstractAgent, enabled: boolean): FleetEv
           for (const src of fresh) byUrl.set(src.url, { ...byUrl.get(src.url), ...src });
           return { ...s, sources: [...byUrl.values()] };
         });
+      } else if (event.name === A2UI_CUSTOM_EVENT && typeof value.toolCallId === 'string') {
+        // One surface per tool call: the terminal task frame replays every tool
+        // sequence, and a re-fed createSurface for an id the processor holds
+        // would stack a second card.
+        const toolCallId: string = value.toolCallId;
+        setStore((s) => (
+          s.a2ui.some((entry) => entry.toolCallId === toolCallId)
+            ? s
+            : { ...s, a2ui: [...s.a2ui, { toolCallId, value }] }
+        ));
       }
     };
 

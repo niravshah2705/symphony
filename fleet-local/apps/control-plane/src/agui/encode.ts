@@ -39,7 +39,7 @@ import {
   uiSpecFor,
   type UiSpec,
 } from '@fleet-local/shared';
-import { hitlDeclarationAdvice, providerCredentialAdvice, truncate, type Settlement } from '../a2a/contract.ts';
+import { conflictAdvice, hitlDeclarationAdvice, providerCredentialAdvice, truncate, type Settlement } from '../a2a/contract.ts';
 import type { WireFile, WireFrame, WireTextGroup } from '../a2a/translate.ts';
 
 export interface RunIdentity {
@@ -81,8 +81,17 @@ const FAILURE_STATES = new Set(['failed', 'cancelled', 'rejected']);
 const A2UI_MESSAGE_KEYS = ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface'];
 const A2UI_MAX_MESSAGES = 64;
 // The MCP server's surface tools; an args-carrying call to one of these is a
-// surface even when the harness strips the result's _meta.
+// surface even when the harness strips the result's _meta. The harnesses report
+// them under their MCP binding — qoder spells `mcp__a2ui-tools__render_choices` —
+// so the match strips the prefix, and the CUSTOM event carries the BARE name:
+// apps/spa/src/assistant-ui/a2ui/toolSurface.ts rebuilds the surface keyed on the
+// bare tool, and a prefixed name silently matches nothing there.
 const A2UI_TOOL_NAMES = new Set(['render_choices', 'render_confirmation']);
+
+export function a2uiToolName(raw: string): string {
+  const stripped = raw.startsWith('mcp__') ? raw.slice(raw.lastIndexOf('__') + 2) : raw;
+  return A2UI_TOOL_NAMES.has(stripped) ? stripped : '';
+}
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -329,16 +338,18 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
   };
 
   const a2uiSurfaceFor = (activity: NonNullable<WireFrame['toolCalls']>[number]): AgUiEvent[] => {
+    const bare = a2uiToolName(activity.name);
     const messages = a2uiMessagesFor(activity);
-    if (messages) return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: activity.name, messages } }];
+    if (messages) return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: bare || activity.name, messages } }];
     // The live kagent A2A conversion drops the MCP `_meta` (verified 2026-12 on
     // the cluster: the function_response part carries only `response.output`).
     // The function_call part DOES keep the full args, and the a2ui-tools payloads
     // are a pure function of them — exactly how the HITL cards build their
     // surfaces — so hand the args to the SPA and let its builders reconstruct.
     const call = a2uiCallArgs.get(activity.id);
-    if (call && A2UI_TOOL_NAMES.has(call.name)) {
-      return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: call.name, args: call.args } }];
+    const callName = call ? a2uiToolName(call.name) : '';
+    if (call && callName) {
+      return [{ type: EventType.CUSTOM, name: A2UI_CUSTOM_EVENT, value: { toolCallId: activity.id, toolName: callName, args: call.args } }];
     }
     return [];
   };
@@ -490,12 +501,13 @@ export function createTurnEncoder(identity: RunIdentity): TurnEncoder {
         return [...closing, ...sourcesEvent(), ...uiEvent(), ...usageEvent(), ...finishWith({ type: 'success' }, result)];
       }
 
-      // failed / rejected / upstream_error / no_events: the reason is the payload, and two refusals
-      // get the one sentence that says what to do about them — whose credential key to look at, or
-      // that a paused turn is answered with its card rather than with a typed message.
+      // failed / rejected / upstream_error / no_events: the reason is the payload, and three refusals
+      // get the one sentence that says what to do about them — whose credential key to look at,
+      // that a paused turn is answered with its card rather than with a typed message, or which
+      // still-live turn is holding the session.
       closed = true;
       const message = settlement.reason ?? `the turn ended as ${outcome}`;
-      const advice = `${providerCredentialAdvice(settlement.reason)}${hitlDeclarationAdvice(settlement.reason)}`;
+      const advice = `${providerCredentialAdvice(settlement.reason)}${hitlDeclarationAdvice(settlement.reason)}${conflictAdvice(settlement.reason)}`;
       return [...closing, { type: EventType.RUN_ERROR, message: `${truncate(message)}${advice}`, code: outcome }];
     },
 

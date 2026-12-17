@@ -194,3 +194,30 @@ code:not(.aui-root *):not(.cobalt *) { background: var(--panel-2); padding: 1px 
 @media (max-width: 800px) {
   .chat { grid-template-columns: 1fr; }
 }
+
+/* An A2UI surface mounted inside the workspace takes the workspace's palette.
+   The card arrives pinned to the assistant-ui thread's dark scheme (aui-theme.css
+   `.aui-hitl-a2ui`), and the basic catalog resolves every color through light-dark() —
+   so a form the agent generated would paint near-white on a light ledger row. The
+   tokens are re-pointed at the workspace's own palette, which each theme already
+   flips; `color-scheme` follows the scheme the record is actually in, including the
+   embedded case, where the shadow host carries the platform's theme. */
+.cobalt .aui-hitl-a2ui {
+  color-scheme: light;
+  --a2ui-color-background: var(--c-surface);
+  --a2ui-color-on-background: var(--c-on-surface);
+  --a2ui-color-surface: var(--c-surface-container-low);
+  --a2ui-color-on-surface: var(--c-on-surface);
+  --a2ui-color-primary: var(--c-primary);
+  --a2ui-color-on-primary: var(--c-on-primary);
+  --a2ui-color-secondary: var(--c-surface-container);
+  --a2ui-color-on-secondary: var(--c-on-surface-variant);
+  --a2ui-color-border: var(--c-outline-variant);
+  --a2ui-color-input: var(--c-surface-container-lowest);
+  --a2ui-color-on-input: var(--c-on-surface);
+}
+
+.dark .cobalt .aui-hitl-a2ui,
+:host(.dark) .cobalt .aui-hitl-a2ui {
+  color-scheme: dark;
+}
