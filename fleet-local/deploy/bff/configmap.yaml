@@ -79,7 +79,20 @@ data:
      {"id":"nemotron-codex","label":"Nemotron 550B (Codex runtime)",
       "model":"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free","runtime":"codex"},
      {"id":"qoder","label":"Qwen3.8 Flash (Qoder runtime)",
-      "model":"qwen3.8-flash","runtime":"qoder"}]
+      "model":"qwen3.8-flash","runtime":"qoder"},
+     {"id":"qoder-a2ui","label":"Qwen3.8 Flash (Qoder A2UI surfaces)",
+      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"},
+     {"id":"qoder-a2ui-mcp","label":"Qwen3.8 Flash (A2UI over MCP)",
+      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"}]
+  # The last two rows are the deploy/kagent/a2ui-examples agents. Their ids must equal
+  # the <modelId> segment of the hand-applied Agent name (agent-<id>-worker-<orgToken>),
+  # because availability.ts reads the installed set by parsing names, not CRs. A row here
+  # is only half of it: openTurn resolves the model against orgs.agent_ids
+  # (a2a/facade.ts:137-140,232-241), so the org must also carry the id or the turn is
+  # refused with unknown_model while the picker shows the row. Granting it means the NEXT
+  # onboarding re-run renders its own generic pair for that id under helm ownership
+  # (onboarding/tenant-values.ts:531-558), colliding by name with the three objects the
+  # example owns — delete those first if you want onboarding to own the row instead.
   # Qoder BYO harness image. Empty = no qoder objects are rendered for anyone.
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
   # config.ts refuses to boot on one.

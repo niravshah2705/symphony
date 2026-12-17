@@ -6,13 +6,26 @@ tool-result text is what the LLM sees; the full A2UI message list rides in
 result._meta.a2ui so the AG-UI bridge can feed it straight into the SPA's
 existing A2uiHitl MessageProcessor with no LLM re-formatting.
 
+The same list ALSO comes back as a blog-canonical embedded resource
+(content[] item with mimeType application/a2ui+json, per
+developers.googleblog.com/a2ui-and-mcp-apps/): harness bridges that forward
+only result content[] to the client (qodercli's mcp_call drops result._meta)
+still carry the surface, and an A2UI-capable host routes any
+application/a2ui+json part to its native renderer.
+
 Serves on 0.0.0.0:8000, endpoint /mcp (FastMCP default path).
 """
 
+import json
 from typing import Literal, NotRequired, TypedDict
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.types import (
+    CallToolResult,
+    EmbeddedResource,
+    TextContent,
+    TextResourceContents,
+)
 
 from payloads import BASIC_CATALOG_ID, build_choice_messages, build_confirmation_messages
 
@@ -28,8 +41,22 @@ class Choice(TypedDict):
 
 
 def _a2ui_result(summary: str, messages: list[dict]) -> CallToolResult:
+    surface_id = next(
+        (m["createSurface"]["surfaceId"] for m in messages if "createSurface" in m),
+        "dynamic-ui",
+    )
     return CallToolResult(
-        content=[TextContent(type="text", text=summary)],
+        content=[
+            TextContent(type="text", text=summary),
+            EmbeddedResource(
+                type="resource",
+                resource=TextResourceContents(
+                    uri=f"a2ui://dynamic-ui/{surface_id}",
+                    mimeType="application/a2ui+json",
+                    text=json.dumps(messages),
+                ),
+            ),
+        ],
         _meta={
             "a2ui": {
                 "version": "1.0",

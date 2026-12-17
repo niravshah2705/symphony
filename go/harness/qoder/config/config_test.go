@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -199,6 +200,48 @@ func TestFromADKMapsBundleFields(t *testing.T) {
 	}
 	if cfg.RuntimeTelemetry.Runtime != "" || cfg.RuntimeTelemetry.AgentName != "" {
 		t.Errorf("runtime telemetry must stay empty for an ADK bundle: %+v", cfg.RuntimeTelemetry)
+	}
+}
+
+func TestFromADKMapsHttpToolsToMcpConfig(t *testing.T) {
+	doc := `{
+	"runtime": {"name": "a", "namespace": "ns", "control_plane_url": "http://cp"},
+	"agent": {"name": "a", "instruction": "x",
+	          "model": {"model": "m"},
+	          "http_tools": [
+	            {"params": {"url": "http://a2ui-tools.kagent.svc.cluster.local:8000/mcp"},
+	             "tools": ["render_choices", "render_confirmation"]},
+	            {"params": {"url": "http://webfetch.kagent.svc.cluster.local:8087/mcp",
+	                       "headers": {"x-guard": "tok"}}},
+	            {"params": {"url": ""}}
+	          ]}}`
+	cfg, err := FromADK([]byte(doc))
+	if err != nil {
+		t.Fatalf("FromADK: %v", err)
+	}
+	i := slices.Index(cfg.ExtraArgs, "--mcp-config")
+	if i == -1 || i+1 >= len(cfg.ExtraArgs) {
+		t.Fatalf("extra_args missing --mcp-config: %v", cfg.ExtraArgs)
+	}
+	var parsed struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(cfg.ExtraArgs[i+1]), &parsed); err != nil {
+		t.Fatalf("--mcp-config is not JSON: %v", err)
+	}
+	if len(parsed.MCPServers) != 2 {
+		t.Fatalf("want the two url-bearing tools, got %v", parsed.MCPServers)
+	}
+	a2ui := parsed.MCPServers["a2ui-tools"]
+	if a2ui.Type != "http" || !strings.Contains(a2ui.URL, ":8000/mcp") {
+		t.Errorf("a2ui-tools = %+v", a2ui)
+	}
+	if parsed.MCPServers["webfetch"].Headers["x-guard"] != "tok" {
+		t.Errorf("webfetch headers dropped: %+v", parsed.MCPServers["webfetch"])
 	}
 }
 
