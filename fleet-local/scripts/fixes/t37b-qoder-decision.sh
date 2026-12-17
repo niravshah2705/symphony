@@ -166,6 +166,21 @@ k -n fleet-system exec -i deploy/fleet-bff -- node -e '
   })().catch((e) => { console.log("  WARN: key/info unreadable: " + String(e).slice(0, 160)); });
 ' "$LAYA_ALIAS"
 
+# The last hop is the harness IMAGE, and no CR assertion above can see it: a bound RemoteMCPServer
+# is discovered by kagent and reported Accepted=True even when the qoder adapter predates the
+# http_tools → --mcp-config bridge (5121c817), because the CLI never gets a server to register.
+# So compare what the tenant runs against what the control plane renders. A drift here is silent in
+# every other assertion in this script.
+HARNESS_IMG=$(k -n "$NS" get harness "$(tenant_harness qoder)" -o jsonpath='{.spec.workload.image}')
+PIN_IMG=$(k -n fleet-system get cm fleet-bff-config -o jsonpath='{.data.QODER_RUNTIME_IMAGE}' | tr -d '\n\r')
+if [ "$HARNESS_IMG" = "$PIN_IMG" ]; then
+  echo "  harness $(tenant_harness qoder) runs the pinned image"
+else
+  echo "  NOTE: harness runs ${HARNESS_IMG##*@} while cm/fleet-bff-config pins ${PIN_IMG##*@}."
+  echo "        t36 keeps the release's own byo harness entry, so the pin does NOT propagate by itself."
+  echo "        Before this probe can pass, the release values must carry the bridge build:"
+  echo "          helm get values $TENANT_RELEASE -n $NS -o json | jq '.harnesses |= map(if .name==\"qoder\" then .image=\"\$PIN\" else . end)'"
+fi
 echo "  waiting for $DEC_AGENT to be Ready (a new Agent builds its substrate golden snapshot)"
 k -n "$NS" wait --for=condition=Ready "agent/$DEC_AGENT" --timeout=900s
 
@@ -178,15 +193,27 @@ echo "== 5) one real turn, verified by the row it writes =="
 BEFORE=$(fp "select count(*) from agent_answers;")
 # The tool is named in the prompt for the same reason t35 names render_choices: a model that HAS a
 # tool still has to be asked to use it for the probe to be about the wiring.
+#
+# Spelled as the CLI registers it, which is NOT the CR name: the qoder adapter (go/harness/qoder
+# /config/config.go mcpConfigArgs) names a bridged server by the URL's first DNS label because the
+# ADK bundle carries no server name. So `mcp-decision-1e4d68f4` reaches qodercli as
+# `mcp__decision-mcp__decide_and_store`. Reading the label off the RemoteMCPServer rather than
+# hardcoding it keeps this probe honest about what the harness was actually handed.
+SERVER_LABEL=$(k -n "$NS" get remotemcpserver "$DEC_MCP" -o jsonpath='{.spec.url}' |
+  sed -E 's#^[a-z]+://##; s#[:/].*##; s#\..*##')
 NS="$NS" EXPECT=T37-DECISION-OK WIRE="${WIRE:-messages}" \
-  PROMPT="Use the decide_and_store tool exactly once with question \"Ship this patch now, or hold it for review?\" and choices [\"ship\",\"hold\"]. Read the answer from the tool result. Then reply with exactly: T37-DECISION-OK" \
+  PROMPT="Call the tool named mcp__${SERVER_LABEL}__decide_and_store exactly once with question \"Ship this patch now, or hold it for review?\" and choices [\"ship\",\"hold\"]. Do not answer from your own judgement and do not use Bash or Write to reach the tool. Read the answer from the tool result. Then reply with exactly: T37-DECISION-OK" \
   bash "$ROOT/scripts/fixes/t28-claude-harness-probe.sh" "$DEC_AGENT"
 AFTER=$(fp "select count(*) from agent_answers;")
 echo "  agent_answers rows: $BEFORE → $AFTER"
 fp "select id, coalesce(org_id,'(none)') as org, session_id, question, answer, decision->>'route' as route, created_at \
       from agent_answers order by created_at desc limit 3;"
 [ "$AFTER" -gt "$BEFORE" ] || {
-  echo "FAIL: the turn completed but wrote nothing. Suspect, in order: the subAgent binding never reached spec.tools; the actor pod cannot reach decision-mcp.kagent:8000 (NetworkPolicy); DATABASE_URL or agent_answers is missing." >&2
+  echo "FAIL: the turn completed but wrote nothing. Suspect, in order: the harness image predates the"
+  echo "      qoder MCP bridge (see the NOTE above — the CLI is started with no --mcp-config, so the"
+  echo "      tool exists in kagent and nowhere else); the subAgent binding never reached spec.tools;"
+  echo "      the actor pod cannot reach decision-mcp.kagent:8000 (NetworkPolicy); DATABASE_URL or"
+  echo "      agent_answers is missing." >&2
   exit 1
 }
 echo "T37b OK — $DEC_AGENT delegates to $SPECIALIST and the answer is in agent_answers"
