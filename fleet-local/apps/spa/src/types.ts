@@ -13,6 +13,15 @@ export type OrgStatus = 'active' | 'disabled' | 'offboarding' | 'deleted';
  *  objects live, and therefore whether its actor compute is shared with other orgs. */
 export type TenantMode = 'legacy' | 'shared' | 'dedicated';
 
+/** Mirrors SharedTenantStatus in apps/control-plane/src/onboarding/sharedTenant.ts, which
+ *  /api/me reports so the create form offers shared mode only where the cluster has it — and
+ *  names whoever provisions it when it does not, instead of a command no browser can run. */
+export interface SharedTenantStatus {
+  available: boolean;
+  missing: string[];
+  owner: string;
+}
+
 export interface OrgRow {
   id: string;
   /** The uuid id. It differs only for orgs created before uuid slugs, whose names the

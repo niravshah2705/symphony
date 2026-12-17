@@ -21,8 +21,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { load, modelFamilies, modelFamilyProblems, normalizeModelFamily, familyForProvider } = require('../model-families.js');
+const { load, modelFamilies, modelFamilyProblems, normalizeModelFamily, normalizeSovereign, familyForProvider, SOVEREIGN_REGIONS } = require('../model-families.js');
 const presets = require('../llm-presets.json').presets;
+const sovereignProviders = require('./sovereign-providers.json').providers;
+
+// registry/sovereign-providers.json speaks the LiteLLM catalogue's uppercase
+// regions; the registry's hand-edited `sovereign` is the lowercase filter an
+// operator picks. The join between the two is this table, nothing else.
+const REGION_TO_SOVEREIGN = { US: 'usa', EU: 'eu', CHINA: 'china', INDIA: 'india' };
 
 // public/js/icons.js is the browser's icon set; a family naming anything else
 // would render an empty pill on the card.
@@ -31,7 +37,7 @@ const SHIPPED_ICONS = fs.readFileSync(path.join(__dirname, '../../../../../publi
 test('the shipped family registry parses clean and is sorted for display', () => {
   assert.deepEqual(modelFamilyProblems(), [], 'registry/model-families.json has parse or record problems');
   const families = modelFamilies();
-  assert.ok(families.length >= 7, 'the designer would offer almost no families');
+  assert.ok(families.length >= 8, 'the designer would offer almost no families');
   assert.deepEqual(families.map((family) => family.order), [...families.map((f) => f.order)].sort((a, b) => a - b), 'families must arrive in display order');
 });
 
@@ -49,8 +55,44 @@ test('every family is a usable id with a label and a shipped icon', () => {
   }
 });
 
-test('every LLM preset provider belongs to exactly one family', () => {
-  const claimed = new Map();
+test('a family\'s hand-edited sovereign still matches the generated provider catalogue', () => {
+  for (const family of modelFamilies()) {
+    assert.deepEqual(family.litellmProviders, [...new Set(family.litellmProviders)], `${family.id} lists a LiteLLM provider twice`);
+    if (!family.litellmProviders.length) {
+      assert.equal(family.sovereign, null, `${family.id} names no LiteLLM provider, so it cannot claim a data-residency origin`);
+      continue;
+    }
+    assert.ok(family.sovereign, `${family.id} reaches models through ${family.litellmProviders.join(', ')} but declares no sovereign origin`);
+    assert.ok(SOVEREIGN_REGIONS.includes(family.sovereign), `${family.id} declares an unknown sovereign origin: ${family.sovereign}`);
+    for (const key of family.litellmProviders) {
+      const provider = sovereignProviders[key];
+      assert.ok(provider, `${family.id} reaches "${key}", which registry/sovereign-providers.json does not carry — re-run scripts/gen-sovereign-providers.js`);
+      assert.equal(
+        REGION_TO_SOVEREIGN[provider.sovereign_region],
+        family.sovereign,
+        `${family.id} claims ${family.sovereign} but "${key}" is catalogued as ${provider.sovereign_region}`,
+      );
+    }
+  }
+});
+
+test('byok claims no origin, because its models have no single one', () => {
+  const byok = modelFamilies().find((family) => family.id === 'byok');
+  assert.equal(byok.sovereign, null);
+  assert.deepEqual(byok.litellmProviders, []);
+});
+
+test('normalizeSovereign keeps a known region and drops anything else', () => {
+  assert.equal(normalizeSovereign('usa'), 'usa');
+  assert.equal(normalizeSovereign('  INDIA  '), 'india');
+  assert.equal(normalizeSovereign('eu'), 'eu');
+  assert.equal(normalizeSovereign('uk'), '');
+  assert.equal(normalizeSovereign('united states of america'), '');
+  assert.equal(normalizeSovereign(undefined), '');
+  assert.equal(normalizeSovereign(''), '');
+});
+
+test('every LLM preset provider belongs to exactly one family', () => {  const claimed = new Map();
   for (const family of modelFamilies()) {
     for (const provider of family.providers) {
       assert.ok(!claimed.has(provider), `provider "${provider}" is claimed by both "${claimed.get(provider)}" and "${family.id}"`);
@@ -120,6 +162,28 @@ test('a malformed registry degrades to an empty vocabulary instead of throwing',
   assert.equal(messy.families[1].enabled, true);
   assert.deepEqual(messy.families.map((family) => family.order), [20, 50], 'a missing order falls back to the row position');
   assert.equal(messy.problems.length, 4, messy.problems.join(' | '));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an unrecognised sovereign or LiteLLM key is a problem entry, never a throw', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-families-'));
+  const file = path.join(dir, 'wrong.json');
+  fs.writeFileSync(file, JSON.stringify({
+    families: [
+      { id: 'a', label: 'A', litellmProviders: ['vertex_ai', 'Not A Key', 'vertex_ai'], sovereign: 'uk' },
+      { id: 'b', label: 'B', litellmProviders: ['bedrock_mantle'], sovereign: 'usa' },
+    ],
+  }));
+  const { families, problems } = load(file);
+  assert.deepEqual(families.map((family) => family.id), ['a', 'b']);
+  // vertex_ai and bedrock_mantle survive: LiteLLM keys may carry underscores.
+  assert.deepEqual(families[0].litellmProviders, ['vertex_ai']);
+  assert.equal(families[0].sovereign, null, 'an unknown region is dropped rather than stored');
+  assert.deepEqual(families[1].litellmProviders, ['bedrock_mantle']);
+  assert.equal(families[1].sovereign, 'usa');
+  assert.equal(problems.length, 2, problems.join(' | '));
+  assert.match(problems.join(' '), /Not A Key/);
+  assert.match(problems.join(' '), /"uk"/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

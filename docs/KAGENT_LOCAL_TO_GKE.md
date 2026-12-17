@@ -62,7 +62,7 @@ already consumes across that same seam. kagent gets its own database, its own tw
 logins, and password authentication:
 
 - **nothing in `ate-system` is patched**, so nothing can be reverted by a substrate re-install.
-  This is the direct answer to `../terraform-substrate-gke/README.md:203-210`
+  This is the direct answer to `../terraform-substrate-gke/README.md:232-239`
   ("A Terraform owner for those releases would fight `helm upgrade` on every reconcile"): the
   object of that sentence — the substrate control plane — is not a Helm release on GKE at all
   (installed by `ate-setup` static manifests), and this root writes no object it does not own;
@@ -120,7 +120,7 @@ other without renaming the database and re-issuing the grants. Recorded rather t
   `kagent_namespace` variable — its Roles bind per tenant atespace, from `local.tenants` plus
   `var.kagent_publisher_namespaces` — which `gke_reconcile` composes from
   `SUBSTRATE_ATESPACE_BY_ORG` plus the repository variable `KAGENT_PUBLISHER_NAMESPACES`
-  (`deploy.yml:1410-1413`, `docs/GCP_DEPLOY.md:540-544`). Making the platform namespace a publish
+  (`deploy.yml:1540-1543`, `docs/GCP_DEPLOY.md:540-544`). Making the platform namespace a publish
   target is an edit to that repository variable, not a consequence of installing this root — and
   never a hand `terraform apply` in that root, because the next untargeted merge then plans a
   delete of those Roles and fails its destroy gate (`docs/GCP_DEPLOY.md:544-547`).

@@ -10,7 +10,7 @@ const PROJECT = 'fleet-prod-9e72f';
 process.env.FLEET_AUTH_PROJECT_ID = PROJECT;
 
 const { generateKeyPair, exportJWK, SignJWT, createLocalJWKSet } = await import('jose');
-const { verifyFirebaseIdToken } = await import('../src/auth/firebase.ts');
+const { verifyFirebaseIdToken, FIREBASE_JWKS_URL } = await import('../src/auth/firebase.ts');
 
 const { publicKey, privateKey } = await generateKeyPair('RS256');
 const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' } as const;
@@ -35,6 +35,18 @@ function firebaseToken(over: Record<string, unknown> = {}): Promise<string> {
 test('a correctly-issued Firebase ID token resolves to {sub,email,name}', async () => {
   const id = await verifyFirebaseIdToken(await firebaseToken(), localSet);
   assert.deepEqual(id, { sub: 'firebase-sub-123', email: 'ada@example.com', name: 'Ada' });
+});
+
+// Every test above injects a local key set, so nothing pins which endpoint the PRODUCTION
+// default fetches. That gap shipped a 401 for every signed-in platform user: the default was
+// the Google OAuth2 certs, which serve a disjoint key set from the Secure Token Service one a
+// Firebase ID token is actually signed with, so jwtVerify found no matching kid and plugin.ts
+// silently fell through to the Google verifier.
+test('the production default key source is the Secure Token Service JWKS', () => {
+  assert.equal(
+    FIREBASE_JWKS_URL,
+    'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
+  );
 });
 
 test('a Google-issuer token is NOT accepted by the Firebase verifier', async () => {

@@ -107,6 +107,14 @@ const CREDENTIAL_REFUSED = /unauthorized|invalid api key|authentication|\b401\b|
 // the raw controller text for the diagnostics that grep it.
 const HITL_UNDECLARED = /must declare https:\/\/kagent\.dev\/extensions\/hitl\/v1/i;
 
+// kagent refuses a second live turn on a session whose previous task, checkpoint, or sandbox
+// attempt is still active, and the bare Go sentinel reaches the browser as "resource conflict"
+// (core/internal/database: ErrConflict, surfaced as gRPC ABORTED / HTTP 409). Nobody reading it
+// knows the fix is to end the turn still holding the session, so the sentence names it. Advice
+// only: the outcome stays 'failed' and billed — the prior turn may have burned real compute, so
+// this is deliberately NOT an isPlatformFault class.
+const RESOURCE_CONFLICT = /resource conflict|session has an active task|already has an active (?:task|run)|\bABORTED\b[^\n]*active/i;
+
 export function hitlDeclarationAdvice(reason: string | null | undefined): string {
   if (reason === undefined || reason === null || reason === '' || !HITL_UNDECLARED.test(reason)) return '';
   return ' — answer the paused turn with its approval or question card, which carries the decision; a typed reply is read as a new message.';
@@ -116,6 +124,11 @@ export function hitlDeclarationAdvice(reason: string | null | undefined): string
 export function providerCredentialAdvice(reason: string | null | undefined): string {
   if (reason === undefined || reason === null || reason === '' || !CREDENTIAL_REFUSED.test(reason)) return '';
   return ' — the model credential was refused, not your prompt. If this organisation uses its own key, re-save it under Credentials and wait for that row to read "in use": a key the model proxy has not routed this organisation through still bills the platform credential. Otherwise the shared platform key needs an operator (a rotated or expired key on the platform side reads exactly the same way).';
+}
+
+export function conflictAdvice(reason: string | null | undefined): string {
+  if (reason === undefined || reason === null || reason === '' || !RESOURCE_CONFLICT.test(reason)) return '';
+  return ' — the previous turn is still running for this conversation. Stop or cancel it, then send your message again.';
 }
 
 export function isPlatformFault(reason: string | undefined): boolean {

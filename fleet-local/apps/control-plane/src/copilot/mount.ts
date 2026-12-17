@@ -68,7 +68,14 @@ export async function copilotKitMount(app: FastifyInstance): Promise<void> {
     // Fastify has no `method: '*'`; this is the set the CopilotKit router
     // dispatches: info/threads reads, run/connect/stop/transcribe posts, and
     // the thread archive verbs.
-    method: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    //
+    // OPTIONS is deliberately absent: the runtime is built with `cors: false`,
+    // so it never dispatches one, and a route that answers OPTIONS here would
+    // shadow src/http/cors.ts's wildcard — a preflight carries no
+    // Authorization, so requireAuth below would answer 401 and every
+    // cross-origin chat turn would fail in the browser with nothing to read in
+    // this log. Preflight belongs to the CORS layer.
+    method: ['GET', 'POST', 'PATCH', 'DELETE'],
     url: `${SCOPE}/*`,
     // An inline attachment's base64 envelope clears the server-wide 4 MB gate;
     // the real per-file limit is runinput's 5 MB decoded cap, one layer down.

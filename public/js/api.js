@@ -397,6 +397,24 @@ export const api = {
   preflightWorkflow: (workflowId) => request(
     `/workflows/${encodeURIComponent(workflowId)}/preflight`, { method: 'POST', body: '{}' },
   ),
+  // The same rendering with the CR bodies, plus whether each node has changed
+  // since the last write. Side-effect free like the preflight: no CR is applied
+  // and no binding is recorded.
+  crPreviewWorkflow: (workflowId, payload = {}) => request(
+    `/workflows/${encodeURIComponent(workflowId)}/cr-preview`, { method: 'POST', body: JSON.stringify(payload) },
+  ),
+  // The CRs one pre-stored harness template would produce. Takes no graph: the
+  // server renders the template it stores, so the only inputs are which namespace
+  // and WorkerPool to name — query parameters on a GET, because the read harness
+  // and workflow viewers need is exactly this one and it changes nothing.
+  crPreviewHarnessTemplate: (templateId, params = {}) => {
+    const query = new URLSearchParams(
+      Object.entries(params).filter(([, value]) => value).map(([key, value]) => [key, String(value)]),
+    ).toString();
+    return request(
+      `/workflows/harness-templates/${encodeURIComponent(templateId)}/cr-preview${query ? `?${query}` : ''}`,
+    );
+  },
   // Place this graph's Agents (and their Harness/ModelConfig) in the project's
   // namespace. The write the preflight describes.
   materializeWorkflow: (workflowId, payload = {}) => request(

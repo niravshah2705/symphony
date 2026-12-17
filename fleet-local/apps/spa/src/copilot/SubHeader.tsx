@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ModelOption, Session } from '../types';
+import { isEmbedded } from '../embed/mode';
 import { pauseHint } from '../pauseHint';
 import { btnQuiet, btnSecondary, field, num, panel, th } from './ui/controls';
 
@@ -20,8 +21,11 @@ interface Props {
 // chrome, one step off the canvas, and it carries no filled control.
 export function SubHeader({ projectName, models, model, onModel, modelLocked, sessions, activeThreadId, onResume, onNewChat }: Props) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  // Sticky against the app's own 56px banner when it stands alone; inside the platform
+  // there is no banner above it, so it sticks to the top of the content column.
+  const sticky = isEmbedded() ? 'top-0' : 'top-14';
   return (
-    <div className="sticky top-14 z-10 shrink-0 border-b border-outline-variant bg-surface-container-low px-gutter-md lg:px-gutter-lg min-h-12 flex flex-wrap items-center gap-gutter-md">
+    <div className={`sticky ${sticky} z-10 shrink-0 border-b border-outline-variant bg-surface-container-low px-gutter-md lg:px-gutter-lg min-h-12 flex flex-wrap items-center gap-gutter-md`}>
       <h1 className="font-headline text-title-lg text-on-surface truncate max-w-72">{projectName}</h1>
 
       <div className="flex items-center gap-gutter-sm flex-wrap">

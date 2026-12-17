@@ -29,10 +29,17 @@ for id in $FP_OWNED; do
   case "$id" in
     flexprice-api-key-keys)
       plan_block <<BLOCK
-# The tenant->API-key map the flexprice API authenticates against. Only the
-# seeded tenant exists; the mirror step greps for it and fails otherwise
-# (deploy.yml ~1553). Value = JSON mapping the tenant id to an fk-... key:
-printf '%s' '{ "$TENANT": "<fk-... admin key, mint in the flexprice UI once it is up>" }' \\
+# The map the flexprice API authenticates against — and it is keyed by the
+# sha256 of the RAW key, because the server hashes x-api-key and looks the
+# digest up (values/base.yaml:547). A map keyed by tenant id instead, which is
+# what the container name suggests, authenticates nothing: every call answers
+# 401 with the stack entirely healthy. Shape and reasoning: README "Where the
+# keys come from". \$FK is the same raw value that goes into
+# litellm-fleet-secrets.FLEXPRICE_API_KEY (s05); the mirror step fails the job
+# unless every entry key is such a digest and names the active default tenant
+# (deploy.yml ~1994).
+FK='<fk-... key, from deploy/flexprice/.env or minted in the flexprice UI>'
+printf '%s' "{ \"\$(printf '%s' "\$FK" | shasum -a 256 | cut -d' ' -f1)\": {\"tenant_id\": \"$TENANT\", \"user_id\": \"$TENANT\", \"name\": \"fleet-ingest\", \"is_active\": true} }" \\
   | gcloud secrets versions add flexprice-api-key-keys --data-file=/dev/stdin --project $PROJECT
 BLOCK
       ;;

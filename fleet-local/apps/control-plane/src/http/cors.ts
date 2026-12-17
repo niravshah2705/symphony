@@ -12,7 +12,19 @@ import { config } from '../config.ts';
 // dialing this BFF at its own hostname). Transport is Bearer-only, so there is deliberately NO
 // Access-Control-Allow-Credentials: the caller never relies on a cookie.
 
-const ALLOW_HEADERS = 'Authorization, Content-Type, Accept, Last-Event-ID';
+// The platform page sends its workspace context on every call, exactly as it does to the
+// gateway (`X-AI-Fleet-Organization-Id` / `X-AI-Fleet-Project-Id`). A header missing from this
+// list fails the preflight, and the browser then reports "Failed to fetch" with nothing in
+// this service's log — the same silent failure shape as a CSP block. The BFF reads neither
+// header today (identity is the verified Bearer; org scoping comes from membership), so those
+// two are transport parity only: if a route ever starts reading them they are untrusted input,
+// like every other client-supplied header.
+//
+// `X-Fleet-Model` is NOT parity — the CopilotKit mount reads it on every proxied request
+// (src/copilot/mount.ts), so a caller that sends it without this grant loses every chat turn to
+// the same silent preflight failure.
+const ALLOW_HEADERS =
+  'Authorization, Content-Type, Accept, Last-Event-ID, X-AI-Fleet-Organization-Id, X-AI-Fleet-Project-Id, X-Fleet-Model';
 const ALLOW_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
 
 function isAllowed(origin: string | undefined): boolean {
@@ -35,8 +47,11 @@ export function registerCors(app: FastifyInstance): void {
     if (isAllowed(request.headers.origin)) applyCors(reply, request.headers.origin as string);
   });
 
-  // Preflight. Safe as a wildcard: no route registers OPTIONS (a2a is GET|POST, CopilotKit a
-  // single POST-shaped handler), so find-my-way has nothing to collide with.
+  // Preflight. Safe as a wildcard only while no route registers OPTIONS: find-my-way prefers a
+  // concrete route over this one, so a route that answers OPTIONS shadows it — and a preflight
+  // carries no Authorization, so an auth-guarded one answers 401 and the browser reports
+  // "Failed to fetch" with nothing in this log. The CopilotKit mount used to do exactly that
+  // (test/cors.test.ts holds the regression case).
   app.options('/*', async (request: FastifyRequest, reply: FastifyReply) => {
     const origin = request.headers.origin;
     if (isAllowed(origin)) {

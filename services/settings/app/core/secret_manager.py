@@ -246,11 +246,19 @@ async def ensure_secret(
 async def add_version(
     secret_id: str, plaintext: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
 ) -> None:
-    """Add a new version carrying ``plaintext`` as the secret payload."""
+    """Add a new version carrying ``plaintext`` as the secret payload.
+
+    Edge whitespace is stripped here — the single choke point every stored value
+    passes: a pasted credential with a trailing newline is rejected upstream
+    verbatim (a padded Qoder PAT answers 403 "Signature invalid"), and an
+    operator's paste is not reliably clean at any caller above this module.
+    """
     project_id = get_settings().gcp_project_id
     if not project_id:
         raise SecretManagerError("GCP_PROJECT_ID is not configured")
-    await asyncio.to_thread(_add_version_sync, project_id, secret_id, plaintext, timeout)
+    await asyncio.to_thread(
+        _add_version_sync, project_id, secret_id, plaintext.strip(), timeout
+    )
 
 
 def _destroy_secret_sync(project_id: str, secret_id: str, timeout: float) -> None:

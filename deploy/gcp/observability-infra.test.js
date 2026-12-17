@@ -1337,7 +1337,13 @@ test('the plane has its own job, gated on its own paths and its own dispatch inp
 });
 
 test('deploy_all does not imply the plane, because every flag in the root defaults off', () => {
-  const gate = workflow.slice(workflow.indexOf('run_obs='), workflow.indexOf('echo "Plan →'));
+  // Bounded at the NEXT gate, not at the final echo. The fleet gate appended below this one
+  // reads $FORCE_ALL legitimately (a forced run must rebuild its image), so a slice running to
+  // `echo "Plan →` now spans two stacks' gates and fails on a neighbour's behaviour rather
+  // than on this plane's.
+  const gateStart = workflow.indexOf('run_obs=');
+  const gateEnd = workflow.indexOf('run_velero=', gateStart);
+  const gate = workflow.slice(gateStart, gateEnd === -1 ? workflow.indexOf('echo "Plan →') : gateEnd);
   assert.ok(gate.includes('$OBSERVABILITY') && gate.includes('$OBSERVABILITY_REQUESTED'));
   assert.ok(!/FORCE_ALL|DEPLOY_ALL|deploy_all/.test(gate), 'a forced full deploy must not plan the plane\'s deletion when the repository variables never named its flags');
   assert.ok(/OBSERVABILITY_REQUESTED: \$\{\{ github.event_name == 'workflow_dispatch' && inputs\.observability_reconcile \}\}/.test(workflow));

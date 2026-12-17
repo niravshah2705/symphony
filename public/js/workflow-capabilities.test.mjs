@@ -175,10 +175,10 @@ test('model families come from the served registry, models from the preset provi
     { id: 'huggingface-deepseek-v3', provider: 'huggingface', model: 'deepseek-ai/DeepSeek-V3-0324', label: 'DeepSeek V3' },
   ];
   const families = [
-    { id: 'anthropic', label: 'Anthropic Claude', icon: 'anthropic', providers: ['claude'], order: 10, enabled: true },
+    { id: 'anthropic', label: 'Anthropic Claude', icon: 'anthropic', providers: ['claude'], order: 10, enabled: true, sovereign: 'usa' },
     { id: 'openai', label: 'OpenAI', icon: 'openai', providers: ['codex'], order: 20, enabled: true },
     { id: 'bedrock', label: 'AWS Bedrock', icon: 'graph', providers: [], order: 30, enabled: true },
-    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['huggingface'], order: 40, enabled: true },
+    { id: 'byok', label: 'Bring your own model', icon: 'byom', providers: ['huggingface'], order: 40, enabled: true, sovereign: null },
     { id: 'vertexai', label: 'Google Vertex AI', icon: 'chart', providers: [], order: 50, enabled: false },
   ];
   assert.deepEqual(modelFamilyChoices(families).map((item) => [item.value, item.label, item.source]), [
@@ -200,8 +200,17 @@ test('model families come from the served registry, models from the preset provi
     ['vertexai', 'Google Vertex AI', 'global'],
   ]);
   assert.deepEqual(modelFamilyChoices(families, 'mistral').map((item) => item.value).slice(-1), ['mistral']);
-  assert.deepEqual(modelFamilyChoices([], 'mistral'), [{ value: 'mistral', label: 'mistral', icon: '', source: 'saved' }]);
+  assert.deepEqual(modelFamilyChoices([], 'mistral'), [{ value: 'mistral', label: 'mistral', icon: '', sovereign: '', source: 'saved' }]);
   assert.deepEqual(modelFamilyChoices([]), [], 'an unread catalog offers no families rather than an invented list');
+  // The sovereign filter is the registry's own origin, carried through rather
+  // than re-derived: a family with none reads as '' exactly like a family whose
+  // models have no single origin.
+  assert.deepEqual(modelFamilyChoices(families).map((item) => [item.value, item.sovereign]), [
+    ['anthropic', 'usa'],
+    ['openai', ''],
+    ['bedrock', ''],
+    ['byok', ''],
+  ], 'a family\'s origin must survive the projection to the browser');
 
   assert.deepEqual(modelChoices(presets, 'anthropic', families), [{ value: 'claude-opus-4-8', label: 'Claude Opus · claude-opus-4-8', source: 'global' }]);
   assert.deepEqual(modelChoices(presets, 'byok', families).map((item) => item.value), ['huggingface-deepseek-v3']);
@@ -224,12 +233,19 @@ test('the catalog reader reads once and retries only on demand', async () => {
         modelFamilyProblems: [],
         plugins: [{ id: 'ecc' }],
         skills: [],
+        harnessTemplates: [{ id: 'codex-sarvam', harness: 'codex', sovereign: 'india' }],
+        harnessTemplateProblems: [],
+        harnessTemplateGaps: [{ harness: 'deepseek', reason: 'not selectable in the designer' }],
+        sovereignProviders: { sarvam: { sovereign_region: 'INDIA' } },
       };
     },
   });
   const refused = await catalog.load();
   assert.equal(refused.ok, false);
   assert.deepEqual(refused.modelFamilies, [], 'a refused read carries an empty family list, not undefined');
+  assert.deepEqual(refused.harnessTemplates, [], 'a refused read carries an empty template list, not undefined');
+  assert.deepEqual(refused.harnessTemplateGaps, [], 'a refused read carries an empty gap list, not undefined');
+  assert.deepEqual(refused.sovereignProviders, {}, 'a refused read carries an empty origin map, not undefined');
   assert.equal(catalog.peek().ok, false);
   await catalog.load();
   assert.equal(calls, 1, 'a refused read is remembered, not re-issued');
@@ -237,5 +253,8 @@ test('the catalog reader reads once and retries only on demand', async () => {
   assert.equal(settled.ok, true);
   assert.equal(settled.plugins.length, 1);
   assert.deepEqual(settled.modelFamilies.map((family) => family.id), ['anthropic'], 'the reader must not drop the family registry');
+  assert.deepEqual(settled.harnessTemplates.map((template) => template.id), ['codex-sarvam'], 'the reader must not drop the template store');
+  assert.deepEqual(settled.harnessTemplateGaps.map((gap) => gap.harness), ['deepseek'], 'a page rendering templates must be able to render the gaps');
+  assert.deepEqual(settled.sovereignProviders, { sarvam: { sovereign_region: 'INDIA' } }, 'the reader must not drop the origin projection');
   assert.equal(calls, 2);
 });

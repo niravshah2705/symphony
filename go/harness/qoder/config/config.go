@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,7 +21,13 @@ const (
 	// PinnedQoderVersion is the qodercli release the Dockerfile installs by default.
 	// It is asserted at runtime: the image installs exactly this version and Validate
 	// fails a turn if `--version` does not report it.
-	PinnedQoderVersion = "1.1.97"
+	// Rolled back from 1.1.97 (2cb922ad): 1.1.97 dials api.qoder.sh for the whole turn, so
+	// it never visits openapi.qoder.sh or center.qoder.sh — the only origins the EgressPolicy
+	// substitutes — and never runs the region election that elects the api1|api2|api3 hosts
+	// the COSY signature is built against. 1.1.92 is the bundle the substitution design was
+	// verified against (fleet-local/apps/control-plane/src/config.ts:234-247) and the last one
+	// with a known-good capture (fleet-local/docs/SETUP-ENVIRONMENT.md:505). See T-29.
+	PinnedQoderVersion = "1.1.92"
 	// AskToolsEnvName is the deployment's override of the ask list. The ADK bundle a BYO
 	// Harness compiles has no field for it, so without this name the question tool would never
 	// park and the CLI would answer its own AskUserQuestion call with an error.
@@ -113,6 +120,13 @@ type adkBundle struct {
 		Model       *struct {
 			Model string `json:"model"`
 		} `json:"model"`
+		HttpTools []struct {
+			Params *struct {
+				Url     string            `json:"url"`
+				Headers map[string]string `json:"headers"`
+			} `json:"params"`
+			Tools []string `json:"tools"`
+		} `json:"http_tools"`
 	} `json:"agent"`
 }
 
@@ -151,6 +165,9 @@ func FromADK(b []byte) (Config, error) {
 		if doc.Agent.Model != nil {
 			cfg.Model = doc.Agent.Model.Model
 		}
+		if mcpArgs := mcpConfigArgs(doc.Agent.HttpTools); len(mcpArgs) > 0 {
+			cfg.ExtraArgs = append(cfg.ExtraArgs, mcpArgs...)
+		}
 	}
 	// RuntimeTelemetry stays zero: a span may only name a runtime the weaver
 	// registry knows, and it has no qoder entry. A partial identity would also
@@ -160,6 +177,62 @@ func FromADK(b []byte) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// mcpConfigArgs turns the ADK bundle's http_tools into the qodercli flags that
+// register them: the CLI is a Claude Code dialect and takes the same inline
+// {"mcpServers":…} document on --mcp-config. The ADK message carries no server
+// name, so the first DNS label of the URL names it — which is how the platform
+// binds a2ui-tools and webfetch (their RemoteMCPServer CR name is that label).
+// A tool allowlist is not expressible in the CLI config schema; the whole bound
+// server is exposed.
+func mcpConfigArgs(httpTools []struct {
+	Params *struct {
+		Url     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
+	} `json:"params"`
+	Tools []string `json:"tools"`
+}) []string {
+	servers := map[string]map[string]any{}
+	for _, t := range httpTools {
+		if t.Params == nil || strings.TrimSpace(t.Params.Url) == "" {
+			continue
+		}
+		name := serverNameFromURL(t.Params.Url)
+		if name == "" {
+			continue
+		}
+		for i := 2; servers[name] != nil; i++ {
+			name = fmt.Sprintf("%s-%d", serverNameFromURL(t.Params.Url), i)
+		}
+		entry := map[string]any{"type": "http", "url": t.Params.Url}
+		if len(t.Params.Headers) > 0 {
+			entry["headers"] = t.Params.Headers
+		}
+		servers[name] = entry
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	doc, err := json.Marshal(map[string]any{"mcpServers": servers})
+	if err != nil {
+		// Every value above is a string, a string map, or a string-keyed map of
+		// those; marshalling cannot fail here.
+		return nil
+	}
+	return []string{"--mcp-config", string(doc)}
+}
+
+func serverNameFromURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	label, _, _ := strings.Cut(u.Hostname(), ".")
+	if label == "" || label == "*" {
+		return ""
+	}
+	return label
 }
 
 // Load parses the bootstrap configuration document from either author,

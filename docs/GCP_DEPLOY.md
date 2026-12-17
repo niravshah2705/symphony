@@ -713,7 +713,7 @@ The CI contract is
 
 ## Fleet control plane (`terraform-fleet`)
 
-The Fleet page (`public/js/views/fleet.js`) talks to the fleet BFF, which runs
+The Fleet page (`public/js/views/fleet.js`) mounts the fleet app, which talks to the fleet BFF, which runs
 **in-cluster** as one Deployment in `fleet-system` on the substrate cluster,
 fronted by the cluster's Envoy Gateway at `var.ingress_hostname`. It is not a
 Cloud Run service: the earlier `edge` + in-cluster `provisioner` split — a Cloud

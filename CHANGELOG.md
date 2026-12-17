@@ -4,10 +4,152 @@ All notable changes to Software Factory (tech-symphony). Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project is not yet
 tagged by semver, so entries are grouped by the date they landed on `main`.
 
+## 2026-12-11
+
+### Added
+
+- **The Harness page downloads its own manifests.** `Download harnesses` collects every card the
+  origin filter leaves in view into one multi-document YAML file — Harness, ModelConfig, Agent,
+  ConfigMap — and the text is byte-identical to what the aside printed, because nothing re-serializes
+  it: `crPreview` already hands each document as a rendered string, the inspector puts that string in
+  a `<pre>`, and `public/js/harness-bundle.mjs` concatenates the same cached strings. It is a data-in
+  / text-out module with no DOM, network or clock, so the identity claim is unit-testable
+  (`harness-bundle.test.mjs` runs the real renderer and asserts each served document survives).
+  - **Two header fields name the tenant.** `#/harness` gained a `Tenant namespace` and a
+    `Worker pool` input; both ride the query parameters the preview route already accepted
+    (`?namespace=&workerPool=`), so the aside and the file move together instead of the download
+    re-rendering somewhere else. A value `cleanContextId` would reject snaps back in the field rather
+    than reaching a request.
+  - **The report says which pool it used.** `crPreview` now echoes `workerPool` and
+    `snapshotLocation` alongside `namespace`. A bundle header stamped from a browser-side default
+    would be wrong the day an operator overrides the pool, and that file is what they take to the
+    cluster; the fields' placeholders and the summary line carry the renderer's answer, not the
+    page's guess.
+  - **Gaps are comments, not silence.** A template that renders no CR (`openspec`,
+    `github-actions`, `otel`) contributes a section quoting the report's own `noKagentCr` reason, a
+    preview that failed says it failed, and the header counts both plus the two things the materialize
+    path does not emit at all — the declared `EgressPolicy` objects and `modelConfig.apiFormat`
+    (`docs/HARNESS_CAPABILITY_MATRIX.md`). A bundle that quietly dropped a harness reads as a
+    complete one.
+  - **It is still a read.** Every request is the same GET the page was already making; the page
+    issued no write before or after the download, which `e2e/harness-page.spec.js` now checks against
+    the captured Blob.
+
 ## 2026-12-10
+
+### Changed
+
+- **The fleet app is a microfrontend inside the platform's Fleet view, not a second SPA.**
+  `platform.archagentix.com/fleet/` shipped its own header, org switcher and sign-out — the whole
+  shell, duplicated — so the platform's rail, topbar and footer vanished the moment an operator
+  opened Fleet. `deploy-spa` now builds the same app in Vite library mode
+  (`fleet-local/apps/spa/vite.embed.config.ts`) and stages it at `/fleet-embed/`;
+  `public/js/views/fleet.js` imports that module and calls `mountFleet(view, …)`, so React renders
+  into the platform's own `#view` with its chrome intact. The entry is a module, never a page: the
+  build fails if a `dist-embed/index.html` ever appears.
+  - **The guest stylesheet cannot reach the host, and the host palette still reaches the guest.**
+    The app declares `--bg/--panel/--border/--text/--muted/--accent/--radius` on `:root` — the
+    same names the platform declares — and Tailwind's preflight zeroes every element the host does
+    not style, so a document-level mount would have repainted the shell. It renders into a shadow
+    root instead, and `src/theme/platform.css` maps the app's `--c-*` tokens onto the platform's on
+    `:host`; custom properties inherit across the boundary, so light/dark follows
+    `:root[data-theme]` with no copy of the palette. `@font-face` and `@property` are
+    document-scoped, so `mountFleet` splits them out of the shadow stylesheet and links them into
+    the head — which is also why the extracted stylesheet keeps a stable name and is never cached.
+  - **Third-party overlays stay inside the shadow tree.** CopilotKit's attachment lightbox and
+    every Radix popover portal to `document.body` by default, where the guest's stylesheet cannot
+    reach them and they paint unstyled over the platform; a Vite `pre` transform points those two
+    spellings at a portal element inside the shadow root, and the AG-UI inspector — which docks
+    against the document — is disabled.
+  - **The host supplies the identity.** The guest no longer injects `/config.js` nor initialises a
+    Firebase app (a second `initializeApp` throws `app/duplicate-app`); it takes the platform's ID
+    token and the BFF/gateway origins from the mount options, and the native Fleet view's
+    cross-origin client (`public/js/fleet-api.js`) is deleted along with the view it served.
+  - **`/fleet/` is withdrawn from the site.** Its rewrites and cache rules are gone, so the path now
+    answers the platform shell. The standalone build is untouched and still serves fleet-local and
+    kind from the BFF at the origin root.
+  - **A mounted app is released when its view is discarded.** `app.js` gained a `dispose()` hook
+    on every route and calls it from `freshView()` — the one place every path discards `#view` — so
+    a mounted root cannot keep streams, timers and observers alive after navigating away or
+    switching workspace.
 
 ### Fixed
 
+- **`terraform-kagent` configured none of its three cluster providers, so CI applied to
+  `http://localhost`.** `versions.tf` requires `kubernetes`, `helm` and `kubectl`, but the root
+  declared only `provider "google"`; a missing block is not an error, it is a fallback to a
+  kubeconfig, and the one `gcloud container clusters get-credentials` writes in a runner
+  authenticates through an exec plugin the v2 provider cannot run. The first `kagent_reconcile` to
+  reach an apply died on `kubernetes_namespace_v1.kagent[0]` with
+  `dial tcp [::1]:80: connect: connection refused` in a job that had listed the same nodes with
+  kubectl seconds earlier. `main.tf` now builds the three from the cluster data source the way
+  `terraform-flexprice/main.tf` does, and every cluster object in the root was confirmed gated on
+  `var.kagent_enabled` so a disabled plan configures nothing. The failure stayed invisible because
+  the live state (namespace, CRD release, bootstrap Job, no `helm_release.kagent`) had been written
+  from a laptop, where the ambient kubeconfig does work.
+- **The kagent bootstrap Job created each role once per catalog row, and failed.** The existence guards
+  read `SELECT format('CREATE ROLE %I', …) FROM pg_roles WHERE NOT EXISTS (…) \gexec`, and
+  `\gexec` executes one statement per ROW it receives — so the guard returned the same `CREATE
+  ROLE` once per catalog entry (measured on the live shared store: 17 rows from the old form
+  against its 17 roles, 1 from the fixed one), the first won, and the rest died on `role "kagent_owner_user"
+  already exists` under `ON_ERROR_STOP`. Four `Error` pods preceded the fifth attempt, which
+  "succeeded" only because each failure left its roles behind for the next `NOT EXISTS` to skip.
+  The four guards now read `WHERE NOT EXISTS (…)` with no `FROM`, so a CREATE is emitted at most
+  once; `kagent-infra.test.js` pins both halves of that.
+
+- **On GKE the control plane read the substrate credential gate through a Helm release that does
+  not exist, so every shared-mode org reported itself ungated.** `substratePolicy.ts` asked
+  `helm get values substrate -n ate-system -o json`, which is exactly right on kind — where the
+  substrate *is* release `substrate` — and answers `Error: release: not found` on the cluster
+  `ate-setup` installs with static manifests. The same list lives there as the key
+  `namespace-policy.yaml` of the ConfigMap `k8s-credential-provider-namespace-policy`, so the
+  module now dispatches on `SUBSTRATE_POLICY_BACKEND` (`helm` | `configmap`, validated at boot —
+  an unknown value is refused rather than silently picking one), reads and writes that ConfigMap
+  through `patchConfigMap`, and `terraform-fleet` sets `configmap`. kind keeps the default, so its
+  flow is unchanged. The reader is fail-closed: YAML it cannot parse exactly is refused, because
+  appending to a list it half-read would drop the tenants it did not parse.
+  `test/substrate-policy.test.ts` holds the installer shapes, the round-trip and the refusals;
+  `substrate-env.test.js`'s vocabulary test now pins the ConfigMap name and key against
+  `substrate-runner.js`, which mounts it.
+- **`flexprice-api-key-keys` was seeded as `{tenant id: raw key}` while the server keys on
+  `sha256(raw key)`, so every meter write answered 401 with the stack entirely healthy.** The
+  container name invites the wrong reading, and `s08-flexprice-seed.sh` printed the wrong shape;
+  both guards that could have caught it — the mirror step's grep for the tenant literal, and
+  `flexprice-helm.js`'s presence check — passed it. The seed recipe now digests the key
+  (`printf '%s' "$FK" | shasum -a 256`, no trailing newline) and maps it to
+  `{tenant_id, user_id, name, is_active}`; the CI grep is replaced by a `jq` shape assertion that
+  requires 64-hex keys and an active default tenant, so the old document fails the deploy; and
+  `terraform-flexprice/README.md` gained the "Where the keys come from" section that
+  `values/base.yaml` already pointed at. Pinned by `deploy/gcp/flexprice-infra.test.js`.
+- **One refused connection to Postgres killed the BFF's boot, and the front answered 503 until
+  the pod backed off.** `migrate()` was a single `pool.query`, and `main().catch` exits 1 — so when
+  a node-pool recreate moved `fleet-postgres-0` and its ClusterIP briefly had no ready endpoints
+  (a ClusterIP with no endpoints answers `ECONNREFUSED` rather than hanging), the BFF crashed,
+  restarted into the same window, and crashed again: nine restarts on one pod while
+  `{"service":"fleet-control-plane","error":"Service Unavailable"}` was all a browser could get.
+  The boot now retries connection-level failures for 15 × 2 s — inside the liveness budget, so a
+  genuinely absent database still fails the boot instead of starting a server that answers 500.
+  `fleet-gcp/docs/TROUBLESHOOTING-GCP.md` T-G12.
+- **The mounted Fleet app died on import with `process is not defined`.** Vite library mode
+  deliberately does not replace `process.env.NODE_ENV` — a real library must let its consumer
+  decide — and react, assistant-ui and copilotkit all read it in module top-level statements, so
+  the first `import('/fleet-embed/fleet-embed.js')` threw a `ReferenceError` and the Fleet view
+  showed its fallback banner instead of the app. The app build never hit this because app mode
+  applies that replacement by default; `vite.embed.config.ts` now declares
+  `process.env.NODE_ENV: 'production'` itself, which also prunes the dev branches (~725 kB off
+  the entry chunk). `fleet-embed-hosting.test.js` pins the define, since the symptom is a browser
+  error with nothing on the server to inspect.
+- **The CopilotKit mount answered its own CORS preflight, so every cross-origin chat turn was refused.**
+  `src/copilot/mount.ts` registered `OPTIONS` on its route behind `preHandler: requireAuth`, and
+  find-my-way prefers a concrete route over `src/http/cors.ts`'s wildcard — so a preflight, which
+  carries no `Authorization`, reached the auth gate and got a 401. The browser reports that as
+  "Failed to fetch" on every chat turn, and the only trace is a 401 on an `OPTIONS` nobody asked
+  for. The mount no longer registers OPTIONS (its runtime is built with `cors: false`, so it never
+  dispatched one), and `ALLOW_HEADERS` now grants `X-Fleet-Model` — the header that same mount
+  reads on every proxied request, which until now failed the preflight the same silent way.
+  `test/cors.test.ts` holds the regression case (it registers both layers and fails if the
+  preflight under `/api/copilotkit/**` stops answering 204), and `fleet_reconcile` now asserts the
+  same preflight from outside the cluster so the next regression fails CI instead of a browser.
 - **The kagent root's line-numbered `deploy.yml` cites pointed at the wrong lines, and CI caught it.**
   Collapsing `gke_reconcile`'s three triplicated bounds blocks into one `read_bounds` function grew
   `.github/workflows/deploy.yml` by 17 lines from line 1212 down, so every hardcoded cite below that
@@ -38,6 +180,90 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
   that has `psql`, and every Flexprice `/v1` read needs `X-Environment-ID` alongside `x-api-key`
   (`clients/flexprice.ts:5-6`) or it answers 403 *Invalid or inaccessible environment* for a customer
   the `flexprice` step just created.
+- **The shared tenant is cluster infrastructure Terraform can own, and the SPA knows whether this
+  cluster has one.** Creating an organisation without a dedicated worker pool runs it in
+  `tenant-common` on `pool-common`/`sa-common`. On fleet-local those objects come from
+  `scripts/setup/s07b-shared-tenant.sh`; on GKE there is no such step to run from a browser, so the
+  create route told an operator to run a laptop script and there was nothing else to run. Now
+  `deploy/gcp/terraform-substrate-gke/shared_tenant.tf` provisions the namespace (with the
+  `ate.dev/api-access` gate label), the ServiceAccount and the WorkerPool, all gated behind
+  `shared_tenancy_enabled` (default false) and a `precondition` on `shared_tenant_worker_image`, and
+  it deliberately does NOT declare the credential-provider's ConfigMap — `ate-setup` installs it and
+  a re-install resets it to `policies: []`, so a Terraform owner would collide on the field manager
+  or wipe fleet's grants. `kagent_rbac.tf` merges the shared namespace into its grant spaces, so
+  publishing needs no extra CI argument, and `onboarding/sharedTenant.ts` is the single read-only
+  probe the create route, the onboarding step and `GET /api/me` (`capabilities.sharedTenant`) all
+  consult: the answer names whoever owns the objects on THIS deployment, and on the configmap
+  backend the step appends the shared namespace's own gate entry, because nothing else does. The SPA
+  disables the dedicated-pool toggle and shows the reason when shared mode is unavailable, instead
+  of offering a mode whose POST answers 409. A shared-mode org remains a **capacity** decision, not a
+  security boundary: the publisher Role is namespace-wide and the credential Secret names are fixed,
+  so two orgs in one namespace overwrite each other's credential — dedicated pools are the isolated
+  path. `deploy/gcp/shared-tenant-infra.test.js` pins the name agreement across names.ts,
+  `shared_tenant.tf`, s07b, the kind manifests and the BFF configmap, the opt-in gating, the RBAC
+  merge, and which backend each deployment reads the gate through.
+- **The fleet app is published at `platform.archagentix.com/fleet/`.**
+  Until now the fleet SPA (`fleet-local/apps/spa`) existed only inside the BFF image: the cloud
+  front has no `SPA_ROOT` on purpose, so `GET https://fleet.archagentix.com/` answers 404, and
+  the platform's Fleet tab is a management view with no create-organization form and no chat.
+  `deploy-spa` now builds it with `FLEET_SPA_BASE=/fleet/` and stages it into `public/fleet`
+  before the Hosting deploy.
+  - **The staging is unconditional inside the job.** Firebase publishes the whole `public/` tree
+    per deploy, so a run that skipped it would DELETE the live app rather than leave it alone;
+    the `spa` filter decides whether the job runs, never whether `/fleet/` is staged.
+  - **The runtime config is injected from `main.tsx`, never from a `<script>` tag.** Vite's HTML
+    transform rewrites a root-absolute `src` against the base, so a tag would ask for
+    `/fleet/config.js` — a file that does not exist — and the app would render "not configured"
+    on a deployment that is configured. The build now fails if a dist ever does that.
+  - **Sign-in is Firebase inside the SPA**, using the vendored SDK at `/vendor/firebase` and the
+    gateway's `GET /api/auth/config`; the BFF still verifies the ID token itself. Every request
+    goes through `transport.ts`, which reads the runtime globals per call and attaches a bearer
+    only in the hosted mode — so the same source still runs at the origin root behind
+    oauth2-proxy in kind, unchanged.
+  - **The Langfuse link is a runtime global.** `Costs.tsx` hardcoded `http://localhost:3000`; it
+    now reads `__FLEET_LANGFUSE_UI__` and omits the link when that is empty, which is the honest
+    default while the GKE install stays ClusterIP-only.
+  - **Only the Firebase path publishes it.** `deploy/gcp/deploy.sh` and `cloudbuild.yaml` still
+    rsync `public/` to GCS without building the fleet app, so a GCS-served site has no `/fleet/`;
+    they emit the same `config.js` line set with the value empty.
+
+- **`deploy/gcp/terraform-fleet` now reconciles from CI — image build included.**
+  This was the only GCP stack in the repo with no job: the generic `build` matrix pushed
+  `fleet-bff` and nothing consumed it, so every change to the fleet control plane cost a laptop
+  `terraform apply`, and `fleet-system/fleet-bff-env` existed only because a human ran a mirror
+  script. The new `fleet_reconcile` job in `.github/workflows/deploy.yml` builds the image, plans,
+  applies, mirrors the Secret and verifies the front. The decisions that keep it from becoming a
+  second writer:
+  - **The image is built here and nowhere else.** `push fleet-bff …` left the matrix, so a fleet
+    change no longer drags in the app-root `terraform` job and a `proxy` rebuild it never needed.
+  - **A root-only change plans against the digest the live Deployment already runs.** Rebuilding
+    on every reconcile would roll the Deployment to a commit-SHA tag nobody pushed — the failure
+    measured on the first manual apply of this root, where the plan moved to a SHA with zero
+    images in Artifact Registry. `changes` therefore answers twice (`run_fleet`, `fleet_build`), and
+    the second one is `false` for a root-only edit.
+  - **A digest, never a tag.** The BFF is the one workload in the cluster holding cluster-admin, so
+    "which bytes" must not be a question a mutable tag can answer differently after a re-push.
+  - **The mirror reads its key → container map from the root's own output**
+    (`fleet_bff_secret_sources`) rather than a copy that goes stale the day `secrets.tf` moves a
+    credential, writes values through 0600 files in a 0700 temp dir (never `--from-literal`, which
+    puts them in the process arguments), and fails closed when a container has no enabled version:
+    this job never creates secret material. `FLEXPRICE_API_KEY` is extracted from the
+    `litellm-fleet-secrets` blob with `jq -j`, because `-r` appends a newline and a trailing newline
+    inside an API key is an invisible 401.
+  - **Readiness is asserted after the mirror, not before.** `wait_for_rollout = false` means a
+    first apply returns before the pod is Ready, and the mirror is what makes it schedulable at
+    all; the front is then checked from outside (`/healthz`, the browser preflight's 204 + ACAO,
+    and an unauthenticated `/api/orgs` still answering 401).
+  - The plan-time filter covers `fleet-local/deploy/bff/configmap.yaml` because `main.tf` reads it
+    with `file()` + `yamldecode` — a filter that missed it would leave the cluster on a model
+    catalog nobody develops against, with a green run reporting nothing.
+  `deploy/gcp/fleet-reconcile.test.js` (12 assertions) pins all of the above against the workflow
+  text. The `changes` job grew by 65 lines above `gke_reconcile`, so the two windows
+  `kagent-infra.test.js` pins (1413 → 1478, 1464 → 1529) and the seven prose cites naming them were
+  renumbered; `observability-infra.test.js`'s `deploy_all` gate slice was re-bounded at the next
+  gate, because it ran to the final echo and would now fail on the fleet gate's legitimate
+  `$FORCE_ALL` read rather than on this plane's.
+
 - **Per-project-key blocking in the wallet-block worker**
   `services/flexprice-litellm-sync`: a stop now blocks **every active key of every project team**
   of the org, not only the team row, and lifts the ones it authored on a recharge. The team block was

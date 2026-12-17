@@ -1,29 +1,7 @@
-/* The house palette IS the Cobalt palette: every var reads a theme token, so the
-   one `.dark` class on <html> re-skins the tabs that have not been redesigned
-   (onboarding, costs, credentials) instead of leaving them stuck in the old dark
-   theme while the chat flips. Status colors keep hand-tuned pairs because the
-   tokens ship one value per role, and #10b981 on near-white is not a readable
-   badge. */
-:root {
-  --bg: var(--c-background);
-  --panel: var(--c-surface-container-low);
-  --panel-2: var(--c-surface-container);
-  --border: var(--c-outline-variant);
-  --text: var(--c-on-surface);
-  --muted: var(--c-on-surface-variant);
-  --accent: var(--c-cobalt-accent);
-  --ok: #067647;
-  --warn: #8a5a00;
-  --err: #ba1a1a;
-  --radius: 10px;
-}
-
-.dark {
-  --accent: #4f8cff;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --err: #f85149;
-}
+/* The house palette lives in theme/house.css (standalone) or theme/platform.css
+   (embedded): every var below reads a theme token, so one theme re-skins the tabs
+   that have not been redesigned (onboarding, costs, credentials) instead of leaving
+   them stuck in the old dark theme while the chat flips. */
 
 * {
   box-sizing: border-box;
@@ -215,4 +193,31 @@ code:not(.aui-root *):not(.cobalt *) { background: var(--panel-2); padding: 1px 
 
 @media (max-width: 800px) {
   .chat { grid-template-columns: 1fr; }
+}
+
+/* An A2UI surface mounted inside the workspace takes the workspace's palette.
+   The card arrives pinned to the assistant-ui thread's dark scheme (aui-theme.css
+   `.aui-hitl-a2ui`), and the basic catalog resolves every color through light-dark() —
+   so a form the agent generated would paint near-white on a light ledger row. The
+   tokens are re-pointed at the workspace's own palette, which each theme already
+   flips; `color-scheme` follows the scheme the record is actually in, including the
+   embedded case, where the shadow host carries the platform's theme. */
+.cobalt .aui-hitl-a2ui {
+  color-scheme: light;
+  --a2ui-color-background: var(--c-surface);
+  --a2ui-color-on-background: var(--c-on-surface);
+  --a2ui-color-surface: var(--c-surface-container-low);
+  --a2ui-color-on-surface: var(--c-on-surface);
+  --a2ui-color-primary: var(--c-primary);
+  --a2ui-color-on-primary: var(--c-on-primary);
+  --a2ui-color-secondary: var(--c-surface-container);
+  --a2ui-color-on-secondary: var(--c-on-surface-variant);
+  --a2ui-color-border: var(--c-outline-variant);
+  --a2ui-color-input: var(--c-surface-container-lowest);
+  --a2ui-color-on-input: var(--c-on-surface);
+}
+
+.dark .cobalt .aui-hitl-a2ui,
+:host(.dark) .cobalt .aui-hitl-a2ui {
+  color-scheme: dark;
 }

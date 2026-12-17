@@ -426,6 +426,78 @@ variable "substrate_credentials_namespace" {
   default     = "substrate-credentials"
 }
 
+# ---------------------------------------------------------------------------
+# The shared tenant (shared_tenant.tf) — the namespace orgs without a dedicated
+# pool run in. fleet-local provisions these with scripts/setup/s07b-shared-tenant.sh;
+# on GKE this root is the owner, and the control plane still only reads them.
+# ---------------------------------------------------------------------------
+
+variable "shared_tenancy_enabled" {
+  description = <<EOT
+    Create the shared tenant namespace + ServiceAccount + WorkerPool, so an organisation
+    created WITHOUT a dedicated worker pool has somewhere to land. Default false: the
+    switch is a capacity decision (shared_tenant.tf spells out what it costs in isolation),
+    and an empty state on an existing cluster must not start placing orgs on a pool the
+    operator has not sized. Implies substrate_enabled; without it the pool has no nodes.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "shared_tenant_namespace" {
+  description = <<EOT
+    The shared namespace's name. It must equal SHARED_NAMESPACE in
+    fleet-local/apps/control-plane/src/onboarding/names.ts and FLEET_SHARED_NAMESPACE in
+    fleet-local/deploy/bff/configmap.yaml, because the control plane only ever VERIFIES this
+    namespace: a name that differs reads as "tenant-common is not readable from the control
+    plane" and nothing says the two spellings are what diverged.
+    deploy/gcp/shared-tenant-infra.test.js holds the three together.
+  EOT
+  type        = string
+  default     = "tenant-common"
+}
+
+variable "shared_tenant_pool" {
+  description = "WorkerPool name in the shared namespace. Harness.spec.substrate.workerPoolRef resolves by name inside the Harness's namespace, so this is the pool every shared-mode org shares."
+  type        = string
+  default     = "pool-common"
+}
+
+variable "shared_tenant_service_account" {
+  description = "ServiceAccount the shared pool's worker pods run as. It is granted nothing: an actor reads credentials only through the credential-provider's gate."
+  type        = string
+  default     = "sa-common"
+}
+
+variable "shared_tenant_worker_image" {
+  description = <<EOT
+    The ateworker image for the shared pool, required when shared_tenancy_enabled. Deliberately
+    without a default: substrate-recreate.sh reads the live pool's image rather than assuming
+    one, and a pinned default here would silently upgrade or downgrade a shared tenant relative
+    to the dedicated pools beside it. It should be the same reference terraform-kagent's
+    worker_image uses; shared-tenant-infra.test.js fails if they drift apart.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "shared_tenant_sandbox_class" {
+  description = "The sandbox class the shared pool runs. It must be a class the substrate control plane serves AND the value the node pool's ate.dev/sandboxClass taint carries (substrate.tf:80-94)."
+  type        = string
+  default     = "gvisor"
+}
+
+variable "shared_tenant_replicas" {
+  description = "Worker replicas in the shared pool. Every shared-mode org's actors contend for these, so it is the one knob an operator turns when a shared tenant is busy rather than broken."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.shared_tenant_replicas >= 1
+    error_message = "shared_tenant_replicas must be at least 1; a pool with no workers leaves every shared actor Pending."
+  }
+}
+
 
 # ---------------------------------------------------------------------------
 # agentgateway — the in-cluster L7 front in front of LiteLLM (agentgateway.tf)

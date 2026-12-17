@@ -667,6 +667,12 @@ async def put_secure_token(
         _logger.warning("secure token share rejected: %s", type(exc).__name__)
         raise ValidationAppError("secret share could not be consumed") from exc
 
+    # add_version stores the trimmed value, so the emptiness gate must read the
+    # same thing the resolver will later hand the proxy: a whitespace-only share
+    # is rejected, not stored as a blank credential.
+    if not plaintext.strip():
+        raise ValidationAppError("the collected share value is empty")
+
     secret_id = secret_manager.tenant_secret_id(body.provider, principal.org_id)
     await secret_manager.ensure_secret(secret_id)
     await secret_manager.add_version(secret_id, plaintext)

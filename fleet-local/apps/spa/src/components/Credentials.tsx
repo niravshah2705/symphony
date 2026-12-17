@@ -5,8 +5,10 @@ import type { Org } from '../types';
 // Owner-only BYOK collection. The key is encrypted in the browser at
 // secrets.archagentix.com (a pop-up, since that host sends frame-ancestors 'none')
 // and returned to this window over postMessage; the platform stores it encrypted at
-// rest and can never read it back. app.fleet.dev is on the drop box's parent-origin
-// allowlist, so only this window is a valid receiver.
+// rest and can never read it back. The drop box only hands a share to a parent on its
+// own allowlist (secrets/app.mjs CONSUME_PARENTS), and this window sends
+// location.origin — platform.archagentix.com for the published app, app.fleet.dev for
+// the fleet's own domain. A parent that is not on that list never receives the key.
 
 const SECRETS_APP_ORIGIN = 'https://secrets.archagentix.com';
 

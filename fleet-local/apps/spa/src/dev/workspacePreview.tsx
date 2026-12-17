@@ -2,7 +2,7 @@
 // over fixture responses, so the CopilotKit screens can be opened, themed and
 // screenshotted without a BFF, a cluster, or a live run.
 //
-//   /dev/workspace-preview.html?state=full|running|empty|loading|error|interrupt|approval|restored|blocked&theme=light|dark
+//   /dev/workspace-preview.html?state=full|running|empty|loading|error|conflict|interrupt|approval|restored|blocked|catan&theme=light|dark
 //
 // `restored` is the reload of a conversation that ended paused on a question: the journal
 // replay plus the pending card, which is the state a blank transcript shows up in. `approval` is
@@ -13,12 +13,14 @@
 // production MessageList/Composer pair driven by fixture props (the live agent
 // binding needs the AG-UI runtime, which a fixture cannot answer).
 
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Message } from '@ag-ui/client';
 import type { ModelOption, Org, Project, Session, ThreadMessage, WorkspaceCapabilities } from '../types';
 import type { FleetEventStore } from '../copilot/chat/useCustomEvents';
 import { Workspace } from '../copilot/Workspace';
 import { MessageList } from '../copilot/chat/MessageList';
+import { A2uiSurfaces } from '../copilot/chat/A2uiSurfaces';
 import { InterruptCard, approvalRequest, askRequest } from '../copilot/chat/InterruptCard';
 import { Composer } from '../copilot/composer/Composer';
 import { QueueStrip } from '../copilot/composer/QueueStrip';
@@ -166,9 +168,10 @@ const STORE: FleetEventStore = {
   usage: { inputTokens: 31000, outputTokens: 2400, totalTokens: 33400 },
   lastRun: { inputTokens: 1731, outputTokens: 105, totalTokens: 1836 },
   thinkingSeconds: { 'm-2': 4, 'r-2': 11, 'r-0': 2 },
+  a2ui: [],
 };
 
-const EMPTY_STORE: FleetEventStore = { files: [], sources: [], usage: null, lastRun: null, thinkingSeconds: {} };
+const EMPTY_STORE: FleetEventStore = { files: [], sources: [], a2ui: [], usage: null, lastRun: null, thinkingSeconds: {} };
 
 // A paused ask exactly as the harness declares it (go/api/a2a/hitl.go AskUserRequest), routed
 // through the card's own parser: the fixture must be the wire shape, or a preview would render
@@ -238,6 +241,106 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 const CHOSEN = MODELS[0]!;
 
+// The tenant-qoder catan turn, in the shapes the wire actually carries: the assistant called the
+// a2ui-tools MCP surface (so its row must never reach the ledger), the BFF re-spoke the surface as
+// fleet.dev/a2ui, and the run parked on the harness's ask_user_request. The browser test drives
+// this state and reads the answers back off window, which is the only way to prove the card's
+// output contract — [a2ui-action] text and an ask_user_response payload — without a cluster.
+const CATAN_ARGS = {
+  prompt: 'How should the Catan board be laid out?',
+  options: [
+    { id: 'classic', label: 'Classic 19-hex', description: 'Fixed resource ring, textbook start' },
+    { id: 'random', label: 'Randomized', description: 'Shuffled hexes each game' },
+  ],
+  allow_multiple: false,
+};
+
+const CATAN_TRANSCRIPT: Message[] = [
+  { id: 'catan-u', role: 'user', content: 'Build me a Catan application: a hex board, resource rolls, and the robber.' },
+  {
+    id: 'catan-a',
+    role: 'assistant',
+    content: 'The layout decides the tiles module, so I am asking before I write it.',
+    toolCalls: [
+      { id: 'catan-tool', type: 'function', function: { name: 'mcp__a2ui-tools__render_choices', arguments: JSON.stringify(CATAN_ARGS) } },
+      { id: 'catan-read', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } },
+    ],
+  },
+  { id: 'catan-tool', role: 'tool', toolCallId: 'catan-tool', content: 'Rendered a choice card for the board layout.' },
+  { id: 'catan-read', role: 'tool', toolCallId: 'catan-read', content: '# Catan\nBrowser scaffold.' },
+] as unknown as Message[];
+
+const CATAN_ASK_WIRE = {
+  type: 'ask_user_request',
+  id: 'toolu_ask_catan',
+  questions: [{ question: 'How should the Catan board be laid out?', choices: ['Classic 19-hex', 'Randomized'], multiple: false }],
+  hint: 'The layout decides the rest of the code, so I stopped before writing it.',
+};
+
+const CATAN_STORE: FleetEventStore = {
+  ...EMPTY_STORE,
+  a2ui: [{ toolCallId: 'catan-tool', value: { toolCallId: 'catan-tool', toolName: 'render_choices', args: CATAN_ARGS } }],
+};
+
+interface PreviewRecording {
+  answers: { text: string; payload: unknown }[];
+  actions: string[];
+}
+
+declare global {
+  interface Window {
+    __fleetPreview?: PreviewRecording;
+  }
+}
+
+const recording: PreviewRecording = (globalThis.window.__fleetPreview ??= { answers: [], actions: [] });
+
+function CatanChat() {
+  // The same two pieces of state FleetChat holds: which surface cards are answered, and whether
+  // the park has been answered yet — an unanswered card holds the decision, so the parked-turn
+  // collapse stands down for it.
+  const [answered, setAnswered] = useState<Record<string, boolean>>({});
+  const [parked, setParked] = useState(true);
+  const openSurface = CATAN_STORE.a2ui.some((entry) => !answered[entry.toolCallId]);
+  return (
+    <div className="h-full min-h-0 flex flex-col">
+      <MessageList
+        messages={CATAN_TRANSCRIPT}
+        running={false}
+        store={CATAN_STORE}
+        seeding={false}
+        errorText=""
+        agentLabel="qoder · agent-qoder-a2ui-worker-1e4d68f4"
+        queue={<QueueStrip running={false} startedAt={null} queued={[]} />}
+        a2ui={
+          <A2uiSurfaces
+            store={CATAN_STORE}
+            onAction={(text) => recording.actions.push(text)}
+            onAnswered={(toolCallId) => setAnswered((prev) => ({ ...prev, [toolCallId]: true }))}
+          />
+        }
+        surfaceOpen={openSurface}
+        interrupts={
+          parked ? (
+            <InterruptCard
+              auth={false}
+              question={CATAN_ASK_WIRE.hint}
+              ask={askRequest(CATAN_ASK_WIRE)}
+              approval={null}
+              interruptId="task-catan"
+              onAnswer={(answer) => {
+                recording.answers.push(answer);
+                setParked(false);
+              }}
+              onCancel={() => setParked(false)}
+            />
+          ) : null
+        }
+      />
+    </div>
+  );
+}
+
 function PreviewChat() {
   const running = state === 'running';
   const seeding = state === 'loading';
@@ -247,7 +350,9 @@ function PreviewChat() {
   const errorText =
     state === 'error'
       ? 'The run failed: the model gateway returned 503 for gpt-5.2. Nothing was written to the repository; try again in a minute.'
-      : '';
+      : state === 'conflict'
+        ? 'resource conflict: session has an active task — the previous turn is still running for this conversation. Stop or cancel it, then send your message again. (code: failed)'
+        : '';
   const startedAt = running ? Date.now() - 42000 : null;
 
   return (
@@ -260,6 +365,8 @@ function PreviewChat() {
         errorText={errorText}
         agentLabel={CHOSEN.label}
         queue={<QueueStrip running={running} startedAt={startedAt} queued={running ? [{ id: 'q1', text: '/review the diff for risks', attachments: [] }] : []} />}
+        a2ui={null}
+        surfaceOpen={false}
         interrupts={
           paused || approving ? (
             <InterruptCard
@@ -314,7 +421,7 @@ function Preview() {
       activeDestination="chat"
       onSelectDestination={() => undefined}
     >
-      <PreviewChat />
+      {state === 'catan' ? <CatanChat /> : <PreviewChat />}
     </Workspace>
   );
 }

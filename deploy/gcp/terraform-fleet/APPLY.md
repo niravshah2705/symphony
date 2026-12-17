@@ -29,8 +29,9 @@ Already running on the cluster, each owned by its own root:
   mirrored by CI (../terraform-litellm)
 - `flexprice-api` in `flexprice`, `litellm` in `litellm`, and the telemetry
   stack's `otel-collector` + `fleet-kps-prometheus` in `telemetry`
-- CI has pushed `fleet-bff` to Artifact Registry
-  (`.github/workflows/deploy.yml:258`)
+- CI has pushed `fleet-bff` to Artifact Registry — the `fleet_reconcile` job in
+  `.github/workflows/deploy.yml` builds and pushes it, and a root-only change
+  reuses the digest the live Deployment already runs
 - The substrate node pool's service account can read that repository — this
   root grants it `roles/artifactregistry.reader` (iam.tf); verify with
   `gcloud artifacts repositories get-iam-policy ai-fleet --location <region>`
@@ -119,6 +120,13 @@ This root creates no container for any of them; one credential with two homes is
 two rotation paths and one audit gap.
 
 ### 5. Mirror into the Kubernetes Secret
+
+**CI does this now.** The `fleet_reconcile` job in `.github/workflows/deploy.yml`
+reads `output.fleet_bff_secret_sources` and applies `fleet-system/fleet-bff-env`
+on every apply, so the block below is the manual path — for a first bootstrap
+before the job exists, or for a recovery when the job cannot reach Secret
+Manager. Do not run it on a stack the job already owns: two writers of one Secret
+is a rotation path nobody watches.
 
 The workload reads `fleet-system/fleet-bff-env` by name. Compose it from the
 four containers, with `FLEET_SESSION_SECRET` read from the container Terraform

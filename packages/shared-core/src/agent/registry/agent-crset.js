@@ -496,6 +496,23 @@ function emitFolded(key, text, indent) {
   return `${' '.repeat(indent)}${key}: >-\n${foldLines(text).map((l) => `${pad}${l}`).join('\n')}`;
 }
 
+/**
+ * `key: |-` (or `|` when the value ends in a newline) with the content indented
+ * deeper than the key. A folded scalar would join the lines into one sentence,
+ * which is a different string than the object carries — and a composed system
+ * prompt is exactly the value that arrives with newlines in it, because
+ * composeKagentSystemPrompt joins its parts with a blank line.
+ */
+function emitLiteral(key, value, indent) {
+  const pad = ' '.repeat(indent + 2);
+  const text = String(value);
+  const trailing = text.endsWith('\n');
+  const body = (trailing ? text.slice(0, -1) : text)
+    .split('\n')
+    .map((line) => (line ? `${pad}${line}` : ''));
+  return `${' '.repeat(indent)}${key}: ${trailing ? '|' : '|-'}\n${body.join('\n')}`;
+}
+
 function isLongString(value) {
   return typeof value === 'string' && value.length > LONG_LINE;
 }
@@ -506,6 +523,10 @@ function emitMap(map, indent = 0) {
   for (const [key, value] of Object.entries(map)) {
     if (typeof value === 'string' && LITERAL_KEYS.has(key)) {
       out.push(`${pad}${key}: ${scalar(value)}`);
+      continue;
+    }
+    if (typeof value === 'string' && value.includes('\n')) {
+      out.push(emitLiteral(key, value, indent));
       continue;
     }
     if (isLongString(value)) {
@@ -541,13 +562,17 @@ function emitMap(map, indent = 0) {
   return out.join('\n');
 }
 
+/**
+ * One document as a self-describing YAML body. The `# Kind: name` label is what
+ * makes a body identifiable once it has been copied out of the set it came from.
+ */
+function renderDocument(doc, { header = '' } = {}) {
+  return `${header ? `# ${header}\n` : ''}# ${doc.kind}: ${doc.metadata.name}\n${emitMap(doc)}`;
+}
+
 /** Render the four documents as one `---`-separated YAML stream. */
 function renderCrSet(result, { header = '' } = {}) {
-  const chunks = result.documents.map((doc, index) => {
-    const label = `# ${doc.kind}: ${doc.metadata.name}`;
-    const head = index === 0 && header ? `# ${header}\n` : '';
-    return `${head}${label}\n${emitMap(doc)}`;
-  });
+  const chunks = result.documents.map((doc, index) => renderDocument(doc, { header: index === 0 ? header : '' }));
   return `${chunks.join('\n---\n')}\n`;
 }
 
@@ -597,4 +622,5 @@ module.exports = {
   systemPrompt,
   skillSystemPrompt,
   emitMap,
+  renderDocument,
 };

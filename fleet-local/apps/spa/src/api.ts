@@ -9,11 +9,14 @@ import type {
   Project,
   ReconciledCosts,
   Session,
+  SharedTenantStatus,
   States,
   ThreadTranscript,
   User,
   WorkspaceCapabilities,
 } from './types';
+
+import { apiUrl, authHeaders, isHosted, requestCredentials } from './transport';
 
 export class ApiError extends Error {
   status: number;
@@ -24,8 +27,26 @@ export class ApiError extends Error {
   }
 }
 
+async function send(url: string, init: RequestInit | undefined, force: boolean): Promise<Response> {
+  // credentials and headers are set AFTER ...init on purpose: a caller that passed its own
+  // init must not be able to restore the cookie transport this deployment cannot use.
+  return fetch(apiUrl(url), {
+    ...init,
+    credentials: requestCredentials(),
+    headers: await authHeaders(init?.headers, force),
+  });
+}
+
+// A 401 in the hosted deployment is usually a stale ID token rather than a signed-out user,
+// so refresh once and retry. Dev/kind keeps the single call it always made.
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  const res = await send(url, init, false);
+  if (res.status !== 401 || !isHosted()) return res;
+  return send(url, init, true);
+}
+
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...init });
+  const res = await request(url, init);
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new ApiError(res.status, text || res.statusText);
@@ -42,9 +63,8 @@ export async function postSSE(
   onEvent: (event: string, data: string) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(url, {
+  const res = await request(url, {
     method: 'POST',
-    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal,
@@ -62,9 +82,8 @@ export async function getSSE(
   onEvent: (event: string, data: string) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(url, {
+  const res = await request(url, {
     method: 'GET',
-    credentials: 'include',
     headers: { Accept: 'text/event-stream' },
     signal,
   });
@@ -102,7 +121,10 @@ async function readSSE(body: ReadableStream<Uint8Array>, onEvent: (event: string
 export const api = {
   models: (orgId: string, projectId: string) =>
     json<{ models: ModelOption[] }>(`/api/orgs/${orgId}/projects/${projectId}/models`),
-  me: () => json<{ user: User; orgs: Org[] }>('/api/me'),
+  // `capabilities` is absent from a BFF that predates the shared-tenant probe, so every
+  // consumer treats it as "unknown" rather than "unavailable".
+  me: () =>
+    json<{ user: User; orgs: Org[]; capabilities?: { sharedTenant?: SharedTenantStatus } }>('/api/me'),
   logout: () => json<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   listOrgs: () => json<{ orgs: Org[] }>('/api/orgs'),
   // No slug: the server mints the uuid that names every cluster object for this org.

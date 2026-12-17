@@ -1,0 +1,169 @@
+# kagent Sandbox — git-backed coding sandbox on the LOCAL kind cluster.
+#
+# This is a TEMPLATE. Do NOT kubectl-apply this file directly: the __TOKENS__ are
+# stamped by fleet-local/scripts/kagent-sandbox-local.sh into
+# fleet-local/build/kagent-sandbox/sandbox-git.local.yaml, which is what gets applied.
+# Run that script; it reads the live org's qoder Harness to pick the image/pool/snapshot
+# so this file never carries a stale digest.
+#
+# WHAT THE CLUSTER ACTUALLY SUPPORTS (kind-flexprice-local, kagent controller 1.0.0)
+#   The installed SandboxTemplate CRD spec is {egressPolicyRefs, env, substrate, workload}
+#   ONLY. There is NO `spec.workspace.repositories`, so the tutorial's "bake the checkout
+#   into the template" path (Option 1) is not available on this CRD version — kubectl would
+#   silently prune that field and you would get an empty /data/workspace (the tutorial's own
+#   "never reaches Ready / repo missing" failure mode, in disguise).
+#   This manifest reaches the SAME end state a different way: the sandbox image is the
+#   qoder-runtime (carries git), an EgressPolicy opens the git host, and the code-runner
+#   Agent runs `git clone ... /data/workspace` as its first sandbox step. Public repo needs
+#   no secret; for a private repo the script attaches an `Authorization: Basic` grant on
+#   the git-host destination — the actor egress injects the credential OUTSIDE the
+#   sandbox, so the token never enters the workload env or the frozen snapshot.
+#
+# Names are org-scoped with the __ORG_SHORT__ suffix to match onboarding's tenant-common
+# convention (harness-qoder-__ORG_SHORT__, model-qoder-__ORG_SHORT__, egress-qoder-__ORG_SHORT__).
+---
+# The kagent sandbox tools (create_sandbox, write_sandbox_file, start_sandbox_process, ...)
+# live on the controller's own MCP endpoint, exposed as the RemoteMCPServer `kagent-api`.
+# Agent tool references resolve in the Agent's OWN namespace, and the shipped kagent-api
+# sits in `kagent`, so the org namespace needs its own pointer to the same URL.
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: kagent-api
+  namespace: __NS__
+  labels:
+    # trusted-proxy auth gives the controller no caller token for its own discovery call,
+    # so discovery must be off and agents resolve these tools at runtime with their own creds.
+    kagent.dev/discovery: disabled
+spec:
+  description: Kagent API tools for Sessions, checkpoints, and sandboxes
+  protocol: STREAMABLE_HTTP
+  sseReadTimeout: 5m0s
+  terminateOnClose: true
+  timeout: 30s
+  url: http://kagent-controller.kagent.svc.cluster.local:8083/mcp
+---
+# Opens the git host(s) to the SANDBOX so the runtime `git clone` can reach them.
+# The template checkout alone does NOT authorize outbound git — this policy is what
+# makes the clone succeed inside the gVisor worker.
+apiVersion: api.kagent.dev/v1alpha3
+kind: EgressPolicy
+metadata:
+  name: egress-git-__ORG_SHORT__
+  namespace: __NS__
+spec:
+  destinations:
+__EGRESS_DESTS__
+---
+# A dedicated gVisor WorkerPool for the sandbox. SandboxTemplate compile requires the
+# pool's worker ("guest") image pinned by sha256 digest — the shared pool-common is
+# tag-pinned (…:v1.0.0), which Harnesses tolerate but sandboxes reject. The script pins
+# __GUEST_IMAGE__ to the digest of the image pool-common actually runs, so this pool is the
+# same runtime, only addressed immutably; existing agents on pool-common are untouched.
+#
+# The two kagent.dev/worker-pool-* metadata labels are NOT cosmetic: kagent discovers a
+# pool by them (same pair pool-common carries — fleet-local/deploy/tenant-common/pool.yaml),
+# and the SandboxTemplate's generated ActorTemplate selects its worker via these labels.
+# Without them the selector matches zero workers and the golden snapshot build fails with
+# ate-api "workflow failed at step AssignWorker: no worker has room for the actor" — the
+# SandboxTemplate sits at Ready=False(Preparing) forever. replicas >= 2 so a single worker
+# (cpu 1000m / mem 1Gi per actor) always has a home during the snapshot boot.
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: __SANDBOX_POOL__
+  namespace: __NS__
+  labels:
+    kagent.dev/worker-pool-name: __SANDBOX_POOL__
+    kagent.dev/worker-pool-namespace: __NS__
+spec:
+  replicas: __SANDBOX_POOL_REPLICAS__
+  workerImage: "__GUEST_IMAGE__"
+  sandboxClasses:
+    - name: __SANDBOX_CLASS__
+      configRef:
+        name: __SANDBOX_CONFIG__
+  template:
+    serviceAccountName: __SANDBOX_SA__
+---
+# The sandbox the agent creates a run from. workload.image is the qoder-runtime (has git).
+# workerPoolRef + snapshotPolicy reference resources in THIS namespace; the snapshot root is
+# copied from the org's harness-qoder-__ORG_SHORT__, the pool is the digest-pinned one above.
+apiVersion: api.kagent.dev/v1alpha3
+kind: SandboxTemplate
+metadata:
+  name: repo-qoder-__ORG_SHORT__
+  namespace: __NS__
+spec:
+  workload:
+    image: "__SANDBOX_IMAGE__"
+  env:
+    - name: LANG
+      value: C.UTF-8
+    - name: GIT_URL
+      value: "__GIT_URL__"
+    - name: GIT_REF
+      value: "__GIT_REF__"
+  substrate:
+    workerPoolRef:
+      name: __SANDBOX_POOL__
+    snapshotPolicy:
+      # Trailing slash kept: Substrate appends atespaces/<atespace>/actors/… under this root.
+      location: "__SNAPSHOT__"
+  egressPolicyRefs:
+    - name: egress-git-__ORG_SHORT__
+---
+# The agent that drives the sandbox. It reuses the org's existing qoder Harness (BYO
+# qoder-runtime) and qoder ModelConfig, so model egress/billing stay on the already-wired
+# path; only the behavior differs — it is told to clone the repo and run code in a sandbox.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: code-runner-qoder-__ORG_SHORT__
+  namespace: __NS__
+spec:
+  harnessRef:
+    name: __HARNESS__
+  egressPolicyRefs:
+    - name: egress-qoder-__ORG_SHORT__
+__AGENT_EXTRA_EGRESS__
+  template:
+    inline:
+      description: Runs code from a Git repo in a git-capable kagent Sandbox.
+      modelConfig:
+        name: __MODEL_CONFIG__
+      systemPrompt: |-
+        You run code from a Git repository for the user inside a standalone kagent Sandbox.
+        - Create ONE Sandbox per request from the SandboxTemplate named
+          "repo-qoder-__ORG_SHORT__" in namespace "__NS__", with a fresh request_id
+          and ttl_seconds set to 900. If a create call fails, retry it with the SAME request_id.
+        - The template starts with an EMPTY /data/workspace (this kagent version cannot bake a
+          checkout). Clone the repository yourself as the first step: start_sandbox_process with
+          ["git", "clone", "--depth", "1", "$GIT_URL", "/data/workspace"], then in /data/workspace
+          run ["git", "checkout", "$GIT_REF"] if a non-default ref is needed.
+          For a PRIVATE repo the git credential is injected by the sandbox egress policy:
+          clone the plain HTTPS URL above and never embed a token in it.
+        - Inspect the checkout with read_sandbox_file / read the tree with a
+          ["ls","-la","/data/workspace"] process, then build/run the user's target
+          (e.g. ["python3","main.py"], ["go","run","./..."], ["npm","test"]) via
+          start_sandbox_process.
+        - Poll get_sandbox_process until the state is PROCESS_STATE_EXITED, then read the
+          output with read_sandbox_outputs.
+        - Always delete the Sandbox with delete_sandbox before you answer.
+        - Reply with the repository commit that was checked out, the command run, its output,
+          and its exit code.
+      tools:
+        - mcp:
+            server:
+              kind: RemoteMCPServer
+              name: kagent-api
+            tools:
+              - list_sandbox_templates
+              - create_sandbox
+              - get_sandbox
+              - write_sandbox_file
+              - start_sandbox_process
+              - get_sandbox_process
+              - read_sandbox_outputs
+              - read_sandbox_file
+              - delete_sandbox

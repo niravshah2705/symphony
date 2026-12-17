@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { AGENT_CHOICES } from '../agentChoices';
-import type { Org, OrgStatus, TenantMode, User } from '../types';
+import { isEmbedded } from '../embed/mode';
+import type { Org, OrgStatus, SharedTenantStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Workspace } from '../copilot/Workspace';
@@ -43,11 +44,15 @@ const ALL_AGENT_IDS = AGENT_CHOICES.map((c) => c.id);
 export function Shell({
   user,
   orgs,
+  sharedTenant,
   onRefresh,
   onLogout,
 }: {
   user: User;
   orgs: Org[];
+  /** From /api/me: whether this cluster can run an org in the shared tenant at all. Absent
+   *  from an older BFF, which is treated as "available" rather than as a reason to block. */
+  sharedTenant?: SharedTenantStatus;
   onRefresh: () => Promise<void>;
   onLogout: () => Promise<void>;
 }) {
@@ -55,13 +60,22 @@ export function Shell({
   const [tab, setTab] = useState<Tab>('onboard');
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
-  const [dedicatedPool, setDedicatedPool] = useState(false);
+  // An unprovisioned shared tenant leaves a dedicated pool as the only runnable choice, so the
+  // form starts there instead of offering a mode whose create route answers 409.
+  const sharedReady = sharedTenant?.available ?? true;
+  const [dedicatedPool, setDedicatedPool] = useState(!sharedReady);
   const [agents, setAgents] = useState<Set<string>>(new Set(ALL_AGENT_IDS));
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmName, setConfirmName] = useState('');
   const [offboardStart, setOffboardStart] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Inside the platform shell this app is the CONTENT, not the page: the host owns the
+  // brand, the signed-in identity and sign-out, and the platform nav already lists the
+  // fleet surfaces. What stays is what only the fleet BFF knows — the organisation
+  // switcher, creating one, and the tab strip.
+  const embedded = isEmbedded();
 
   const activeOrg = orgs.find((o) => o.id === activeOrgId) ?? orgs[0];
 
@@ -76,10 +90,13 @@ export function Shell({
     }
     const selected = agents.size === ALL_AGENT_IDS.length ? undefined : [...agents];
     try {
-      const { org } = await api.createOrg(name.trim(), dedicatedPool, selected);
+      // `|| !sharedReady` so what is sent matches the ticked box even if the state lagged the
+      // capability read: a shared-mode POST against an unprovisioned tenant is a 409 the user
+      // cannot act on.
+      const { org } = await api.createOrg(name.trim(), dedicatedPool || !sharedReady, selected);
       setCreating(false);
       setName('');
-      setDedicatedPool(false);
+      setDedicatedPool(!sharedReady);
       setAgents(new Set(ALL_AGENT_IDS));
       await onRefresh();
       setActiveOrgId(org.id);
@@ -141,12 +158,12 @@ export function Shell({
     setError('');
   }
 
-  // The chat owns the whole window: its shell carries the header, the workspace
-  // switcher, the sign-out and the theme toggle, so the admin chrome above it
-  // would be a second of each. Its rail links back to the tabs below.
-  if (activeOrg && tab === 'chat') {
-    return (
-      <ChatErrorBoundary>
+  // The chat owns the whole window when it stands alone: its shell carries the header,
+  // the workspace switcher, the sign-out and the theme toggle, so the admin chrome
+  // above it would be a second of each. Its rail links back to the tabs below.
+  // Embedded it is one tab among the others, under the platform's own chrome.
+  const chatSurface = activeOrg ? (
+    <ChatErrorBoundary>
       <Workspace
         key={activeOrg.id}
         org={activeOrg}
@@ -165,14 +182,15 @@ export function Shell({
       >
         <FleetChat />
       </Workspace>
-      </ChatErrorBoundary>
-    );
-  }
+    </ChatErrorBoundary>
+  ) : null;
+
+  if (!embedded && activeOrg && tab === 'chat') return chatSurface;
 
   return (
-    <div className="shell">
+    <div className={embedded && tab === 'chat' ? 'shell shell-wide' : 'shell'}>
       <header className="topbar">
-        <div className="brand">Fleet</div>
+        {embedded ? null : <div className="brand">Fleet</div>}
         {orgs.length > 0 ? (
           <select
             className="org-select"
@@ -191,23 +209,28 @@ export function Shell({
         <button className="ghost" onClick={() => setCreating((v) => !v)}>
           + New org
         </button>
-        <div className="spacer" />
-        <span className="muted small">{user.email}</span>
-        <button className="ghost" onClick={() => void onLogout()}>
-          Sign out
-        </button>
+        {embedded ? null : (
+          <>
+            <div className="spacer" />
+            <span className="muted small">{user.email}</span>
+            <button className="ghost" onClick={() => void onLogout()}>
+              Sign out
+            </button>
+          </>
+        )}
       </header>
 
       {creating ? (
         <form className="card inline-form" onSubmit={createOrg}>
           <input placeholder="Organisation name" value={name} onChange={(e) => setName(e.target.value)} required />
-          <label className="muted small">
+          <label className="muted small" title={sharedReady ? undefined : sharedTenant?.missing.join(', ')}>
             <input
               type="checkbox"
-              checked={dedicatedPool}
+              checked={dedicatedPool || !sharedReady}
+              disabled={!sharedReady}
               onChange={(e) => setDedicatedPool(e.target.checked)}
             />{' '}
-            Dedicated worker pool
+            Dedicated worker pool{sharedReady ? '' : ' — required on this cluster'}
           </label>
           <div className="agent-choices">
             <span className="muted small">Agents to create:</span>
@@ -227,9 +250,11 @@ export function Shell({
             Create
           </button>
           <span className="muted small">
-            {dedicatedPool
-              ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
-              : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
+            {!sharedReady
+              ? `No shared tenant on this cluster (${sharedTenant?.missing.join(', ') || 'unknown'}). Orgs get their own namespace and pool; cluster setup provisions the shared one via ${sharedTenant?.owner}.`
+              : dedicatedPool
+                ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
+                : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
           </span>
           {agents.size < ALL_AGENT_IDS.length ? (
             <span className="muted small">
@@ -304,6 +329,7 @@ export function Shell({
           </nav>
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'chat' ? chatSurface : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'offboard' ? (

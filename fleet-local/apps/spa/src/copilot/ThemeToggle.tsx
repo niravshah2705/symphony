@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { isEmbedded } from '../embed/mode';
 import { btnSquare } from './ui/controls';
 
 // The theme is a class, not a media query: the design ships both palettes and a
@@ -16,6 +17,9 @@ export function useTheme() {
   );
 
   useEffect(() => {
+    // Embedded, the platform owns <html> and its own toggle: writing the class or the
+    // 'fleet-theme' key here would fight the host's theme on every mount.
+    if (isEmbedded()) return;
     document.documentElement.classList.toggle('dark', theme === 'dark');
     window.localStorage.setItem(KEY, theme);
   }, [theme]);

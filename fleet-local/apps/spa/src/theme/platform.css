@@ -1,0 +1,119 @@
+/* The palette the app paints with when it is mounted INSIDE the platform shell.
+
+   The platform declares its own tokens on :root and flips them with
+   :root[data-theme], and custom properties inherit across a shadow boundary — so the
+   values below resolve to whatever the host currently shows, in both themes, with no
+   observer and no copy of the palette.
+
+   They are declared on :host (the element the shadow root is attached to) because
+   that is where the guest's own token roots are declared too: a --c-* on an inner
+   wrapper while Tailwind's --color-* bridge sits on :host would leave the utility
+   resolving a var() that is invalid at computed-value time, and every bg-primary /
+   text-on-surface class would silently do nothing. */
+:host,
+:host(.dark) {
+  --c-primary: var(--accent);
+  --c-on-primary: var(--on-accent);
+  --c-primary-container: var(--accent);
+  --c-on-primary-container: var(--on-accent);
+  --c-secondary: var(--accent-2);
+  --c-on-secondary: var(--on-accent);
+  --c-secondary-container: var(--accent-soft);
+  --c-on-secondary-container: var(--text);
+  --c-tertiary: var(--amber);
+  --c-on-tertiary: var(--on-amber);
+  --c-tertiary-container: var(--amber-soft);
+  --c-on-tertiary-container: var(--text);
+
+  --c-background: var(--bg);
+  --c-on-background: var(--text);
+  --c-surface: var(--bg);
+  --c-surface-dim: var(--bg);
+  --c-surface-bright: var(--panel);
+  --c-surface-container-lowest: var(--bg);
+  --c-surface-container-low: var(--panel);
+  --c-surface-container: var(--panel-2);
+  --c-surface-container-high: var(--panel-2);
+  --c-surface-container-highest: var(--surface-subtle);
+  --c-on-surface: var(--text);
+  --c-surface-variant: var(--panel-2);
+  --c-on-surface-variant: var(--muted);
+  --c-outline: var(--muted);
+  --c-outline-variant: var(--border);
+  --c-inverse-surface: var(--text);
+  --c-inverse-on-surface: var(--bg);
+  --c-inverse-primary: var(--accent);
+
+  --c-cobalt-accent: var(--accent);
+  --c-focus: var(--accent);
+
+  --c-success: var(--green);
+  --c-on-success: var(--on-accent);
+  --c-success-container: var(--green-soft);
+  --c-on-success-container: var(--text);
+  --c-warning: var(--amber);
+  --c-on-warning: var(--on-amber);
+  --c-warning-container: var(--amber-soft);
+  --c-on-warning-container: var(--text);
+  --c-error: var(--red);
+  --c-on-error: var(--on-accent);
+  --c-error-container: var(--red-soft);
+  --c-on-error-container: var(--text);
+  --c-info: var(--accent-2);
+  --c-on-info: var(--on-accent);
+  --c-info-container: var(--accent-soft);
+  --c-on-info-container: var(--text);
+
+  --c-code-bg: var(--code-bg);
+  --c-code-ink: var(--text);
+  --c-edge-below: var(--key-edge);
+  --c-scrim: var(--overlay);
+  --c-shadow-panel: var(--shadow);
+  --c-shadow-keycap: var(--shadow-soft);
+
+  /* The house stylesheet's status roles. --bg/--panel/--border/--text/--muted/--accent
+     and --radius are the platform's own names and arrive by inheritance, so they are
+     deliberately absent here — re-declaring one would be a var() cycle. */
+  --ok: var(--green);
+  --warn: var(--amber);
+  --err: var(--red);
+}
+
+:host {
+  color-scheme: light;
+  display: block;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+}
+
+:host([data-theme='dark']) {
+  color-scheme: dark;
+}
+
+/* The house stylesheet measures its screens against the viewport; inside the shell
+   the viewport is the platform's, and the app only owns the content column. The pane
+   itself never scrolls — the app scrolls inside it, so a tall admin tab gets its own
+   scrollbar instead of pushing the platform's own layout. */
+:host .center { min-height: 100%; flex: 1 1 auto; overflow: auto; }
+:host .shell { flex: 1 1 auto; min-height: 0; overflow: auto; }
+:host .content { min-height: 0; height: 100%; }
+
+/* The chat tab IS the pane: the house column (1100px, 16px gutter) belongs to the admin
+   tabs, but the transcript needs the whole width and a definite height so it scrolls
+   inside itself instead of pushing the platform's own layout. */
+:host .shell-wide {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+:host .shell-wide .content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}

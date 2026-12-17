@@ -1029,3 +1029,115 @@ test('context profiles ride the merged read and answer 400 or 403 when they must
     assert.equal((await call(url, 'DELETE', '/api/workflows/contexts/gone')).status, 400);
   } finally { server.close(); }
 });
+
+test('cr-preview answers with document bodies and applies nothing', async () => {
+  const client = fakeKagentClient();
+  const { app } = buildApp({
+    kagentAdapter: client,
+    context: { organizationId: 'org-1', projectId: 'proj-preview', isDefaultProject: false },
+  });
+  const { server, url } = await start(app);
+  try {
+    // A gate, an approval and an environment node share the canvas with one agent:
+    // only the agent may produce a Harness/ModelConfig pair, because
+    // renderWorkflowCrs pre-filters and renderRuntimeCrss does not.
+    await call(url, 'POST', '/api/workflows', {
+      body: graph({
+        id: 'preview-flow',
+        nodes: [
+          { id: 'g1', kind: 'gate', name: 'Gate', x: 0, y: 0 },
+          { id: 'a1', kind: 'approval', name: 'Approve', x: 0, y: 0 },
+          { id: 'e1', kind: 'environment', refId: 'sandbox', name: 'Env', x: 0, y: 0 },
+          { id: 'n1', kind: 'agent', refId: 'coding', name: 'Coding', x: 0, y: 0, backend: 'kagent', harness: 'codex', systemPrompt: 'Ship it.' },
+        ],
+      }),
+    });
+    const preview = await call(url, 'POST', '/api/workflows/preview-flow/cr-preview', { body: {} });
+    assert.equal(preview.status, 200);
+    assert.equal(client.applied.length, 0, 'a preview that writes is a materialize with extra steps');
+    assert.equal(preview.body.ok, true, JSON.stringify(preview.body.issues));
+    assert.equal(preview.body.apiVersion, 'api.kagent.dev/v1alpha3');
+
+    // Preflight answers the same question in names; this is the half it cannot.
+    const agent = preview.body.agents[0];
+    assert.equal(agent.node, 'n1');
+    assert.deepEqual(agent.documents.map((doc) => doc.kind), ['Agent']);
+    assert.match(agent.documents[0].yaml, /^# Agent: p[0-9a-f]{8}-preview-flow-n1\n/);
+    assert.match(agent.documents[0].yaml, /^kind: Agent$/m);
+    assert.deepEqual(preview.body.runtime.map((doc) => doc.kind), ['Harness', 'ModelConfig'], 'exactly one pair, for the one node that has one');
+    assert.deepEqual(preview.body.harnessEngines, [{ harness: 'codex', engine: 'codex', mapped: true }]);
+
+    // Nothing was ever materialized for this project, so every node is new.
+    assert.deepEqual(preview.body.drift.map((row) => row.state), ['new']);
+
+    const missing = await call(url, 'POST', '/api/workflows/no-such-lane/cr-preview', { body: {} });
+    assert.equal(missing.status, 404);
+  } finally { server.close(); }
+});
+
+test('a harness template previews the CRs it would really produce', async () => {
+  const client = fakeKagentClient();
+  const { app } = buildApp({
+    kagentAdapter: client,
+    context: { organizationId: 'org-1', projectId: 'proj-template', isDefaultProject: false },
+  });
+  const { server, url } = await start(app);
+  try {
+    const codex = await call(url, 'GET', '/api/workflows/harness-templates/codex-sarvam/cr-preview');
+    assert.equal(codex.status, 200);
+    assert.equal(client.applied.length, 0, 'a preview that writes is a materialize with extra steps');
+    assert.equal(codex.body.template.id, 'codex-sarvam');
+    assert.equal(codex.body.template.sovereign, 'india');
+    assert.equal(codex.body.template.materializable, true);
+    assert.deepEqual(codex.body.drift, [], 'a hypothetical graph has no binding to drift against');
+    assert.ok(codex.body.issues.some((row) => row.code === 'driftNotCompared'));
+    // The bodies are what the renderer produces, and the divergence from what the
+    // template declares is reported rather than papered over.
+    const modelConfig = codex.body.runtime.find((doc) => doc.kind === 'ModelConfig');
+    assert.match(modelConfig.yaml, /^\s+model: 'sarvam-105b'$/m);
+    assert.equal(/apiFormat/.test(modelConfig.yaml), false);
+    assert.deepEqual(
+      codex.body.issues.filter((row) => row.level === 'error').map((row) => row.code).sort(),
+      ['apiFormatNotRendered', 'egressPolicyNotRendered', 'modelSecretMismatch'],
+    );
+    assert.equal(codex.body.ok, false, 'the template renders a ModelConfig codex would reject, and the preview says so');
+
+    // A template that composes no CR must say so instead of fabricating an Agent.
+    const openspec = await call(url, 'GET', '/api/workflows/harness-templates/openspec/cr-preview');
+    assert.equal(openspec.status, 200);
+    assert.equal(openspec.body.ok, true, JSON.stringify(openspec.body.issues));
+    assert.deepEqual(openspec.body.runtime, []);
+    assert.deepEqual(openspec.body.agents, []);
+    assert.equal(openspec.body.template.materializable, false);
+    assert.deepEqual(openspec.body.template.crKinds, []);
+    assert.ok(openspec.body.issues.some((row) => row.code === 'noKagentCr'));
+
+    const unknown = await call(url, 'GET', '/api/workflows/harness-templates/not-a-template/cr-preview');
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.body.code, 'template_not_found');
+
+    // GET, and only GET: the mount turns the method into the permission level
+    // (packages/shared-core/src/authz.js requiredLevel), so a POST here would 403
+    // the workspace:read member this preview exists for. The namespace and
+    // WorkerPool the panel can name are query parameters for the same reason.
+    const post = await call(url, 'POST', '/api/workflows/harness-templates/codex/cr-preview', { body: {} });
+    assert.equal(post.status, 404, 'the write-shaped route is gone rather than shadowed by the read one');
+    const scoped = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview?namespace=fleet-tenant-a&workerPool=kagent-default');
+    assert.equal(scoped.status, 200);
+    assert.equal(scoped.body.namespace, 'fleet-tenant-a');
+    assert.ok(scoped.body.runtime.some((doc) => doc.yaml.includes('kagent-default')), 'the named WorkerPool reaches the Harness body');
+
+    // The preview reports the names it actually rendered with, because the harness page prints them
+    // in the header of a downloaded bundle. An echo of the query string would be circular: a value
+    // cleanContextId drops never reaches the body, and a page that stamped its own guess would name
+    // a pool the operator may have overridden server-side.
+    assert.equal(scoped.body.workerPool, 'kagent-default');
+    assert.match(scoped.body.snapshotLocation, /^s3:\/\//);
+    const unscoped = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview');
+    assert.equal(unscoped.body.workerPool, 'kagent-default', 'an unset pool reports the default it used');
+    const malformed = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview?workerPool=not%20a%20name');
+    assert.equal(malformed.status, 200);
+    assert.equal(malformed.body.workerPool, 'kagent-default', 'a rejected pool name is not echoed as if it had been applied');
+    assert.ok(malformed.body.runtime.some((doc) => doc.yaml.includes('kagent-default')));
+  } finally { server.close(); }
+});

@@ -313,7 +313,15 @@ test('every preset carries an indicative cost with a valid shape', () => {
       const value = preset.cost[field];
       assert.ok(value === null || (Number.isFinite(value) && value >= 0), `${preset.id}.cost.${field}`);
     }
-    assert.equal(preset.cost.currency, 'USD');
+    // USD is the catalog's currency, but a sovereign provider bills in its own (Sarvam is INR).
+    // A non-USD rate would be unsafe to relax into: every renderer prefixes a "$" and sums the
+    // numbers without FX (public/js/views/settings.js), so a foreign currency may only ever carry
+    // null rates — the tag is provenance, not a comparable price.
+    assert.ok(['USD', 'INR'].includes(preset.cost.currency), `${preset.id}.cost.currency`);
+    if (preset.cost.currency !== 'USD') {
+      assert.equal(preset.cost.inputPer1M, null, `${preset.id}.cost.inputPer1M`);
+      assert.equal(preset.cost.outputPer1M, null, `${preset.id}.cost.outputPer1M`);
+    }
     assert.match(preset.cost.asOf, /^\d{4}-\d{2}-\d{2}$/);
   }
   // BYoM Hugging Face usage is billed to the customer's own HF account.

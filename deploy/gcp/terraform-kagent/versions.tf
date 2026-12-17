@@ -19,7 +19,7 @@
 # `deploy/kagent/values-base.yaml`); the cloud had the RBAC and none of the
 # runtime. That is the gap this root closes.
 #
-# Why a Terraform root is safe here, when ../terraform-substrate-gke/README.md:203-210
+# Why a Terraform root is safe here, when ../terraform-substrate-gke/README.md:232-239
 # refuses one for the substrate releases ("A Terraform owner for those releases
 # would fight `helm upgrade` on every reconcile"):
 #
@@ -48,7 +48,7 @@
 # (../terraform-substrate-gke) through a data source, so destroying kagent can
 # never take the substrate control plane with it. It also does not live INSIDE
 # ../terraform-substrate-gke: that root's `gke_reconcile` job fails the whole run
-# if its plan contains a delete (deploy.yml:1464-1477), so a `count` flip here
+# if its plan contains a delete (deploy.yml:1594-1607), so a `count` flip here
 # would block the reconcile that owns the pools the actors run on.
 #
 # Initialize with a remote state bucket (never local state — same rule as

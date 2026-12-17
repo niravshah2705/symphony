@@ -54,9 +54,8 @@ BFF_TARGET=deploy/fleet-bff
 # shellcheck source=./_catalog.sh
 . "$(dirname "$0")/_catalog.sh"
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 
 cm() { k -n fleet-system get cm fleet-bff-config -o jsonpath="{.data.$1}" | tr -d '\n\r'; }
 CATALOG=$(cm FLEET_MODELS)
@@ -145,7 +144,15 @@ while IFS='|' read -r slug orgId projId projSlug projNs dedicated agentIds; do
   k -n "$ns" get secret "$secret" >/dev/null
   have=$(k -n "$ns" get secret "$secret" -o jsonpath="{.data.$PATKEY}" | tr -d '\n')
   if [ -n "${QODER_TOKEN:-}" ]; then
-    printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN" | base64 | tr -d '\n')" \
+    # Trim before the write, the #548 rule at this second choke point: a pasted PAT
+    # with edge whitespace exchanges 400s and any direct use answers 403 "Signature
+    # invalid". A whitespace-only value is treated as unset (skip, not seed-blank).
+    QODER_TOKEN_TRIMMED=$(printf '%s' "$QODER_TOKEN" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ -z "$QODER_TOKEN_TRIMMED" ]; then
+      echo "  SKIP: QODER_TOKEN is whitespace-only — treat as unset and seed a real PAT"
+      continue
+    fi
+    printf '{"data":{"%s":"%s"}}' "$PATKEY" "$(printf '%s' "$QODER_TOKEN_TRIMMED" | base64 | tr -d '\n')" \
       | k -n "$ns" patch secret "$secret" --type merge --patch-file=/dev/stdin >/dev/null
     echo "  secret $secret: $PATKEY seeded from QODER_TOKEN"
   elif [ -z "$have" ]; then

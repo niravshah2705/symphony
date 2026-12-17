@@ -52,6 +52,17 @@ spec:
   {{- end }}
   {{- $tools = append $tools (dict "mcp" $binding) }}
   {{- end }}
+  {{- range $s := $template.subAgents | default list }}
+  {{- /* spec.tools[].subAgent is the ONLY delegation kagent 1.0.0 has: the CRD's ToolBinding
+         accepts exactly `mcp` or `subAgent`, and there is no hook/interceptor field anywhere in
+         AgentTemplateSpec. Required by the CRD: name, description, templateRef.name — the last
+         resolved through the same objectName composition as every other reference, because a
+         literal "<name>" would point at an object that does not exist in a prefixed tenant. */}}
+  {{- $tools = append $tools (dict "subAgent" (dict
+        "name" $s.name
+        "description" $s.description
+        "templateRef" (dict "name" (include "kagent-tenant.objectName" (dict "root" $ "kind" "template" "name" $s.template))))) }}
+  {{- end }}
   {{- with $tools }}
   tools:
     {{- toYaml . | nindent 4 }}

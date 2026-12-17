@@ -23,6 +23,22 @@ function splitList(value: string): string[] {
     .filter((s) => s !== '');
 }
 
+// Two clusters, one list: the credential-provider's read gate. fleet-local/kind installs
+// the substrate as the helm release `substrate`, so its gate is the chart value
+// `credentialProvider.namespacePolicies`; on GKE `ate-setup` installs static manifests,
+// there is no release to ask (`helm get values substrate -n ate-system` answers
+// `release: not found`), and the same list is the key `namespace-policy.yaml` inside the
+// ConfigMap `k8s-credential-provider-namespace-policy`. Picking wrong is silent in one
+// direction — a write against an object nothing mounts — so an unknown value is refused
+// at boot instead of falling back.
+function substratePolicyBackend(): 'helm' | 'configmap' {
+  const value = opt('SUBSTRATE_POLICY_BACKEND', 'helm');
+  if (value !== 'helm' && value !== 'configmap') {
+    throw new Error(`SUBSTRATE_POLICY_BACKEND must be 'helm' or 'configmap' (got "${value}")`);
+  }
+  return value;
+}
+
 // A BYO runtime image reference, refused unless it is digest-pinned: the kagent Harness
 // CRD rejects a tag, and it does so at apply time, after onboarding has mutated the tenant.
 function byoImage(env: string): string {
@@ -204,6 +220,7 @@ export const config = {
   sharedNamespace: opt('FLEET_SHARED_NAMESPACE', SHARED_NAMESPACE),
   substrateChart: opt('SUBSTRATE_CHART', 'oci://ghcr.io/kagent-dev/substrate/helm/substrate'),
   substrateVersion: opt('SUBSTRATE_VERSION', '1.0.1'),
+  substratePolicyBackend: substratePolicyBackend(),
   workerImage: opt('WORKER_IMAGE', 'ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0'),
   snapshotRoot: opt('SNAPSHOT_ROOT', 's3://ate-snapshots'),
   tenantChartPath: opt('TENANT_CHART_PATH', '/charts/kagent-tenant'),

@@ -63,9 +63,8 @@ BFF_TARGET=deploy/fleet-bff
 # shellcheck source=./_catalog.sh
 . "$(dirname "$0")/_catalog.sh"
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 
 RENDER_TOOL=/app/apps/control-plane/dist/tools/render-tenant-values.js
 render() { k "${BFF[@]}" exec -i "$BFF_TARGET" -- node "$RENDER_TOOL"; }
@@ -89,7 +88,19 @@ LITELLM_URL=${LITELLM_URL:-http://litellm.litellm.svc.cluster.local:4000}
 # P7/P8 shapes — Anthropic provider for runtime:"claude", apiFormat:responses with no
 # defaultHeaders for runtime:"codex" — are buildTenantValues' business now. This list is the
 # LiteLLM allow-list only, which is deliberately wider than any one org's agents.
-LMODELS=$(jq -c '[ .[].model, "openrouter/*" ] | unique' <<<"$CATALOG")
+#
+# It comes from names.ts litellmModelList() — the function onboarding mints with — rather than a
+# jq re-spelling of it, because the list carries more than `.model` + the wildcard: a catalog row
+# with decisionHook also grants the Laya alias, and a jq copy drops that grant on every run,
+# sending the decision leg around the gateway it exists to be behind.
+lm_models() {
+  k "${BFF[@]}" exec -i "$BFF_TARGET" -- node --input-type=module -e '
+    const [catalog] = process.argv.slice(1);
+    const { litellmModelList } = await import("/app/apps/control-plane/dist/onboarding/names.js");
+    console.log(JSON.stringify(litellmModelList(JSON.parse(catalog))));
+  ' "$1" </dev/null
+}
+LMODELS=$(lm_models "$CATALOG")
 # A wired org needs one more grant on top of this list — its own routing pattern — so the list
 # becomes per-org below rather than staying global. It is the same byokKeyGrants() onboarding
 # mints with; asking the proxy rather than the database is the point, since the deployment row is

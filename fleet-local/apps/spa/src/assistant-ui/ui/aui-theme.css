@@ -6,7 +6,8 @@
    palette; the values below are our dark palette restated as those triplets, so the
    chat and the rest of the app never drift into two greys. Keep them in sync with
    :root in ../styles.css. */
-:root {
+:root,
+:host {
   /* panel: the thread paints its own surface, so the chat reads as a card */
   --aui-background: 222 18% 11%;
   --aui-foreground: 220 22% 92%;

@@ -31,8 +31,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 // (see toolSurface.ts). Anything else renders nothing, never a guess. The
 // browser-side MessageProcessor would reject a malformed message anyway;
 // dropping the part quietly keeps a broken tool result from reading as a
-// rendering bug in the app.
-function readSurface(data: unknown): { toolName: string; messages: A2uiWireMessage[] } | undefined {
+// rendering bug in the app. Exported for the copilot view's A2uiSurfaces, which
+// mounts the same validated surface from its CUSTOM-event store.
+export function readSurface(data: unknown): { toolName: string; messages: A2uiWireMessage[] } | undefined {
   if (!isRecord(data)) return undefined;
   const { messages, toolName, args, toolCallId } = data;
   if (typeof toolName !== 'string') return undefined;

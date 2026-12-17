@@ -6,7 +6,7 @@ const KEY_PROJECT_BY_ORG = 'lm.projectByOrganization';
 const KEY_WORKSPACE_ROUTE = 'lm.lastWorkspaceRoute';
 const KEY_SIDEBAR_COLLAPSED = 'lm.sidebarCollapsed';
 
-export const IMMERSIVE_ROUTES = Object.freeze(['agent', 'calls', 'workflows']);
+export const IMMERSIVE_ROUTES = Object.freeze(['agent', 'calls', 'workflows', 'harness']);
 
 function read(key) {
   try {

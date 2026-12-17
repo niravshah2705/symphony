@@ -715,6 +715,74 @@
         "jsonMode": null,
         "contextMode": null
       }
+    },
+    {
+      "id": "sarvam-105b",
+      "cost": { "inputPer1M": null, "outputPer1M": null, "currency": "INR", "unit": "per_1m_tokens", "source": "Sarvam account credits (no per-token rate published)", "asOf": "2026-12-10" },
+      "label": "Sarvam 105B",
+      "deployment": "hosted",
+      "provider": "sarvam",
+      "model": "sarvam-105b",
+      "sourceUrl": "https://api.sarvam.ai/v1",
+      "modelPatterns": ["sarvam-105b"],
+      "recommended": true,
+      "description": "Sarvam's own 105B model, reached through the LiteLLM alias deploy/kagent/ecc-plugin/patch-litellm-sarvam.sh creates. India-resident, so it satisfies a data-residency requirement the US and China providers cannot.",
+      "requirements": "Put a funded SARVAM_KEY in the litellm/litellm-secrets Secret, then run deploy/kagent/ecc-plugin/patch-litellm-sarvam.sh. It mounts the key, proves it authenticates and has credit, and only then adds the alias this ModelConfig points at.",
+      "limits": { "contextWindow": 131072, "maxOutputTokens": 16384 },
+      "requestLimits": { "maxOutputContextFraction": null },
+      "capabilities": {
+        "toolCalling": true,
+        "structuredOutput": false,
+        "temperature": true,
+        "contextWindowConfigurable": false,
+        "reasoningAdapter": "openai",
+        "reasoningEfforts": ["none"]
+      },
+      "parameters": {
+        "contextWindow": 131072,
+        "maxOutputTokens": 16384,
+        "temperature": 0.2,
+        "topP": null,
+        "topK": null,
+        "repeatPenalty": null,
+        "reasoning": { "effort": "none", "parameter": "reasoning.effort" },
+        "jsonMode": null,
+        "contextMode": null
+      }
+    },
+    {
+      "id": "sarvam-deepseek-v4-flash",
+      "cost": { "inputPer1M": null, "outputPer1M": null, "currency": "INR", "unit": "per_1m_tokens", "source": "Sarvam account credits (no per-token rate published)", "asOf": "2026-12-10" },
+      "label": "Sarvam DeepSeek V4 Flash",
+      "deployment": "hosted",
+      "provider": "sarvam",
+      "model": "deepseekv4.1-flash-1017",
+      "sourceUrl": "https://api.sarvam.ai/v2",
+      "modelPatterns": ["deepseekv4.1-flash-1017"],
+      "recommended": false,
+      "description": "The open-weight route Sarvam serves from its /v2 base rather than its own 105B weights. The route caps context at 131072 here even though the vendor advertises a 1M window.",
+      "requirements": "Run deploy/kagent/ecc-plugin/patch-litellm-sarvam.sh with MODEL=deepseekv4.1-flash-1017 and API_BASE=https://api.sarvam.ai/v2, against a funded SARVAM_KEY in litellm/litellm-secrets.",
+      "limits": { "contextWindow": 131072, "maxOutputTokens": 16384 },
+      "requestLimits": { "maxOutputContextFraction": null },
+      "capabilities": {
+        "toolCalling": true,
+        "structuredOutput": false,
+        "temperature": true,
+        "contextWindowConfigurable": false,
+        "reasoningAdapter": "openai",
+        "reasoningEfforts": ["none"]
+      },
+      "parameters": {
+        "contextWindow": 131072,
+        "maxOutputTokens": 16384,
+        "temperature": 0.2,
+        "topP": null,
+        "topK": null,
+        "repeatPenalty": null,
+        "reasoning": { "effort": "none", "parameter": "reasoning.effort" },
+        "jsonMode": null,
+        "contextMode": null
+      }
     }
   ]
 }

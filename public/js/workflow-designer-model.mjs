@@ -1522,6 +1522,11 @@ export {
   normalizeGateConfig,
   validateGateConfig,
   normalizeConnectorList,
+  // `shared-core/src/workflow/model.js` exports its node normalizer, so the parity seam
+  // compares the two implementations node-for-node instead of inferring agreement from
+  // whole-graph fixtures. Nothing in the canvas should call it directly: use addNode /
+  // updateNode, which own the id allocation and the cycle check.
+  normalizeNode,
   // The canvas disables "Add variable" at this count; the model drops the 41st
   // row silently, so the two have to read one number or the editor promises rows
   // that vanish on save.

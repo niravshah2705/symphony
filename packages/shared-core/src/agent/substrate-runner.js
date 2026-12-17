@@ -95,7 +95,16 @@ async function syncSubstrateSecrets({
   const scopeHas = (scope) => policy.allowedSecrets.some((s) => s.scope === scope);
 
   const manifests = [];
-  if (secrets.githubToken) {
+  // Edge whitespace is stripped at every write here, the same choke rule the settings
+  // service adopted in #548: a pasted credential with a trailing newline is rejected
+  // verbatim upstream (Qoder answers 403 "Signature invalid"), and a Secret copy is a
+  // second home for the value, so it must not be the one that keeps the padding.
+  // Each gate reads the TRIMMED value: a whitespace-only paste is an absent credential,
+  // not a blank one written to the cluster.
+  const githubToken = String(secrets.githubToken ?? '').trim();
+  const openrouterApiKey = String(secrets.openrouterApiKey ?? '').trim();
+  const imageRegistryPassword = String(secrets.imageRegistryPassword ?? '').trim();
+  if (githubToken) {
     manifests.push({
       scope: 'github',
       manifest: {
@@ -103,11 +112,11 @@ async function syncSubstrateSecrets({
         kind: 'Secret',
         metadata: { name: 'ghcr-pull-and-clone', namespace },
         type: 'Opaque',
-        stringData: { GITHUB_TOKEN: String(secrets.githubToken) },
+        stringData: { GITHUB_TOKEN: githubToken },
       },
     });
   }
-  if (secrets.openrouterApiKey) {
+  if (openrouterApiKey) {
     manifests.push({
       scope: 'openrouter',
       manifest: {
@@ -115,11 +124,11 @@ async function syncSubstrateSecrets({
         kind: 'Secret',
         metadata: { name: 'openrouter-api-key', namespace },
         type: 'Opaque',
-        stringData: { OPENROUTER_API_KEY: String(secrets.openrouterApiKey) },
+        stringData: { OPENROUTER_API_KEY: openrouterApiKey },
       },
     });
   }
-  if (secrets.imageRegistryPassword) {
+  if (imageRegistryPassword) {
     manifests.push({
       scope: 'image-registry',
       manifest: {
@@ -130,7 +139,7 @@ async function syncSubstrateSecrets({
         data: { '.dockerconfigjson': Buffer.from(buildDockerConfigJson({
           registryUrl: secrets.imageRegistryUrl || 'ghcr.io',
           username: secrets.imageRegistryUsername || '',
-          password: String(secrets.imageRegistryPassword),
+          password: imageRegistryPassword,
         }), 'utf8').toString('base64') },
       },
     });

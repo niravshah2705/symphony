@@ -58,6 +58,26 @@ test('model families are no longer a constant in either model', () => {
 });
 
 /**
+ * The designer's harness list and the shipped template registry are one vocabulary seen
+ * twice: an option with no template is a card the Harness page cannot render, and a
+ * template for an option neither model accepts cannot be selected. `deepseek` is the
+ * known asymmetry — it exists in the platform catalog (runtime-images.csv,
+ * harness_bindings.json) with no template and therefore no designer option, and the
+ * Harness page lists it under "Harnesses without a template" instead of implying that
+ * every platform harness is authorable. Adding it is a change on three sides at once, so
+ * it fails here first.
+ */
+test('every selectable harness has a template, and deepseek stays a declared gap', () => {
+  const { harnessTemplates } = require('../../packages/shared-core/src/agent/harness-templates.js');
+  const configured = new Set(harnessTemplates().map((template) => template.harness));
+  for (const harness of server.HARNESS_OPTIONS) {
+    assert.ok(configured.has(harness), `${harness} is selectable in the designer but no template configures it`);
+  }
+  assert.equal(server.HARNESS_OPTIONS.includes('deepseek'), false,
+    'the gap is deliberate: promoting deepseek to an option means shipping its template in the same change');
+});
+
+/**
  * The canvas refuses an agent node whose refId is not in its catalog, and it
  * refuses silently — so a platform profile the gateway merged into the tenant
  * but the browser never mirrored is a node that vanishes from the graph with
@@ -294,4 +314,120 @@ test('persona grants are enforced identically on both sides', () => {
       [...(server.allowedCategoriesForPersona(persona) ?? [])],
       `allowedCategoriesForPersona diverged for ${persona}`);
   }
+});
+
+/**
+ * The node normalizer, node-for-node.
+ *
+ * Every other test in this file compares a whole graph, which hides a field one side
+ * trims and the other keeps: the canvas normalizes on load and on each edit, the
+ * gateway normalizes on each `putWorkflow`, so a disagreement is a stored graph that
+ * silently changes shape the first time the two take turns at it. The lane-wide model
+ * family write is the path that exercises this hardest — it stamps `modelFamily` and
+ * clears `model` on every agent node in one save.
+ */
+const NODE_SHAPES = [
+  ['agent, fully populated', {
+    id: 'n1', kind: 'agent', refId: 'planning', name: 'Plan', description: 'Scopes the work.',
+    x: 20, y: 40, backend: 'kagent', harness: 'codex', modelFamily: 'Sarvam-105B', model: 'sarvam-m',
+    taskTier: 'complex', systemPrompt: 'Be brief.', connectors: ['linear'], chat: true,
+    kagentSpec: { modelConfig: { name: 'openrouter-model-config' }, env: [{ name: 'LOG_LEVEL', value: 'debug' }] },
+  }],
+  ['agent, required fields only', { id: 'n2', kind: 'agent', refId: 'build' }],
+  ['agent with a non-member backend, tier and family', {
+    id: 'n3', kind: 'agent', refId: 'qa', backend: 'fly', taskTier: 'trivial', modelFamily: 'Not A Family!', model: '  ',
+  }],
+  ['agent naming a cluster Harness outside the list', {
+    id: 'n4', kind: 'agent', refId: 'build', harness: 'My-Harness-Runner-Image',
+  }],
+  ['agent with a harness too long for a CR name', { id: 'n5', kind: 'agent', refId: 'build', harness: 'h'.repeat(90) }],
+  ['agent carrying a kagentSpec the validator rejects', {
+    id: 'n6', kind: 'agent', refId: 'build', kagentSpec: { modelConfig: { name: 'Not A Name' } },
+  }],
+  ['approval with a comma string of criteria', {
+    id: 'n7', kind: 'approval', name: 'Sign off', reviewCriteria: 'security, speed, security', requiredRole: '   ',
+  }],
+  ['environment without a name', { id: 'n8', kind: 'environment', refId: 'ctx-runner' }],
+  ['gate with one card and a template ref', {
+    id: 'n9', kind: 'gate', gateRef: 'gate-template-v2',
+    gateConfig: { cards: [{ title: 'Quality', items: ['unit', 'e2e', 'lint', 'sca'], threshold: 140, passRate: 91.4 }] },
+  }],
+  ['gate with no cards', { id: 'n10', kind: 'gate', name: 'Decision' }],
+  ['start node with nothing but its kind', { id: 'n11', kind: 'start' }],
+  ['end node carrying a ref it must not keep', { id: 'n12', kind: 'end', name: 'Done', refId: 'ignored' }],
+  ['coordinates that are not numbers', { id: 'n13', kind: 'agent', refId: 'build', x: 'left', y: null }],
+  ['unknown kind', { id: 'n14', kind: 'marker', name: 'Milestone' }],
+  ['name carrying markup', { id: 'n15', kind: 'agent', refId: 'build', name: '<script>alert(1)</script>' }],
+  ['non-object', null],
+  ['array', []],
+];
+
+test('normalizeNode accepts, rejects and reshapes a node identically on both sides', () => {
+  for (const kind of server.WORKFLOW_NODE_KINDS_V2) {
+    assert.ok(NODE_SHAPES.some(([, input]) => input && input.kind === kind),
+      `the fixture table must cover ${kind}, the kind the lane-wide model family write iterates over`);
+  }
+  for (const [label, input] of NODE_SHAPES) {
+    const inCanvas = browser.normalizeNode(structuredClone(input));
+    const inGateway = server.normalizeNode(structuredClone(input));
+    assert.deepEqual(inCanvas, inGateway, `normalizeNode diverged for case "${label}"`);
+  }
+  // Written so a future reader knows the table is not vacuously equal: the reshape is
+  // what is being pinned, not merely that both sides return an object.
+  const agent = browser.normalizeNode(structuredClone(NODE_SHAPES[0][1]));
+  assert.equal(agent.modelFamily, 'sarvam-105b', 'a family is stored as the id, lowercased');
+  assert.deepEqual(agent.connectors, ['linear']);
+  assert.equal(browser.normalizeNode(structuredClone(NODE_SHAPES[10][1])).name, server.NODE_KIND_DEFAULT_NAMES.start);
+});
+
+/**
+ * Two places the canvas is deliberately stricter than the gateway, recorded rather than
+ * harmonised. Both are drops with no error surfaced, so a "fix" that loosens the server,
+ * or a future author who assumes the two are interchangeable, would change what every
+ * graph the designer touches persists — not just what it displays.
+ */
+test('the stricter browser normalizer is intentional, in both directions it differs', () => {
+  const noRef = { id: 'n1', kind: 'agent', name: 'Build', x: 20, y: 20 };
+  assert.equal(browser.normalizeNode(structuredClone(noRef)), null,
+    'the canvas drops an agent with no profile, because it cannot render a card for it');
+  assert.equal(server.normalizeNode(structuredClone(noRef)).refId, null,
+    'the gateway keeps the row with a null ref: a stored graph must survive a save the canvas never round-tripped');
+
+  const secret = { id: 'n2', kind: 'agent', refId: 'build', name: 'runner sk-' + 'a'.repeat(30) };
+  assert.equal(browser.normalizeNode(structuredClone(secret)), null,
+    'the canvas refuses a credential-shaped name, since it is on its way to a CR');
+  assert.ok(server.normalizeNode(structuredClone(secret)),
+    'the model has no secret scanner — that check lives in services/proxy and the CRD publish step');
+});
+
+/**
+ * The Harness page draws its failure loopback as a client-only overlay precisely because
+ * neither side can store it: an edge that closes a cycle is dropped on normalize and
+ * refused by `addEdge`. If that ever stops being true, the overlay becomes a duplicate of
+ * a persisted edge.
+ */
+test('a cycle-closing edge is dropped by the v3 path on both sides', () => {
+  const graph = {
+    id: 'flow-v3', name: 'Loop', schemaVersion: 3,
+    nodes: [
+      { id: 'ideate', kind: 'agent', refId: 'discovery' },
+      { id: 'build', kind: 'agent', refId: 'build' },
+      { id: 'ship', kind: 'agent', refId: 'launch' },
+    ],
+    edges: [
+      { id: 'e1', source: 'ideate', target: 'build' },
+      { id: 'e2', source: 'build', target: 'ship' },
+      { id: 'e3', source: 'ship', target: 'ideate' },
+    ],
+  };
+  const inGateway = server.normalizeWorkflowV3(structuredClone(graph));
+  const inCanvas = browser.normalizeWorkflow(structuredClone(graph));
+  assert.deepEqual(inGateway.edges.map((edge) => edge.id), ['e1', 'e2'], 'the gateway drops the back edge');
+  assert.deepEqual(inCanvas.edges.map((edge) => edge.id), ['e1', 'e2'], 'the canvas drops the same one');
+  assert.equal(inGateway.schemaVersion, server.WORKFLOW_SCHEMA_VERSION_V3);
+  // And the writer the canvas uses refuses it outright, rather than normalizing it away
+  // on a later save: a lane edit should never look accepted and then vanish.
+  const added = browser.addEdge(structuredClone(inCanvas), { id: 'e3', source: 'ship', target: 'ideate' });
+  assert.equal(added.ok, false, 'addEdge must refuse the loopback instead of storing it');
+  assert.deepEqual(added.workflow.edges.map((edge) => edge.id), ['e1', 'e2']);
 });

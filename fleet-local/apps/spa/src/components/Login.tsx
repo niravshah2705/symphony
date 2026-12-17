@@ -1,4 +1,12 @@
-export function Login({ error, onSignIn }: { error?: string; onSignIn: () => void }) {
+export function Login({
+  error,
+  hosted,
+  onSignIn,
+}: {
+  error?: string;
+  hosted?: boolean;
+  onSignIn: () => void;
+}) {
   return (
     <div className="center">
       <div className="card login">
@@ -9,8 +17,9 @@ export function Login({ error, onSignIn }: { error?: string; onSignIn: () => voi
         </button>
         {error ? <p className="error">Control plane unreachable: {error}</p> : null}
         <p className="muted small">
-          Sign-in runs through oauth2-proxy at the edge. Local dev without the edge proxy cannot
-          complete Google login.
+          {hosted
+            ? 'Sign-in opens a Google pop-up. The fleet control plane verifies the ID token itself.'
+            : 'Sign-in runs through oauth2-proxy at the edge. Local dev without the edge proxy cannot complete Google login.'}
         </p>
       </div>
     </div>

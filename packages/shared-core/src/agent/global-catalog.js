@@ -16,7 +16,13 @@ const path = require('node:path');
 const pluginCatalog = require('./registry/plugin-catalog.json');
 const skillCatalog = require('./registry/skill-catalog.json');
 const agentCardTags = require('./registry/agent-card-tags.json');
+const sovereignProviders = require('./registry/sovereign-providers.json');
 const { modelFamilies, modelFamilyProblems } = require('./model-families.js');
+const {
+  harnessTemplates,
+  harnessTemplateProblems,
+  harnessTemplateGaps,
+} = require('./harness-templates.js');
 
 const RUNTIME_CSV = path.join(__dirname, '..', '..', '..', '..', 'go', 'harness', 'runtime-images.csv');
 
@@ -106,6 +112,17 @@ function globalCatalog() {
     modelFamilyProblems: modelFamilyProblems(),
     plugins,
     skills,
+    // The pre-stored harness starting configurations, their parse notes, and the
+    // harnesses the store deliberately does not cover. A page that renders the
+    // templates must render the gaps too, or it implies a completeness it does
+    // not have.
+    harnessTemplates: harnessTemplates(),
+    harnessTemplateProblems: harnessTemplateProblems(),
+    harnessTemplateGaps: harnessTemplateGaps(),
+    // The generated origin projection: which LiteLLM provider keys reach models
+    // from which region. The sovereign filter is derived from this, never
+    // re-spelled in a page.
+    sovereignProviders: sovereignProviders.providers,
     updatedAt: new Date().toISOString(),
   };
 }

@@ -7,7 +7,7 @@
 # ORDER IS LOAD-BEARING: flexprice has no database of its own any more — its
 # values set postgres.external.enabled=true and every pod dials the
 # fleet-postgres this project's s04-s06 created. CI encodes it as
-# needs: [changes, litellm_reconcile] (deploy.yml:1312); by hand, s07 refuses
+# needs: [changes, litellm_reconcile] (deploy.yml:1377); by hand, s07 refuses
 # to proceed if the shared DB is missing.
 #
 # Prereq: s06 (shared-stores/fleet-postgres running).

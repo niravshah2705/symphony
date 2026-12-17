@@ -10,10 +10,12 @@ import {
 } from '@copilotkit/react-core/v2';
 import type { Message, UserMessage } from '@ag-ui/client';
 import { api } from '../../api';
+import { apiUrl, authHeaders, requestCredentials } from '../../transport';
 import type { PendingInterrupt, ThreadMessage } from '../../types';
 import { newUuid } from '../../agui/uuid';
 import { useWorkspaceValue } from '../workspaceContext';
 import { MessageList } from './MessageList';
+import { A2uiSurfaces } from './A2uiSurfaces';
 import { InterruptCard, approvalRequest, askRequest, type Answer } from './InterruptCard';
 import { useCustomEvents } from './useCustomEvents';
 import { Composer } from '../composer/Composer';
@@ -26,9 +28,11 @@ const AUTH_REQUIRED = 'auth-required';
 const RUNTIME_AGENT_ID = 'fleet';
 
 // One path for the provider and for anything outside it that must hit the same
-// mount (the transcribe fetch), so the two can never drift.
+// mount (the transcribe fetch), so the two can never drift. apiUrl() leaves the
+// path relative in dev/kind and makes it absolute against the BFF when this SPA
+// is served as static files from another origin.
 function copilotRuntimeUrl(orgId: string, projectId: string): string {
-  return `/api/copilotkit/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}`;
+  return apiUrl(`/api/copilotkit/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}`);
 }
 
 // The CopilotKit surface for one thread of one project. The subtree is keyed by
@@ -49,10 +53,22 @@ export function FleetChat() {
   return (
     <CopilotKitProvider
       runtimeUrl={copilotRuntimeUrl(org.id, projectId)}
-      credentials="include"
+      credentials={requestCredentials()}
+      // The AG-UI inspector docks itself against the DOCUMENT: it lazy-loads a ~1MB
+      // bundle whose applyDockStyles writes document.body.style.marginLeft and
+      // documentElement.style.overflowX. Inside the platform shell that would shove the
+      // host's own chrome sideways, and nothing in the fleet app uses the inspector.
+      enableInspector={false}
       // The mount reads the model from this header on every request it proxies,
-      // so a run started by an interrupt resume carries the choice too.
-      headers={model ? { 'x-fleet-model': model } : {}}
+      // so a run started by an interrupt resume carries the choice too. A builder
+      // rather than a record because the provider keeps one stable wrapper and
+      // invokes the LATEST prop per request — so this sees both a model switch
+      // and a rotated token. It must never throw: a rejecting header source
+      // aborts the request with header_resolution_failed.
+      headers={async () => ({
+        ...(model ? { 'x-fleet-model': model } : {}),
+        ...(await authHeaders()),
+      })}
     >
       <CopilotChatConfigurationProvider agentId={RUNTIME_AGENT_ID} threadId={threadId} hasExplicitThreadId>
         <ChatSurface key={`${org.id}:${projectId}:${threadId}`} />
@@ -97,6 +113,9 @@ function ChatSurface() {
   const { queue, enqueue, takeNext, restore } = usePromptQueue();
   const { allowQueue, toggle: toggleAllowQueue } = useAllowQueue();
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+  // Surface cards answered on this mount, keyed by tool-call id: an unanswered
+  // card holds the decision, so the parked-turn collapse stands down for it.
+  const [answeredSurfaces, setAnsweredSurfaces] = useState<Record<string, boolean>>({});
 
   // Resume: a thread opened after its stream closed gets its transcript back,
   // rebuilt from kagent's task journal (the run endpoint keeps no copy), plus
@@ -158,7 +177,11 @@ function ChatSurface() {
         if (messages.length === 0 && seed.current) agent.setMessages(seed.current);
       },
       onRunFinalized: () => ws.refreshSessions(),
-      onRunErrorEvent: ({ event }) => setErrorText(event.message || 'The run failed.'),
+      // The code is what separates the two kinds of failure a person can act on: a conflict means
+      // the session still holds a turn (cancel it, then send), anything else is the run's own
+      // error. The message alone reads the same either way.
+      onRunErrorEvent: ({ event }) =>
+        setErrorText([event.message || 'The run failed.', event.code ? `(code: ${event.code})` : ''].filter(Boolean).join(' ')),
     });
     return () => sub.unsubscribe();
   }, [agent, isReady, ws]);
@@ -231,6 +254,24 @@ function ChatSurface() {
     }
   }
 
+  // A resume that the runtime refuses — an expired pause, a session still holding the previous
+  // turn — leaves the task parked. Swallowing that rejection would drop the only card that can
+  // answer it, so the failure goes to the error line and the card comes back from the server's
+  // own pending read, answerable again.
+  async function anchorAfter(outcome: Promise<unknown>) {
+    try {
+      await outcome;
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+      try {
+        const pending = await api.pendingInterrupt(ws.org.id, ws.projectId, ws.threadId);
+        setRestored(pending.interrupt);
+      } catch {
+        /* the pending read is the retry path, not the failure being reported */
+      }
+    }
+  }
+
   const liveInterrupt = useInterrupt({
     agentId: RUNTIME_AGENT_ID,
     renderInChat: false,
@@ -242,15 +283,17 @@ function ChatSurface() {
           question={target?.message ?? 'The agent is waiting for your answer to continue.'}
           ask={askRequest(hitlOf(target?.metadata))}
           approval={approvalRequest(hitlOf(target?.metadata))}
+          interruptId={target?.id}
+          expiresAt={target?.expiresAt}
           onAnswer={(answer) => {
             // The resume payload is what the BFF reads; the local bubble only
             // keeps the answer visible in the transcript.
             agent.addMessage({ id: newUuid(), role: 'user', content: answer.text });
             setRestored(null);
-            void resolve(answer.payload);
+            void anchorAfter(resolve(answer.payload));
           }}
           onCancel={() => {
-            void cancel();
+            void anchorAfter(cancel());
           }}
         />
       );
@@ -279,6 +322,7 @@ function ChatSurface() {
   });
 
   const modelOption = ws.models.find((m) => m.id === ws.model);
+  const openSurface = store.a2ui.some((entry) => !answeredSurfaces[entry.toolCallId]);
   // A live interrupt wins over a restored one: after an answer resumes the run,
   // the journal read is stale and the hook is the fresh source.
   const interruptSlot =
@@ -289,6 +333,8 @@ function ChatSurface() {
         question={restored.message ?? 'The agent is waiting for your answer to continue.'}
         ask={askRequest(restored.metadata?.hitl)}
         approval={approvalRequest(restored.metadata?.hitl)}
+        interruptId={restored.id}
+        expiresAt={restored.expiresAt}
         onAnswer={(answer) => {
           void answerRestored(answer);
         }}
@@ -309,6 +355,14 @@ function ChatSurface() {
         agentLabel={modelOption?.label ?? ws.model}
         queue={<QueueStrip running={running} startedAt={runStartedAt} queued={queue} />}
         interrupts={interruptSlot}
+        a2ui={
+          <A2uiSurfaces
+            store={store}
+            onAction={submit}
+            onAnswered={(toolCallId) => setAnsweredSurfaces((prev) => (prev[toolCallId] ? prev : { ...prev, [toolCallId]: true }))}
+          />
+        }
+        surfaceOpen={openSurface}
       />
       <Composer
         disabled={!isReady || seeding}

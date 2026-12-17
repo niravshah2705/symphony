@@ -91,7 +91,15 @@ export function buildActorCards(payload = {}, { canAct = true } = {}) {
     || !payload.status || payload.status.connected === false;
 
   const buckets = { running: [], paused: [], attention: [] };
-  for (const actor of actors) buckets[bucketFor(actor)].push(card(actor, attentionReason(payload, actor), canAct));
+  // Actors, not cards. `counts` below reports what the grid renders, and an outage
+  // adds a card that is not an actor — so a screen that answers "how many of MY runs
+  // need me" reads this instead of the bucket lengths.
+  const actorCounts = { running: 0, paused: 0, attention: 0 };
+  for (const actor of actors) {
+    const bucket = bucketFor(actor);
+    buckets[bucket].push(card(actor, attentionReason(payload, actor), canAct));
+    actorCounts[bucket] += 1;
+  }
 
   // A plane that is not answering has no trustworthy actor list, and an empty grid
   // next to a spinner that is really an outage reads as "idle". So the outage is one
@@ -106,6 +114,13 @@ export function buildActorCards(payload = {}, { canAct = true } = {}) {
       running: buckets.running.length,
       paused: buckets.paused.length,
       attention: buckets.attention.length,
+      total: actors.length,
+    },
+    actorCounts: {
+      running: actorCounts.running,
+      paused: actorCounts.paused,
+      attention: actorCounts.attention,
+      actionOrPaused: actorCounts.attention + actorCounts.paused,
       total: actors.length,
     },
     atespace: payload.atespace || '',

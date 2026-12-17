@@ -844,4 +844,17 @@ test('the credential namespace policy has one vocabulary across the code and the
   assert.ok(policyNs, 'buildCredentialProviderPolicy no longer defaults its namespace inline');
   assert.equal(policyNs[1], jsNs[1],
     'the credential-policy default and the Secret-sync default name different namespaces');
+
+  // The gate's SECOND reader: on GKE the control plane reads and writes the ConfigMap that
+  // substrate-runner.js names, because the substrate install there is not a Helm release. The
+  // two constants travel together — rename one side and the BFF's probe reports a provisioned
+  // tenant as ungated, which reads as a broken install rather than a renamed key.
+  const cmName = /const CREDENTIAL_NAMESPACE_POLICY_CONFIGMAP = '([^']+)'/;
+  const cmKey = /const CREDENTIAL_NAMESPACE_POLICY_KEY = '([^']+)'/;
+  assert.ok(cmName.test(policyClient), 'substratePolicy.ts no longer names the gate ConfigMap by constant');
+  assert.ok(cmKey.test(policyClient), 'substratePolicy.ts no longer names the gate ConfigMap key by constant');
+  assert.equal(cmName.exec(policyClient)[1], cmName.exec(runner)[1],
+    'the control plane reads a credential-provider ConfigMap the deployed provider does not mount');
+  assert.equal(cmKey.exec(policyClient)[1], cmKey.exec(runner)[1],
+    'the control plane writes a key the provider never passes as --namespace-policy-file');
 });

@@ -18,6 +18,8 @@ export interface FakeCluster {
   applied: string[];
   /** The values document of each `helm upgrade --install -f <file>`, in order. */
   upgrades: Record<string, unknown>[];
+  /** Each `kubectl patch --patch-file <file>` as `patch <kind> <name> <body>`, in order. */
+  patches: string[];
 }
 
 export async function withFakeCluster(
@@ -52,6 +54,17 @@ export async function withFakeCluster(
     // One manifest per line: applyManifest sends a single JSON object with no trailing
     // newline, so the log would otherwise concatenate every apply into one unparsable line.
     `  apply) cat >> '${probe}.apply'; printf '\\n' >> '${probe}.apply';;`,
+    // One line per patch: `patch <kind> <name> <body>`. src/clients/k8s.ts sends a merge
+    // patch through --patch-file, and the body it builds is single-line JSON, so a line per
+    // call survives the read back below.
+    '  patch)',
+    '    prev=""',
+    '    body=""',
+    '    for a in "$@"; do',
+    '      if [ "$prev" = "--patch-file" ]; then body="$(cat "$a")"; fi',
+    '      prev="$a"',
+    '    done',
+    `    printf 'patch %s %s %s\\n' "$2" "$3" "$body" >> '${probe}.patch';;`,
     'esac',
     'exit 0',
   ].join('\n');
@@ -99,5 +112,6 @@ export async function withFakeCluster(
     commands: lines(`${probe}.cmd`),
     applied: lines(`${probe}.apply`),
     upgrades: lines(`${probe}.upgrades`).map((line) => JSON.parse(line) as Record<string, unknown>),
+    patches: lines(`${probe}.patch`),
   };
 }

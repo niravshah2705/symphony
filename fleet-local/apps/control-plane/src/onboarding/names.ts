@@ -18,12 +18,20 @@ import { isLiteLlmOpenRouterAlias } from '@fleet-local/shared';
 //              shared, so no disambiguation token is needed and every name is clean.
 //
 // shared is the only mode where onboarding provisions nothing cluster-wide: the
-// namespace, pool, service account and the substrate credential gate for that
-// namespace come from scripts/setup/s07b-shared-tenant.sh and outlive every tenant.
+// namespace, pool and service account for that namespace come from cluster setup —
+// fleet-local/scripts/setup/s07b-shared-tenant.sh on kind,
+// deploy/gcp/terraform-substrate-gke/shared_tenant.tf on GKE — and outlive every tenant.
 
 export type TenantMode = 'legacy' | 'shared' | 'dedicated';
 
 export const SHARED_NAMESPACE = 'tenant-common';
+// The pool and service account a shared-mode org runs on. Named here rather than inline
+// because cluster setup owns them: scripts/setup/s07b-shared-tenant.sh on fleet-local,
+// deploy/gcp/terraform-substrate-gke/shared_tenant.tf on GKE, and onboarding only ever reads
+// them. Three spellings of one name, no compile-time link — which is what
+// deploy/gcp/shared-tenant-infra.test.js exists to hold together.
+export const SHARED_WORKER_POOL = 'pool-common';
+export const SHARED_SERVICE_ACCOUNT = 'sa-common';
 export const litellmSecretKey = 'key';
 // One LiteLLM virtual key per (project, harness runtime). The key metadata carries
 // fleet_harness, which the billing identity resolver (deploy/litellm/fleet_identity.py)
@@ -130,8 +138,8 @@ export function resolveNaming(input: OrgNamingInput): TenantNaming {
             namespace: sharedNs,
             release: `kagent-${token}`,
             secret: `secrets-litellm-${token}`,
-            workerPool: 'pool-common',
-            serviceAccount: 'sa-common',
+            workerPool: SHARED_WORKER_POOL,
+            serviceAccount: SHARED_SERVICE_ACCOUNT,
             tenantId: orgId,
             namePrefix: '',
             nameSuffix: `-${token}`,
@@ -222,8 +230,23 @@ export function agentModel(baseName: string): string | undefined {
 
 // LiteLLM model list for teams/keys: the catalog verbatim plus the OpenRouter
 // passthrough wildcard, so new openrouter/<author>/<model> ids need no re-mint.
-export function litellmModelList(catalog: readonly { model: string }[]): string[] {
-  return [...new Set([...catalog.map((m) => m.model), 'openrouter/*'])];
+//
+// A catalog row carrying the decision hook also grants the Laya alias, because that row is the
+// only reason `laya-decision` exists in the proxy's model_list (deploy/litellm/values-base.yaml)
+// and a key that cannot name it would force the decision leg to dial Laya's in-cluster URL —
+// past the metering, the budget and the trace, which is the thing keeping it behind the gateway
+// is for. The constant is spelled here rather than imported from tenant-values.ts because this
+// module is the one the fix scripts and the key minter both read.
+export const LITELLM_LAYA_MODEL = 'laya-decision';
+
+export function litellmModelList(catalog: readonly { model: string; decisionHook?: boolean }[]): string[] {
+  return [
+    ...new Set([
+      ...catalog.map((m) => m.model),
+      ...(catalog.some((m) => m.decisionHook === true) ? [LITELLM_LAYA_MODEL] : []),
+      'openrouter/*',
+    ]),
+  ];
 }
 
 // --- per-tenant OpenRouter credentials, named by the org's uuid ---

@@ -21,13 +21,36 @@ const path = require('node:path');
 const REGISTRY_FILE = path.join(__dirname, 'registry', 'model-families.json');
 // A family id becomes a label in a CR and a key in the UI, so it stays a DNS label.
 const FAMILY_NAME = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+// LiteLLM provider keys are not DNS labels — vertex_ai, bedrock_mantle,
+// github_copilot and friends carry underscores — so the registry's
+// litellmProviders list needs its own shape.
+const LITELLM_PROVIDER_NAME = /^[a-z0-9]([-_a-z0-9]*[a-z0-9])?$/;
 const DEFAULT_ICON = 'byom';
 const LABEL_MAX = 80;
 const ICON_MAX = 32;
+const SOVEREIGN_LABEL_MAX = 16;
+// The data-residency origins an operator filters a family on. A family whose
+// models have no single origin (byok) carries none.
+const SOVEREIGN_REGIONS = Object.freeze(['usa', 'eu', 'china', 'india']);
 
 function cleanName(value) {
   const text = String(value == null ? '' : value).trim().toLowerCase();
   return FAMILY_NAME.test(text) && text.length <= 63 ? text : '';
+}
+
+function cleanLitellmProvider(value) {
+  const text = String(value == null ? '' : value).trim().toLowerCase();
+  return LITELLM_PROVIDER_NAME.test(text) && text.length <= 63 ? text : '';
+}
+
+/**
+ * A family's data-residency origin, or '' when the value names no region we
+ * know. Deliberately lossy rather than strict: a hand-edit that misspells a
+ * region earns a problem entry, not a gateway that refuses to boot.
+ */
+function normalizeSovereign(value) {
+  const text = String(value == null ? '' : value).trim().toLowerCase().slice(0, SOVEREIGN_LABEL_MAX);
+  return SOVEREIGN_REGIONS.includes(text) ? text : '';
 }
 
 function normalizeRecord(raw, index, problems, seen) {
@@ -53,10 +76,36 @@ function normalizeRecord(raw, index, problems, seen) {
     }
     if (!providers.includes(name)) providers.push(name);
   }
+  const litellmProviders = [];
+  for (const provider of Array.isArray(record.litellmProviders) ? record.litellmProviders : []) {
+    const name = cleanLitellmProvider(provider);
+    if (!name) {
+      problems.push(`family "${id}": litellmProviders entry ${JSON.stringify(provider)} is not a LiteLLM provider key — dropped`);
+      continue;
+    }
+    if (!litellmProviders.includes(name)) litellmProviders.push(name);
+  }
+  // Absent is the meaningful case (byok has no single origin) and must stay
+  // silent, so only a value that is present but unrecognised is a problem.
+  let sovereign = '';
+  if (String(record.sovereign == null ? '' : record.sovereign).trim() !== '') {
+    sovereign = normalizeSovereign(record.sovereign);
+    if (!sovereign) {
+      problems.push(`family "${id}": sovereign ${JSON.stringify(record.sovereign)} is not one of ${SOVEREIGN_REGIONS.join(' | ')} — dropped`);
+    }
+  }
   const order = Number.isFinite(Number(record.order)) ? Number(record.order) : (index + 1) * 10;
-  return { id, label, icon, providers, order, enabled: record.enabled !== false };
+  return {
+    id,
+    label,
+    icon,
+    providers,
+    litellmProviders,
+    sovereign: sovereign || null,
+    order,
+    enabled: record.enabled !== false,
+  };
 }
-
 function normalize(source) {
   const problems = [];
   if (!source || typeof source !== 'object' || !Array.isArray(source.families)) {
@@ -123,14 +172,27 @@ function familyForProvider(provider) {
   return modelFamilies().find((family) => family.providers.includes(name)) || null;
 }
 
+/** The data-residency origin a family declares, or '' when it declares none. */
+function sovereignForFamily(families, id) {
+  const name = String(id == null ? '' : id).trim().toLowerCase();
+  if (!name) return '';
+  const family = (Array.isArray(families) ? families : []).find((row) => row.id === name);
+  return family ? family.sovereign || '' : '';
+}
+
 module.exports = {
   REGISTRY_FILE,
   FAMILY_NAME,
+  LITELLM_PROVIDER_NAME,
+  SOVEREIGN_REGIONS,
+  SOVEREIGN_LABEL_MAX,
   load,
   normalize,
+  normalizeSovereign,
   modelFamilies,
   modelFamilyProblems,
   normalizeModelFamily,
   isKnownModelFamily,
   familyForProvider,
+  sovereignForFamily,
 };

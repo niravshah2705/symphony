@@ -88,19 +88,21 @@ variable "static_ip_name" {
 
 variable "image_repository" {
   type = string
-  # CI already builds and pushes this image
-  # (.github/workflows/deploy.yml:258 — `push fleet-bff fleet-bff
-  # fleet-local/deploy/bff/Dockerfile fleet-local`), into the `ai-fleet`
-  # Artifact Registry repository, tagged with the full commit SHA.
+  # CI already builds and pushes this image — the `fleet_reconcile` job's
+  # "Build + push the fleet-bff image" step in .github/workflows/deploy.yml, which
+  # builds `fleet-local/deploy/bff/Dockerfile` from the `fleet-local` context into
+  # the `ai-fleet` Artifact Registry repository, tagged with the full commit SHA.
+  # Cited by job and step rather than by line: the workflow above it moves on every
+  # unrelated edit, and a stale line number here is a claim nobody checks.
   description = "Artifact Registry repository holding the fleet-bff image, without the package, tag or digest — image_name supplies the package."
   default     = ""
 }
 
 variable "artifact_repo" {
   type = string
-  # Read, never created: CI creates it on first push
-  # (.github/workflows/deploy.yml:357-359). Named here only so iam.tf can grant
-  # the node pool's service account read on it.
+  # Read, never created: the same job creates it on first push (its build step
+  # describes-then-creates the repository before `docker push`). Named here only so
+  # iam.tf can grant the node pool's service account read on it.
   description = "Artifact Registry repository CI pushes fleet-bff into."
   default     = "ai-fleet"
 }
@@ -188,7 +190,7 @@ variable "flexprice_environment_id" {
   # The kind ConfigMap carries a placeholder that fleet-local/scripts/
   # seed-flexprice.sh patches per database. On GKE the real value is the CI
   # variable FLEXPRICE_ENVIRONMENT_ID that the platform root threads
-  # (.github/workflows/deploy.yml:671). NOT the litellm-fleet-secrets blob: it
+  # (.github/workflows/deploy.yml:736). NOT the litellm-fleet-secrets blob: it
   # holds the all-zeros placeholder, so reading it there yields a shape that
   # validates and bills into nothing.
   description = "FlexPrice environment UUID this stack bills into."

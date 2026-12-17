@@ -16,6 +16,44 @@ data "google_container_cluster" "substrate" {
   name     = var.cluster_name
 }
 
+# Configured from the cluster's own facts, never from the ambient kubeconfig. The
+# kubeconfig fallback is what made this root laptop-only: `versions.tf` requires the
+# kubernetes, helm and kubectl providers but nothing here configured them, so `kubectl`
+# worked in CI (it reads the kubeconfig) while terraform's providers did not — a GKE
+# kubeconfig mints its credential through an exec plugin, which the v2 kubernetes
+# provider cannot run, so it resolved no host and dialed its own default. Observed
+# 2026-12-10 on the first `kagent_reconcile` to reach an apply:
+# `Get "http://localhost/api/v1/namespaces/kagent": dial tcp [::1]:80: connect:
+# connection refused` on `kubernetes_namespace_v1.kagent[0]`, the root's first resource,
+# in a job that had just listed those same nodes with kubectl. Same construction as
+# ../terraform-flexprice/main.tf:57-77: the applying identity's own access token, so
+# every object here is created by whoever ran the apply.
+#
+# A disabled plan is safe: an empty `cluster_host` would be an unusable provider, and
+# every object in this root is gated on `var.kagent_enabled` (namespaces.tf:28,
+# helm.tf:15,45, stores.tf:22,46, secrets.tf:40) — so with the flag off nothing reaches
+# the providers at all, which is the case ../terraform-velero/main.tf relies on too.
+provider "kubernetes" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+}
+
+provider "helm" {
+  kubernetes {
+    host                   = local.cluster_host
+    token                  = local.cluster_token
+    cluster_ca_certificate = local.cluster_ca
+  }
+}
+
+provider "kubectl" {
+  host                   = local.cluster_host
+  token                  = local.cluster_token
+  cluster_ca_certificate = local.cluster_ca
+  load_config_file       = false
+}
+
 locals {
   cluster_host  = var.kagent_enabled ? "https://${data.google_container_cluster.substrate[0].endpoint}" : ""
   cluster_ca    = var.kagent_enabled ? base64decode(data.google_container_cluster.substrate[0].master_auth[0].cluster_ca_certificate) : ""
@@ -134,20 +172,29 @@ locals {
   #
   # psql idioms matter here, so they are noted: `:'NAME'` emits the value as a
   # properly quoted SQL literal, and `%I`/`%L` quote identifiers and literals inside
-  # format(). A statement is only executed when `\gexec` receives a row, which is how
-  # CREATE stays idempotent without a DO block (DO bodies cannot reference psql
-  # variables). Nothing interpolates a credential into shell text, so the value never
+  # format(). A statement is only executed when `\gexec` receives a row — ONE ROW, ONE
+  # STATEMENT, which is why the existence guards below read `WHERE NOT EXISTS (...)` with
+  # no `FROM`: `SELECT ... FROM pg_roles WHERE NOT EXISTS (...)` is true for every role in
+  # the catalog — 17 identical rows against the live store's 17 roles on 2026-12-10,
+  # where the fixed form returns 1 — so it hands `\gexec` the same `CREATE ROLE` once
+  # per role. The first wins and the rest die on `role "…" already exists`, which under
+  # `ON_ERROR_STOP` is a failed pod. Measured on the first cloud install 2026-12-10: four
+  # `Error` pods before the Job's fifth attempt converged (the retries only pass because
+  # each failure leaves its
+  # roles behind for the next `NOT EXISTS` to skip). Idempotent by accident is not
+  # idempotent. CREATE stays a no-op without a DO block, which cannot reference psql
+  # variables anyway. Nothing interpolates a credential into shell text, so the value never
   # appears in the pod spec, in `kubectl get job -o yaml`, or in the Job name.
   db_init_sql = join("\n", [
     "\\set ON_ERROR_STOP on",
     "-- 1. the two NOLOGIN roles the controller assumes after connecting",
-    "SELECT format('CREATE ROLE %I', :'owner_role') FROM pg_roles WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner_role') \\gexec",
-    "SELECT format('CREATE ROLE %I', :'readwrite_role') FROM pg_roles WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'readwrite_role') \\gexec",
+    "SELECT format('CREATE ROLE %I', :'owner_role') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner_role') \\gexec",
+    "SELECT format('CREATE ROLE %I', :'readwrite_role') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'readwrite_role') \\gexec",
     "-- 2. the two LOGIN users, each allowed to assume exactly one role. Repeating the",
     "--    ALTER is what makes a rotated password in the container take effect on the",
     "--    next reconcile without a manual GRANT.",
-    "SELECT format('CREATE ROLE %I LOGIN', :'owner_user') FROM pg_roles WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner_user') \\gexec",
-    "SELECT format('CREATE ROLE %I LOGIN', :'readwrite_user') FROM pg_roles WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'readwrite_user') \\gexec",
+    "SELECT format('CREATE ROLE %I LOGIN', :'owner_user') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner_user') \\gexec",
+    "SELECT format('CREATE ROLE %I LOGIN', :'readwrite_user') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'readwrite_user') \\gexec",
     "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'owner_user', :'owner_password') \\gexec",
     "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'readwrite_user', :'readwrite_password') \\gexec",
     "SELECT format('GRANT %I TO %I', :'owner_role', :'owner_user') \\gexec",

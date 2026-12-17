@@ -114,6 +114,30 @@ body[data-route='workflows'] #view {
   text-overflow: ellipsis;
 }
 .workflow-toolbar-group:last-child { padding-inline-end: 0; border-inline-end: 0; }
+
+/* The lane-wide model family control. The label names the scope rather than the field,
+   because the inspector offers the same served list for one node at a time: an unlabeled
+   select beside the graph switcher reads as a third filter on it. */
+.workflow-family-group label {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.workflow-family-group select:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+  background: var(--panel-sunken);
+  color: var(--muted);
+}
+
+/* The note that follows a lane-wide family write. Only the colour differs from the
+   header's other paragraph: what was taken away (each step's model) is a caution, not an
+   error, and the size and measure are already the ones this column reads at. */
+.workflow-family-note { color: color-mix(in srgb, var(--amber) 78%, var(--text)); }
 .workflow-page :is(button, .btn) { min-height: 32px; }
 .workflow-toolbar :is(button, .btn) {
   display: inline-flex;

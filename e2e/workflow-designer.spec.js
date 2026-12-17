@@ -926,6 +926,83 @@ test('an agent node binds to a runtime and its harness environment survives the 
   await expect(page.locator('.workflow-node').filter({ hasText: 'DevOps readiness' })).toContainText('Anthropic Claude');
 });
 
+// The canvas renderer moved to public/js/workflow-canvas.mjs, and the suite above
+// reaches it only through selection and the inspector. These are the gestures that
+// live in the renderer itself — drag, zoom, palette drop — plus the one bug the
+// extraction fixed: a pill that asked icon() for a brand name got the `info`
+// circle, because brands live in BRAND_ICON_PATHS.
+test('the canvas drags, zooms, takes a palette drop, and puts a brand glyph on a brand pill', async ({ page }) => {
+  const recording = await installDesignerStubs(page, { globals: [FULL_LIFECYCLE_LANE()] });
+  await openDesigner(page);
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Independent operations · example' });
+
+  const node = page.locator('.workflow-node[data-node-id="io-devops"]');
+  await expect(node).toHaveCount(1);
+  const before = await node.evaluate((element) => ({ left: parseFloat(element.style.left), top: parseFloat(element.style.top) }));
+  const header = node.locator('.workflow-node-header');
+  const box = await header.boundingBox();
+  await page.mouse.move(box.x + 40, box.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 240, box.y + 132, { steps: 6 });
+  await page.mouse.up();
+  // The gesture is divided by the seeded viewport zoom, so the assertion is the
+  // invariant rather than a computed pixel: the card moved right and down, and it
+  // landed on a grid multiple even though its seeded position was not one.
+  const after = await node.evaluate((element) => ({ left: parseFloat(element.style.left), top: parseFloat(element.style.top) }));
+  const dx = after.left - before.left;
+  const dy = after.top - before.top;
+  expect(dx, 'a drag must move the card right').toBeGreaterThan(0);
+  expect(dy, 'a drag must move the card down').toBeGreaterThan(0);
+  expect(after.left % 20, 'the drag snaps to the grid').toBe(0);
+  expect(after.top % 20, 'the drag snaps to the grid').toBe(0);
+  await pressSave(page);
+  const movedNode = () => (recording.store.graphs(PRIMARY_ORG.id)
+    .flatMap((graph) => graph.nodes || []).find((item) => item.id === 'io-devops') || {});
+  await expect.poll(() => [movedNode().x - before.left, movedNode().y - before.top]).toEqual([dx, dy]);
+
+  // Zoom is a viewport write, so the toolbar read-out and the painted scale must
+  // agree: the stage is what an operator sees, and a stale output would read as working.
+  const zoomOutput = page.locator('.workflow-zoom-output');
+  const initialZoom = Number.parseFloat(await zoomOutput.textContent()) / 100;
+  const nextZoom = Math.max(0.3, Math.round((initialZoom - 0.1) * 100) / 100);
+  await page.getByRole('button', { name: 'Zoom out' }).click();
+  await expect(zoomOutput).toHaveText(`${Math.round(nextZoom * 100)}%`);
+  await expect(page.locator('.workflow-canvas')).toHaveCSS('transform', `matrix(${nextZoom}, 0, 0, ${nextZoom}, 0, 0)`);
+  await page.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(zoomOutput).toHaveText(`${Math.round(initialZoom * 100)}%`);
+
+  // The HTML5 drop is a separate path from the palette's Add button: it converts
+  // client coordinates through the zoom into a stage position and asks the page to
+  // add that kind. Chrome cannot drive a native drag from `mouse`, so the events
+  // are dispatched with a real DataTransfer.
+  const gatesBefore = await page.locator('.workflow-node--gate').count();
+  await page.evaluate(() => {
+    const transfer = new DataTransfer();
+    transfer.setData('application/x-ai-fleet-workflow-node', JSON.stringify({ kind: 'gate', refId: '' }));
+    const row = document.querySelector('.workflow-palette-item[data-palette-kind="gate"]');
+    row.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+    const viewport = document.querySelector('.workflow-canvas-viewport');
+    const rect = viewport.getBoundingClientRect();
+    viewport.dispatchEvent(new DragEvent('drop', {
+      bubbles: true, dataTransfer: transfer, clientX: rect.left + 400, clientY: rect.top + 300,
+    }));
+  });
+  await expect(page.locator('.workflow-node--gate')).toHaveCount(gatesBefore + 1);
+
+  // A brand family carries its brand glyph. `bedrock` and `vertexai` in the same
+  // catalog name line icons, and those must keep them rather than the `byom`
+  // fallback brandIcon() would hand out — so the rule is per name, not per call.
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Full lifecycle - Ideation to Deploy · platform' });
+  const anthropicPill = page.locator('.workflow-node-pill').filter({ hasText: 'Anthropic Claude' }).first();
+  await expect(anthropicPill.locator('svg.brand-icon')).toHaveCount(1);
+  await expect(anthropicPill.locator('svg.icon')).toHaveCount(0);
+  const pillSvg = page.locator('.workflow-node-pill svg');
+  const infoCircles = await pillSvg.evaluateAll((nodes) => nodes.filter((svg) => svg.innerHTML.includes('11v5')).length);
+  expect(infoCircles, 'no pill may fall back to the info circle, which is what every family pill used to render').toBe(0);
+});
+
 test('a model catalog that cannot be read says so and retries on demand', async ({ page }) => {
   const recording = await installDesignerStubs(page);
   // Registered after the stubs, so this handler wins for the catalog URL: the
@@ -965,6 +1042,76 @@ test('a model catalog that cannot be read says so and retries on demand', async 
   expect(recording.apiMutations, 'recovering from a refused read writes nothing').toEqual([]);
 });
 
+/**
+ * The lane-wide model family control: the designer's first write that touches every
+ * agent step at once. What has to hold is the shape of the write, not that a write
+ * happened — a family stamped onto a gate or an environment row is dead data that still
+ * moves `nodeFingerprint` and re-applies every Agent, and a step left on a model from the
+ * family the lane just came from is an Agent CR that pins a model outside its family.
+ */
+test('one model family write retunes every agent step and leaves the rest of the lane alone', async ({ page }) => {
+  const recording = await installDesignerStubs(page, { globals: [FULL_LIFECYCLE_LANE()] });
+  await openDesigner(page);
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Environment release · example' });
+
+  const family = page.locator('#lane-model-family');
+  await expect(family).toBeEnabled();
+  // The same served vocabulary as the inspector's per-node field, including the
+  // `enabled: false` family staying off the list.
+  await expect(family.locator('option')).toHaveText([
+    'Set every step’s model family…', 'Anthropic Claude', 'Bring your own model', 'AWS Bedrock',
+  ]);
+  await expect(family).toHaveAttribute('title', 'Set the model family of all 6 agent steps in this lane.');
+
+  await family.selectOption('byok');
+  await pressSave(page);
+  await expect.poll(() => (recording.store.graphs(PRIMARY_ORG.id)
+    .find((graph) => graph.id === 'seed-environment-release') || {}).updatedAt).toBeTruthy();
+
+  const lane = () => recording.store.graphs(PRIMARY_ORG.id).find((graph) => graph.id === 'seed-environment-release');
+  const agents = () => lane().nodes.filter((node) => node.kind === 'agent');
+  expect(agents().map((node) => node.id), 'the write reaches every agent step, not the one under the cursor')
+    .toEqual(['er-intake', 'er-build', 'er-test', 'er-security', 'er-deploy', 'er-observe']);
+  for (const node of agents()) {
+    expect([node.id, node.modelFamily, node.model]).toEqual([node.id, 'byok', '']);
+  }
+  // The three execution contexts and the human gate: `normalizeNode` ignores a family on a
+  // non-agent node, so writing one would be data no renderer reads that still dirties the
+  // fingerprint and re-applies every Agent on the next materialize.
+  const others = lane().nodes.filter((node) => node.kind !== 'agent');
+  expect(others.map((node) => node.id)).toEqual(['er-dev', 'er-beta', 'er-approval', 'er-prod']);
+  for (const node of others) expect([node.id, node.modelFamily]).toEqual([node.id, undefined]);
+
+  // The canvas says what the graph now holds, and the note says what was taken away.
+  await expect(page.locator('.workflow-node-pill').filter({ hasText: 'Bring your own model' })).toHaveCount(6);
+  const note = page.locator('.workflow-family-note');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText('6 agent steps now on Bring your own model');
+  await expect(note).toContainText('model was cleared');
+  await expect(family, 'the control is an action, not lane state: a lane may hold mixed families').toHaveValue('');
+
+  // The write is the tenant's, not this tab's: a clean reload keeps the families and drops
+  // the note, which only ever explained what the previous save took away.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.workflow-page')).toBeVisible();
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Environment release · example' });
+  await expect(page.locator('.workflow-node-pill').filter({ hasText: 'Bring your own model' })).toHaveCount(6);
+  await expect(note).toBeHidden();
+
+  // The platform lane is the locked case: the same graph shape, refusing. `flush` skips
+  // a locked graph and the gateway answers `workflow_locked`, so there is nothing here
+  // for the page to do beyond not offering the write.
+  const writesBefore = recording.apiMutations.length;
+  await page.getByRole('combobox', { name: 'Active workflow' })
+    .selectOption({ label: 'Full lifecycle - Ideation to Deploy · platform' });
+  await expect(family).toBeDisabled();
+  await expect(family).toHaveAttribute('title', /^Platform workflow: shared by every project/);
+  await expect(note).toBeHidden();
+  expect(recording.apiMutations.slice(writesBefore), 'a read of a locked lane writes nothing').toEqual([]);
+});
+
 test('organization members read the shared workflows and cannot change them for anyone', async ({ page }) => {
   const memberOrg = { ...PRIMARY_ORG, role: 'MEMBER' };
   const recording = await installDesignerStubs(page, { organizations: [memberOrg] });
@@ -979,6 +1126,10 @@ test('organization members read the shared workflows and cannot change them for 
   await expect(page.getByRole('button', { name: 'New custom agent', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'New context', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Add Requirements Agent to workflow' })).toBeDisabled();
+  // The lane-wide model family control opens a write path onto every agent step at once,
+  // so it obeys the same rule as the rest of the chrome: a member cannot retune the lane.
+  await expect(page.locator('#lane-model-family')).toBeDisabled();
+  await expect(page.locator('#lane-model-family')).toHaveAttribute('title', 'Read-only organization view. An organization admin can edit these workflows.');
 
   await selectCanvasNode(page, 'Change intake');
   const inspector = page.getByRole('complementary', { name: 'Workflow inspector' });
@@ -1523,6 +1674,10 @@ test('the locked default project refuses every edit, on its own graphs too', asy
     .selectOption({ label: 'Independent operations · example · read-only' });
   await expect(page.locator('.workflow-page')).toHaveAttribute('data-editable', 'false');
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  // The lane-wide model family control obeys the project lock rather than the graph's own
+  // `locked` flag, because `sync.isLocked` folds the project into every answer.
+  await expect(page.locator('#lane-model-family')).toBeDisabled();
+  await expect(page.locator('#lane-model-family')).toHaveAttribute('title', /^This project runs the locked platform workflow/);
 
   expectWorkflowReadsOnly(recording);
 });

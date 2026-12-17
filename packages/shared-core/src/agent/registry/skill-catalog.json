@@ -24,7 +24,7 @@
         "skillPath": "skills/security-audit",
         "entryFile": "SKILL.md",
         "excludes": ["*.test.cjs"],
-        "digest": "sha256:41e659b82a9cd54f5539794dcebd8c7a231280f5f3665c9db58e44b5e6245b1b",
+        "digest": "sha256:5c4cb50fe7a36b8cf9e46c36734b57c891ba625adf6a401fdeffc920d1a21260",
         "manifests": {
           "codex": "deploy/kagent/skills/security-audit/security-audit-codex.yaml",
           "claude": "deploy/kagent/skills/security-audit/security-audit-claude.yaml",

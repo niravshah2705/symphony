@@ -346,6 +346,26 @@ test('the applier seam is handed Secrets only, and the grant is reported as data
   }, 'the return must name the exact operator step the path is still missing');
 });
 
+// #548's rule at the Secret-copy choke: a pasted credential with edge whitespace is
+// rejected verbatim upstream, so the synced manifest carries the trimmed value, and a
+// whitespace-only paste is an absent credential rather than a blank Secret.
+test('synced credentials are stored trimmed and a whitespace-only paste is withheld', async () => {
+  const applied = [];
+  const result = await runner.syncSubstrateSecrets({
+    organizationId: 'acme',
+    atespace: 'tenant-a',
+    secrets: { githubToken: ' ghp_secretvalue\n', openrouterApiKey: ' \n', imageRegistryPassword: 'ghcr-secret\t', imageRegistryUsername: 'bot' },
+    guardrailSpec: { credentials: { scopes: ['github', 'openrouter', 'image-registry'] } },
+    applyManifest: async (manifest) => { applied.push(manifest); },
+  });
+  const byName = Object.fromEntries(applied.map((m) => [m.metadata.name, m]));
+  assert.equal(byName['ghcr-pull-and-clone'].stringData.GITHUB_TOKEN, 'ghp_secretvalue');
+  assert.equal(byName['openrouter-api-key'], undefined, 'a blank-after-trim value must not be written as a credential');
+  const docker = JSON.parse(Buffer.from(byName['image-registry-creds'].data['.dockerconfigjson'], 'base64').toString());
+  assert.equal(Object.values(docker.auths)[0].password, 'ghcr-secret');
+  assert.equal(result.syncedSecrets.length, 2);
+});
+
 // The Secret names are fixed by the upstream gateway, so the namespace is the only
 // isolation axis a per-tenant sync has. Both halves must follow the caller's namespace,
 // or a tenant-scoped write lands in the shared one and the grant points at nothing.

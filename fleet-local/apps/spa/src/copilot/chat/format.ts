@@ -65,6 +65,18 @@ export function toolHistogram(calls: ToolCallView[]): string {
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// The a2ui-tools MCP surface calls are plumbing: their card renders in the
+// transcript (A2uiSurfaces), so their ledger row, step chip, and result blob
+// only duplicate it. Mirrors A2UI_TOOL_NAMES in apps/control-plane/src/agui/
+// encode.ts and the bare names encode.ts re-speaks on the fleet.dev/a2ui event.
+const A2UI_SURFACE_TOOLS = new Set(['render_choices', 'render_confirmation']);
+
+export function isA2uiToolCall(name: string): boolean {
+  if (A2UI_SURFACE_TOOLS.has(name)) return true;
+  return name.startsWith('mcp__a2ui-tools__')
+    && A2UI_SURFACE_TOOLS.has(name.slice(name.lastIndexOf('__') + 2));
+}
+
 /** One step of a turn in the order it happened: a thinking message or a tool call. */
 export type TurnStepKind = 'think' | 'tool';
 
