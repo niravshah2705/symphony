@@ -81,9 +81,9 @@ data:
      {"id":"qoder","label":"Qwen3.8 Flash (Qoder runtime)",
       "model":"qwen3.8-flash","runtime":"qoder"},
      {"id":"qoder-a2ui","label":"Qwen3.8 Flash (Qoder A2UI surfaces)",
-      "model":"qwen3.8-flash","runtime":"qoder"},
+      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"},
      {"id":"qoder-a2ui-mcp","label":"Qwen3.8 Flash (A2UI over MCP)",
-      "model":"qwen3.8-flash","runtime":"qoder"}]
+      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"}]
   # The last two rows are the deploy/kagent/a2ui-examples agents. Their ids must equal
   # the <modelId> segment of the hand-applied Agent name (agent-<id>-worker-<orgToken>),
   # because availability.ts reads the installed set by parsing names, not CRs. A row here

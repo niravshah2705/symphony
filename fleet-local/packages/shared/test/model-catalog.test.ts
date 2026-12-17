@@ -66,6 +66,26 @@ test('parseModelCatalog rejects a non-boolean experimental flag', () => {
   );
 });
 
+// `surfaces` is the only signal that makes an a2ui row render a distinct system prompt; an
+// invented value would silently fall through to the generic prompt, so reject it at config
+// load. The one legal value is what the renderer branches on.
+test('parseModelCatalog keeps surfaces:"a2ui" and rejects anything else', () => {
+  assert.equal(
+    parseModelCatalog(JSON.stringify([{ id: 'qoder-a2ui', label: 'A2UI', model: 'qwen3.8-flash', runtime: 'qoder', surfaces: 'a2ui' }]))[0]
+      ?.surfaces,
+    'a2ui',
+  );
+  for (const bad of ['mcp', 'A2UI', '', 'interactive']) {
+    assert.throws(
+      () => parseModelCatalog(JSON.stringify([{ id: 'x', label: 'X', model: 'm', surfaces: bad }])),
+      /surfaces must be 'a2ui'/,
+      `${JSON.stringify(bad)} is not a surfaces value`,
+    );
+  }
+  // Absent is untouched: a plain row carries no surfaces claim.
+  assert.equal(parseModelCatalog(JSON.stringify([{ id: 'mock', label: 'Mock', model: 'mock-gpt' }]))[0]?.surfaces, undefined);
+});
+
 // `hitl` is the difference between a card that promises the answer survives a reload and
 // one that does not, so an invented mode must fail at config load rather than render a
 // pause nobody can honour.

@@ -153,6 +153,14 @@ export interface ModelCatalogEntry {
   // An experimental entry is rendered for the tenant but is never waited on
   // during onboarding and is hidden from the chat picker until it is proven.
   experimental?: boolean;
+  // A row whose agent is instructed to render its choices and confirmations as
+  // interactive A2UI v1.0 surfaces (the a2ui-tools `render_choices` /
+  // `render_confirmation` tools) instead of inline text. It drives the template
+  // systemPrompt in onboarding/tenant-values.ts only — the a2ui-tools MCP binding
+  // and the surface encoder (agui/encode.ts) are already generic across every row,
+  // so this is the prompt that makes an a2ui agent behave differently from its plain
+  // qoder twin, not a separate transport.
+  surfaces?: 'a2ui';
   // The model's context window in tokens. Absent means unknown, and the UI then
   // shows token counts without a percentage; present is what turns the per-turn
   // usage event into the ctx-fill readout.
@@ -195,6 +203,9 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     }
     if (m.experimental !== undefined && typeof m.experimental !== 'boolean') {
       throw new Error(`FLEET_MODELS entry experimental must be a boolean: ${JSON.stringify(m)}`);
+    }
+    if (m.surfaces !== undefined && m.surfaces !== 'a2ui') {
+      throw new Error(`FLEET_MODELS entry surfaces must be 'a2ui': ${JSON.stringify(m)}`);
     }
     if (m.contextWindow !== undefined && (!Number.isInteger(m.contextWindow) || m.contextWindow <= 0)) {
       throw new Error(`FLEET_MODELS entry contextWindow must be a positive integer: ${JSON.stringify(m)}`);
