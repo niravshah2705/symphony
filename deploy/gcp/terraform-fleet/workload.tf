@@ -169,6 +169,18 @@ resource "kubernetes_deployment_v1" "fleet_bff" {
       spec {
         service_account_name = kubernetes_service_account_v1.fleet_bff[0].metadata[0].name
 
+        # Pinned to the system pool, like every other singleton in this cluster
+        # (../terraform-substrate-gke/gke.tf:106): without it the BFF can be
+        # scheduled onto the autoscaling tenant pool or the tainted substrate
+        # worker pool, and a scale-down moves the cluster-admin control plane
+        # mid-session. Same label the fronts use — GKE writes it on every node,
+        # so the pin cannot silently no-op. No tolerations: the system pool
+        # carries no taint, and adding one would only widen where this pod may
+        # land.
+        node_selector = {
+          "cloud.google.com/gke-nodepool" = var.system_node_pool_name
+        }
+
         container {
           name  = "bff"
           image = local.fleet_image
