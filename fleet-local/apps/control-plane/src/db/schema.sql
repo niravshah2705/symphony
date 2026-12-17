@@ -178,3 +178,29 @@ CREATE INDEX IF NOT EXISTS sessions_approval_deadline_idx ON sessions (awaiting_
 -- what keeps a guessed uuid from resolving into another tenant's row.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS thread_id text;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_thread_idx ON sessions (project_id, thread_id) WHERE thread_id IS NOT NULL;
+-- agent_answers: the decision hook's audit trail. Written by the decision-mcp tool in the
+-- SAME call that asks laya (fleet-local/deploy/decision-mcp/server.py), because kagent 1.0
+-- subAgent bindings hand the turn over and the parent never regains control — so there is no
+-- post-processing step in the main agent that could persist the result afterwards.
+--
+-- org_id is text, NOT a uuid REFERENCES orgs(id): the writer is a cluster-side tool whose
+-- identity is an env stamp, and a foreign key would turn an unregistered or mid-deletion org
+-- into a failed decision — an agent that could not answer a question it did answer.
+CREATE TABLE IF NOT EXISTS agent_answers (
+  id          bigserial PRIMARY KEY,
+  org_id      text,
+  session_id  text NOT NULL,
+  question    text NOT NULL,
+  answer      text NOT NULL,
+  -- laya's full envelope: score, noul, probabilities, prediction_set, abstain, route.
+  -- `route` is the gate a caller should act on; the top probability alone is not it.
+  decision    jsonb  NOT NULL DEFAULT '{}'::jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- The read is always "this conversation's decisions, newest first" — both in the
+-- transcript view and in the verification query an operator runs after a probe turn.
+CREATE INDEX IF NOT EXISTS agent_answers_session_idx
+  ON agent_answers (session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS agent_answers_org_idx
+  ON agent_answers (org_id, created_at DESC) WHERE org_id IS NOT NULL;

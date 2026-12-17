@@ -271,3 +271,15 @@ proxy_config:
         model: openai/mock-gpt
         api_base: http://llm-mock:8000/v1
         api_key: mock-key
+    # KEPT for the same reason as mock-gpt: fleet-local runs the laya-decision adapter
+    # Deployment (fleet-local/deploy/laya), and the row must stay byte-identical across the two
+    # profiles so a typed-decision call prices the same way on either path. The cloud profile has
+    # no laya Deployment and no intent to install one (the laya-inference service was removed in
+    # #405), so this api_base is a dangling in-cluster address — inert, because nothing on the
+    # cloud decision path dials it. If a cloud caller is ever wired to laya-decision, it must ship
+    # a real laya Deployment first; the failure mode before that is a DNS error, not a paid call.
+    - model_name: laya-decision
+      litellm_params:
+        model: openai/laya-decision
+        api_base: http://laya.kagent.svc.cluster.local:8088/v1
+        api_key: laya

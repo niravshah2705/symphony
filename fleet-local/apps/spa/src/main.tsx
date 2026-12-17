@@ -19,8 +19,9 @@ import './styles.css';
 // uses base: '/fleet/', and Vite's HTML transform rewrites a root-absolute script src — which
 // would ask for /fleet/config.js, a file that does not exist. It must be loaded before React
 // renders (transport.ts reads the globals per call, but App decides its auth mode on mount).
-// In dev/kind there is no /config.js at all: the globals stay undefined and everything behaves
-// exactly as before.
+// In dev/kind there is no generated /config.js: the fleet BFF answers the absent file with an
+// empty JS stub (src/http/spa.ts) so the script never loads as HTML, the globals stay
+// undefined, and everything behaves exactly as before.
 function loadRuntimeConfig(): Promise<void> {
   return new Promise((resolve) => {
     const script = document.createElement('script');

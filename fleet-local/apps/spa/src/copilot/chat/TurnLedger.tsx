@@ -1,5 +1,5 @@
 import type { Message } from '@ag-ui/client';
-import { argsSketch, headWords, isRecord, prettyToolJson, stepRuns, tailWords, toolHistogram, type ToolCallView, type TurnStep } from './format';
+import { argsSketch, headWords, isA2uiToolCall, isRecord, prettyToolJson, stepRuns, tailWords, toolHistogram, type ToolCallView, type TurnStep } from './format';
 import { num, th } from '../ui/controls';
 
 /** One assistant turn: everything the agent said between two user messages. */
@@ -48,6 +48,10 @@ export function buildTurns(messages: readonly Message[]): (Turn | Extract<Messag
       const t = openTurn(message.id);
       if (typeof message.content === 'string' && message.content !== '') t.texts.push(message.content);
       for (const call of message.toolCalls ?? []) {
+        // A surface call lives in the transcript as its A2UI card (A2uiSurfaces),
+        // so it opens no ledger row and no step chip — and its result message is
+        // dropped with it, because callsById never learned the id.
+        if (isA2uiToolCall(call.function.name)) continue;
         const view: ToolCallView = {
           id: call.id,
           name: call.function.name,

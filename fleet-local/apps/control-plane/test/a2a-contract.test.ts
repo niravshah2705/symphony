@@ -5,6 +5,7 @@ import {
   assertTaskOwnership,
   classifyState,
   classifyStreamEnd,
+  conflictAdvice,
   isOutcome,
   isPlatformFault,
   normalizeState,
@@ -300,4 +301,21 @@ test('a settlement with no timing from the caller is classified as before', () =
   // writing off failures it knows nothing about.
   assert.equal(classifyStreamEnd({ state: 'failed', framesSeen: 1, agentOutput: false }).outcome, 'failed');
   assert.equal(classifyStreamEnd({ state: 'failed', framesSeen: 1, elapsedSeconds: 0.1 }).outcome, 'failed');
+});
+
+test('a live-turn conflict stays the agent’s failure, billed, and says what to cancel', () => {
+  // kagent's database.ErrConflict reaches the wire as the bare text (gRPC ABORTED / HTTP 409)
+  // when a session still holds an active task. The prior turn may have burned real compute, so
+  // this is NOT a platform write-off — only the RUN_ERROR message gains the actionable sentence.
+  const conflict = 'rpc error: code = ABORTED desc: resource conflict';
+  assert.equal(isPlatformFault(conflict), false);
+  const settlement = classifyStreamEnd({ state: 'failed', failureMessage: conflict, framesSeen: 3, agentOutput: true, elapsedSeconds: 60 });
+  assert.equal(settlement.outcome, 'failed');
+  assert.equal(settlement.reason, conflict, 'the raw controller text stays for the diagnostics that grep it');
+  assert.equal(settlementPolicy('closed', settlement.outcome), 'meter');
+  assert.match(conflictAdvice(conflict), /previous turn is still running/);
+  assert.match(conflictAdvice('session has an active task or checkpoint'), /previous turn is still running/);
+  for (const unrelated of [undefined, null, '', 'the build still fails after three attempts']) {
+    assert.equal(conflictAdvice(unrelated), '');
+  }
 });

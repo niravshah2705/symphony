@@ -1,6 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { btnPressed, btnPrimary, btnQuiet, btnSecondary, field, num, th } from '../ui/controls';
+import { A2uiHitl } from '../../assistant-ui/a2ui/A2uiHitl';
+import {
+  buildAskUserMessages,
+  buildToolApprovalMessages,
+  EVENT_ASK_USER_SUBMIT,
+  EVENT_APPROVAL_SUBMIT,
+  EVENT_HITL_ABANDON,
+  type HitlAskUserRequest,
+  type HitlTool,
+  type HitlToolApprovalRequest,
+} from '../../assistant-ui/a2ui/hitlSurface';
+import type { A2uiWireMessage } from '../../assistant-ui/a2ui/hitlSurface';
 
 interface Props {
   /** True when the run paused on a credential or consent step rather than a question. */
@@ -14,6 +26,12 @@ interface Props {
    *  A run that stopped because the harness will not make a call without a person must be answered
    *  with a decision, not with text: a typed reply carries no tool id, and kagent refuses it. */
   approval: ApprovalRequest | null;
+  /** The paused interrupt's id: it names the A2UI surface, so a re-render for the next call is a
+   *  new surface rather than a second createSurface for an id the processor holds. */
+  interruptId?: string;
+  /** AG-UI's own deadline, carried from the BFF's row. Its expiry is the platform posting a
+   *  denial, so the card says so rather than leaving "no answer" reading as "still waiting". */
+  expiresAt?: string;
   onAnswer: (answer: Answer) => void;
   onCancel: () => void;
 }
@@ -131,22 +149,25 @@ function answerForApproval(request: ApprovalRequest, decisions: boolean[]): Answ
 /** The pause card: the agent stopped mid-run and needs this one answer to continue.
  *  Rendered for a live interrupt and for the one a reload restores. It is a ruled block in
  *  the transcript, not a box floating over it, because the question belongs to the record it
- *  interrupted. A question set renders as choices to click, a tool call as approve/decline, and
- *  anything else as one field. */
-export function InterruptCard({ auth, question, ask, approval, onAnswer, onCancel }: Props) {
+ *  interrupted. A question set and a tool approval render as generated A2UI — the same surface
+ *  the assistant-ui thread compiles the payload into — and fall back to the plain controls when
+ *  the payload cannot be compiled, because a form the person cannot answer is worse than a
+ *  button row. Auth and any other pause are one field. */
+export function InterruptCard({ auth, question, ask, approval, interruptId, expiresAt, onAnswer, onCancel }: Props) {
   const headline = ask ? (ask.hint ?? question) : approval ? (approval.hint ?? question) : question;
-  return <Card auth={auth} question={headline} icon={approval ? 'shield' : 'help'}>
+  const targetId = interruptId ?? ask?.id ?? approval?.tools[0]?.id ?? 'interrupt';
+  return <Card auth={auth} question={headline} icon={approval ? 'shield' : 'help'} expiresAt={expiresAt}>
     {ask ? (
-      <Choices ask={ask} onAnswer={onAnswer} onCancel={onCancel} />
+      <AskSurface ask={ask} interruptId={targetId} onAnswer={onAnswer} onCancel={onCancel} />
     ) : approval ? (
-      <Approvals approval={approval} onAnswer={onAnswer} onCancel={onCancel} />
+      <ApprovalSurface approval={approval} interruptId={targetId} onAnswer={onAnswer} onCancel={onCancel} />
     ) : (
       <FreeText auth={auth} onAnswer={onAnswer} onCancel={onCancel} />
     )}
   </Card>;
 }
 
-function Card({ auth, question, icon, children }: { auth: boolean; question: string; icon: string; children: ReactNode }) {
+function Card({ auth, question, icon, expiresAt, children }: { auth: boolean; question: string; icon: string; expiresAt?: string; children: ReactNode }) {
   return (
     <div className="border-l-2 border-warning bg-warning-container/30 pl-gutter-md pr-gutter-md py-gutter-md flex flex-col gap-gutter-sm max-w-pane">
       <div className="flex items-center gap-gutter-sm font-title text-title-md text-on-surface">
@@ -157,7 +178,162 @@ function Card({ auth, question, icon, children }: { auth: boolean; question: str
       </div>
       <p className="font-body text-body-md text-on-surface whitespace-pre-wrap max-w-reading">{question}</p>
       {children}
+      <Countdown expiresAt={expiresAt} />
     </div>
+  );
+}
+
+// The pause is on the BFF's clock, not the browser's: when it runs out the platform posts a
+// denial (apps/control-plane/src/hitl/timeout.ts). No deadline, no line — the BFF only
+// advertises one it actually wrote to the row.
+function Countdown({ expiresAt }: { expiresAt?: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!expiresAt) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [expiresAt]);
+  if (!expiresAt) return null;
+  const seconds = Math.round((new Date(expiresAt).getTime() - now) / 1000);
+  if (!Number.isFinite(seconds)) return null;
+  if (seconds <= 0) return <p className="font-label text-label-sm text-on-surface-variant">This request has expired: the platform is denying it.</p>;
+  const mins = Math.floor(seconds / 60);
+  return (
+    <p className="font-label text-label-sm text-on-surface-variant" aria-live="off">
+      {mins > 0 ? `${mins}m ${seconds % 60}s` : `${seconds}s`} left to answer — after that it is denied automatically.
+    </p>
+  );
+}
+
+/** A2UI binds a DynamicStringList; a mutually-exclusive pick arrives as a one-item array. */
+const selectedStrings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+
+// Compile the ask into the generated surface. A question with no choices cannot be answered by a
+// picker at all, so the plain card — which carries a free-text field per question — is what the
+// person needs there; the same holds for a payload the builder rejects.
+function AskSurface({ ask, interruptId, onAnswer, onCancel }: { ask: AskRequest; interruptId: string } & Pick<Props, 'onAnswer' | 'onCancel'>) {
+  const request: HitlAskUserRequest = { type: 'ask_user_request', id: ask.id, questions: ask.questions };
+  // Keyed by the payload's content, not its identity: a parent re-render rebuilds the ask object,
+  // and a rebuilt array would hand A2uiHitl a new surface definition mid-selection.
+  const fingerprint = JSON.stringify(ask);
+  const messages = useMemo<A2uiWireMessage[] | null>(() => {
+    if (ask.questions.some((q) => q.choices.length === 0)) return null;
+    try {
+      const built = buildAskUserMessages(request, interruptId);
+      return built.length > 0 ? built : null;
+    } catch {
+      return null;
+    }
+    // The compiled surface is keyed by the interrupt; a rebuilt array would re-feed the processor.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interruptId, fingerprint]);
+  const [hint, setHint] = useState('');
+
+  if (!messages) return <Choices ask={ask} onAnswer={onAnswer} onCancel={onCancel} />;
+
+  const handleEvent = (name: string, context: Record<string, unknown>): void => {
+    if (name === EVENT_HITL_ABANDON) return onCancel();
+    if (name !== EVENT_ASK_USER_SUBMIT) return;
+    const answers = (context.answers ?? {}) as Record<string, unknown>;
+    const picked = ask.questions.map((_, index) => selectedStrings(answers[`q${index}`]));
+    if (picked.some((selection) => selection.length === 0)) {
+      setHint('Pick an answer for every question before sending.');
+      return;
+    }
+    setHint('');
+    onAnswer(answerFor(ask, picked));
+  };
+
+  return (
+    <>
+      <A2uiHitl key={interruptId} messages={messages} onEvent={handleEvent} />
+      {hint ? <p className="font-label text-label-sm text-warning">{hint}</p> : null}
+      <button type="button" onClick={onCancel} className={`${btnQuiet} self-start py-gutter-xs active:bg-surface-container-high`}>
+        Cancel run
+      </button>
+    </>
+  );
+}
+
+// Approvals compile one call at a time: the harness executor refuses a resume that carries more
+// than one decision (go/harness/runtime/a2a/executor.go), so the surface shows the first
+// undecided call, and answering it brings the next one out. A payload the builder refuses —
+// or a set it cannot present one at a time — falls back to the plain row.
+function ApprovalSurface({ approval, interruptId, onAnswer, onCancel }: { approval: ApprovalRequest; interruptId: string } & Pick<Props, 'onAnswer' | 'onCancel'>) {
+  const [decided, setDecided] = useState<Record<string, 'approved' | 'denied'>>({});
+  const target = approval.tools.find((tool) => !decided[tool.id]);
+  const fingerprint = JSON.stringify(approval);
+  const targetTool: HitlTool | undefined = target && { id: target.id, call_id: target.id, name: target.name, args: target.args };
+  const request: HitlToolApprovalRequest = {
+    type: 'tool_approval_request',
+    ...(approval.hint ? { hint: approval.hint } : {}),
+    tools: approval.tools.map<HitlTool>((tool) => ({ id: tool.id, call_id: tool.id, name: tool.name, args: tool.args })),
+  };
+  const messages = useMemo<A2uiWireMessage[] | null>(() => {
+    if (!targetTool) return null;
+    try {
+      const built = buildToolApprovalMessages({ ...request, tools: [targetTool] }, interruptId, { singleDecision: true });
+      return built.length > 0 ? built : null;
+    } catch {
+      return null;
+    }
+    // keyed by the call being presented; rebuilding for the same call would re-feed the processor.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interruptId, fingerprint, target?.id]);
+  const [hint, setHint] = useState('');
+
+  if (!target) {
+    return (
+      <>
+        <p className="font-body text-body-md text-on-surface">Answers sent — waiting for the agent to continue.</p>
+        <button type="button" onClick={onCancel} className={`${btnQuiet} self-start py-gutter-xs active:bg-surface-container-high`}>
+          Cancel run
+        </button>
+      </>
+    );
+  }
+
+  if (!messages) return <Approvals approval={approval} onAnswer={onAnswer} onCancel={onCancel} />;
+
+  const handleEvent = (name: string, context: Record<string, unknown>): void => {
+    if (name === EVENT_HITL_ABANDON) return onCancel();
+    if (name !== EVENT_APPROVAL_SUBMIT) return;
+    const decisions = (context.decisions ?? {}) as Record<string, unknown>;
+    const picked = selectedStrings(decisions.t0)[0];
+    if (picked !== 'approve' && picked !== 'deny') {
+      setHint(`Choose Approve or Deny for ${target.name} first.`);
+      return;
+    }
+    // One decision in the payload, keyed to this call — the shape the executor validates.
+    const approved = picked === 'approve';
+    setHint('');
+    onAnswer({
+      text: approved ? `Approved ${target.name}` : `Declined ${target.name}`,
+      payload: {
+        type: 'tool_approval_response',
+        approvals: [approved ? { id: target.id, approved: true } : { id: target.id, approved: false, rejection_reason: 'Declined in the chat.' }],
+      },
+    });
+    setDecided((prev) => ({ ...prev, [target.id]: approved ? 'approved' : 'denied' }));
+  };
+
+  return (
+    <>
+      <A2uiHitl key={target.id} messages={messages} onEvent={handleEvent} />
+      {approval.tools.length > 1 ? (
+        <ul className="flex flex-col gap-gutter-xs list-none m-0 p-0">
+          {approval.tools.map((tool, index) => (
+            <li key={tool.id} className="flex items-baseline gap-gutter-xs font-label text-label-sm text-on-surface-variant">
+              <span className={num}>{index + 1}</span>
+              <span className="text-on-surface">{tool.name}</span>
+              <span>{decided[tool.id] ?? (tool.id === target.id ? 'awaiting your decision' : 'queued')}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {hint ? <p className="font-label text-label-sm text-warning">{hint}</p> : null}
+    </>
   );
 }
 

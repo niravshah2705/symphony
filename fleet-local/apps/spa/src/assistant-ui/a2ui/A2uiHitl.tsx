@@ -33,17 +33,18 @@ export interface A2uiHitlProps {
 
 export const A2uiHitl: FC<A2uiHitlProps> = ({ messages, onEvent }) => {
   ensureA2uiRuntime();
-  // The processor is created once per mount, so the handler must read the
-  // latest callback without re-creating (and re-feeding) the surfaces.
+  // The handler is read through a ref so a new callback never re-creates the processor.
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
+  // One processor per payload array. The processor holds the surface ids it has been fed, so
+  // re-feeding a rebuilt array for the same card collides with its own createSurface
+  // ("Surface hitl-ask-… already exists") and the card renders an error instead of a form.
+  // A caller that cannot keep the array referentially stable then gets a fresh render of the
+  // same definition rather than a dead card.
   const processor = useMemo(
-    () =>
-      new MessageProcessor<ReactCatalogComponent>([basicCatalog], (action) => {
-        onEventRef.current(action.name, action.context);
-      }),
-    [],
+    () => new MessageProcessor<ReactCatalogComponent>([basicCatalog], (action) => onEventRef.current(action.name, action.context)),
+    [messages],
   );
 
   const [surfaces, setSurfaces] = useState<SurfaceModel<ReactCatalogComponent>[]>([]);
@@ -53,6 +54,7 @@ export const A2uiHitl: FC<A2uiHitlProps> = ({ messages, onEvent }) => {
     const sync = () => setSurfaces(Array.from(processor.getSurfaces().values()));
     const created = processor.onSurfaceCreated(sync);
     const deleted = processor.onSurfaceDeleted(sync);
+    setError(null);
     try {
       processor.processMessages(messages);
     } catch (err) {

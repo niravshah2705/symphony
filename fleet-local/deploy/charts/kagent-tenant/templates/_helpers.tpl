@@ -203,6 +203,53 @@ so they may be substituted onto this origin and nowhere else.
 {{- end }}
 {{- end }}
 {{- end }}
+{{/*
+Delegation. spec.tools[].subAgent is the only delegation kagent 1.0.0 offers, and its CRD
+requires name + description + templateRef.name — all three checked here rather than at apply
+time, because the API server's rejection of a subAgent binding does not name the parent that
+declared it. What the CRD CANNOT check is the shape of the graph: a template that delegates to
+itself (or around a ring) compiles into the parent's runtime as a tool that is the parent, so a
+model that calls it recurses until the turn budget dies. That is what the walk below is for.
+*/}}
+{{- $delegates := dict }}
+{{- range $t := .Values.templates }}
+{{- range $s := $t.subAgents | default list }}
+{{- if not $s.name }}
+  {{- fail (printf "templates[%q].subAgents entry has no name: spec.tools[].subAgent.name is required by the CRD and is the tool name the parent's model sees" $t.name) }}
+{{- end }}
+{{- if not $s.description }}
+  {{- fail (printf "templates[%q].subAgents[%q] has no description: the CRD requires one (minLength 1) because it is the ONLY routing hint the parent has for when to delegate" $t.name $s.name) }}
+{{- end }}
+{{- if not $s.template }}
+  {{- fail (printf "templates[%q].subAgents[%q] has no template: an entry is {name, description, template}, and template names an entry in templates" $t.name $s.name) }}
+{{- end }}
+{{- if not (hasKey $templates $s.template) }}
+  {{- fail (printf "templates[%q].subAgents[%q] delegates to %q, which names no entry in templates — the binding would point at %stemplate-%s%s, an object nothing renders" $t.name $s.name $s.template $prefix $s.template $suffix) }}
+{{- end }}
+{{- if eq $s.template $t.name }}
+  {{- fail (printf "templates[%q].subAgents[%q] delegates to itself" $t.name $s.name) }}
+{{- end }}
+{{- $edge := get $delegates $t.name | default list }}
+{{- $_ := set $delegates $t.name (append $edge $s.template) }}
+{{- end }}
+{{- end }}
+{{- range $start := keys $delegates }}
+{{- $front := get $delegates $start }}
+{{- $seen := dict }}
+{{- range $hop := until (len $delegates) }}
+{{- $next := list }}
+{{- range $dep := $front }}
+{{- if eq $dep $start }}
+  {{- fail (printf "templates[%q] reaches itself through its subAgents chain: a delegated subagent is compiled into the parent's runtime, so a ring is a tool that calls the tool that calls it" $start) }}
+{{- end }}
+{{- if not (hasKey $seen $dep) }}
+{{- $_ := set $seen $dep "" }}
+{{- $next = concat $next (get $delegates $dep | default list) }}
+{{- end }}
+{{- end }}
+{{- $front = $next }}
+{{- end }}
+{{- end }}
 {{- range $h := .Values.harnesses }}
 {{- if not (has $h.type (list "kagent" "codex" "claude" "byo")) }}
   {{- fail (printf "harnesses[%q].type %q must be one of kagent|codex|claude|byo (the Harness CRD enforces ExactlyOneOf)" $h.name $h.type) }}

@@ -13,6 +13,7 @@ import {
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import {
+  A2UI_SYSTEM_PROMPT,
   ACTOR_OTLP,
   buildTenantValues,
   EGRESS_KEY_PLACEHOLDER,
@@ -346,6 +347,23 @@ test('an approvals row gates its tool binding and rides the runtime claude harne
   // Every other row keeps the ungated spelling, so an existing tenant's document does not
   // move when the approvals row is added beside it.
   assert.deepEqual(v.templates.find((t) => t.name === 'mock-coding')?.mcp, ['webfetch', 'a2ui-tools']);
+});
+
+// `surfaces: 'a2ui'` is the one catalog field that reaches the template's systemPrompt. The
+// a2ui-tools binding and the AGUI surface encoder are already generic, so the row's distinct
+// behaviour at the chart level is purely the prompt telling the model to render a surface
+// rather than ask in plain text. A plain row must keep the generic prompt byte-for-byte.
+test('a surfaces:"a2ui" row renders the A2UI system prompt and a plain row keeps the generic one', () => {
+  const v = input({
+    catalog: [
+      ...DEFAULT_MODEL_CATALOG,
+      { id: 'qoder-a2ui', label: 'A2UI', model: 'qwen3.8-flash', runtime: 'qoder', surfaces: 'a2ui' },
+    ],
+  });
+  assert.equal(v.templates.find((t) => t.name === 'qoder-a2ui-coding')?.systemPrompt, A2UI_SYSTEM_PROMPT);
+  // Every untagged row, including the qoder row it borrows the runtime from, is untouched.
+  assert.equal(v.templates.find((t) => t.name === 'mock-coding')?.systemPrompt, 'You are a concise coding agent. Plan, then act.\n');
+  assert.ok(A2UI_SYSTEM_PROMPT.includes('render_choices') && A2UI_SYSTEM_PROMPT.includes('render_confirmation'));
 });
 
 // `harness` overrides what the runtime implies, so an operator can move the row onto the

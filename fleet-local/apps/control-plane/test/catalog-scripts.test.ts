@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   BYO_RUNTIMES,
@@ -26,6 +26,7 @@ import { resolveNaming } from '../src/onboarding/names.ts';
 // egress policy it cannot construct. So the agreement is asserted here, against the real
 // renderer.
 const HELPERS = join(import.meta.dirname, '../../../scripts/fixes/_catalog.sh');
+const T26 = join(import.meta.dirname, '../../../scripts/fixes/t26-tenant-model-catalog.sh');
 const UUID = '60c90971-1a2b-4c3d-8e7f-001122334455';
 const digest = (c: string) => `ghcr.io/niravshah2705/symphony/x@sha256:${c.repeat(64)}`;
 
@@ -238,4 +239,40 @@ test('an override row with a custom id keeps its runtime grants', () => {
   assert.equal(owned.egress.includes('otel'), false);
   assert.equal(owned.egress.includes('npm'), false);
   assert.equal(owned.harnesses.includes('opencode'), false);
+});
+
+// The same drift this file exists to catch, in the one place it was still hand-spelled: t26 built
+// the LiteLLM allow-list with jq over the catalog instead of asking names.ts litellmModelList(). It
+// matched while the list was `.model` + the wildcard, and silently stopped matching the moment a row
+// gained a grant of its own — a hook tenant would come back from t26 with the Laya alias removed
+// from its key, and the decision leg would dial the engine past metering, budget and trace.
+// So: the script reads the list from the control plane, and the jq spelling stays gone.
+test('t26 reads the LiteLLM allow-list from litellmModelList instead of re-spelling it', () => {
+  const script = readFileSync(T26, 'utf8');
+  assert.match(script, /LMODELS=\$\(lm_models "\$CATALOG"\)/);
+  assert.match(script, /litellmModelList\(JSON\.parse\(catalog\)\)/);
+  assert.equal(/^LMODELS=\$\(jq/m.test(script), false, 'LMODELS is spelled in jq again — the alias grant will drift');
+});
+
+// The same class of drift, in the database path. `flexprice-postgresql` is the compat psql CLIENT
+// SHELL (container `psql`, PGHOST -> the server) that scripts/setup/s03-litellm.sh creates, and it is
+// the first thing an operator scales to 0 when the node runs short — it costs 1Gi and stores nothing.
+// Nine scripts exec'd it by pod name, so one scale-down broke the whole t* family at once. They now
+// source _fleetdb.sh, which resolves the server by container name; this test keeps a new script from
+// reaching for the alias again.
+test('no fixes script execs the compat psql shell by pod name', () => {
+  const dir = join(import.meta.dirname, '../../../scripts/fixes');
+  const offenders = readdirSync(dir)
+    .filter((f) => f.endsWith('.sh') && f !== '_fleetdb.sh')
+    .filter((f) => /exec[^\n]*flexprice-postgresql-0/.test(readFileSync(join(dir, f), 'utf8')));
+  assert.deepEqual(offenders, [], `${offenders.join(', ')} name the alias pod — source _fleetdb.sh and use "$PGPOD"`);
+});
+
+test('_fleetdb.sh resolves the server, not the psql client shell', () => {
+  const helper = readFileSync(join(import.meta.dirname, '../../../scripts/fixes/_fleetdb.sh'), 'utf8');
+  // The container-name filter is the whole point: both pods carry component=postgres.
+  assert.match(helper, /index\("psql"\) \| not/);
+  assert.match(helper, /pg_isready -U flexprice/);
+  // The password goes to psql through the pod's env, never argv.
+  assert.match(helper, /env PGPASSWORD="\$PGPW"/);
 });

@@ -80,7 +80,7 @@ Harness images pinned in `go/harness/runtime-images.csv`; provider seam in
 | pi | pi-runtime 1.7.0 | BYO multi-provider | same set |
 | goose | goose-runtime 1.61.1 | BYO multi-provider | same set |
 | deepagent | deepagent-runtime 0.2.9 | `-` (resolveLlm) | anthropic + any OpenAI-compatible via the egress proxy |
-| qoder | qoder-runtime 1.1.97 | `qoder` | own backend subscription — no LiteLLM key applies |
+| qoder | qoder-runtime 1.1.92 | `qoder` | own backend subscription — no LiteLLM key applies |
 
 App-level presets today (`llm-presets.json`): antigravity, claude, codex, huggingface, lmstudio,
 ollama, omlx, qoder. The regional list above is what a LiteLLM-gateway run
@@ -94,7 +94,7 @@ ollama, omlx, qoder. The regional list above is what a LiteLLM-gateway run
 | codex | OpenAI | current 0.173.0 | codex-runtime | gpt-5.2 |
 | gemini | Google | current 0.71.1 | gemini-runtime | gemini/gemini-3.5-flash |
 | antigravity | Google | coming soon | — | gemini/gemini-3.6-flash |
-| qoder | Qwen native | coming soon 1.1.97 | qoder-runtime | qwencloud/qwen-coder |
+| qoder | Qwen native | coming soon 1.1.92 | qoder-runtime | qwencloud/qwen-coder |
 | deepseek | DeepSeek | current 0.2.3-alpha.3 | deepseek-runtime | deepseek/deepseek-coder |
 | opencode | Qwen | current 1.19.6 | opencode-runtime | qwencloud/qwen-coder |
 | deepagent | Qwen | current 0.2.9 | deepagent-runtime | qwencloud/qwen-coder |

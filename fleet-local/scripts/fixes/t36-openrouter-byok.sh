@@ -57,9 +57,8 @@ BFF_TARGET=deploy/fleet-bff
 MODE=${1:-wire}
 MINT=${MINT:-0}
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
-  psql -U flexprice -d fleet_control -tAc "$1"; }
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
 
 # ORG_FILTER=<slug-or-uuid> restricts the run to one tenant, the way t26 does.
 ORG_FILTER=${ORG_FILTER:-}
