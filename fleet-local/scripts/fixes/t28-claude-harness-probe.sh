@@ -24,9 +24,9 @@ EXPECT=${EXPECT:-P7-CLAUDE-HARNESS-OK}
 WIRE=${WIRE:-messages}
 NS=${NS:?"usage: NS=<namespace> $0 <agent-name> — the tenant namespace, not a default"}
 PROMPT=${PROMPT:-}
-EMAIL=${EMAIL:-$(k -n flexprice exec -i flexprice-postgresql-0 \
-  -- env PGPASSWORD="$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)" \
-  psql -U flexprice -d fleet_control -tAc "select email from users limit 1;" </dev/null)}
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
+EMAIL=${EMAIL:-$(fp "select email from users limit 1;" </dev/null)}
 
 k -n kagent port-forward svc/kagent-controller 18083:8083 >/dev/null 2>&1 &
 PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT

@@ -43,8 +43,11 @@ if [ "${REBUILD:-0}" = 1 ]; then
   "$ROOT/scripts/fixes/rebuild-bff.sh" || { echo "rebuild failed" >&2; exit 1; }
 fi
 
-PGPW=$(k -n flexprice get secret flexprice-postgresql -o jsonpath='{.data.password}' | base64 -d)
-fp() { k -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$PGPW" \
+# shellcheck source=./_fleetdb.sh
+. "$(dirname "$0")/_fleetdb.sh"
+# This script's read-back wants pipe-separated columns, so fp() is re-spelled over the
+# helper's default with the same resolved pod.
+fp() { k -n flexprice exec -i "$PGPOD" -- env PGPASSWORD="$PGPW" \
   psql -U flexprice -d fleet_control -tA -F'|' -c "$1" </dev/null; }
 
 # A member of an onboarded project, so requireAuth + assertMember both pass.

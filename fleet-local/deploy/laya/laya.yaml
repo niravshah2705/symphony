@@ -1,0 +1,154 @@
+# laya: the internal decision model, running in kind.
+#
+# One pod, two containers, one image. `laya-engine` is upstream `laya-serve` reading the
+# checkpoints baked into the image; `laya-api` is fleet-local/deploy/laya/adapter.py and is
+# the ONLY address anything else in the cluster dials. The engine binds loopback, which is
+# why it needs no LAYA_API_KEY: a pod-local bind is the boundary, and the Service carries a
+# single port (8088) so /v1/systemone is not routable from another namespace at all.
+#
+# Image built + kind-loaded by fleet-local/scripts/fixes/t37-laya-decision.sh
+# (imagePullPolicy: Never — fleet-local has no containerd registry fast path).
+#
+# Memory is the binding constraint on this node, not CPU: a resident checkpoint is ~1.5 GiB
+# and the kind VM had ~3.4 GiB free of 12 GiB when this was sized. Hence exactly ONE
+# checkpoint preloaded (typed-decisions, the fine-tuned one) and LAYA_MAX_LOADED=1, so a
+# request that would route to a second checkpoint rebuilds rather than packing two into the
+# same pod. Check the headroom before raising it:
+#   kubectl --context kind-flexprice-local describe node | sed -n '/Allocated resources/,/Events/p'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: laya
+  namespace: kagent
+  labels:
+    app: laya
+    app.kubernetes.io/part-of: kagent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: laya
+  template:
+    metadata:
+      labels:
+        app: laya
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: laya-engine
+          image: fleet-laya:0.1.0
+          imagePullPolicy: Never
+          command: ["laya-serve"]
+          # LAYA_HOST=127.0.0.1 is the trust model, not a hardening nicety: laya-serve
+          # itself warns when it listens beyond loopback without a key.
+          env:
+            - name: LAYA_HOST
+              value: "127.0.0.1"
+            - name: LAYA_PORT
+              value: "8000"
+            - name: LAYA_MODELS
+              value: "typed-decisions"
+            - name: LAYA_DEFAULT_MODEL
+              value: "typed-decisions"
+            - name: LAYA_MAX_LOADED
+              value: "1"
+            - name: LAYA_THREADS
+              value: "2"
+            - name: LAYA_IDLE_UNLOAD_SECONDS
+              value: "0"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: HF_HUB_CACHE
+              value: "/opt/laya-cache"
+            - name: LAYA_DEVICE
+              value: "cpu"
+            - name: LAYA_PRELOAD
+              value: "1"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "4"
+              # A checkpoint build on CPU transiently peaks well above its resident size.
+              # Under-limit this and the OOMKill looks like a crash-looping inference bug.
+              memory: 3Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+        - name: laya-api
+          image: fleet-laya:0.1.0
+          imagePullPolicy: Never
+          command: ["python", "-u", "/app/adapter.py"]
+          env:
+            - name: PORT
+              value: "8088"
+            - name: LAYA_UPSTREAM
+              value: "http://127.0.0.1:8000"
+            - name: LAYA_MODEL
+              value: "typed-decisions"
+          ports:
+            - name: decision
+              containerPort: 8088
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # LAYA_PRELOAD builds the checkpoint before uvicorn binds, so readiness must
+          # budget for a full CPU checkpoint build — the retired Cloud Run service died
+          # precisely because its probe window was shorter than that (see Dockerfile).
+          startupProbe:
+            httpGet: { path: /healthz, port: decision }
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /healthz, port: decision }
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: decision }
+            periodSeconds: 30
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: laya
+  namespace: kagent
+  labels:
+    app: laya
+spec:
+  selector:
+    app: laya
+  ports:
+    - name: decision
+      port: 8088
+      targetPort: decision
+---
+# Deny-all egress, mirroring deploy/a2ui-tools. Nothing here talks outward at runtime by
+# construction: the checkpoints are baked into the image (HF_HUB_OFFLINE=1) and the adapter
+# only ever dials its own pod's loopback. An egress-denied laya therefore cannot be turned
+# into a pivot by a prompt-injected question.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: laya-egress-deny
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app: laya
+  policyTypes:
+    - Egress
+  egress: []

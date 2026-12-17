@@ -230,8 +230,23 @@ export function agentModel(baseName: string): string | undefined {
 
 // LiteLLM model list for teams/keys: the catalog verbatim plus the OpenRouter
 // passthrough wildcard, so new openrouter/<author>/<model> ids need no re-mint.
-export function litellmModelList(catalog: readonly { model: string }[]): string[] {
-  return [...new Set([...catalog.map((m) => m.model), 'openrouter/*'])];
+//
+// A catalog row carrying the decision hook also grants the Laya alias, because that row is the
+// only reason `laya-decision` exists in the proxy's model_list (deploy/litellm/values-base.yaml)
+// and a key that cannot name it would force the decision leg to dial Laya's in-cluster URL —
+// past the metering, the budget and the trace, which is the thing keeping it behind the gateway
+// is for. The constant is spelled here rather than imported from tenant-values.ts because this
+// module is the one the fix scripts and the key minter both read.
+export const LITELLM_LAYA_MODEL = 'laya-decision';
+
+export function litellmModelList(catalog: readonly { model: string; decisionHook?: boolean }[]): string[] {
+  return [
+    ...new Set([
+      ...catalog.map((m) => m.model),
+      ...(catalog.some((m) => m.decisionHook === true) ? [LITELLM_LAYA_MODEL] : []),
+      'openrouter/*',
+    ]),
+  ];
 }
 
 // --- per-tenant OpenRouter credentials, named by the org's uuid ---

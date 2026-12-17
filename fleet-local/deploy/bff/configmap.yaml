@@ -69,6 +69,14 @@ data:
   # chat picker offers it. Set "experimental":true on a row to render the agent
   # without waiting on it and without offering it (see scripts/fixes/t32-qoder-harness.sh
   # for the canary that has to pass before an entry is un-flagged).
+  # "decisionHook":true on a row adds the Laya delegation: that row's template gains a
+  # decision-specialist subAgent (fleet-local/deploy/laya + fleet-local/deploy/decision-mcp), and
+  # the org's LiteLLM key gains the laya-decision alias. Fleet-local only — the services/* control
+  # plane has no equivalent hook.
+  #
+  # Keep comments OUT of the value below: this is a folded scalar, so a '#' line here is literal
+  # text inside FLEET_MODELS and parseModelCatalog() fails the JSON on it — the pod then refuses to
+  # boot rather than reporting a bad catalog.
   FLEET_MODELS: >-
     [{"id":"mock","label":"Mock GPT (offline)","model":"mock-gpt","default":true},
      {"id":"claude","label":"Claude Sonnet 4.6","model":"claude-sonnet-4"},
@@ -83,8 +91,10 @@ data:
      {"id":"qoder-a2ui","label":"Qwen3.8 Flash (Qoder A2UI surfaces)",
       "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"},
      {"id":"qoder-a2ui-mcp","label":"Qwen3.8 Flash (A2UI over MCP)",
-      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"}]
-  # The last two rows are the deploy/kagent/a2ui-examples agents. Their ids must equal
+      "model":"qwen3.8-flash","runtime":"qoder","surfaces":"a2ui"},
+     {"id":"qoder-decision","label":"Qwen3.8 Flash + Laya decision hook",
+      "model":"qwen3.8-flash","runtime":"qoder","decisionHook":true}]
+  # The two a2ui rows are the deploy/kagent/a2ui-examples agents. Their ids must equal
   # the <modelId> segment of the hand-applied Agent name (agent-<id>-worker-<orgToken>),
   # because availability.ts reads the installed set by parsing names, not CRs. A row here
   # is only half of it: openTurn resolves the model against orgs.agent_ids
@@ -93,6 +103,9 @@ data:
   # onboarding re-run renders its own generic pair for that id under helm ownership
   # (onboarding/tenant-values.ts:531-558), colliding by name with the three objects the
   # example owns — delete those first if you want onboarding to own the row instead.
+  # The decision row is the opposite case: onboarding owns all of its objects, and
+  # qoder-decision names no hand-applied agent, so it is absent from the picker until
+  # the org selects it (scripts/fixes/t37b-qoder-decision.sh step 2).
   # Qoder BYO harness image. Empty = no qoder objects are rendered for anyone.
   # It MUST be a @sha256 digest: the Harness CRD pattern rejects a tag, and
   # config.ts refuses to boot on one.

@@ -219,6 +219,109 @@ class TestFlagParity(unittest.TestCase):
                           f"this mint stores a trailing newline: {line}")
 
 
+class TestModelList(unittest.TestCase):
+    """`proxy_config.model_list` is the fleet's model catalogue: every name a tenant's
+    ModelConfig or a /model/info picker can resolve to, plus the upstream it dials.
+
+    Two ways this drifts, both invisible at deploy time:
+      * an entry whose api_base names a service that does not exist, or exists in another
+        namespace under a short name — the proxy starts healthy and every call to that one
+        model fails in the router;
+      * a second copy of the list in values-patch.yaml, which turns step 3's `--reuse-values
+        -f values-patch.yaml` into a REPLACEMENT of the release's list with the patch's
+        partial one (the same trap TestFlagParity documents for volumes).
+    """
+
+    @staticmethod
+    def rows(text):
+        """{model_name: {litellm_params key: value}} for every entry under `model_list:`.
+
+        A deliberately shallow reader (PyYAML is not in this toolchain, and neither is a
+        requirement that it be): only the two indentation levels this file actually uses.
+        """
+        lines = text.splitlines()
+        start = next((i for i, ln in enumerate(lines) if re.match(r"^\s+model_list:\s*$", ln)), None)
+        if start is None:
+            return {}
+        indent = re.match(r"^(\s*)model_list:", lines[start]).group(1)
+        entry = re.compile(re.escape(indent) + r"  - model_name:\s*(\S+)\s*$")
+        params = re.compile(re.escape(indent) + r"    litellm_params:\s*$")
+        field = re.compile(re.escape(indent) + r"      (\w+):\s*(\S+)\s*$")
+        rows, current = {}, None
+        for line in lines[start + 1:]:
+            if line.strip() and not line.startswith(indent + " "):
+                break  # the block ended: a sibling key or a dedent
+            if entry.match(line):
+                current = entry.match(line).group(1)
+                rows[current] = {}
+            elif params.match(line) or line.strip().startswith("#") or not line.strip():
+                continue
+            elif current is not None and field.match(line):
+                match = field.match(line)
+                rows[current][match.group(1)] = match.group(2)
+        return rows
+
+    def base_rows(self):
+        return self.rows(read(BASE))
+
+    def test_the_list_lives_in_the_base_only(self):
+        # values-base.yaml is applied by scripts/setup/s03-litellm.sh as the FULL fresh-install
+        # set, and step 3's patch deliberately declares no list, so `--reuse-values` keeps the
+        # release's. Verified against the live release: helm get values litellm reports exactly
+        # base's names at revision 29, after 28 patch upgrades.
+        self.assertTrue(self.base_rows(), "no model_list parsed from values-base.yaml")
+        self.assertIsNone(
+            re.search(r"^\s+model_list:\s*$", read(PATCH), re.M),
+            "values-patch.yaml declares a model_list: under --reuse-values Helm REPLACES the "
+            "release's list with this partial one, and every model added in the base vanishes")
+
+    def test_every_entry_dials_an_address_this_namespace_can_resolve(self):
+        # A dotless host only resolves inside the proxy's own namespace (ns litellm), which is
+        # where llm-mock runs. Anything else must be a full FQDN — `svc.svc` and `svc.local`
+        # style shorthands resolve to nothing and the failure lands in the router, not the boot.
+        for name, params in self.base_rows().items():
+            api_base = params.get("api_base")
+            with self.subTest(model=name):
+                if not api_base:
+                    continue  # provider SDK upstream (openrouter), no host to check
+                host = re.sub(r"^https?://", "", api_base).split(":")[0].split("/")[0]
+                self.assertTrue(host, f"{name} has an api_base with no host: {api_base}")
+                if "." not in host:
+                    self.assertEqual(host, "llm-mock",
+                                     f"{name} dials {host} by short name from ns litellm")
+                    continue
+                self.assertTrue(host.endswith(".svc.cluster.local"),
+                                f"{name} api_base host {host} is neither a same-namespace short "
+                                "name nor a full Service FQDN")
+
+    def test_laya_is_registered_as_a_model_not_reached_by_url(self):
+        # The whole point of the laya revival: an agent asks for laya-decision through the proxy
+        # so the trace, the team budget and the Flexprice usage row all still apply.
+        rows = self.base_rows()
+        self.assertIn("laya-decision", rows, "laya is not a model the fleet can dial")
+        params = rows["laya-decision"]
+        self.assertEqual(params["model"], "openai/laya-decision",
+                         "the openai/ prefix is what makes LiteLLM speak the adapter's wire")
+        address = re.sub(r"^https?://", "", params["api_base"])
+        port = address.split(":")[1].split("/")[0]
+        # The port and namespace come from fleet-local/deploy/laya/laya.yaml's Service.
+        manifest = read(os.path.join(HERE, "..", "laya", "laya.yaml"))
+        self.assertIn(f"port: {port}", manifest,
+                      f"api_base dials :{port}, which laya.yaml's Service does not expose")
+        self.assertIn("namespace: kagent", manifest)
+        self.assertTrue(address.startswith("laya.kagent.svc.cluster.local"),
+                        f"api_base {params['api_base']} does not name the laya Service in ns kagent")
+
+    def test_a_proxied_upstream_entry_carries_a_key(self):
+        # LiteLLM refuses a deployment with no api_key at all, even for a service that ignores
+        # it — a missing field is a start-up-time error, not a call-time one.
+        for name, params in self.base_rows().items():
+            with self.subTest(model=name):
+                if "api_base" in params:
+                    self.assertIn("api_key", params,
+                                  f"{name} dials an api_base with no api_key")
+
+
 class TestHarnessVocabulary(unittest.TestCase):
     """TOPIC_GUARDRAIL_HARNESSES is matched against metadata.fleet_harness, which the
     minting step stamps with the catalog ENTRY'S RUNTIME (steps/key.ts:64), and against

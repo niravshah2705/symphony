@@ -276,3 +276,21 @@ proxy_config:
         model: openai/mock-gpt
         api_base: http://llm-mock:8000/v1
         api_key: mock-key
+    # laya-decision: the internal typed-decision model, reachable as an ordinary model instead
+    # of a bespoke URL. fleet-local/deploy/laya/adapter.py speaks the OpenAI wire on
+    # /v1/chat/completions over the same engine that answers /v1/decisions, so the content is the
+    # JSON {answer, decision} pair and a harness needs no laya-specific client.
+    #   api_base is a FULL FQDN on purpose: this proxy runs in ns litellm and laya's Service in
+    #   ns kagent, so the short name llm-mock-style would not resolve.
+    #   api_key is a placeholder the adapter never reads — it holds no credential, and the only
+    #   thing the row carries is the in-cluster address. Nothing secret lives here, which is the
+    #   point: this is the "no fifth place for a key" rule applied to a model that used to be a
+    #   Cloud Run service with its own key.
+    #   temperature / max_tokens and friends are meaningless to a CPU encoder; litellm_settings
+    #   .drop_params above is what turns an ordinary harness call into a success rather than a 400.
+    # NOT a general-purpose chat upstream: it answers one typed question per call.
+    - model_name: laya-decision
+      litellm_params:
+        model: openai/laya-decision
+        api_base: http://laya.kagent.svc.cluster.local:8088/v1
+        api_key: laya

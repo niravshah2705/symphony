@@ -62,6 +62,33 @@ export const A2UI_TOOLS_MCP = {
   url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
 };
 
+// decision-mcp (fleet-local/deploy/decision-mcp): the Laya decision hook. Same shape as
+// webfetch/a2ui-tools — a platform-wide streamable-HTTP server in ns kagent, one
+// RemoteMCPServer per tenant — because kagent 1.0.0's AgentTemplate has no hook or
+// interceptor field: `spec.tools[]` accepts exactly `mcp` or `subAgent`, so "every decision
+// question goes through the model AND is recorded" can only be a tool that does both.
+export const DECISION_MCP = {
+  name: 'decision',
+  description: 'Laya decision model: answer one question and record the Q/A',
+  url: 'http://decision-mcp.kagent.svc.cluster.local:8000/mcp',
+};
+
+// The delegated template every decisionHook row points at. Its own Agent is never rendered —
+// a subAgent binding compiles the template into the PARENT's runtime, so an extra Agent here
+// would stand up a second WorkerPool subscription for an agent nobody addresses.
+export const DECISION_SUBAGENT_NAME = 'decision-specialist';
+export const DECISION_SUBAGENT_DESCRIPTION =
+  'Ask this for any judgement call (ship/hold, retry/fix, accept/reject). It answers from the Laya decision model, not its own knowledge, and records the question and answer.';
+
+// A note on the third half of this hook, recorded here because this file is where a reader looks
+// for the consumer: the `laya-decision` alias (names.ts LITELLM_LAYA_MODEL, deploy/litellm/
+// values-base.yaml) is granted on the tenant key but dials nothing in a tenant render. A
+// qoder-parented subagent runs on the qoder runtime, whose model comes from the CLI's env rather
+// than a ModelConfig (see byoModelEnv), so its Laya call goes through DECISION_MCP above. The
+// registration exists so the model is reachable THROUGH THE GATEWAY — metered, traced, budgeted —
+// rather than only as a bare in-cluster URL, and so a kagent-engine row can bind it as its own
+// upstream the moment it wants one.
+
 // The system prompt a catalog row with `surfaces: 'a2ui'` is rendered with, so its agent
 // actually routes decisions/choices through the a2ui-tools surface tools rather than only
 // narrating them. Every template already binds A2UI_TOOLS_MCP (see the render contract's
@@ -306,6 +333,32 @@ export function buildTenantValues(input: TenantValuesInput) {
   // substitute a bearer on an origin no request reaches — a credential path with no caller is
   // surface, not capability. Add it back when a dsh turn is bridged to the lifecycle events.
   const memoryHooks = Boolean(memoryTarget) && hasQoder;
+  // The Laya decision hook is opt-in per catalog ROW (ModelCatalogEntry.decisionHook), so a
+  // tenant that never selected the row renders none of it: no RemoteMCPServer, no subagent
+  // template, no binding. Every row does get the binding when the hook is on, which is the
+  // honest reading of "a hook" — the alternative (one row only) is what the row's own flag is
+  // for, and `catalog` here is already the org's restricted view of it.
+  const decisionOn = catalog.some((m) => m.decisionHook === true);
+  const decisionTemplate = {
+    name: DECISION_SUBAGENT_NAME,
+    // Deliberately no modelConfig: the subagent is compiled into its PARENT's runtime, and
+    // the answer comes from the decision-mcp tool, not from the subagent's own tokens. A
+    // ModelConfig here would be a credential grant no template references — which is the
+    // same dead-wiring trap the chart refuses for egress entries.
+    description: 'Laya typed-decision specialist (ask + record in one tool call)',
+    systemPrompt:
+      'You are the decision specialist. Never answer a decision question from your own ' +
+      'knowledge: call decide_and_store with the exact question, and report only what it ' +
+      'returns. Never claim an answer was stored unless stored is true. If the tool fails, ' +
+      'say it failed — do not invent an answer. When the decision reports route=review or ' +
+      'abstain=true, hand the question back for a human instead of picking a side.\n',
+    mcp: [DECISION_MCP.name],
+  };
+  const decisionBinding = {
+    name: DECISION_SUBAGENT_NAME,
+    description: DECISION_SUBAGENT_DESCRIPTION,
+    template: DECISION_SUBAGENT_NAME,
+  };
   // Every BYO agent carries `otel`, the policy its harness env's
   // OTEL_EXPORTER_OTLP_ENDPOINT depends on; a kagent/app harness needs neither.
   // The LiteLLM grant is per-runtime (`litellm-<runtime>`) so each runtime's gateway
@@ -540,27 +593,40 @@ export function buildTenantValues(input: TenantValuesInput) {
         ? [{ name: 'npm', destinations: [...new Set(cfg.npmGrantOrigins)].map((origin) => ({ origin })) }]
         : []),
     ],
-    mcp: [WEBFETCH_MCP, A2UI_TOOLS_MCP, ...(memoryMcp ? [memoryMcp] : [])],
-    templates: catalog.map((m) => ({
-      name: `${m.id}-coding`,
-      modelConfig: m.id,
-      description: `Fleet coding workflow (${m.label})`,
-      systemPrompt: m.surfaces === 'a2ui' ? A2UI_SYSTEM_PROMPT : 'You are a concise coding agent. Plan, then act.\n',
-      // An approvals row marks the servers whose calls must pause for a human — but only for the
-      // mode that pauses that way. `requireApproval` is read by exactly one harness: the claude
-      // adapter compiles it into the protected-server list of its settings document
-      // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), which is the
-      // journaling, durable gate. A `live` row pauses inside its own CLI instead — qoder through
-      // the ask list this file renders as QODER_ASK_TOOLS — so marking a server there would be a
-      // gate nothing reads, and the row would look attended while its harness ignored the field.
-      // webfetch is the marked one because it is the only server whose call leaves the workspace;
-      // claude-mem is not, because recall runs on every turn and a prompt per read is how
-      // approvals get turned off. a2ui-tools is not either: it renders a surface and pauses by
-      // contract, it does not act. A row with no `hitl` sends bare names, so its render is unchanged.
-      mcp: m.hitl === 'durable'
-        ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : [])]
-        : [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : [])],
-    })),
+    mcp: [WEBFETCH_MCP, A2UI_TOOLS_MCP, ...(memoryMcp ? [memoryMcp] : []), ...(decisionOn ? [DECISION_MCP] : [])],
+    templates: [
+      // The delegated template first, so a tenant that turns the hook on has an object for the
+      // binding to resolve before anything references it.
+      ...(decisionOn ? [decisionTemplate] : []),
+      ...catalog.map((m) => ({
+        name: `${m.id}-coding`,
+        modelConfig: m.id,
+        description: `Fleet coding workflow (${m.label})`,
+        systemPrompt:
+          m.surfaces === 'a2ui' ? A2UI_SYSTEM_PROMPT : 'You are a concise coding agent. Plan, then act.\n',
+        // An approvals row marks the servers whose calls must pause for a human — but only for the
+        // mode that pauses that way. `requireApproval` is read by exactly one harness: the claude
+        // adapter compiles it into the protected-server list of its settings document
+        // (go/harness/claude/internal/adapter/adapter.go approvalServerNames), which is the
+        // journaling, durable gate. A `live` row pauses inside its own CLI instead — qoder through
+        // the ask list this file renders as QODER_ASK_TOOLS — so marking a server there would be a
+        // gate nothing reads, and the row would look attended while its harness ignored the field.
+        // webfetch is the marked one because it is the only server whose call leaves the workspace;
+        // claude-mem is not, because recall runs on every turn and a prompt per read is how
+        // approvals get turned off. a2ui-tools is not either: it renders a surface and pauses by
+        // contract, it does not act. The decision server is not: it reads a model and writes a row,
+        // and the record in agent_answers is the audit trail. A row with no `hitl` sends bare
+        // names, so its render is unchanged.
+        mcp: m.hitl === 'durable'
+          ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : []), ...(decisionOn ? [{ name: DECISION_MCP.name }] : [])]
+          : [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : []), ...(decisionOn ? [DECISION_MCP.name] : [])],
+        // The delegation, per row. A decisionHook row answers through the specialist; a row
+        // without it renders no `subAgents` key at all, so its YAML is byte-identical to the
+        // render that predates the hook. A row that asks for a2ui surfaces gets the prompt that
+        // makes it call render_choices instead of narrating the options.
+        ...(m.decisionHook && decisionOn ? { subAgents: [decisionBinding] } : {}),
+      })),
+    ],
     agents: catalog.map((m) => ({
       name: `${m.id}-worker`,
       template: `${m.id}-coding`,

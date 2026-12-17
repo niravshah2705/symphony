@@ -1,0 +1,132 @@
+# decision-mcp: the decision hook a kagent agent can bind, plus its persistence point.
+#
+# One platform-wide Deployment/Service in ns kagent — same shape as a2ui-tools and
+# webfetch, one RemoteMCPServer CR per org pointing at this Service (the tenant chart
+# renders the CR; see fleet-local/deploy/charts/kagent-tenant/templates/remotemcpserver.yaml).
+#
+# It holds NO model credential: the answer comes from laya over the cluster network, and
+# the row goes to the fleet_control Postgres. DATABASE_URL therefore rides in a Secret
+# created by fleet-local/scripts/fixes/t37-laya-decision.sh (copied from the live BFF env,
+# never written into argv or this file). FLEET_ORG_ID is empty here on purpose — an org uuid
+# is derived from the tenant token at install time, so the script stamps the Deployment
+# (`kubectl set env`) with the one it just provisioned.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: decision-mcp
+  namespace: kagent
+  labels:
+    app: decision-mcp
+    app.kubernetes.io/part-of: kagent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: decision-mcp
+  template:
+    metadata:
+      labels:
+        app: decision-mcp
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: decision-mcp
+          image: fleet-decision-mcp:0.1.0
+          imagePullPolicy: Never
+          env:
+            - name: DECISION_API_URL
+              value: "http://laya.kagent.svc.cluster.local:8088/v1/decisions"
+            - name: FLEET_ORG_ID
+              value: ""
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: decision-mcp-db
+                  key: DATABASE_URL
+          ports:
+            - name: mcp
+              containerPort: 8000
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # FastMCP exposes no health route, so readiness is the listener — a refused
+          # connect means the import or the bind failed, which is what a crash-loop shows.
+          readinessProbe:
+            tcpSocket: { port: mcp }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: decision-mcp
+  namespace: kagent
+  labels:
+    app: decision-mcp
+spec:
+  selector:
+    app: decision-mcp
+  ports:
+    - name: mcp
+      port: 8000
+      targetPort: mcp
+---
+# Not deny-all (unlike a2ui-tools, laya): this pod has exactly two things to talk to, so
+# the policy names them instead of the whole cluster. A prompt-injected question therefore
+# cannot turn the MCP into a pivot to LiteLLM, the substrate router or the K8s API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: decision-mcp-egress-scoped
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app: decision-mcp
+  policyTypes:
+    - Egress
+  egress:
+    # The decision engine (same namespace).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kagent
+          podSelector:
+            matchLabels:
+              app: laya
+      ports:
+        - protocol: TCP
+          port: 8088
+    # fleet_control Postgres.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: flexprice
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # DNS: the Service names above are resolved, not dialed by IP.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
