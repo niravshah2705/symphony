@@ -112,11 +112,16 @@ data:
   #
   # TRANSITIONAL LOCAL BUILD — not a release artifact. The manifest row is rolled back to
   # qodercli 1.1.92 (T-29: 1.1.97 deleted center.qoder.sh and api1|api2|api3 from its bundle, so
-  # the CLI cannot dial any origin the EgressPolicy substitutes). This digest was built locally from
-  # d2d75f81 with `docker buildx build --platform linux/arm64 -f go/harness/qoder/Dockerfile
-  # --build-arg RUNTIME_VERSION=1.1.92 --push go`, i.e. the CURRENT Go adapter plus the 1.1.92 CLI.
-  # Verify any replacement the same way before pinning: `qodercli --version` must report 1.1.92 and
-  # the adapter must contain `permission-prompt-tool` (#401) — a stale 1.1.92 build does not.
+  # the CLI cannot dial any origin the EgressPolicy substitutes). This digest is pushed from PR #552's
+  # branch build (tag `mcp-bridge-192-20261215`): the same `docker buildx build --platform linux/arm64
+  # -f go/harness/qoder/Dockerfile --build-arg RUNTIME_VERSION=1.1.92 --push go`, from a Go adapter
+  # that includes the http_tools → --mcp-config bridge.
+  # Verify any replacement the same way before pinning: `qodercli --version` must report 1.1.92,
+  # the adapter must contain `permission-prompt-tool` (#401) and `mcp-config` (5121c817) — a stale
+  # 1.1.92 build has neither. The string must be in the ADK binary, not only in the CLI: qodercli
+  # has always accepted --mcp-config, and the digest below (b0ee1bc8) was the failure mode — its
+  # CLI accepted the flag while its adapter never emitted it, so a bound RemoteMCPServer was
+  # discovered by kagent and invisible to the model.
   #
   # TWO THINGS THIS DIGEST IS NOT:
   #   1. NOT multi-arch — arm64 only, so it is valid for kind and INVALID for the amd64 GKE nodes.
@@ -129,7 +134,7 @@ data:
   # a controller descriptor, so the boot path is covered by go/harness/qoder/config
   # tests until the in-cluster canary turn closes it.
   # Existing tenants were synced with scripts/fixes/t32-qoder-harness.sh.
-  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:b0ee1bc8d0d9694c84d36a6be4179960f2486d21842affdbf198fba59ee1a15a"
+  QODER_RUNTIME_IMAGE: "ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:825ed43a293dd9096b564cbe7bb648e9d5f214bac15fb85e11fc6141b9224670"
   # Which qoder tool calls wait for a human. A comma-separated list of qodercli permission rules,
   # rendered onto the qoder harness env only (never a valueFrom: the harness env carries an inert
   # PAT, and this is a policy knob, not a credential) and read by the harness itself
