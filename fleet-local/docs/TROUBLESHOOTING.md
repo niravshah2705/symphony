@@ -2142,6 +2142,33 @@ docker build -f deploy/bff/Dockerfile -t fleet-bff:local . \
 kubectl -n fleet-system exec deploy/fleet-bff -- node -e "..."   # or via /api/orgs/:id/onboarding
 ```
 
+---
+
+## T-28 SandboxTemplate stuck at `Ready=False (Preparing)` — `AssignWorker: no worker has room`
+
+**Symptom:** a kagent `SandboxTemplate` never reaches `Ready`; `ate-api-server` logs every ~20 s:
+```
+Failed to reconcile actor template, requeueing … err="while resuming golden actor:
+workflow failed at step AssignWorker: no worker has room for the actor"
+```
+The pool reports `readyReplicas: 2` and its pods are `Running`, so it looks like a capacity problem.
+
+**Cause:** it is a **selector** problem, not capacity. The golden snapshot's `ActorTemplate` picks
+its worker by `worker_selector.match_labels = {kagent.dev/worker-pool-name, kagent.dev/worker-pool-
+namespace}` — the two metadata labels kagent uses to discover a pool (same pair `pool-common` carries:
+`deploy/tenant-common/pool.yaml:26-31`). A `WorkerPool` created WITHOUT them matches zero workers,
+and the substrate reports zero-matching as "no room." Scaling `replicas` does nothing because the
+selector never points at the pods.
+
+**Fix:** add the discovery labels to the pool, then it flips to `Ready=True (Prepared)` on the next
+reconcile (~15 s):
+```bash
+kubectl --context kind-flexprice-local -n <ns> label workerpool <pool> \
+  kagent.dev/worker-pool-name=<pool> kagent.dev/worker-pool-namespace=<ns> --overwrite
+```
+`scripts/kagent-sandbox-local.sh` and `deploy/kagent-sandbox/sandbox-git.yaml` stamp these now.
+Full write-up: [`docs/KAGENT_SANDBOX_LOCAL.md`](../../docs/KAGENT_SANDBOX_LOCAL.md) §5a. (A second,
+unrelated gate — the sandbox guest image must be digest-pinned — is §5b of that doc.)
 ## T-28 A Qoder turn is refused on the first call, but the Agent reports `Ready=True`
 
 **Symptom:** `agent-qoder-worker-<token>` is `Accepted / EgressPoliciesApplied /

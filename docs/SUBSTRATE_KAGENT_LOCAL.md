@@ -100,6 +100,11 @@ registered as `RemoteMCPServer/kagent-api`) rather than by hand in the UI:
 string `session_id`, which `invoke_agent` then takes as a **string**. Both shapes are
 rejected with a type error that reads like a schema bug.
 
+This section drove a **model-only** agent. For the Git-backed *Sandbox* demo (create_sandbox →
+runtime `git clone` → run → delete), the WorkerPool discovery-label gate, the digest-pinned guest
+image, the trusted-proxy JWT, and the measured local tool-binding caveat, see
+[`KAGENT_SANDBOX_LOCAL.md`](./KAGENT_SANDBOX_LOCAL.md).
+
 ## 3. The run
 
 ```
