@@ -56,14 +56,18 @@ function json(route, body, status = 200) {
  * against. That route's own contract — GET, the query parameters, the 404 — is held by
  * `services/gateway/src/routes/workflows.test.js`; this spec needs the browser half.
  */
-function previewFor(templateId) {
+function previewFor(templateId, params = {}) {
   const template = harnessTemplates.harnessTemplate(templateId);
   if (!template) return null;
+  const namespace = String(params.namespace || '');
+  const workerPool = String(params.workerPool || '');
   const outcome = crPreview({
     graph: { id: template.id, name: template.label, nodes: [template.node] },
     projectId: 'proj-harness',
     organizationId: ORG.id,
     client: undefined,
+    ...(namespace ? { namespace } : {}),
+    ...(workerPool ? { workerPool } : {}),
     compareDrift: false,
     intent: {
       id: template.id,
@@ -117,7 +121,10 @@ async function installHarnessStubs(page, { catalog = {}, permissions = { workspa
     if (url.pathname === '/api/workflows/catalog') return json(route, served);
     const preview = url.pathname.match(/^\/api\/workflows\/harness-templates\/([^/]+)\/cr-preview$/);
     if (preview) {
-      const body = previewFor(decodeURIComponent(preview[1]));
+      const body = previewFor(decodeURIComponent(preview[1]), {
+        namespace: url.searchParams.get('namespace'),
+        workerPool: url.searchParams.get('workerPool'),
+      });
       return body ? json(route, body) : json(route, { error: 'Harness template was not found.', code: 'template_not_found' }, 404);
     }
     if (url.pathname === '/api/workflows') {
@@ -294,6 +301,93 @@ test.describe('harness page', () => {
     await expect(page.locator('#toast')).toContainText('copied');
     const pasted = await page.evaluate(() => navigator.clipboard.readText());
     expect(pasted).toContain('kind: Harness');
+    expect(mutations).toEqual([]);
+  });
+
+  test('Download harnesses emits the page’s own YAML, for the tenant and pool the fields name, and writes nothing', async ({ page }) => {
+    const { mutations, reads } = await installHarnessStubs(page);
+    // The file never reaches disk here: intercepting the Blob at createObjectURL is the same byte
+    // sequence the download carries, and it keeps the assertion on the text rather than on
+    // Playwright's download plumbing (which this project does not configure).
+    await page.addInitScript(() => {
+      window.__bundles = [];
+      window.__bundleNames = [];
+      const create = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        blob.text().then((text) => window.__bundles.push(text));
+        return create(blob);
+      };
+      const click = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function capture(...args) {
+        if (this.download) window.__bundleNames.push(this.download);
+        return click.apply(this, args);
+      };
+    });
+    await openHarness(page);
+
+    await page.locator('.workflow-node[data-node-id="claude-code"]').click();
+    const inspector = page.locator('.workflow-inspector');
+    await expect(inspector.locator('.harness-cr-doc').first().locator('pre')).toContainText('kind: Harness');
+
+    // The two fields are the page's only way to say which tenant a manifest is for. They drive the
+    // same query parameters the preview route already reads, so the aside and the file move together.
+    const namespace = page.locator('#harness-tenant-namespace');
+    await namespace.fill('fleet-tenant-a');
+    await namespace.press('Enter');
+    const pool = page.locator('#harness-worker-pool');
+    await pool.fill('fleet-pool-a');
+    await pool.press('Enter');
+    await expect(inspector.locator('pre.harness-cr-yaml').first()).toContainText("namespace: 'fleet-tenant-a'");
+    expect(reads.some((read) => read.includes('namespace=fleet-tenant-a'))).toBe(true);
+    expect(reads.some((read) => read.includes('workerPool=fleet-pool-a'))).toBe(true);
+
+    await page.locator('.harness-download').click();
+    await expect.poll(() => page.evaluate(() => window.__bundles.length)).toBe(1);
+    const bundle = await page.evaluate(() => window.__bundles[0]);
+    const fileName = await page.evaluate(() => window.__bundleNames[0]);
+
+    // Byte identity, not similarity: every document the aside is printing appears in the file
+    // exactly as the server rendered it. textContent rather than innerText because innerText is the
+    // browser's rendering of the text, and the promise is about the string.
+    const shown = await inspector.locator('pre.harness-cr-yaml').allTextContents();
+    expect(shown.length).toBeGreaterThan(2);
+    for (const yaml of shown) expect(bundle).toContain(yaml);
+
+    // Every card in view, once each. Which templates render a Harness at all is derived from the
+    // registry's own reports, so a new template cannot silently desync this count.
+    const withHarness = harnessTemplates.harnessTemplates()
+      .filter((template) => previewFor(template.id).runtime.some((doc) => doc.kind === 'Harness'));
+    expect((bundle.match(/^kind: Harness$/gm) || []).length).toBe(withHarness.length);
+    expect(bundle).toContain('# codex-sarvam · Codex on Sarvam');
+    expect(bundle).toMatch(/^# namespace\s+fleet-tenant-a$/m);
+    expect(bundle).toMatch(/^# workerPool\s+fleet-pool-a$/m);
+    expect(bundle).toContain('workerPoolRef:');
+    expect(bundle).toMatch(/name: '?fleet-pool-a'?/);
+    expect(fileName).toMatch(/^kagent-harnesses-fleet-tenant-a-\d+-\d{4}-\d{2}-\d{2}\.yaml$/);
+    await expect(page.locator('#toast')).toContainText('Downloaded');
+    await expect(page.locator('.harness-download')).toBeEnabled();
+
+    // The origin filter is a way of looking at the catalog, and the bundle follows it: India holds
+    // one harness, so the file carries one section — with the pool still fixed, because that is the
+    // point of typing it.
+    await page.locator('.harness-filter', { hasText: 'India' }).click();
+    await page.locator('.harness-download').click();
+    await expect.poll(() => page.evaluate(() => window.__bundles.length)).toBe(2);
+    const india = await page.evaluate(() => window.__bundles[1]);
+    expect(india).not.toContain('# claude-code ·');
+    expect((india.match(/^kind: Harness$/gm) || []).length).toBe(1);
+    expect(india).toContain('1 harness in this bundle');
+    expect(india).toMatch(/^# workerPool\s+fleet-pool-a$/m);
+
+    // A value the route would reject never reaches a request: the field snaps back and says why,
+    // so a manifest is never filed against a namespace nobody typed correctly.
+    await namespace.fill('not a valid name');
+    await namespace.press('Enter');
+    await expect(page.locator('#toast')).toContainText('letters, digits, dot, dash, underscore or colon');
+    await expect(namespace, 'a rejected value snaps back to the last one the page used').toHaveValue('fleet-tenant-a');
+    expect(reads.filter((read) => read.includes('namespace=not'))).toEqual([]);
+
+    // The download is a read of what the page already showed. Every request above was a GET.
     expect(mutations).toEqual([]);
   });
 

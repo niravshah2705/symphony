@@ -1126,5 +1126,18 @@ test('a harness template previews the CRs it would really produce', async () => 
     assert.equal(scoped.status, 200);
     assert.equal(scoped.body.namespace, 'fleet-tenant-a');
     assert.ok(scoped.body.runtime.some((doc) => doc.yaml.includes('kagent-default')), 'the named WorkerPool reaches the Harness body');
+
+    // The preview reports the names it actually rendered with, because the harness page prints them
+    // in the header of a downloaded bundle. An echo of the query string would be circular: a value
+    // cleanContextId drops never reaches the body, and a page that stamped its own guess would name
+    // a pool the operator may have overridden server-side.
+    assert.equal(scoped.body.workerPool, 'kagent-default');
+    assert.match(scoped.body.snapshotLocation, /^s3:\/\//);
+    const unscoped = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview');
+    assert.equal(unscoped.body.workerPool, 'kagent-default', 'an unset pool reports the default it used');
+    const malformed = await call(url, 'GET', '/api/workflows/harness-templates/claude-code/cr-preview?workerPool=not%20a%20name');
+    assert.equal(malformed.status, 200);
+    assert.equal(malformed.body.workerPool, 'kagent-default', 'a rejected pool name is not echoed as if it had been applied');
+    assert.ok(malformed.body.runtime.some((doc) => doc.yaml.includes('kagent-default')));
   } finally { server.close(); }
 });
