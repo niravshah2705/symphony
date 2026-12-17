@@ -95,3 +95,6 @@ __pycache__/
 .hallmark/
 # Added by code-review-graph
 .code-review-graph/
+
+# claude-mem isolation demo: per-run md exports + minted guard tokens (local output only)
+deploy/kagent/claude-mem-demo/out/

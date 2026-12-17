@@ -1,0 +1,89 @@
+# Substrate environments for the claude-mem isolation demo (fleet-local kind).
+#
+# One "substrate environment" here is exactly what a tenant is on this stack: a
+# namespace carrying its own WorkerPool, registered in the credential-provider
+# namespace-policy (done by scripts/kagent-claude-mem-demo.js, because that list is
+# read-modify-write and replacing it wholesale would silently cut every other
+# tenant's credential reads).
+#
+# fleet.local/org-id is load-bearing twice: it is what the claude-mem guard's
+# NetworkPolicy admits :3124 from (fleet-local/deploy/claude-mem/claude-mem.yaml),
+# and the label the live tenants carry. The atespace name IS the namespace name.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-blue
+  labels:
+    fleet.local/org-id: demo-blue
+    ate.dev/api-access: "true"
+    app.kubernetes.io/part-of: claude-mem-demo
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-green
+  labels:
+    fleet.local/org-id: demo-green
+    ate.dev/api-access: "true"
+    app.kubernetes.io/part-of: claude-mem-demo
+---
+# The worker pods for env BLUE run under this identity (the pool pins it, same
+# shape as the live tenant pools).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sa-demo-blue
+  namespace: demo-blue
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sa-demo-green
+  namespace: demo-green
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: pool-demo-blue
+  namespace: demo-blue
+  labels:
+    fleet.local/org-id: demo-blue
+    # Load-bearing: the compiled ActorTemplate pins placement to these two labels
+    # (kagent.dev/worker-pool-{name,namespace}); without them AssignWorker answers
+    # "no worker has room for the actor" forever.
+    kagent.dev/worker-pool-name: pool-demo-blue
+    kagent.dev/worker-pool-namespace: demo-blue
+spec:
+  # Two golden-snapshot actors per env (or one, for GREEN) need their own room: the
+  # pool slots are per-worker capacity, and reusing an occupied tenant worker fails
+  # AssignWorker ("no worker has room for the actor").
+  replicas: 2
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: gvisor-default
+  template:
+    serviceAccountName: sa-demo-blue
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: pool-demo-green
+  namespace: demo-green
+  labels:
+    fleet.local/org-id: demo-green
+    kagent.dev/worker-pool-name: pool-demo-green
+    kagent.dev/worker-pool-namespace: demo-green
+spec:
+  # Two golden-snapshot actors per env (or one, for GREEN) need their own room: the
+  # pool slots are per-worker capacity, and reusing an occupied tenant worker fails
+  # AssignWorker ("no worker has room for the actor").
+  replicas: 2
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: gvisor-default
+  template:
+    serviceAccountName: sa-demo-green

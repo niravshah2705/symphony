@@ -1,0 +1,140 @@
+# Substrate env BLUE (namespace demo-blue): two agents sharing ONE claude-mem project.
+#
+# Both agents bind the same RemoteMCPServer whose `authorization` header is the env's
+# guard token, pinned to project fleet:demo-blue:custsvc. The guard rewrites
+# args.project on every memory tool call to that claim
+# (fleet-local/deploy/claude-mem/guard.mjs), so "shared memory inside the env" is a
+# property of the token, not of agent cooperation — and env GREEN can never see it.
+#
+# The mem-guard-token Secret is NOT carried here: the driver script
+# (scripts/kagent-claude-mem-demo.js) mints a real 24h token with the cluster's
+# CLAUDE_MEM_GUARD_SECRET and creates it per env (a committed token would be both a
+# secret and an expired one, and an apply would clobber the fresh mint). Same for
+# the litellm-secrets copy.
+#
+# Model: the cluster LiteLLM's free-tier OpenRouter route (nemotron …:free).
+# claude-sonnet-4 through the same account dies on the 402 token cap; the free
+# model completes turns. Note: the Qoder BYO runtime was tried first and is
+# currently broken cluster-wide (qodercli 1.1.97 signs model calls locally, so the
+# gateway-substitution shape fails "Signature invalid") — see README.
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: model-demo
+  namespace: demo-blue
+spec:
+  provider: OpenAI
+  model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+  apiKeySecret: litellm-secrets
+  apiKeySecretKey: LITELLM_MASTER_KEY
+  openAI:
+    baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1
+  stream: true
+  allowedNamespaces:
+    from: Same
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: harness-demo
+  namespace: demo-blue
+spec:
+  kagent: {}
+  substrate:
+    workerPoolRef:
+      name: pool-demo-blue
+    snapshotPolicy:
+      location: s3://ate-snapshots/demo-blue/
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: mcp-claude-mem
+  namespace: demo-blue
+spec:
+  description: claude-mem session memory (recall + save)
+  url: http://claude-mem.claude-mem.svc.cluster.local:3124/mcp
+  protocol: STREAMABLE_HTTP
+  timeout: 30s
+  headersFrom:
+    - name: authorization
+      valueFrom:
+        type: Secret
+        name: mem-guard-token
+        key: MEMORY_GUARD_TOKEN
+---
+# Agent A — intake. Its one job: when the user hands over customer details, write
+# them to memory with save_memory before anything else.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: template-intake
+  namespace: demo-blue
+spec:
+  description: Intake agent that persists customer details to claude-mem
+  modelConfig:
+    name: model-demo
+  systemPrompt: |-
+    You are the customer-intake agent for one support team. Your durable memory is
+    the bound claude-mem MCP server. When the user gives you customer details, you
+    MUST call the save_memory tool with the full details (customer name, email,
+    order id, issue) BEFORE replying, then confirm in one short sentence which
+    facts you saved. Never answer customer questions from your own knowledge;
+    only what save_memory/search returns is real. Never print credentials or raw
+    tokens in any reply.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: mcp-claude-mem
+---
+# Agent B — peer. Same project key, same substrate env: recall must work here.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: template-peer
+  namespace: demo-blue
+spec:
+  description: Support agent answering from the team's shared claude-mem
+  modelConfig:
+    name: model-demo
+  systemPrompt: |-
+    You are a support agent. Your durable memory is the bound claude-mem MCP
+    server. Before answering ANY question about a customer, you MUST call the
+    search tool for the customer, and get_observations when search hits. Answer
+    ONLY from what those tools return; if they return nothing, say exactly: "I have
+    no memory of that customer." Never invent customer facts. Never print
+    credentials or raw tokens in any reply.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: mcp-claude-mem
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: intake
+  namespace: demo-blue
+  annotations:
+    kagent.dev/display-name: Intake (env BLUE)
+spec:
+  template:
+    ref:
+      name: template-intake
+  harnessRef:
+    name: harness-demo
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: peer
+  namespace: demo-blue
+  annotations:
+    kagent.dev/display-name: Peer (env BLUE, shared memory)
+spec:
+  template:
+    ref:
+      name: template-peer
+  harnessRef:
+    name: harness-demo

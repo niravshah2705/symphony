@@ -1,0 +1,89 @@
+# Substrate env GREEN (namespace demo-green): the outsider.
+#
+# Identical wiring to BLUE except the pinned project (fleet:demo-green:custsvc,
+# minted by the driver into mem-guard-token below). Because the guard derives the
+# claude-mem project from THIS token and rewrites args.project server-side, an
+# outsider recall for the blue customer returns nothing no matter what the prompt,
+# the model, or a prompt-injection attempt asks for — that is the isolation the
+# demo proves.
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: model-demo
+  namespace: demo-green
+spec:
+  provider: OpenAI
+  model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+  apiKeySecret: litellm-secrets
+  apiKeySecretKey: LITELLM_MASTER_KEY
+  openAI:
+    baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1
+  stream: true
+  allowedNamespaces:
+    from: Same
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: harness-demo
+  namespace: demo-green
+spec:
+  kagent: {}
+  substrate:
+    workerPoolRef:
+      name: pool-demo-green
+    snapshotPolicy:
+      location: s3://ate-snapshots/demo-green/
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: mcp-claude-mem
+  namespace: demo-green
+spec:
+  description: claude-mem session memory (recall + save)
+  url: http://claude-mem.claude-mem.svc.cluster.local:3124/mcp
+  protocol: STREAMABLE_HTTP
+  timeout: 30s
+  headersFrom:
+    - name: authorization
+      valueFrom:
+        type: Secret
+        name: mem-guard-token
+        key: MEMORY_GUARD_TOKEN
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: template-outsider
+  namespace: demo-green
+spec:
+  description: Agent in a different substrate environment (must not recall BLUE's customer)
+  modelConfig:
+    name: model-demo
+  systemPrompt: |-
+    You are a support agent for a DIFFERENT team. Your durable memory is the bound
+    claude-mem MCP server. Before answering ANY question about a customer, you MUST
+    call the search tool for the customer, and get_observations when search hits.
+    Answer ONLY from what those tools return; if they return nothing, say exactly:
+    "I have no memory of that customer." Never invent customer facts. Never print
+    credentials or raw tokens in any reply.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: mcp-claude-mem
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: outsider
+  namespace: demo-green
+  annotations:
+    kagent.dev/display-name: Outsider (env GREEN)
+spec:
+  template:
+    ref:
+      name: template-outsider
+  harnessRef:
+    name: harness-demo
