@@ -73,7 +73,7 @@ spec:
     you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/superpowers-plugin@sha256:3a012b2e6d8c975c689edc77450fac9b7aea7da7fc89bf476ad174b6eb077bdf'
+      oci: 'ghcr.io/niravshah2705/symphony/superpowers-plugin@sha256:b18034421ce0cac02938e9f52a9443c0938497e9de47f8cb236feb3da6dbd1d2'
     skills:
     - brainstorming
     - 'dispatching-parallel-agents'
