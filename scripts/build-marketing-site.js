@@ -38,6 +38,10 @@ const VERIFICATION_FILES = ['googleca0fdd26d71dc36f.html'];
 // directory rather than riding the /adlc/ -> / rewrite: a page copied verbatim to www
 // would otherwise point at a url that only exists on the platform origin.
 const BRAND_DIR = 'brand';
+// Self-hosted font files sit at one root path on both hosts (/fonts/fonts.css references
+// them with /fonts/ urls), so they promote as a directory like brand/ — a page copied
+// verbatim to www would otherwise fetch fonts that only exist on the platform origin.
+const FONTS_DIR = 'fonts';
 // The shared system sheets sit at the source root because the app origin serves them
 // to /adlc/ and /archagentix/ from there. www has no app tree, so they must be
 // promoted to the marketing root or every page's `@import url("/tokens.css")` resolves
@@ -299,6 +303,11 @@ function buildMarketingSite(options) {
     var brand = walkFiles(brandDir).map(function (rel) { return BRAND_DIR + '/' + rel; });
     for (i = 0; i < brand.length; i += 1) copyFile(srcDir, outDir, brand[i], gaId);
   }
+  var fontsDir = path.join(srcDir, FONTS_DIR);
+  if (fs.existsSync(fontsDir)) {
+    var fonts = walkFiles(fontsDir).map(function (rel) { return FONTS_DIR + '/' + rel; });
+    for (i = 0; i < fonts.length; i += 1) copyFile(srcDir, outDir, fonts[i], gaId);
+  }
   fs.writeFileSync(path.join(outDir, 'sitemap.xml'), buildSitemap(srcDir));
 
   return {
@@ -389,6 +398,7 @@ module.exports = {
   PLATFORM_LINK_ATTR: PLATFORM_LINK_ATTR,
   COMPANY_PAGES: COMPANY_PAGES,
   BRAND_DIR: BRAND_DIR,
+  FONTS_DIR: FONTS_DIR,
   SHARED_SHEETS: SHARED_SHEETS,
   LEGAL_PAGE_SLUGS: LEGAL_PAGE_SLUGS,
   PUBLISHED_PAGES: PUBLISHED_PAGES,
