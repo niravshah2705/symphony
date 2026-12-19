@@ -4,6 +4,21 @@ All notable changes to Software Factory (tech-symphony). Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project is not yet
 tagged by semver, so entries are grouped by the date they landed on `main`.
 
+## 2026-12-20
+
+### Fixed
+
+- **`/about/` no longer canonicalises to `/adlc/` (ARC-70).** `public/adlc/app.js` is loaded by
+  every marketing page, not just the ADLC landing, and its `canonicalOrigin` handling rewrote
+  `link[rel="canonical"]` and `og:url` to `${canonicalOrigin}/adlc/` regardless of which page ran
+  it. Googlebot executes the page, saw `platform.archagentix.com/about/` pointing at
+  `www.archagentix.com/adlc/`, and treated it as a duplicate of the landing. The rewrite now keeps
+  each page's own declared canonical path and swaps only its origin, so the operator's
+  `ADLC_CANONICAL_ORIGIN` config still moves the canonical host without flattening every page onto
+  one url. The generated www copy is unaffected: it already carried no `/adlc/` literal to rewrite.
+  `adlc-static.test.mjs` now runs the real script in a stubbed DOM and asserts a marketing page
+  keeps its path, the landing keeps `/adlc/`, and a page without a canonical link is left alone.
+
 ## 2026-12-11
 
 ### Added
