@@ -19,6 +19,25 @@ test('Firebase headers keep ADLC runtime config uncached', () => {
   ]);
 });
 
+test('www caches the promoted brand and media assets on both hosts', () => {
+  const firebase = JSON.parse(fs.readFileSync(new URL('../../firebase.json', import.meta.url), 'utf8'));
+  const app = firebase.hosting.find((site) => site.target === 'app');
+  const www = firebase.hosting.find((site) => site.target === 'www');
+  const cacheRule = (site, source) =>
+    (site.headers.find((rule) => rule.source === source) || { headers: [] }).headers;
+
+  const oneWeek = [{ key: 'Cache-Control', value: 'public, max-age=604800' }];
+  assert.deepEqual(cacheRule(www, '/brand/**'), oneWeek,
+    'Lighthouse: www brand assets must not fall back to the 1h CDN default');
+  assert.deepEqual(cacheRule(www, '/media/**'), oneWeek,
+    'the promoted ADLC screenshots carry the same TTL as brand');
+  assert.deepEqual(cacheRule(app, '/brand/**'), oneWeek, 'both hosts serve one brand policy');
+
+  // The long TTL stops at the runtime: a stale service worker or sheet pins a broken tree.
+  assert.deepEqual(cacheRule(www, '/sw.js'), [{ key: 'Cache-Control', value: 'no-cache' }]);
+  assert.deepEqual(cacheRule(www, '**/*.@(css|js)'), [{ key: 'Cache-Control', value: 'no-cache' }]);
+});
+
 test('www marketing site serves the promoted tree on its own hosting site', () => {
   const firebase = JSON.parse(fs.readFileSync(new URL('../../firebase.json', import.meta.url), 'utf8'));
   const app = firebase.hosting.find((site) => site.target === 'app');
