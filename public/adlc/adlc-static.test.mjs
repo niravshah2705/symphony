@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import test from 'node:test';
 
 test('Firebase headers keep ADLC runtime config uncached', () => {
@@ -110,4 +111,64 @@ test('ADLC deploy config is generated from repo variables without GCS publishing
   assert.match(workflow, /public\/adlc\/config\.js/);
   assert.doesNotMatch(workflow, /\bgsutil\b/);
   assert.doesNotMatch(workflow, /storage buckets|gcloud storage/i);
+});
+
+test('the runtime canonical rewrite repoints the origin and keeps the page path', () => {
+  const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+
+  const run = ({ canonicalHref, config, href }) => {
+    const el = (attrs) => ({
+      attrs: { ...attrs },
+      getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = value; },
+    });
+    const canonical = canonicalHref === null ? null : el({ href: canonicalHref });
+    const og = canonicalHref === null ? null : el({ content: canonicalHref });
+    const sandbox = {
+      window: { __ADLC_CONFIG__: config, location: { href }, addEventListener() {} },
+      navigator: {},
+      document: {
+        querySelector: (sel) => (sel === 'link[rel="canonical"]' ? canonical : og),
+        querySelectorAll: () => [],
+      },
+      URL,
+    };
+    vm.runInNewContext(appSource, sandbox);
+    return {
+      canonical: canonical && canonical.getAttribute('href'),
+      og: og && og.getAttribute('content'),
+    };
+  };
+
+  const about = run({
+    canonicalHref: 'https://www.archagentix.com/about/',
+    config: { canonicalOrigin: 'https://www.archagentix.com' },
+    href: 'https://platform.archagentix.com/about/',
+  });
+  assert.equal(about.canonical, 'https://www.archagentix.com/about/',
+    'ARC-70: /about/ must never be flattened onto the ADLC landing url');
+  assert.equal(about.og, 'https://www.archagentix.com/about/');
+
+  const landing = run({
+    canonicalHref: 'https://www.archagentix.com/adlc/',
+    config: { canonicalOrigin: 'https://canonical.example/' },
+    href: 'https://platform.archagentix.com/adlc/',
+  });
+  assert.equal(landing.canonical, 'https://canonical.example/adlc/',
+    'config.js still moves the canonical host of the ADLC landing page');
+
+  const relative = run({
+    canonicalHref: './',
+    config: { canonicalOrigin: 'https://canonical.example' },
+    href: 'https://www.archagentix.com/pricing/',
+  });
+  assert.equal(relative.canonical, 'https://canonical.example/pricing/',
+    'a relative canonical resolves against the live url before the origin swap');
+
+  const missing = run({
+    canonicalHref: null,
+    config: { canonicalOrigin: 'https://canonical.example' },
+    href: 'https://platform.archagentix.com/adlc/',
+  });
+  assert.equal(missing.canonical, null, 'a page without a canonical link is left alone');
 });

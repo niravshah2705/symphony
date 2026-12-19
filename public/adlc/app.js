@@ -11,10 +11,19 @@
     link.setAttribute('href', tryNowUrl);
   });
 
+  // config.js moves the canonical HOST, not the canonical PAGE: keep each page's
+  // own path so /about/ does not collapse onto the ADLC landing url.
   if (canonicalOrigin) {
-    const canonicalUrl = `${canonicalOrigin}/adlc/`;
-    document.querySelector('link[rel="canonical"]')?.setAttribute('href', canonicalUrl);
-    document.querySelector('meta[property="og:url"]')?.setAttribute('content', canonicalUrl);
+    const canonical = document.querySelector('link[rel="canonical"]');
+    const declared = canonical && canonical.getAttribute('href');
+    if (declared) {
+      try {
+        const canonicalUrl = canonicalOrigin + new URL(declared, window.location.href).pathname;
+        canonical.setAttribute('href', canonicalUrl);
+        const ogUrl = document.querySelector('meta[property="og:url"]');
+        if (ogUrl) ogUrl.setAttribute('content', canonicalUrl);
+      } catch (err) {}
+    }
   }
 
   if ('serviceWorker' in navigator) {
