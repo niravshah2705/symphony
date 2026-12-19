@@ -8,6 +8,14 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **www brand and media assets get a real cache policy.** The `www` hosting target had no image
+  rules, so `/brand/archagentix-mark.svg` and the `/media/**` screenshots fell back to Firebase's
+  1h CDN default — the Lighthouse "Serve static assets with an efficient cache policy" finding.
+  `firebase.json` now serves both at `public, max-age=604800`, matching the app target's
+  `/brand/**` rule, and `adlc-static.test.mjs` pins the parity while asserting the service worker
+  and sheets stay `no-cache`. The two remaining Lighthouse items from the same audit are not site
+  bugs: the Loom entry is the auditor's browser extension, and the gtag "unused JavaScript" line is
+  the async GA4 bootstrap Lighthouse always flags — kept intentionally for journey measurement.
 - **`/about/` no longer canonicalises to `/adlc/` (ARC-70).** `public/adlc/app.js` is loaded by
   every marketing page, not just the ADLC landing, and its `canonicalOrigin` handling rewrote
   `link[rel="canonical"]` and `og:url` to `${canonicalOrigin}/adlc/` regardless of which page ran
