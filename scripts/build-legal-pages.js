@@ -325,9 +325,7 @@ function pageTemplate(page, bodyHtml, headings) {
     <link rel="apple-touch-icon" sizes="180x180" href="/brand/apple-touch-icon.png" />
     <link rel="canonical" href="${url}" />
     <link rel="describedby" type="text/markdown" href="/llms.txt" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/fonts/fonts.css" />
     <link rel="stylesheet" href="/adlc/styles.css" />
     <meta property="og:type" content="${page.ogType}" />
     <meta property="og:site_name" content="ArchAgentix" />

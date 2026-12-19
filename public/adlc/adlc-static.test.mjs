@@ -132,6 +132,43 @@ test('ADLC deploy config is generated from repo variables without GCS publishing
   assert.doesNotMatch(workflow, /storage buckets|gcloud storage/i);
 });
 
+test('fonts are self-hosted on our CDN, not fetched from Google', () => {
+  const publicDir = fileURLToPath(new URL('../', import.meta.url));
+  const offenders = [];
+  const scan = (dir) => {
+    for (const name of fs.readdirSync(dir)) {
+      const p = path.join(dir, name);
+      if (fs.statSync(p).isDirectory()) scan(p);
+      else if (/\.(?:html|js|css)$/.test(name) && !name.startsWith('.') && /\.test\.m?js$/.test(name) === false) {
+        const text = fs.readFileSync(p, 'utf8');
+        if (text.includes('fonts.googleapis.com') || text.includes('fonts.gstatic.com')) offenders.push(p);
+      }
+    }
+  };
+  scan(publicDir);
+  assert.deepEqual(offenders, [], 'no public page may load fonts from a third-party origin');
+  const generator = fs.readFileSync(path.join(publicDir, '../scripts/build-legal-pages.js'), 'utf8');
+  assert.ok(!generator.includes('fonts.googleapis.com'), 'generated legal pages must not revive the remote sheet');
+
+  const sheet = fs.readFileSync(path.join(publicDir, 'fonts/fonts.css'), 'utf8');
+  assert.match(sheet, /font-display:\s*swap/, 'the self-hosted sheet keeps the swap metric');
+  for (const url of new Set(sheet.match(/url\((\/fonts\/[^)]+)\)/g) || [])) {
+    const file = url.slice('url(/fonts/'.length, -1);
+    assert.ok(fs.existsSync(path.join(publicDir, 'fonts', file)), `fonts.css references a missing file: ${file}`);
+  }
+
+  const firebase = JSON.parse(fs.readFileSync(new URL('../../firebase.json', import.meta.url), 'utf8'));
+  for (const target of ['app', 'www']) {
+    const site = firebase.hosting.find((s) => s.target === target);
+    const rule = site.headers.find((r) => r.source === '/fonts/**');
+    assert.deepEqual(rule?.headers, [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
+      `${target} must cache the hashed font files forever`);
+    const csp = site.headers.flatMap((r) => r.headers).find((h) => h.key === 'Content-Security-Policy');
+    assert.ok(!/fonts\.(googleapis|gstatic)\.com/.test(csp.value),
+      `${target} CSP must not keep a font origin no page uses any more`);
+  }
+});
+
 test('the runtime canonical rewrite repoints the origin and keeps the page path', () => {
   const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 

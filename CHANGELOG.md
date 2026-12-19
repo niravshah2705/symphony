@@ -8,6 +8,15 @@ tagged by semver, so entries are grouped by the date they landed on `main`.
 
 ### Fixed
 
+- **The marketing font request moved off Google's CDN to ours.** Every public page blocked on
+  `fonts.googleapis.com/css2?family=…` — a cross-origin round trip (850 ms in the Lighthouse
+  audit) before `Familjen Grotesk`, `IBM Plex Sans`, and `JetBrains Mono` could even be fetched.
+  The 15 woff2 subsets and the sheet are now committed under `public/fonts/` with root-relative
+  urls, so both hosts serve them from Firebase Hosting with `max-age=31536000, immutable`
+  (the file names are content-hashed, so a font update is a new url, never a stale cache).
+  `scripts/build-marketing-site.js` promotes `fonts/` like `brand/`, the app and www CSPs
+  dropped the `fonts.googleapis.com` / `fonts.gstatic.com` allowances, and `adlc-static.test.mjs`
+  fails if any public page or the legal generator revives the remote origin.
 - **www brand and media assets get a real cache policy.** The `www` hosting target had no image
   rules, so `/brand/archagentix-mark.svg` and the `/media/**` screenshots fell back to Firebase's
   1h CDN default — the Lighthouse "Serve static assets with an efficient cache policy" finding.
