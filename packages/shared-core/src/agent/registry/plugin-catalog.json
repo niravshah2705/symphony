@@ -844,6 +844,687 @@
           "mcp": true
         }
       }
+    },
+    {
+      "id": "archify",
+      "label": "Archify",
+      "upstream": {
+        "repository": "tt-a1i/archify",
+        "url": "https://github.com/tt-a1i/archify.git",
+        "release": "3.4.0",
+        "releasedAt": "2026-12-18",
+        "commit": "50e924bcff4a9c89feb831b3ba94539e9cd84f72",
+        "license": "Apache-2.0",
+        "versionSource": "archify/package.json"
+      },
+      "bundle": {
+        "version": "3.4.0",
+        "image": "ghcr.io/niravshah2705/symphony/archify-plugin",
+        "dockerfile": "deploy/kagent/archify/Dockerfile.archify-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/archify/archify-codex.yaml",
+          "claude": "deploy/kagent/archify/archify-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": false,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "3.4.0",
+          "releasedAt": "2026-12-18",
+          "commit": "50e924bcff4a9c89feb831b3ba94539e9cd84f72"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/archify.svg",
+        "href": "/icons/plugins/archify.svg"
+      },
+      "skills": [
+        {
+          "name": "archify",
+          "enabled": true
+        },
+        {
+          "name": "archify-pr",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "node>=18",
+          "git"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [
+          ".archify/"
+        ],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Visualize architecture, workflow, sequence, data-flow, lifecycle, ERD, class, tree, timeline or waterfall requests with the archify skill: run its bundled CLI (node <mount>/skills/archify/bin/archify.mjs), author a candidate JSON, and deliver through finalize; a non-zero gate is never success and evidence stays inside the diagram folder. Use archify-pr only when a pull request, branch change or diff is to be explained.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "3.4.0",
+          "cliKey": "codex",
+          "mcp": false
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "3.4.0",
+          "cliKey": "claude",
+          "mcp": false
+        }
+      }
+    },
+    {
+      "id": "claude-seo",
+      "label": "Claude SEO",
+      "upstream": {
+        "repository": "AgriciDaniel/claude-seo",
+        "url": "https://github.com/AgriciDaniel/claude-seo.git",
+        "release": "3.0.0",
+        "releasedAt": "2026-12-14",
+        "commit": "e878b34556f4938158c740868e9eb93a08ccff88",
+        "license": "MIT",
+        "versionSource": ".claude-plugin/plugin.json"
+      },
+      "bundle": {
+        "version": "3.0.0",
+        "image": "ghcr.io/niravshah2705/symphony/claude-seo-plugin",
+        "dockerfile": "deploy/kagent/claude-seo/Dockerfile.claude-seo-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/claude-seo/claude-seo-codex.yaml",
+          "claude": "deploy/kagent/claude-seo/claude-seo-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": false,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "3.0.0",
+          "releasedAt": "2026-12-14",
+          "commit": "e878b34556f4938158c740868e9eb93a08ccff88"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/claude-seo.svg",
+        "href": "/icons/plugins/claude-seo.svg"
+      },
+      "skills": [
+        {
+          "name": "seo",
+          "enabled": true
+        },
+        {
+          "name": "seo-agentic",
+          "enabled": true
+        },
+        {
+          "name": "seo-audit",
+          "enabled": true
+        },
+        {
+          "name": "seo-backlinks",
+          "enabled": true
+        },
+        {
+          "name": "seo-bing",
+          "enabled": true
+        },
+        {
+          "name": "seo-cluster",
+          "enabled": true
+        },
+        {
+          "name": "seo-competitor-pages",
+          "enabled": true
+        },
+        {
+          "name": "seo-content",
+          "enabled": true
+        },
+        {
+          "name": "seo-content-brief",
+          "enabled": true
+        },
+        {
+          "name": "seo-dataforseo",
+          "enabled": true
+        },
+        {
+          "name": "seo-drift",
+          "enabled": true
+        },
+        {
+          "name": "seo-ecommerce",
+          "enabled": true
+        },
+        {
+          "name": "seo-flow",
+          "enabled": true
+        },
+        {
+          "name": "seo-geo",
+          "enabled": true
+        },
+        {
+          "name": "seo-google",
+          "enabled": true
+        },
+        {
+          "name": "seo-hreflang",
+          "enabled": true
+        },
+        {
+          "name": "seo-image-gen",
+          "enabled": true
+        },
+        {
+          "name": "seo-images",
+          "enabled": true
+        },
+        {
+          "name": "seo-local",
+          "enabled": true
+        },
+        {
+          "name": "seo-maps",
+          "enabled": true
+        },
+        {
+          "name": "seo-page",
+          "enabled": true
+        },
+        {
+          "name": "seo-plan",
+          "enabled": true
+        },
+        {
+          "name": "seo-posthog",
+          "enabled": true
+        },
+        {
+          "name": "seo-programmatic",
+          "enabled": true
+        },
+        {
+          "name": "seo-publish",
+          "enabled": true
+        },
+        {
+          "name": "seo-schema",
+          "enabled": true
+        },
+        {
+          "name": "seo-shopify",
+          "enabled": true
+        },
+        {
+          "name": "seo-sitemap",
+          "enabled": true
+        },
+        {
+          "name": "seo-sxo",
+          "enabled": true
+        },
+        {
+          "name": "seo-technical",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "python>=3.11,<=3.14",
+          "node>=18",
+          "git"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Route SEO work through the claude-seo pack: seo-audit for a site-wide review, seo-page for one URL, and the focused sub-skills for a single topic. Run the bundled tools only through ${CLAUDE_PLUGIN_ROOT}/scripts/claude-seo so its managed venv is used; never pip-install into the system interpreter, and treat pages with no live API credentials as analysis-by-disclosure rather than measured claims.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "3.0.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The pack invokes its tools as ${CLAUDE_PLUGIN_ROOT}/scripts/... \u2014 a Claude Code plugin-root variable. On codex the harness must export that name at the bundle mount, or the agent substitutes the mount path itself.",
+            "scripts/claude-seo provisions its venv (pip install requirements.txt, playwright chromium) on first use: the sandbox needs network egress and a writable user data dir, and the pack's hooks/ PreToolUse guards do not run here.",
+            "seo-dataforseo and seo-posthog name MCP servers bound per tenant as RemoteMCPServer tools, not carried in this bundle."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "3.0.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "scripts/claude-seo provisions its venv (pip install requirements.txt, playwright chromium) on first use: the sandbox needs network egress and a writable user data dir.",
+            "seo-dataforseo and seo-posthog name MCP servers bound per tenant as RemoteMCPServer tools, not carried in this bundle."
+          ]
+        }
+      }
+    },
+    {
+      "id": "ffmpeg-skill",
+      "label": "FFmpeg Skill",
+      "upstream": {
+        "repository": "kajisho5/ffmpeg-skill",
+        "url": "https://github.com/kajisho5/ffmpeg-skill.git",
+        "release": "4.40.43",
+        "releasedAt": "2026-12-19",
+        "commit": "69925be3fd4041630b760909738442b5b3cdc516",
+        "license": "MIT",
+        "versionSource": ".claude-plugin/plugin.json"
+      },
+      "bundle": {
+        "version": "4.40.43",
+        "image": "ghcr.io/niravshah2705/symphony/ffmpeg-skill-plugin",
+        "dockerfile": "deploy/kagent/ffmpeg-skill/Dockerfile.ffmpeg-skill-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "codex": "deploy/kagent/ffmpeg-skill/ffmpeg-skill-codex.yaml",
+          "claude": "deploy/kagent/ffmpeg-skill/ffmpeg-skill-claude.yaml",
+          "kagent": "deploy/kagent/ffmpeg-skill/ffmpeg-skill-kagent.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": true,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "4.40.43",
+          "releasedAt": "2026-12-19",
+          "commit": "69925be3fd4041630b760909738442b5b3cdc516"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/ffmpeg-skill.svg",
+        "href": "/icons/plugins/ffmpeg-skill.svg"
+      },
+      "skills": [
+        {
+          "name": "ffmpeg-skill",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "ffmpeg>=6.1",
+          "python>=3.10"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Edit media with the ffmpeg-skill contract, not raw ffmpeg guesses: probe first, run one of the pack's scripts (or its MCP tools) with structured arguments, verify the output afterwards, and keep every plain path relative to the plugin root the skill names, never the user's workspace.",
+      "harnesses": {
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "4.40.43",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "Plugin-declared mcp.json binds only on the kagent engine, so on codex the tools are reached through python3 scripts invoked from the bundle mount."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "4.40.43",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "Plugin-declared mcp.json binds only on the kagent engine, so on claude the tools are reached through python3 scripts invoked from the bundle mount."
+          ]
+        },
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "4.40.43",
+          "cliKey": "kagent",
+          "mcp": true
+        }
+      }
+    },
+    {
+      "id": "stitch-build",
+      "label": "Stitch Build",
+      "upstream": {
+        "repository": "google-labs-code/stitch-skills",
+        "url": "https://github.com/google-labs-code/stitch-skills.git",
+        "release": "1.0.0",
+        "releasedAt": "2026-12-16",
+        "commit": "10b1e077b1f59054af29a3bce87988741f4784e3",
+        "license": "Apache-2.0",
+        "versionSource": "plugins/stitch-build/plugin.json"
+      },
+      "bundle": {
+        "version": "1.0.0",
+        "image": "ghcr.io/niravshah2705/symphony/stitch-build-plugin",
+        "dockerfile": "deploy/kagent/stitch-build/Dockerfile.stitch-build-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "kagent": "deploy/kagent/stitch-build/stitch-build-kagent.yaml",
+          "codex": "deploy/kagent/stitch-build/stitch-build-codex.yaml",
+          "claude": "deploy/kagent/stitch-build/stitch-build-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": true,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "releasedAt": "2026-12-16",
+          "commit": "10b1e077b1f59054af29a3bce87988741f4784e3"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/stitch-build.svg",
+        "href": "/icons/plugins/stitch-build.svg"
+      },
+      "skills": [
+        {
+          "name": "react-components",
+          "enabled": true
+        },
+        {
+          "name": "react-native",
+          "enabled": true
+        },
+        {
+          "name": "react-vite-dashboard",
+          "enabled": true
+        },
+        {
+          "name": "remotion",
+          "enabled": true
+        },
+        {
+          "name": "shadcn-ui",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "git"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Build Stitch designs into code with the stitch-build skills: react-components, react-native, react-vite-dashboard, remotion or shadcn-ui, driving the Stitch MCP server for screen assets. If its tools are not bound, report the missing binding instead of inventing designs.",
+      "harnesses": {
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "1.0.0",
+          "cliKey": "kagent",
+          "mcp": true,
+          "limitations": [
+            "The bundle ships no Stitch server binary: mcp.json points at the hosted https://stitch.googleapis.com/mcp endpoint, so each tenant must supply a Stitch API key and the egress route must allow it; the skills are inert without the binding.",
+            "The upstream v1.0 tag predates this skill set and still labels itself 1.0.0 at main, so the pin is the main commit, not the tag."
+          ]
+        },
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "1.0.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on codex the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "1.0.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on claude the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        }
+      }
+    },
+    {
+      "id": "stitch-design",
+      "label": "Stitch Design",
+      "upstream": {
+        "repository": "google-labs-code/stitch-skills",
+        "url": "https://github.com/google-labs-code/stitch-skills.git",
+        "release": "1.0.0",
+        "releasedAt": "2026-12-16",
+        "commit": "10b1e077b1f59054af29a3bce87988741f4784e3",
+        "license": "Apache-2.0",
+        "versionSource": "plugins/stitch-design/plugin.json"
+      },
+      "bundle": {
+        "version": "1.0.0",
+        "image": "ghcr.io/niravshah2705/symphony/stitch-design-plugin",
+        "dockerfile": "deploy/kagent/stitch-design/Dockerfile.stitch-design-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "kagent": "deploy/kagent/stitch-design/stitch-design-kagent.yaml",
+          "codex": "deploy/kagent/stitch-design/stitch-design-codex.yaml",
+          "claude": "deploy/kagent/stitch-design/stitch-design-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": true,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "releasedAt": "2026-12-16",
+          "commit": "10b1e077b1f59054af29a3bce87988741f4784e3"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/stitch-design.svg",
+        "href": "/icons/plugins/stitch-design.svg"
+      },
+      "skills": [
+        {
+          "name": "code-to-design",
+          "enabled": true
+        },
+        {
+          "name": "extract-design-md",
+          "enabled": true
+        },
+        {
+          "name": "extract-static-html",
+          "enabled": true
+        },
+        {
+          "name": "generate-design",
+          "enabled": true
+        },
+        {
+          "name": "manage-design-system",
+          "enabled": true
+        },
+        {
+          "name": "upload-to-stitch",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "git"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Create and iterate Stitch designs with the stitch-design skills: generate-design, code-to-design, extract-design-md, extract-static-html, manage-design-system and upload-to-stitch run against the Stitch MCP server; without that binding, say so rather than simulating the service.",
+      "harnesses": {
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "1.0.0",
+          "cliKey": "kagent",
+          "mcp": true,
+          "limitations": [
+            "The bundle ships no Stitch server binary: mcp.json points at the hosted https://stitch.googleapis.com/mcp endpoint, so each tenant must supply a Stitch API key and the egress route must allow it; the skills are inert without the binding.",
+            "The upstream v1.0 tag predates this skill set and still labels itself 1.0.0 at main, so the pin is the main commit, not the tag."
+          ]
+        },
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "1.0.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on codex the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "1.0.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on claude the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        }
+      }
+    },
+    {
+      "id": "stitch-utilities",
+      "label": "Stitch Utilities",
+      "upstream": {
+        "repository": "google-labs-code/stitch-skills",
+        "url": "https://github.com/google-labs-code/stitch-skills.git",
+        "release": "1.0.0",
+        "releasedAt": "2026-12-16",
+        "commit": "10b1e077b1f59054af29a3bce87988741f4784e3",
+        "license": "Apache-2.0",
+        "versionSource": "plugins/stitch-utilities/plugin.json"
+      },
+      "bundle": {
+        "version": "1.0.0",
+        "image": "ghcr.io/niravshah2705/symphony/stitch-utilities-plugin",
+        "dockerfile": "deploy/kagent/stitch-utilities/Dockerfile.stitch-utilities-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "kagent": "deploy/kagent/stitch-utilities/stitch-utilities-kagent.yaml",
+          "codex": "deploy/kagent/stitch-utilities/stitch-utilities-codex.yaml",
+          "claude": "deploy/kagent/stitch-utilities/stitch-utilities-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": true,
+        "digest": null
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "releasedAt": "2026-12-16",
+          "commit": "10b1e077b1f59054af29a3bce87988741f4784e3"
+        }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/stitch-utilities.svg",
+        "href": "/icons/plugins/stitch-utilities.svg"
+      },
+      "skills": [
+        {
+          "name": "design-md",
+          "enabled": true
+        },
+        {
+          "name": "enhance-prompt",
+          "enabled": true
+        },
+        {
+          "name": "site-md",
+          "enabled": true
+        },
+        {
+          "name": "stitch-loop",
+          "enabled": true
+        },
+        {
+          "name": "taste-design",
+          "enabled": true
+        }
+      ],
+      "requirements": {
+        "packages": [
+          "git"
+        ],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Use stitch-utilities for Stitch project hygiene: design-md and site-md documentation, enhance-prompt for prompt quality, stitch-loop for iterative refinement and taste-design for style review, all through the Stitch MCP server; report a missing binding instead of guessing.",
+      "harnesses": {
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "1.0.0",
+          "cliKey": "kagent",
+          "mcp": true,
+          "limitations": [
+            "The bundle ships no Stitch server binary: mcp.json points at the hosted https://stitch.googleapis.com/mcp endpoint, so each tenant must supply a Stitch API key and the egress route must allow it; the skills are inert without the binding.",
+            "The upstream v1.0 tag predates this skill set and still labels itself 1.0.0 at main, so the pin is the main commit, not the tag."
+          ]
+        },
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "1.0.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on codex the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "1.0.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The bundle's mcp.json binds only on the kagent engine: on claude the pack ships the stitch skill instructions, but the Stitch MCP server must be bound explicitly as a RemoteMCPServer tool; the skills are inert without the binding."
+          ]
+        }
+      }
     }
   ]
 }

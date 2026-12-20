@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Stitch Build plugin">
+  <path d="M12 3.4 19.6 7.6v8.8L12 20.6 4.4 16.4V7.6z" fill-opacity=".16"/>
+  <path d="M12 3.4 19.6 7.6 12 11.8 4.4 7.6z"/>
+  <path d="M4.4 11.4 12 15.6v5L4.4 16.4z" fill-opacity=".65"/>
+  <path d="M19.6 11.4 12 15.6v5l7.6-4.2z" fill-opacity=".35"/>
+</svg>

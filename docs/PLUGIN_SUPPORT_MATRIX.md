@@ -38,6 +38,12 @@ typed.
 | plugin | [egm](https://github.com/google/elephant-goldfish-model) | | 0.1.1 | 0.1.1 | | | |
 | plugin | [claude-mem](https://github.com/thedotmack/claude-mem) | | 17.1.1 | 17.1.1 | 17.1.1 | | |
 | plugin | [a2ui-ui-kit](../deploy/kagent/a2ui-ui-kit) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
+| plugin | [archify](https://github.com/tt-a1i/archify) | | 3.4.0 | 3.4.0 | | | |
+| plugin | [claude-seo](https://github.com/AgriciDaniel/claude-seo) | | 3.0.0 | 3.0.0 | | | |
+| plugin | [ffmpeg-skill](https://github.com/kajisho5/ffmpeg-skill) | 4.40.43 | 4.40.43 | 4.40.43 | | | |
+| plugin | [stitch-build](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
+| plugin | [stitch-design](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
+| plugin | [stitch-utilities](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
 | skill | [security-audit](https://github.com/cloudflare/security-audit-skill) | c1c8a8c14710 | c1c8a8c14710 | c1c8a8c14710 | | | |
 
 (Columns `deepagent`, `antigravity`, `pi`, `omp` are in the CSV and are blank for
@@ -85,7 +91,8 @@ runtime image**. The validator rejects an `appliedTo` that names a plugin image,
 so the rule is an assertion rather than a comment.
 
 **3. Plugin-declared `mcp.json` binds only on engine `kagent`.**
-`graphify` and `code-review-graph` are primarily MCP servers; their value splits
+`graphify`, `code-review-graph`, `ffmpeg-skill` and the three `stitch-*` packs
+are primarily MCP servers; their value splits
 across the row: skills on `codex`/`claude` (where the bundle's `plugin.json`
 `mcp.json` is not read) and the MCP server only on `kagent`, which is why they
 have a `kagent` cell and a `<pack>-kagent.yaml` manifest the other packs lack.
@@ -136,7 +143,11 @@ Four rules make the input safe enough to reach a published image:
   — the plain copy applies no deny list otherwise.
 
 Then the gate that proves the feature: "copied" is not "reachable", so every
-`SKILL.md` reference under a declared root must resolve inside the bundle. A
+`SKILL.md` reference under a declared root must resolve inside the bundle. The
+match is left-anchored at a path boundary: a hyphenated-word tail inside a URL
+— `data/review-snippet` in claude-seo's
+`…/appearance/structured-data/review-snippet` source citation — is not a
+companion path and must not be demanded of the bundle. A
 reference the pack did *not* declare is logged rather than failed, because the
 same string can mean the user's own workspace — EGM's `docs/designs/<feature>.md`
 is its project output directory, and the 296 KB of the upstream's own design

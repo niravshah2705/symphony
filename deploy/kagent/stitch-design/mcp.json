@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "stitch": {
+      "type": "streamable-http",
+      "url": "https://stitch.googleapis.com/mcp"
+    }
+  }
+}

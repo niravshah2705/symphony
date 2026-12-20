@@ -192,6 +192,24 @@ test('a citation the pack did not declare is reported, not fatal', () => {
   assert.match(err, /not declared in PLUGIN_EXTRA_PATHS/);
 });
 
+test('a URL whose tail looks like a root citation does not count as one', () => {
+  // claude-seo's skills cite Google's structured-data docs pages; the substring
+  // `data/review-snippet` inside such a URL is a hyphenated-word tail, not a
+  // companion path, and must not fail a compose that declares a real data/.
+  const f = fixture((dir) => {
+    fs.mkdirSync(path.join(dir, 'data'));
+    fs.writeFileSync(path.join(dir, 'data/google-updates.json'), '{}\n');
+    fs.appendFileSync(path.join(dir, 'skills/egm-review/SKILL.md'),
+      'Source: https://developers.google.com/search/docs/appearance/structured-data/review-snippet\n'
+      + 'Read the companion at `data/google-updates.json` too.\n');
+  });
+  const { proc, bundle, err } = compose(f, { extras: 'data' });
+  assert.equal(proc.status, 0, err);
+  assert.doesNotMatch(err, /data\/review-snippet/);
+  // The declared root still ships and a genuine citation of it still resolves.
+  assert.equal(fs.existsSync(path.join(bundle, 'data/google-updates.json')), true);
+});
+
 test('a pack that declares no companions composes exactly what it did before', () => {
   const f = fixture();
   const bare = compose(f, { extras: '' });
