@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Archify plugin">
+  <path d="M12 3.4 20 8v8l-8 4.6L4 16V8z" fill-opacity=".14"/>
+  <path d="M12 5.8 18 9.2v5.6L12 18.2 6 14.8V9.2z" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <circle cx="12" cy="5.8" r="1.8" fill-opacity=".85"/>
+  <circle cx="18" cy="14.8" r="1.8" fill-opacity=".85"/>
+  <circle cx="6" cy="14.8" r="1.8" fill-opacity=".85"/>
+</svg>

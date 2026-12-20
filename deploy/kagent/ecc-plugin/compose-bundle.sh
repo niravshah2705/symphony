@@ -292,6 +292,11 @@ done
 # landed at the wrong depth — and everything else under the same root is
 # reported rather than failed, because the composer cannot tell an upstream
 # file from a path the agent will be handed at run time.
+# The match is left-anchored at a path boundary: a root spelled as the tail of
+# a hyphenated word is not a companion citation. claude-seo's skills carry
+# https://developers.google.com/search/docs/appearance/structured-data/review-snippet,
+# and an unanchored scan reads data/review-snippet out of that URL and demands
+# the bundle carry it.
 EXTRA_ROOTS=""
 for spec in ${EXTRAS[@]+"${EXTRAS[@]}"}; do
   case " ${EXTRA_ROOTS} " in *" ${spec%%/*} "*) ;; *) EXTRA_ROOTS="${EXTRA_ROOTS}${EXTRA_ROOTS:+ }${spec%%/*}" ;; esac
@@ -312,7 +317,7 @@ if [ -n "${REF_ALTS}" ]; then
     else
       UNCOVERED="${UNCOVERED}${UNCOVERED:+ }${ref}"
     fi
-  done < <(find "${BUNDLE_DIR}/skills" -name SKILL.md -exec grep -hoE "(${REF_ALTS%|})/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*" {} + 2>/dev/null | sort -u || true)
+  done < <(find "${BUNDLE_DIR}/skills" -name SKILL.md -exec grep -hoE "(^|[^A-Za-z0-9._-])(${REF_ALTS%|})/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*" {} + 2>/dev/null | sed -E 's/^[^A-Za-z0-9._-]//' | sort -u || true)
 fi
 [ -z "${UNRESOLVED}" ] \
   || die "skills cite these declared companion paths but the bundle does not carry them: ${UNRESOLVED}"
