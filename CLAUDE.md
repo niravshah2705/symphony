@@ -101,176 +101,153 @@ pushed-vs-scraped label rule (`exported_job` versus `service_name`).
 
 ## 3. Egress isolation — hard invariants
 
-Agents (the orchestrator and the substrate actors it dispatches) must never hold a raw
-third-party credential (GitHub / Linear / LLM): model-generated code could read
-`process.env` and exfiltrate it. An **egress proxy sidecar** (`services/proxy`) runs
-co-located with each agent runtime (Cloud Run multi-container, shared loopback) and
-injects the real credential on every outbound call.
+Agents (orchestrator + substrate actors) must never hold a raw third-party credential
+(GitHub / Linear / LLM) — model-generated code can read `process.env` and exfiltrate it.
+An **egress proxy sidecar** (`services/proxy`) runs co-located with each agent runtime
+(Cloud Run multi-container, shared loopback) and injects the real credential on every
+outbound call.
 
 - **Boundary.** `EGRESS_PROXY_URL` is set on every deployed agent workload — NOT the
   gateway. When set, `packages/shared/src/config.js` points every provider base URL at
-  `${EGRESS_PROXY_URL}<prefix>` (`packages/shared/src/egress.js` is the canonical
-  prefix→upstream map) and the agent sends a **sentinel** token; the sidecar strips it and
-  injects the real credential. Unset is supported only for the trusted local
-  direct-development profile; cloud provisioning fails closed without the sidecar.
+  `${EGRESS_PROXY_URL}<prefix>` (`packages/shared/src/egress.js` = canonical
+  prefix→upstream map) and the agent sends a **sentinel**; the sidecar strips it and
+  injects the real credential. Unset is only for the trusted local direct-dev profile;
+  cloud provisioning fails closed without the sidecar.
 - **One resolution path.** The settings service is the single secret source. Customer keys
-  are per-organization and encrypted (GCP KMS envelope, `services/settings/app/crypto/`,
-  vault doc `organizations/{org_id}/secrets/vault`); platform-**managed** keys are mounted
-  on the settings service (`managed_provider_secrets`) and returned by the SAME resolver. A
+  are per-org and encrypted (GCP KMS envelope, `services/settings/app/crypto/`, vault doc
+  `organizations/{org_id}/secrets/vault`); platform-**managed** keys are mounted on the
+  settings service (`managed_provider_secrets`) and returned by the SAME resolver; a
   per-org managed-vs-customer selection picks which. The proxy resolves both S2S:
   `GET /internal/s2s/orgs/{org_id}/secrets` (per-tenant) or `/internal/s2s/managed-secrets`
-  (shared stack), `X-Internal-Token`-gated. `store.js` `SECRET_ENV` is only the managed path
-  for the **non-proxied gateway** + local dev — keep it aligned with settings `MANAGED_ENV`.
-  The proxy has no `MANAGED_ENV`: it forbids provider-key env fallback.
+  (shared stack), `X-Internal-Token`-gated. `store.js` `SECRET_ENV` is only the managed
+  path for the **non-proxied gateway** + local dev; keep it aligned with settings
+  `MANAGED_ENV`. The proxy has no `MANAGED_ENV` and forbids provider-key env fallback.
 - **Never add a provider secret to an agent container's env.** The runtime provisioner
   clones ALL containers, so a sidecar on the shared service propagates to per-tenant stacks
   (`packages/shared/src/provisioning/containers.js`).
 - **Two egress boundaries** ([`GLOSSARY.md`](./GLOSSARY.md) is canonical): the sidecar
   above, and **actor egress** — the substrate's own gateway, which reads per-org Secrets
-  from the `substrate-credentials` namespace and substitutes outside the gVisor sandbox
-  (`syncSubstrateSecrets`, `packages/shared-core/src/agent/substrate-runner.js`; RBAC in
-  `deploy/gcp/terraform-substrate-gke/substrate.tf`). Both exist; neither is a copy of the
-  other, and neither may be treated as the other's fallback. After the agentgateway seam
-  (`/agentgw` in `packages/shared-core/src/egress.js`, upstream `agentgateway.tf`) the sidecar
-  resolves only the org's
-  *gateway virtual key*; the provider key moves behind the model gateway.
+  from `substrate-credentials` and substitutes outside the gVisor sandbox
+  (`syncSubstrateSecrets`, `packages/shared-core/src/agent/substrate-runner.js`; RBAC
+  `deploy/gcp/terraform-substrate-gke/substrate.tf`). Neither is the other's fallback.
+  After the agentgateway seam (`/agentgw` in `packages/shared-core/src/egress.js`, upstream
+  `agentgateway.tf`) the sidecar resolves only the org's *gateway virtual key*.
 
   | Workload | Holds |
   |---|---|
-  | agent / actor container | the sentinel only — unchanged |
+  | agent / actor container | the sentinel only |
   | egress proxy sidecar | the org's agentgateway (or LiteLLM) virtual key; provider keys it injects today |
   | agentgateway | the provider key (managed: LiteLLM master; customer: per-org Secret) |
   | actor egress (atenet-egress) | registry-pull + clone creds; `openrouter-api-key` retires once actor LLM egress is gateway-fronted |
 
-  Never write a *fifth* place for a key: a credential in both `substrate-credentials` and
+  Never write a *fifth* place for a key — a credential in both `substrate-credentials` and
   the vault has two rotation paths and one audit gap.
-- **The Substrate ingress front is an internal VIP, not a public IP.**
-  `substrate.tf:341-388` reserves `substrate-ip-internal` (`address_type = "INTERNAL"`,
-  `SHARED_LOADBALANCER_VIP`, host 21 of the front carve) and pins it through
-  `EnvoyProxy.substrate-proxy-config` (`substrate.tf:457-500`), so `envoy-<ns>-<gateway>-<hash>`
-  showing a `10.10.0.21`-style `INTERNAL-IP` is intent, not drift; `substrate_front_internal`
-  (default **true**) selects it, and `substrate-ip` (the old EXTERNAL address) is only the
-  rollback branch. Nothing outside the VPC dials it: the actor data plane has one call site
-  (`dispatchActorPrompt`, `packages/shared-core/src/agent/substrate-runner.js:159`), no
-  browser and no actor resolves it. Both consequences are load-bearing: the certificate can
-  no longer be HTTP-01 (the port-80 listener is gone, and with it the parentRef that would
-  break the *agentgateway* cert — `local.acme_solver_parent_refs`), and there is no
-  replacement issuer this root may use — DNS-01 needs a Cloud DNS zone and **this root
-  manages no Cloud DNS for the front**. So the internal branch creates no `Certificate` at
-  all: the hostname's DNS answer and TLS Secret `substrate-server-external-tls` in
-  `ate-system` are the operator's, and `substrate_front_dns_tls_ready` (default **false**)
-  asserts both are in place before the external address is released. Renewal is manual; the
-  existing Let's Encrypt Secret has no `ownerReferences`, so it survives the `Certificate`
-  destroy and expires on its own date. Every Cloud Run caller of `SUBSTRATE_URL` must join
-  the VPC (orchestrator, provisioner, admin — `substrate_vpc_egress_enabled` in the app
-  root). The address fields are immutable: converting back is destroy-and-create, never an
-  in-place edit. Design, manual prerequisites, rollback:
+- **Substrate ingress front is an internal VIP, not a public IP.** `substrate.tf:341-388`
+  reserves `substrate-ip-internal` (`address_type = "INTERNAL"`, `SHARED_LOADBALANCER_VIP`,
+  host 21 of the front carve) pinned via `EnvoyProxy.substrate-proxy-config`
+  (`substrate.tf:457-500`); an `envoy-<ns>-<gateway>-<hash>` `10.10.0.21`-style `INTERNAL-IP` is intent, not
+  drift. `substrate_front_internal` (default **true**) selects it; `substrate-ip` (old
+  EXTERNAL) is rollback only. Only caller: `dispatchActorPrompt`
+  (`packages/shared-core/src/agent/substrate-runner.js:159`). No HTTP-01 cert is possible
+  (port-80 listener gone, and with it the parentRef that would break the *agentgateway*
+  cert — `local.acme_solver_parent_refs`) and this root manages no Cloud DNS for the front,
+  so the internal branch creates no `Certificate`: the hostname's DNS answer and TLS Secret
+  `substrate-server-external-tls` (`ate-system`) are the operator's;
+  `substrate_front_dns_tls_ready` (default **false**) asserts both before the external
+  address is released. Renewal is manual; the existing Let's Encrypt Secret has no
+  `ownerReferences`, survives the `Certificate` destroy and expires on its own date. Cloud
+  Run callers of `SUBSTRATE_URL` must join the VPC (orchestrator, provisioner, admin —
+  `substrate_vpc_egress_enabled`). Address fields are immutable: converting back is
+  destroy-and-create. Design + rollback:
   [`docs/SUBSTRATE_INTERNAL_FRONT.md`](./docs/SUBSTRATE_INTERNAL_FRONT.md).
-- **Egress decision records.** The sidecar writes exactly one structured line per request —
+- **Egress decision records.** One structured line per request —
   `{prefix, upstreamHost, orgId, decision, statusClass, latencyMs, method}` in
-  `services/proxy/src/proxy.js` — and that line is what `fleet_egress_cred_unavailable` /
+  `services/proxy/src/proxy.js` — is what `fleet_egress_cred_unavailable` /
   `fleet_egress_no_route` count (`deploy/gcp/terraform/observability.tf`, gated on
   `LOG_FORMAT=json` in `local.common_env`). `DECISION_SEVERITY`, the Terraform filters and
-  `deploy/gcp/observability-config.test.js` are ONE contract: a decision added in code with
-  no metric is unmonitored; a metric naming a decision the code never records alerts on
-  nothing. Never put a header value, the sentinel, a resolved credential, a body or a full
-  query string in that record — the unmatched path is attacker-selected, which is why
-  `prefix` is sanitised and truncated rather than echoed.
+  `deploy/gcp/observability-config.test.js` are ONE contract: a decision with no metric is
+  unmonitored; a metric naming a decision never recorded alerts on nothing. Never log a
+  header value, the sentinel, a resolved credential, a body or a full query string — the
+  unmatched path is attacker-selected, so `prefix` is sanitised and truncated.
 - **Substrate env is a capability, not a URL.** `deploy/gcp/terraform/substrate.tf` renders
-  the `SUBSTRATE_*` map and decides who receives it: orchestrator (control plane + the
-  actor-callback pair) and provisioner (control plane only); every other workload gets
-  none. A per-tenant stack can hand its job runners the control-plane address because
-  `SUBSTRATE_ALLOWED_ATESPACES` pins it to one nameable space and its in-cluster Role
-  reaches only that namespace, whereas the shared stack's identity spans tenants — there
-  the address turns model-generated code into a caller that can create, assign and delete
-  actors in someone else's atespace. `SUBSTRATE_TOKEN` stays out of the plaintext maps for
-  the same reason provider keys do: an agent `env` would print it. Existence is
+  the `SUBSTRATE_*` map: orchestrator gets control plane + the actor-callback pair,
+  provisioner control plane only, nobody else gets any. A per-tenant stack may give job
+  runners the control-plane address (`SUBSTRATE_ALLOWED_ATESPACES` pins one space; its
+  in-cluster Role reaches only that namespace), whereas the shared stack's identity spans
+  tenants — there it would let model-generated code create/assign/delete actors in someone
+  else's atespace. `SUBSTRATE_TOKEN` stays out of plaintext maps (an agent `env` would
+  print it). Existence is
   `local.tenant_jobs_on = anytrue([provisioning_enabled, provisioner_enabled, environment_init_enabled])`
-  (topic, subscription, provisioner service), while `run.admin` / `pubsub.admin` /
+  (topic, subscription, provisioner service); `run.admin` / `pubsub.admin` /
   `cloudscheduler.admin` / `serviceAccountUser` stay behind `local.provisioning_on`, so
-  "initialize my environment at login" never acquires the ability to stand up tenant
-  stacks; `PROVISIONING_ENABLED` forwards the variable rather than asserting its own
-  existence. The actor callback opens only when `substrate_actor_member` names a
-  `serviceAccount:` or `principal://` identity: `substrate.tf` gates the four
-  `SUBSTRATE_ACTOR_*` names on it and `iam.tf` creates the matching `run.invoker` binding
-  from the same variable, because an env without the binding is a refused call and a
-  binding without the env is an open prompt endpoint. `deploy/gcp/substrate-env.test.js`
-  holds both halves (emitted env names vs the ones `process.env` reads — a mismatch in
-  either direction is silent) plus the rendered shape of each gate.
-- **SDK runtimes + Langfuse.** With `EGRESS_PROXY_URL` present, deep-agent, native SDK
-  runtimes (codex-sdk / claude-agent-sdk / antigravity) and the Langfuse OTLP trace sink
-  (`/langfuse` route, `basic-pair` auth from `langfusePublicKey` + `langfuseSecretKey`) are
-  all proxied. There is no deployed direct-egress opt-out. Langfuse replaced LangSmith:
-  nothing writes LangSmith traces, and Analytics reads `GET /api/public/v2/observations`
-  (the legacy `/api/public/traces|observations|metrics` return `410` for this org). Never
-  put the pair in `OTEL_EXPORTER_OTLP_HEADERS` — a model-run `env` would print it; the span
-  processor holds it in-process only. **GKE has both halves:** fleet-local self-hosts v3 in
-  kind, and `deploy/gcp/terraform-observability/langfuse.tf` can self-host the same chart on
-  the observability pool in the `langfuse` namespace (`langfuse_enabled`, default false — so
-  hosted stays what a deployment gets unless an operator turns it on and repoints
-  `langfuse_base_url` at that root's `langfuse_public_base_url`). Reused-store rules:
-  `docs/LANGFUSE_LOCAL_TO_GKE.md` §5. The address is ClusterIP-only by construction (an
-  in-cluster consumer dials it, a Cloud Run one cannot), which is why the hosted path stays
-  the edge's default. Two consumers share the base URL — the agent's OTLP sink
-  (`CONFIG.LANGFUSE.url`, the proxied `/langfuse`, `Basic` built in-process) and Analytics'
-  REST reads (`Authorization: Basic`) — and conflating them is how an operator hunts a
-  missing trace in the wrong place. The pair has ONE Secret Manager home
-  (`langfuse-public-key` / `langfuse-secret-key`, created and seeded by `deploy/gcp/terraform`'s
-  `extra_secret_ids`): `terraform-litellm` *reads* them and must not declare a container of
-  its own, and `terraform-observability` MIRRORS both halves into its `langfuse-stores`
-  Secret **by name** — never by a `data` read, because a value in state is the rule that
-  root keeps. Trace dimensions are root-stack inputs: `langfuse_environment`,
-  `langfuse_service_name` (the OTel `service.name`, one value per deployment),
-  `langfuse_base_url` and `langfuse_project_id`, the last two emitted only when set because
-  the consumer falls back on absence. In `terraform-litellm`, `var.langfuse_host` has **no
-  default and no in-cluster fallback**: `langfuse_logger` swallows a failed export, so a
-  guessed address meant healthy probes and zero traces. Parity:
-  [`docs/LANGFUSE_LOCAL_TO_GKE.md`](./docs/LANGFUSE_LOCAL_TO_GKE.md); invariants:
-  `deploy/gcp/langfuse-cloud.test.js`.
+  login-time init never creates tenant stacks; `PROVISIONING_ENABLED` forwards the variable.
+  The actor callback opens only when `substrate_actor_member` names a `serviceAccount:` or
+  `principal://` identity: `substrate.tf` gates the four `SUBSTRATE_ACTOR_*` names and
+  `iam.tf` creates the matching `run.invoker` binding from the same variable (env without
+  binding = refused call; binding without env = open prompt endpoint).
+  `deploy/gcp/substrate-env.test.js` holds both halves (emitted names vs `process.env`
+  reads — a mismatch is silent either way) plus each gate's rendered shape.
+- **SDK runtimes + Langfuse.** With `EGRESS_PROXY_URL`, deep-agent, native SDK runtimes
+  (codex-sdk / claude-agent-sdk / antigravity) and the Langfuse OTLP sink (`/langfuse`,
+  `basic-pair` auth from `langfusePublicKey` + `langfuseSecretKey`) are all proxied; no
+  deployed direct-egress opt-out. Langfuse replaced LangSmith (nothing writes LangSmith
+  traces; Analytics reads `GET /api/public/v2/observations`; legacy
+  `/api/public/traces|observations|metrics` → `410`). Never put the pair in
+  `OTEL_EXPORTER_OTLP_HEADERS` — a model-run `env` would print it; the span processor holds
+  it in-process. GKE: fleet-local self-hosts v3 in kind;
+  `deploy/gcp/terraform-observability/langfuse.tf` can self-host the same chart in `langfuse` ns
+  (`langfuse_enabled` default false → hosted stays the default unless an operator repoints
+  `langfuse_base_url` at its `langfuse_public_base_url` output). Reused-store rules:
+  `docs/LANGFUSE_LOCAL_TO_GKE.md` §5. ClusterIP-only by construction (a Cloud Run consumer
+  cannot dial it → hosted stays the edge default). Two consumers share the base URL: the
+  agent OTLP sink (`CONFIG.LANGFUSE.url`, proxied `/langfuse`, `Basic` built in-process)
+  and Analytics REST (`Authorization: Basic`). One Secret Manager home
+  (`langfuse-public-key` / `langfuse-secret-key`, seeded by `deploy/gcp/terraform`
+  `extra_secret_ids`): `terraform-litellm` only *reads* them (no container of its own);
+  `terraform-observability` MIRRORS both into `langfuse-stores` **by name**, never a `data`
+  read (no values in state). Root inputs: `langfuse_environment`, `langfuse_service_name`
+  (OTel `service.name`), `langfuse_base_url`, `langfuse_project_id` — the last two only
+  when set. In `terraform-litellm`, `var.langfuse_host` has **no default and no in-cluster
+  fallback** (`langfuse_logger` swallows export failures → guessed address = healthy probes
+  + zero traces). Parity: [`docs/LANGFUSE_LOCAL_TO_GKE.md`](./docs/LANGFUSE_LOCAL_TO_GKE.md);
+  invariants: `deploy/gcp/langfuse-cloud.test.js`.
 - **Gateway stream tokens.** Deployed gateways receive only the HTTPS
-  `STREAM_TOKEN_SERVICE_URL`. A standalone, IAM-gated Cloud Run broker runs under its own
-  service account, is the only workload allowed to read `STREAM_TOKEN_SECRET`, and exposes
-  only mint/verify RPCs. Local development uses the same broker entrypoint over loopback;
-  `STREAM_TOKEN_PROXY_URL` remains a temporary rollback compatibility input only.
+  `STREAM_TOKEN_SERVICE_URL`; a standalone IAM-gated Cloud Run broker under its own service
+  account is the only reader of `STREAM_TOKEN_SECRET` and exposes only mint/verify RPCs.
+  Local dev uses the same broker entrypoint over loopback; `STREAM_TOKEN_PROXY_URL` is a
+  temporary rollback input only.
 - **LLM gateway flag — only `langsmith` is live.** `CONFIG.LLM_GATEWAY_MODES`
-  (`packages/shared-core/src/config.js`) holds one entry today: the `litellm` app-side mode
-  was removed (PR #406), so `normalizeLlmGatewayMode('litellm')` returns `''` and such a run
-  goes direct; nothing sets `LITELLM_GATEWAY_ENABLED` any more (the string survives only in
-  this file and `docs/DEAD_CODE_AUDIT.md`). The sidecar half is gone too — **no `/litellm`
-  prefix** and no `LITELLM_PROXY_UPSTREAM` (removed 2026-12;
-  `deploy/gcp/kagent-litellm-tenant.test.js:115-123` asserts a Cloud Run spec must not name
-  it). What remains real about LiteLLM is a **deployment**, not a feature flag: the
-  fleet-local per-tenant stack (`LITELLM_URL` is the model endpoint the kagent ModelConfigs
-  dial, `fleet-local/deploy/charts/kagent-tenant/values.yaml:63-71`, governed by
-  `scripts/30-litellm.sh`) and the same chart at the same version on GKE
-  (`deploy/gcp/terraform-litellm`, `fleet-local`-parity values, reconciled by the
-  `litellm_reconcile` CI job) — producer of `litellm.litellm.svc.cluster.local:4000` and
-  owner of `shared-stores/fleet-postgres`, the one Postgres both LiteLLM and FlexPrice boot
-  against (`terraform-flexprice` runs `postgres.external.enabled: true` and reads
-  `fleet-postgres-password`). Neither is this flag and neither reads
-  `X-AI-Fleet-Llm-Gateway`. Parity map + gaps: `docs/LITELLM_LOCAL_TO_GKE.md`. It does
-  carry one in-proxy content control — the chat topic guardrail
-  (`fleet-local/deploy/litellm/topic_guardrail.py`, `TOPIC_GUARDRAIL_*`, ships disabled and
-  in shadow; an `envVars` change needs the immutable `litellm-migrations` Job cleared —
-  `fleet-local/docs/TROUBLESHOOTING.md` T-26). Re-enabling a `litellm` mode means
-  re-adding the enum entry, the gate, the sidecar route and the vault key.
+  (`packages/shared-core/src/config.js`) has one entry: the `litellm` app mode was removed
+  (PR #406), so `normalizeLlmGatewayMode('litellm')` → `''` (runs direct); nothing sets
+  `LITELLM_GATEWAY_ENABLED` (string survives only here and `docs/DEAD_CODE_AUDIT.md`).
+  No `/litellm` prefix and no `LITELLM_PROXY_UPSTREAM`
+  (`deploy/gcp/kagent-litellm-tenant.test.js:115-123` asserts a Cloud Run spec must not name
+  it). LiteLLM is a **deployment** only: fleet-local per-tenant (`LITELLM_URL`,
+  `fleet-local/deploy/charts/kagent-tenant/values.yaml:63-71`, `scripts/30-litellm.sh`) and
+  GKE `deploy/gcp/terraform-litellm` (same chart/version, `litellm_reconcile` job) —
+  producer of `litellm.litellm.svc.cluster.local:4000`; owns `shared-stores/fleet-postgres`
+  (shared by LiteLLM + FlexPrice; `terraform-flexprice` sets
+  `postgres.external.enabled: true` and reads `fleet-postgres-password`). Neither reads
+  `X-AI-Fleet-Llm-Gateway`. Gaps: `docs/LITELLM_LOCAL_TO_GKE.md`. In-proxy content
+  control: chat topic guardrail (`fleet-local/deploy/litellm/topic_guardrail.py`,
+  `TOPIC_GUARDRAIL_*`, ships disabled + shadow; an `envVars` change needs the immutable
+  `litellm-migrations` Job cleared — `fleet-local/docs/TROUBLESHOOTING.md` T-26).
+  Re-enabling `litellm` = enum entry + gate + sidecar route + vault key.
   `langsmith` → `/llmgw` → `gateway.smith.langchain.com` (Bearer `langsmithGatewayApiKey`,
-  per-org spend/rate caps keyed on the proxy-stamped `x-fleet-org-id`); server gate
-  `LLM_GATEWAY_ENABLED=true`, else the header is dropped at ingestion. The flag threads on
-  the org/project context channel: `request-context.js` → Pub/Sub message field /
-  `PipelineStart.request.llmGateway` → coder stage env `LLM_GATEWAY_FLAG` → merged into the
-  `settings` passed to `resolveLlm`, which emits a `gateway: '<mode>'` descriptor.
-  `wireModelId()` prefixes `provider/model` ON THE WIRE only, and only for langsmith
-  (LiteLLM matches `model_name` verbatim, so its entries must equal the BARE model id);
+  per-org spend/rate caps keyed on the proxy-stamped `x-fleet-org-id`); gate
+  `LLM_GATEWAY_ENABLED=true` else the header is dropped at ingestion. Threading:
+  `request-context.js` → Pub/Sub field / `PipelineStart.request.llmGateway` → coder stage
+  env `LLM_GATEWAY_FLAG` → `settings` passed to `resolveLlm` → descriptor
+  `gateway: '<mode>'`. `wireModelId()` prefixes `provider/model` ON THE WIRE only and only
+  for langsmith (LiteLLM matches `model_name` verbatim → entries must be the BARE id);
   `llm.model` stays bare for policy + snapshots — the flag changes ROUTING only, never
   model selection. Unflagged traffic is byte-identical. Scope: deepagent /
-  claude-agent-sdk / codex-sdk (`api` shape — no ChatGPT backend surface at either
-  gateway); antigravity + local providers stay direct. Setup: `docs/LLM_GATEWAY.md`. The
-  mode list lives in ONE place — validate and thread with `normalizeLlmGatewayMode()` /
-  `llmGatewayMode()`, never a re-spelled `=== 'langsmith'`. Keep the THREE secret maps
-  aligned when adding provider keys: settings `MANAGED_ENV` (platform-managed only), store
-  `SECRET_ENV` (local/non-proxied overlay, a superset), vault `SECRET_KEYS` +
-  `CUSTOMER_ONLY_SECRET_KEYS`.
+  claude-agent-sdk / codex-sdk (`api` shape — no ChatGPT backend surface); antigravity +
+  local providers stay direct. Setup: `docs/LLM_GATEWAY.md`. Mode list in ONE place —
+  `normalizeLlmGatewayMode()` / `llmGatewayMode()`, never a re-spelled `=== 'langsmith'`.
+  Keep the THREE secret maps aligned when adding provider keys: settings `MANAGED_ENV`
+  (managed only), store `SECRET_ENV` (local/non-proxied overlay, superset), vault
+  `SECRET_KEYS` + `CUSTOMER_ONLY_SECRET_KEYS`.
 
 ## 4. Commands
 
