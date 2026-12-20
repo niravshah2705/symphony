@@ -76,7 +76,7 @@ spec:
     file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/agent-skills-plugin@sha256:a0dbda6b5d5138d2a00d71f5c6c4029786a06ee10b6960796737549f12846aa6'
+      oci: 'ghcr.io/niravshah2705/symphony/agent-skills-plugin@sha256:72f64fb9c1a439dae5b5e1678fd87dd87c932d9287c2561c4eb26c4acf7294e8'
     skills:
     - 'api-and-interface-design'
     - 'browser-testing-with-devtools'

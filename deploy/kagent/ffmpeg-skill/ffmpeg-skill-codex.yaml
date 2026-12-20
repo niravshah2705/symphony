@@ -73,7 +73,7 @@ spec:
     export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/ffmpeg-skill-plugin@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+      oci: 'ghcr.io/niravshah2705/symphony/ffmpeg-skill-plugin@sha256:feb3807a7bf413ad0a12e8107dcff8c1fb356f3a1ac043f9061000b3251dc029'
     skills:
     - 'ffmpeg-skill'
 ---
