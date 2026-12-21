@@ -44,6 +44,7 @@ STEPS=(
   "7b:setup/s07b-shared-tenant.sh:shared tenant namespace (tenant-common + pool-common) — required before any org is created"
   "8:setup/s08-certificates.sh:mkcert TLS + Google OAuth secret + dbs/bucket (00-prereqs.sh)"
   "9:setup/s09-services.sh:oauth2-proxy + Ingresses + BFF/SPA + Flexprice seed (existing scripts)"
+  "9b:setup/s09b-platform.sh:platform services (all 12) + emulated Firebase sites on kind at platform.archagentix.com"
   "10:setup/s10-gcp-identity.sh:BFF→Firestore Workload Identity for BYOK intake (hosted GKE only; no-op on kind) — auth docs: docs/AUTH-CONFIGURATION.md"
   "11:setup/s11-verify.sh:e2e gate (verify-e2e.sh 12 points + headless wake recipe)"
   "12:setup/s12-claude-mem.sh:claude-mem memory MCP service (local only) + PVC + tenant binding (optional)"

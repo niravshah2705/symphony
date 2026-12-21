@@ -1,0 +1,41 @@
+# Postgres kept for the legacy services/org compose path and any future
+# relational use; the org service itself is Firestore-backed (app/core/
+# database.py) and does not dial this. Dev-only credentials, emptyDir data.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-postgres
+  namespace: symphony
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: symphony-postgres } }
+  template:
+    metadata: { labels: { app: symphony-postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - { name: POSTGRES_USER, value: org }
+            - { name: POSTGRES_PASSWORD, value: org }
+            - { name: POSTGRES_DB, value: orgdb }
+          ports:
+            - { containerPort: 5432 }
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "org", "-d", "orgdb"]
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-postgres
+  namespace: symphony
+spec:
+  selector: { app: symphony-postgres }
+  ports:
+    - { port: 5432, targetPort: 5432 }
