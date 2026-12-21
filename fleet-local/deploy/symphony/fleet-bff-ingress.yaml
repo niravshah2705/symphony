@@ -1,0 +1,32 @@
+# fleet.archagentix.com → fleet-bff DIRECT (no oauth2-proxy): the platform SPA's
+# Fleet view calls this origin cross-origin with the signed-in user's Firebase ID
+# token as `Authorization: Bearer` (public/js/views/fleet.js + public/config.js
+# __FLEET_BFF__), and the BFF verifies it itself via FLEET_AUTH_PROJECT_ID
+# (fleet-local/apps/control-plane/src/auth/firebase.ts). The session-cookie UI at
+# app.fleet.dev keeps its oauth2-proxy front untouched. TLS: mkcert secret
+# fleet-archagentix-tls (minted by s09b-platform.sh).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: fleet-archagentix
+  namespace: fleet-system
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "1800"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "1800"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [fleet.archagentix.com]
+      secretName: fleet-archagentix-tls
+  rules:
+    - host: fleet.archagentix.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: fleet-bff
+                port:
+                  number: 8080

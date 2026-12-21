@@ -1,0 +1,31 @@
+# Shared non-secret env for every symphony service pod. NODE_ENV must NOT be
+# production: the gateway forces AUTH_MODE=firebase when it is
+# (services/gateway/src/auth.js) and the orchestrator demands pubsub
+# (services/orchestrator/src/index.js:42) — the images bake ENV
+# NODE_ENV=production, so this ConfigMap overrides it per pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: symphony-common
+  namespace: symphony
+data:
+  NODE_ENV: development
+  AUTH_MODE: disabled
+  GCP_PROJECT_ID: local
+  GOOGLE_CLOUD_PROJECT: local
+  STORE_BACKEND: firestore
+  EVENTS_BACKEND: firestore
+  PIPELINE_STORE_BACKEND: firestore
+  FIRESTORE_EMULATOR_HOST: symphony-firestore-emulator:8087
+  FIRESTORE_DATABASE: (default)
+  # Service discovery — in-cluster DNS, mirroring what scripts/start-all.js
+  # injects on the host (packages/shared-core/src/config.js SERVICES block).
+  ORG_URL: http://symphony-org:8000
+  SETTINGS_URL: http://symphony-settings:8000
+  BILLING_URL: http://symphony-billing:8080
+  AGENT_URL: http://symphony-agent:8080
+  ORCHESTRATOR_URL: http://symphony-orchestrator:8080
+  EMAIL_URL: http://symphony-email:8080
+  IDENTITY_URL: http://symphony-identity:8080
+  CLM_INFERENCE_URL: http://symphony-clm-inference:8080
+  PUBLIC_APP_URL: https://platform.archagentix.com

@@ -30,6 +30,7 @@
     "graph:build": "bash scripts/build-graphs.sh",
     "registry:build": "node scripts/build-harness-registry.js",
     "plugins:seed": "node scripts/seed-plugin-catalog.js",
+    "fleet:platform": "bash fleet-local/scripts/setup/s09b-platform.sh",
     "plugins:mirror": "node scripts/seed-plugin-catalog.js --store",
     "plugins:check": "node scripts/seed-plugin-catalog.js --check",
     "plugins:manifests": "node scripts/gen-kagent-manifests.js",
