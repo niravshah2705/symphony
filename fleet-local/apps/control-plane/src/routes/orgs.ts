@@ -1,12 +1,24 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireAuth } from '../auth/plugin.ts';
 import { assertMember, orgsForUser } from '../db/users.ts';
-import { addMember, createOrg, findOrgById, orgNameTaken, setOrgStatus } from '../db/orgs.ts';
-import { normalizeAgentSelection } from '@fleet-local/shared';
+import { addMember, createOrg, findOrgById, orgNameTaken, setOrgOnboardConfig, setOrgStatus, type OrgRow } from '../db/orgs.ts';
+import {
+  byokProvidersForRows,
+  EGRESS_PROFILES,
+  MODEL_CONFIG_OPTIONS,
+  normalizeAgentSelection,
+  PLUGIN_CATALOG,
+  resolveOnboardConfig,
+  selectCatalog,
+  SYSTEM_MESSAGE_PRESETS,
+  type OrgOnboardConfig,
+} from '@fleet-local/shared';
 import { listProjects } from '../db/projects.ts';
 import { listSessions } from '../db/sessions.ts';
 import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
+import { toYaml } from '../onboarding/to-yaml.ts';
+import { renderTenantValues } from '../tools/render-tenant-values.ts';
 import { sharedTenantStatus } from '../onboarding/sharedTenant.ts';
 import { parseLastEventId, tailOnboarding, type TailEvent } from '../onboarding/tail.ts';
 import { isOnboardBusy } from '../queue/onboard-lease.ts';
@@ -230,6 +242,119 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     return { states: await loadStates(orgId) };
   });
 
+  // --- harness configuration (the Harness tab / extended wizard) -----------------
+
+  // The dropdowns' data, all of it: what the org's catalog rows are (harness × model),
+  // the plugin/egress/model-config/system-message catalogs the renderer gates on, and
+  // the org's saved config. Same catalogs as tenant-values.ts reads, so the UI and the
+  // render cannot disagree about what an id means.
+  app.get('/api/orgs/:orgId/onboard/catalog', { preHandler: requireAuth }, async (request) => {
+    const { orgId } = request.params as { orgId: string };
+    const { org } = await orgContext(request, orgId);
+    const rows = selectCatalog(config.modelCatalog, org.agent_ids);
+    return {
+      harnesses: rows.map((m) => ({
+        id: m.id,
+        label: m.label,
+        model: m.model,
+        runtime: m.runtime ?? 'kagent',
+        experimental: m.experimental === true,
+        surfaces: m.surfaces ?? null,
+        hitl: m.hitl ?? null,
+        // Providers this row can use a per-org key for. The keys themselves travel
+        // the secure-credential flow, never the onboard config.
+        byokProviders: byokProvidersForRows([m]),
+      })),
+      plugins: PLUGIN_CATALOG,
+      egressProfiles: EGRESS_PROFILES,
+      modelConfigs: MODEL_CONFIG_OPTIONS,
+      systemPresets: SYSTEM_MESSAGE_PRESETS,
+      saved: org.onboard_config,
+    };
+  });
+
+  // Validate-and-persist, shared by the PUT below and the optional body of POST
+  // /onboard. An absent agentIds leaves the create-time restriction alone; an empty
+  // list is normalizeAgentSelection's full-coverage signal and stays empty in the row.
+  async function saveOnboardConfig(
+    org: OrgRow,
+    raw: unknown,
+  ): Promise<{ org: OrgRow } | { error: string }> {
+    let cfg: OrgOnboardConfig;
+    try {
+      cfg = resolveOnboardConfig(raw);
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+    const selection = normalizeAgentSelection(cfg.agentIds ?? org.agent_ids, config.modelCatalog);
+    if (selection.unknown.length > 0) {
+      return {
+        error:
+          `this cluster has no agent named ${selection.unknown.join(', ')} — it offers ` +
+          config.modelCatalog.map((m) => m.id).join(', '),
+      };
+    }
+    const updated = await setOrgOnboardConfig(org.id, cfg, selection.ids);
+    if (!updated) return { error: 'organisation not found' };
+    return { org: updated };
+  }
+
+  // Owner-only: this selects what the tenant's harness stack runs with.
+  app.put('/api/orgs/:orgId/onboard-config', { preHandler: requireAuth }, async (request, reply) => {
+    const { orgId } = request.params as { orgId: string };
+    const { user, org } = await orgContext(request, orgId);
+    await assertOwner(orgId, user.id);
+    const saved = await saveOnboardConfig(org, request.body ?? {});
+    if ('error' in saved) return refused(reply, 400, saved.error);
+    return { config: saved.org.onboard_config, agentIds: saved.org.agent_ids };
+  });
+
+  // The Advance view: the exact values document the next run would render, plus its
+  // YAML. A draft config in the body previews unsaved selections; absent previews the
+  // saved row. Read-only — it never touches the cluster.
+  app.post('/api/orgs/:orgId/onboard/preview', { preHandler: requireAuth }, async (request, reply) => {
+    const { orgId } = request.params as { orgId: string };
+    const { org } = await orgContext(request, orgId);
+    const body = (request.body ?? {}) as { config?: unknown };
+    let cfg: OrgOnboardConfig;
+    if (body.config !== undefined) {
+      try {
+        cfg = resolveOnboardConfig(body.config);
+      } catch (err) {
+        return refused(reply, 400, err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      cfg = org.onboard_config;
+    }
+    // A preview before the project step exists renders against the same placeholder
+    // names the wizard will use: projectId only labels the objects, and projectSlug
+    // defaults to 'default' exactly as the machine derives it.
+    const projects = await listProjects(orgId);
+    // Best-effort fidelity: a deployment whose proxy is unreachable previews the
+    // pre-BYOK shape rather than failing the panel.
+    let openRouterByok = false;
+    try {
+      openRouterByok = await isOpenRouterWired(orgId);
+    } catch {
+      /* preview only */
+    }
+    try {
+      const values = renderTenantValues({
+        orgId,
+        orgSlug: org.slug,
+        projectId: projects[0]?.id ?? orgId,
+        projectSlug: projects[0]?.slug ?? 'default',
+        dedicatedPool: org.dedicated_pool,
+        openRouterByok,
+        agentIds: cfg.agentIds ?? org.agent_ids,
+        overrides: cfg,
+      });
+      return { values, yaml: toYaml(values) };
+    } catch (err) {
+      return refused(reply, 422, `this configuration cannot render: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   // Live onboarding: stream each step transition, then a terminal done/error event.
   //
   // The run belongs to the lease, not to this socket: `send` drops a dead client instead of
@@ -245,6 +370,18 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     if (isOnboarding(orgId)) {
       return refused(reply, 409, 'an onboarding run is already in progress for this organisation');
     }
+    // Optional draft config: apply = save it first, then run with it, so the SSE tail
+    // and any later resume render the same document. An empty body keeps the old call.
+    const body = (request.body ?? {}) as { config?: unknown };
+    let runRow = org;
+    if (body.config !== undefined) {
+      // Members may re-run onboarding, but rewriting what the tenant renders with is the
+      // same write PUT /onboard-config gates on ownership.
+      await assertOwner(orgId, user.id);
+      const saved = await saveOnboardConfig(org, body.config);
+      if ('error' in saved) return refused(reply, 400, saved.error);
+      runRow = saved.org;
+    }
     reply.hijack();
     reply.raw.writeHead(200, sseHeaders());
     const send = sseWriter(reply);
@@ -253,10 +390,11 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       const { states, complete } = await runOrgOnboarding(
         {
           orgId,
-          orgSlug: org.slug,
-          orgName: org.name,
-          dedicatedPool: org.dedicated_pool,
-          agentIds: org.agent_ids,
+          orgSlug: runRow.slug,
+          orgName: runRow.name,
+          dedicatedPool: runRow.dedicated_pool,
+          agentIds: runRow.agent_ids,
+          config: runRow.onboard_config,
           userId: user.id,
           userEmail: user.email,
         },

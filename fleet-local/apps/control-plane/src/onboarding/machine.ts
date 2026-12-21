@@ -4,6 +4,7 @@ import {
   runnableSteps,
   type OffboardingStepId,
   type OnboardingStepId,
+  type OrgOnboardConfig,
   type StepDef,
   type StepState,
 } from '@fleet-local/shared';
@@ -20,6 +21,10 @@ export interface StepContext<S extends string = OnboardingStepId> {
   // Agent exists to infer it from, and a resumed run must provision what the first
   // attempt was told to. Empty means the whole catalog.
   agentIds: readonly string[];
+  // The org's saved harness config (orgs.onboard_config). Persisted before the run
+  // starts and re-read on every resume, so a retry renders the same document the
+  // first attempt was told to. Absent = the pre-feature render.
+  config?: OrgOnboardConfig;
   userId: string;
   userEmail: string;
   // Results of already-completed steps, keyed by step id (e.g. project uuid,

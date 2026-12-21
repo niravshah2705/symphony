@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  A2UI_SYSTEM_PROMPT,
   BYO_RUNTIMES,
   byoDialsTenantLitellm,
   CLAUDE_HITL_CATALOG_ENTRY,
@@ -13,7 +14,6 @@ import {
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import {
-  A2UI_SYSTEM_PROMPT,
   ACTOR_OTLP,
   buildTenantValues,
   EGRESS_KEY_PLACEHOLDER,

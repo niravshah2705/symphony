@@ -10,11 +10,13 @@ import { ChatErrorBoundary } from '../copilot/ChatErrorBoundary';
 import { FleetChat } from '../copilot/chat/FleetChat';
 import { Costs } from './Costs';
 import { Credentials } from './Credentials';
+import { Harness } from './Harness';
 
-type Tab = 'onboard' | 'chat' | 'costs' | 'credentials' | 'offboard';
+type Tab = 'onboard' | 'harness' | 'chat' | 'costs' | 'credentials' | 'offboard';
 
 const TAB_LABEL: Record<Tab, string> = {
   onboard: 'Onboarding',
+  harness: 'Harness',
   chat: 'Chat',
   costs: 'Costs',
   credentials: 'Credentials',
@@ -148,7 +150,9 @@ export function Shell({
 
   const tabs: Tab[] = ['onboard', 'chat', 'costs'];
   const owner = activeOrg?.role === 'owner';
-  if (owner && activeOrg?.status !== 'offboarding') tabs.push('credentials');
+  // The harness config drives what the tenant runs with, so it sits beside the credentials
+  // it references: owner-only, and hidden while the org is being torn down.
+  if (owner && activeOrg?.status !== 'offboarding') tabs.push('harness', 'credentials');
   if (owner || activeOrg?.status === 'offboarding') tabs.push('offboard');
 
   function selectOrg(id: string) {
@@ -258,7 +262,7 @@ export function Shell({
           </span>
           {agents.size < ALL_AGENT_IDS.length ? (
             <span className="muted small">
-              Onboarding creates only the selected agents. This cannot be changed after the org is created.
+              Onboarding creates only the selected agents. You can change this later on the Harness tab, then re-run onboarding.
             </span>
           ) : null}
           {error ? <span className="error">{error}</span> : null}
@@ -329,6 +333,7 @@ export function Shell({
           </nav>
           <main className="content">
             {tab === 'onboard' ? <OnboardingWizard key={activeOrg.id} org={activeOrg} /> : null}
+            {tab === 'harness' && owner ? <Harness key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'chat' ? chatSurface : null}
             {tab === 'costs' ? <Costs key={activeOrg.id} org={activeOrg} /> : null}
             {tab === 'credentials' && owner ? <Credentials key={activeOrg.id} org={activeOrg} /> : null}
