@@ -176,7 +176,7 @@ test('pricing is linked on top navigation of every marketing page', () => {
   }
 });
 
-test('pricing page exposes plans, FAQ, and product schema for AEO', () => {
+test('pricing page exposes plans, FAQ, and software application schema for AEO', () => {
   const html = read('pricing/index.html');
   assert.match(html, /<title>ArchAgentix Pricing/);
   assert.match(html, /<link rel="canonical" href="https:\/\/www\.archagentix\.com\/pricing\/" \/>/);
@@ -186,10 +186,12 @@ test('pricing page exposes plans, FAQ, and product schema for AEO', () => {
   const graph = [...html.matchAll(/<script type="application\/ld\+json">\s*([\s\S]*?)\s*<\/script>/g)]
     .map((block) => JSON.parse(block[1]));
   const types = graph.map((item) => item['@type']);
-  assert.ok(types.includes('Product'), 'pricing page missing Product schema');
+  assert.ok(types.includes('SoftwareApplication'), 'pricing page missing SoftwareApplication schema');
   assert.ok(types.includes('FAQPage'), 'pricing page missing FAQPage schema');
-  const product = graph.find((item) => item['@type'] === 'Product');
-  assert.equal(product.offers.length, 3);
+  const app = graph.find((item) => item['@type'] === 'SoftwareApplication');
+  assert.equal(app.offers.length, 3);
+  assert.equal(app.applicationCategory, 'DeveloperApplication');
+  assert.ok(app.operatingSystem, 'SoftwareApplication needs operatingSystem');
 });
 
 test('each marketing page is self-canonical, described, and indexable', () => {
