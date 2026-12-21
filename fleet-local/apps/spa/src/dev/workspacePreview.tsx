@@ -37,6 +37,7 @@ const ORG: Org = {
   status: state === 'blocked' ? 'offboarding' : 'active',
   dedicated_pool: false,
   agent_ids: [],
+  onboard_config: {},
   role: 'owner',
   mode: 'shared',
 };

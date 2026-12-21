@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import { STEP_META, type Org, type States, type StepState } from '../types';
+import {
+  STEP_META,
+  type OnboardCatalog,
+  type Org,
+  type OrgOnboardConfig,
+  type States,
+  type StepState,
+} from '../types';
 import { StepList } from './StepList';
+import { HarnessConfigForm } from './HarnessConfigForm';
+import { YamlPreview } from './YamlPreview';
 
 export function OnboardingWizard({ org }: { org: Org }) {
   const [states, setStates] = useState<States>({});
@@ -9,6 +18,10 @@ export function OnboardingWizard({ org }: { org: Org }) {
   const [watching, setWatching] = useState(false);
   const [complete, setComplete] = useState(false);
   const [error, setError] = useState('');
+  const [catalog, setCatalog] = useState<OnboardCatalog | null>(null);
+  const [config, setConfig] = useState<OrgOnboardConfig>({});
+  const [savedJson, setSavedJson] = useState('{}');
+  const [showConfig, setShowConfig] = useState(false);
   const abort = useRef<AbortController | null>(null);
 
   // One handler for both streams. The run this browser started and a run another instance owns
@@ -66,14 +79,39 @@ export function OnboardingWizard({ org }: { org: Org }) {
     };
   }, [org.id]);
 
+  // Owner-only: the wizard's Apply persists this draft before the run starts, so what is
+  // on screen is what the machine renders. A member sees the same read-only view the
+  // Harness tab gives them — the form loads only for owners.
+  const owner = org.role === 'owner';
+  useEffect(() => {
+    if (!owner) return;
+    let cancelled = false;
+    api
+      .getOnboardCatalog(org.id)
+      .then((cat) => {
+        if (cancelled) return;
+        setCatalog(cat);
+        setConfig(cat.saved ?? {});
+        setSavedJson(JSON.stringify(cat.saved ?? {}));
+      })
+      .catch(() => {
+        /* the run itself works without the config panel */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [org.id, owner]);
+
   async function run() {
     setRunning(true);
     setWatching(false);
     setError('');
     const controller = new AbortController();
     abort.current = controller;
+    const draft = JSON.stringify(config) !== savedJson ? config : undefined;
     try {
-      await api.runOnboard(org.id, apply, controller.signal);
+      await api.runOnboard(org.id, apply, controller.signal, draft);
+      if (draft) setSavedJson(JSON.stringify(config));
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -102,6 +140,30 @@ export function OnboardingWizard({ org }: { org: Org }) {
         <p className="muted small">A run is already in progress for this organisation — following it live.</p>
       ) : null}
       {error ? <p className="error">{error}</p> : null}
+      {owner && catalog ? (
+        <details className="card" open={showConfig} onToggle={(e) => setShowConfig((e.target as HTMLDetailsElement).open)} style={{ marginBottom: 12 }}>
+          <summary>
+            <strong>Harness configuration</strong>
+            <span className="muted small">
+              {' '}
+              — harness/model rows, plugins, egress, system message, BYOK.{' '}
+              {JSON.stringify(config) !== savedJson ? 'Unsaved changes apply with this run.' : 'Saved defaults loaded.'}
+            </span>
+          </summary>
+          <div style={{ marginTop: 10 }}>
+            <HarnessConfigForm
+              org={org}
+              catalog={catalog}
+              value={config}
+              onChange={setConfig}
+              disabled={running}
+            />
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <YamlPreview orgId={org.id} config={config} />
+          </div>
+        </details>
+      ) : null}
       <StepList meta={STEP_META} states={states} />
     </section>
   );

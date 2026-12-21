@@ -35,6 +35,11 @@ ALTER TABLE orgs ADD COLUMN IF NOT EXISTS dedicated_pool boolean NOT NULL DEFAUL
 -- every read; nothing else may re-derive it.
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
 
+-- The Harness tab / extended wizard's saved selections (plugins, egress profile, model
+-- config, system message). '{}' is every org predating the feature and renders exactly
+-- the default tenant document; shared/resolveOnboardConfig is the validator for writes.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS onboard_config jsonb NOT NULL DEFAULT '{}'::jsonb;
+
 CREATE TABLE IF NOT EXISTS users (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email       text NOT NULL UNIQUE,

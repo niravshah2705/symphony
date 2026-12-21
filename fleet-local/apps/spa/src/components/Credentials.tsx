@@ -12,7 +12,7 @@ import type { Org } from '../types';
 
 const SECRETS_APP_ORIGIN = 'https://secrets.archagentix.com';
 
-type Provider = 'qoder' | 'openrouter';
+export type Provider = 'qoder' | 'openrouter';
 type Source = 'tenant' | 'platform' | 'none';
 type Mode = 'pasted' | 'workspace' | 'none';
 
@@ -51,8 +51,9 @@ function statusText({ source, wired, mode }: Status): string {
 }
 
 // Resolve null if the pop-up is closed without a handoff; never resolve a share
-// whose provider does not match the one we asked for.
-function collectSecureToken(provider: Provider): Promise<{ shareId: string; keyMaterial: string } | null> {
+// whose provider does not match the one we asked for. Exported so the Harness tab's
+// BYOK section collects keys through the same encrypted pop-up as this page.
+export function collectSecureToken(provider: Provider): Promise<{ shareId: string; keyMaterial: string } | null> {
   return new Promise((resolve) => {
     const url = `${SECRETS_APP_ORIGIN}/?consume=${encodeURIComponent(provider)}&parent=${encodeURIComponent(
       location.origin,

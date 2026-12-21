@@ -34,7 +34,7 @@ process.env.QODER_RUNTIME_IMAGE = `ghcr.io/niravshah2705/symphony/qoder-runtime@
 
 const { renderTenantValues } = await import('../src/tools/render-tenant-values.ts');
 const { DECISION_MCP, DECISION_SUBAGENT_NAME, A2UI_TOOLS_MCP, WEBFETCH_MCP } = await import(
-  '../src/onboarding/tenant-values.ts'
+  '@fleet-local/shared'
 );
 const { litellmModelList } = await import('../src/onboarding/names.ts');
 const { parseModelCatalog } = await import('@fleet-local/shared');

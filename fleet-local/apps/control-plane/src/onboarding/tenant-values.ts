@@ -4,7 +4,24 @@
 // Agent per catalog entry, plus one Harness per runtime the catalog uses. It is a
 // pure function of its inputs (no config, no cluster) so the shape is testable and
 // the sync script (scripts/fixes) and onboarding cannot drift apart.
-import { FLEET_HEADERS, BYO_RUNTIMES, byoDialsTenantLitellm, isLiteLlmOpenRouterAlias, type ByoRuntime, type ModelCatalogEntry } from '@fleet-local/shared';
+import {
+  FLEET_HEADERS,
+  BYO_RUNTIMES,
+  byoDialsTenantLitellm,
+  isLiteLlmOpenRouterAlias,
+  applyModelConfig,
+  A2UI_SYSTEM_PROMPT,
+  A2UI_TOOLS_MCP,
+  CLAUDE_MEM_MCP_NAME,
+  DECISION_MCP,
+  DECISION_SUBAGENT_DESCRIPTION,
+  DECISION_SUBAGENT_NAME,
+  DEFAULT_CODING_SYSTEM_PROMPT,
+  WEBFETCH_MCP,
+  type ByoRuntime,
+  type ModelCatalogEntry,
+  type OrgOnboardConfig,
+} from '@fleet-local/shared';
 import { byokModelName, litellmSecretKey, litellmHarnessKey, memoryGuardHeader, memoryGuardSecretKey, type TenantNaming } from './names.ts';
 
 // OTLP/HTTP, not gRPC: the runtime's exporter POSTs `<endpoint>/v1/traces`, and the
@@ -43,42 +60,10 @@ export const qoderJobTokenPlaceholder = (token = QODER_TOKEN_PLACEHOLDER) =>
 // unattended run, where the CLI answers its own AskUserQuestion with an error.
 export const QODER_ASK_TOOLS_ENV = 'QODER_ASK_TOOLS';
 
-// P9: the shared web-fetch MCP server (deploy/webfetch) — streamable-HTTP is
-// the only MCP protocol all harnesses speak, and the tenant renders a
-// same-namespace RemoteMCPServer pointing at it, bound on every template.
-export const WEBFETCH_MCP = {
-  name: 'webfetch',
-  description: 'Web page fetch (public internet only)',
-  url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp',
-};
+// The MCP server shapes (webfetch, a2ui-tools, decision, claude-mem) and the
+// decision subagent identity live in @fleet-local/shared's PLUGIN_CATALOG, so the
+// Harness-tab dropdowns and this render read one source of truth.
 
-// a2ui-tools (fleet-local/deploy/a2ui-tools): the shared A2UI v1.0 surface
-// generator — webfetch's shape again (streamable-HTTP, same-namespace CR bound on
-// every template) because a plugin's mcp.json binds only on the kagent engine,
-// while these two tools must reach codex and claude too.
-export const A2UI_TOOLS_MCP = {
-  name: 'a2ui-tools',
-  description: 'A2UI v1.0 interactive choice and confirmation surfaces',
-  url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
-};
-
-// decision-mcp (fleet-local/deploy/decision-mcp): the Laya decision hook. Same shape as
-// webfetch/a2ui-tools — a platform-wide streamable-HTTP server in ns kagent, one
-// RemoteMCPServer per tenant — because kagent 1.0.0's AgentTemplate has no hook or
-// interceptor field: `spec.tools[]` accepts exactly `mcp` or `subAgent`, so "every decision
-// question goes through the model AND is recorded" can only be a tool that does both.
-export const DECISION_MCP = {
-  name: 'decision',
-  description: 'Laya decision model: answer one question and record the Q/A',
-  url: 'http://decision-mcp.kagent.svc.cluster.local:8000/mcp',
-};
-
-// The delegated template every decisionHook row points at. Its own Agent is never rendered —
-// a subAgent binding compiles the template into the PARENT's runtime, so an extra Agent here
-// would stand up a second WorkerPool subscription for an agent nobody addresses.
-export const DECISION_SUBAGENT_NAME = 'decision-specialist';
-export const DECISION_SUBAGENT_DESCRIPTION =
-  'Ask this for any judgement call (ship/hold, retry/fix, accept/reject). It answers from the Laya decision model, not its own knowledge, and records the question and answer.';
 
 // A note on the third half of this hook, recorded here because this file is where a reader looks
 // for the consumer: the `laya-decision` alias (names.ts LITELLM_LAYA_MODEL, deploy/litellm/
@@ -89,32 +74,14 @@ export const DECISION_SUBAGENT_DESCRIPTION =
 // rather than only as a bare in-cluster URL, and so a kagent-engine row can bind it as its own
 // upstream the moment it wants one.
 
-// The system prompt a catalog row with `surfaces: 'a2ui'` is rendered with, so its agent
-// actually routes decisions/choices through the a2ui-tools surface tools rather than only
-// narrating them. Every template already binds A2UI_TOOLS_MCP (see the render contract's
-// `mcp` list) and the surface encoder turns those tool calls into A2UI v1.0 surfaces on the
-// wire; this prompt is what makes an a2ui agent use them deliberately, distinguishing it from
-// its plain-qoder twin. Kept here (not inline in the configmap) so the render stays a pure
-// function and the text is byte-stable across tenants.
-export const A2UI_SYSTEM_PROMPT =
-  'You are a concise coding agent. Plan, then act.\n' +
-  'When a step needs the user to choose between options or confirm an action, do not ask in ' +
-  'plain text: call the a2ui-tools `render_choices` (for a selection) or `render_confirmation` ' +
-  '(for a yes/no) tool so the answer arrives as an interactive surface.\n';
-
 // P7: claude-harness release for the installed controller contract; the Harness
 // CRD rejects tag references, so this is pinned to the manifest-list digest.
 export const CLAUDE_HARNESS_IMAGE =
   'ghcr.io/kagent-dev/kagent/claude-harness@sha256:bfbb526739439af92cea2282553500a3863dc66fad30838c68d57b6865e55fe4';
 
-// claude-mem (fleet-local): the shared memory MCP server (deploy/claude-mem), bound
-// on EVERY template exactly like webfetch — streamable-HTTP is the only MCP
-// transport all harnesses speak. An agent can then recall/save memory mid-session
-// (search / timeline / get_observations / save_memory) on any runtime. The URL is
-// operator-supplied (CLAUDE_MEM_URL) so it tracks the service, not a hardcoded host;
-// an empty URL renders no server. The name is fixed because it is the RemoteMCPServer
-// CR identity and the template binding key.
-export const CLAUDE_MEM_MCP_NAME = 'claude-mem';
+// claude-mem (fleet-local): the shared memory MCP server. Its name lives in shared
+// (CLAUDE_MEM_MCP_NAME, a PLUGIN_CATALOG id); the URL is operator-supplied
+// (CLAUDE_MEM_URL) so an empty URL renders no server.
 
 const OTEL_ENV = [
   { name: 'OTEL_PROPAGATORS', value: 'tracecontext,baggage' },
@@ -202,6 +169,9 @@ export interface TenantValuesInput {
   projectId: string;
   catalog: readonly ModelCatalogEntry[];
   cfg: TenantValuesConfig;
+  /** The org's saved/onboard-time selections. Absent or `{}` renders the
+   *  pre-feature document byte-identical — every override is undefined-guarded. */
+  overrides?: OrgOnboardConfig;
 }
 
 // What a runtime image's claude-mem hooks need in order to post capture at the guard as
@@ -266,16 +236,30 @@ const boundHarness = (m: { runtime?: string; harness?: string }) => m.harness ??
 
 export function buildTenantValues(input: TenantValuesInput) {
   const { orgId, projectId, naming, cfg } = input;
+  const ov = input.overrides ?? {};
+  // A present pluginIds list is a whitelist over what the deployment renders; an
+  // absent field leaves every gate below open. `restricted` egress drops the npm
+  // allowlist from BOTH the policy list and each agent's grants — the chart
+  // refuses an egress entry no agent references, and vice versa.
+  const pluginSet = ov.pluginIds !== undefined ? new Set(ov.pluginIds) : undefined;
+  const pluginOn = (id: string) => !pluginSet || pluginSet.has(id);
+  const webfetchOn = pluginOn(WEBFETCH_MCP.name);
+  const a2uiToolsOn = pluginOn(A2UI_TOOLS_MCP.name);
+  const memoryOn = pluginOn(CLAUDE_MEM_MCP_NAME);
+  const npmOn = ov.egressProfile !== 'restricted';
   const secretName = naming.secret;
   const fleetHeaders = { [FLEET_HEADERS.orgId]: orgId, [FLEET_HEADERS.projectId]: projectId };
   // A BYO entry with no image to render is dropped wholesale: an Agent bound to a
   // Harness that does not exist would fail the chart's referential check with a
   // message that does not name the missing image. A row that names a Harness directly
   // is held to the same gate — `custom-claude` only exists when the image is pinned.
-  const catalog = input.catalog.filter(
-    (m) =>
-      (!isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '') &&
-      (m.harness !== 'custom-claude' || cfg.customClaudeImage !== ''),
+  const catalog = applyModelConfig(
+    input.catalog.filter(
+      (m) =>
+        (!isByoRuntime(m.runtime) || cfg.byo[m.runtime].image !== '') &&
+        (m.harness !== 'custom-claude' || cfg.customClaudeImage !== ''),
+    ),
+    ov.modelConfigId,
   );
   const hasClaude = catalog.some((m) => boundHarness(m) === 'claude');
   const hasCodex = catalog.some((m) => boundHarness(m) === 'codex');
@@ -311,7 +295,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   // header is the tenant's guard token: RemoteMCPServer.headersFrom with a Secret
   // reference, so the CR carries a name/key and never the value, and the guard derives
   // the caller's pinned project from it instead of trusting args.project.
-  const memoryMcp = cfg.claudeMemUrl
+  const memoryMcp = cfg.claudeMemUrl && memoryOn
     ? {
         name: CLAUDE_MEM_MCP_NAME,
         description: 'claude-mem session memory (recall + save)',
@@ -325,7 +309,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   // rewrite. Only the runtimes whose image carries the hook bundles get either; the rest
   // bind the MCP for recall and never write. An unparseable URL yields no target, so
   // capture is off rather than pointed somewhere unknown.
-  const memoryTarget = memoryWorkerTarget(cfg.claudeMemUrl);
+  const memoryTarget = memoryOn ? memoryWorkerTarget(cfg.claudeMemUrl) : undefined;
   const memHookEnv = memoryTarget ? memoryHookEnv(memoryTarget) : [];
   // qoder is the only image that carries the hook client today (go/harness/qoder/Dockerfile).
   // deepseek is deliberately excluded even though it is BYO-on-node like qoder: `dsh` has no
@@ -338,7 +322,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   // template, no binding. Every row does get the binding when the hook is on, which is the
   // honest reading of "a hook" — the alternative (one row only) is what the row's own flag is
   // for, and `catalog` here is already the org's restricted view of it.
-  const decisionOn = catalog.some((m) => m.decisionHook === true);
+  const decisionOn = pluginOn(DECISION_MCP.name) && catalog.some((m) => m.decisionHook === true);
   const decisionTemplate = {
     name: DECISION_SUBAGENT_NAME,
     // Deliberately no modelConfig: the subagent is compiled into its PARENT's runtime, and
@@ -369,7 +353,7 @@ export function buildTenantValues(input: TenantValuesInput) {
     return [
       ...(runtime === 'qoder' ? ['qoder'] : byoDialsTenantLitellm(runtime) ? [`litellm-${runtime}`] : []),
       'otel',
-      ...(hasByo ? ['npm'] : []),
+      ...(hasByo && npmOn ? ['npm'] : []),
       ...(memoryHooks && runtime === 'qoder' ? [CLAUDE_MEM_MCP_NAME] : []),
     ];
   };
@@ -589,11 +573,16 @@ export function buildTenantValues(input: TenantValuesInput) {
       // registry is public and the CLI sends no credential on the plain fetch path, so a
       // header rewrite on these origins would be a 400. One policy shared by every BYO agent,
       // gated exactly like `otel` so the chart never sees a grant no agent references.
-      ...(hasByo
+      ...(hasByo && npmOn
         ? [{ name: 'npm', destinations: [...new Set(cfg.npmGrantOrigins)].map((origin) => ({ origin })) }]
         : []),
     ],
-    mcp: [WEBFETCH_MCP, A2UI_TOOLS_MCP, ...(memoryMcp ? [memoryMcp] : []), ...(decisionOn ? [DECISION_MCP] : [])],
+    mcp: [
+      ...(webfetchOn ? [WEBFETCH_MCP] : []),
+      ...(a2uiToolsOn ? [A2UI_TOOLS_MCP] : []),
+      ...(memoryMcp ? [memoryMcp] : []),
+      ...(decisionOn ? [DECISION_MCP] : []),
+    ],
     templates: [
       // The delegated template first, so a tenant that turns the hook on has an object for the
       // binding to resolve before anything references it.
@@ -602,8 +591,12 @@ export function buildTenantValues(input: TenantValuesInput) {
         name: `${m.id}-coding`,
         modelConfig: m.id,
         description: `Fleet coding workflow (${m.label})`,
+        // An explicit systemMessage replaces the prompt on EVERY coding template,
+        // a2ui rows included — the preset dropdown ships the a2ui text as an option,
+        // so overriding it is the user's choice, not a silent loss. The decision
+        // subagent keeps its own prompt: it is machinery, not the org's agent.
         systemPrompt:
-          m.surfaces === 'a2ui' ? A2UI_SYSTEM_PROMPT : 'You are a concise coding agent. Plan, then act.\n',
+          ov.systemMessage ?? (m.surfaces === 'a2ui' ? A2UI_SYSTEM_PROMPT : DEFAULT_CODING_SYSTEM_PROMPT),
         // An approvals row marks the servers whose calls must pause for a human — but only for the
         // mode that pauses that way. `requireApproval` is read by exactly one harness: the claude
         // adapter compiles it into the protected-server list of its settings document
@@ -618,8 +611,8 @@ export function buildTenantValues(input: TenantValuesInput) {
         // and the record in agent_answers is the audit trail. A row with no `hitl` sends bare
         // names, so its render is unchanged.
         mcp: m.hitl === 'durable'
-          ? [{ name: WEBFETCH_MCP.name, requireApproval: true }, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : []), ...(decisionOn ? [{ name: DECISION_MCP.name }] : [])]
-          : [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : []), ...(decisionOn ? [DECISION_MCP.name] : [])],
+          ? [...(webfetchOn ? [{ name: WEBFETCH_MCP.name, requireApproval: true }] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : []), ...(decisionOn ? [{ name: DECISION_MCP.name }] : [])]
+          : [...(webfetchOn ? [WEBFETCH_MCP.name] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : []), ...(decisionOn ? [DECISION_MCP.name] : [])],
         // The delegation, per row. A decisionHook row answers through the specialist; a row
         // without it renders no `subAgents` key at all, so its YAML is byte-identical to the
         // render that predates the hook. A row that asks for a2ui surfaces gets the prompt that

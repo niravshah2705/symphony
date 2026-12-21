@@ -2,7 +2,9 @@ import type {
   LangfuseTrace,
   ModelOption,
   OffboardStates,
+  OnboardCatalog,
   Org,
+  OrgOnboardConfig,
   OrgRow,
   OrgStatus,
   PendingInterrupt,
@@ -145,8 +147,30 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
   getOnboard: (orgId: string) => json<{ states: States }>(`/api/orgs/${orgId}/onboard`),
-  runOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
-    postSSE(`/api/orgs/${orgId}/onboard`, {}, onEvent, signal),
+  // The Harness tab's dropdown data plus the org's saved config.
+  getOnboardCatalog: (orgId: string) => json<OnboardCatalog>(`/api/orgs/${orgId}/onboard/catalog`),
+  // Owner-only: persists the whole document and keeps orgs.agent_ids in sync with it.
+  putOnboardConfig: (orgId: string, config: OrgOnboardConfig) =>
+    json<{ config: OrgOnboardConfig; agentIds: string[] }>(`/api/orgs/${orgId}/onboard-config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    }),
+  // Read-only render of what the next run would apply: a draft in the body, else the saved row.
+  previewOnboard: (orgId: string, config?: OrgOnboardConfig) =>
+    json<{ values: unknown; yaml: string }>(`/api/orgs/${orgId}/onboard/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config === undefined ? {} : { config }),
+    }),
+  // `config` applies the (unsaved) harness selections: the route validates and persists
+  // them BEFORE starting the run, so the SSE machine renders the same document.
+  runOnboard: (
+    orgId: string,
+    onEvent: (e: string, d: string) => void,
+    signal?: AbortSignal,
+    config?: OrgOnboardConfig,
+  ) => postSSE(`/api/orgs/${orgId}/onboard`, config === undefined ? {} : { config }, onEvent, signal),
   watchOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
     getSSE(`/api/orgs/${orgId}/onboard/events`, onEvent, signal),
   getOffboard: (orgId: string) =>
