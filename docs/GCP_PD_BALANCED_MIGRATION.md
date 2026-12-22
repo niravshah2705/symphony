@@ -9,7 +9,7 @@ Both retained StorageClasses now ask for **`pd-balanced`** instead of `pd-ssd`:
 
 This document is the operator runbook for the code change. It covers **why**, what
 the code change itself does (and what it does not), and how to move the volumes
-that already exist.
+that already exist **without losing any data**.
 
 ## Why
 
@@ -62,93 +62,102 @@ Kubernetes forbids updating a StorageClass's `parameters` after creation
 * **Existing PVs keep their `pd-ssd` disk.** A Persistent Disk's type cannot be
   changed in place — Compute Engine requires snapshot-and-recreate (see
   [Modify Persistent Disks](https://cloud.google.com/compute/docs/disks/modify-persistent-disk)).
-  Migrate them with the procedures below.
+  Migrate them with the procedure below.
 
-## Migrating the existing volumes
+## The no-data-loss rule
 
-Find what currently exists and what type it is:
+Every existing volume moves by **snapshot → new `pd-balanced` disk → static PV
+rebind under the same claim name**. Nothing is dropped, nothing is re-provisioned
+blank:
 
-```bash
-kubectl get pvc -A -o custom-columns='NS:.metadata.namespace,CLAIM:.metadata.name,SC:.spec.storageClassName,PHASE:.status.phase'
-gcloud compute disks list --zone asia-south1-a \
-  --format='table(name,sizeGb,type.basename(),users.basename())' \
-  --filter='name~^pvc-'
-```
+* the writer is stopped **before** the snapshot, so the snapshot is the last
+  written state and no write is lost between snapshot and cutover;
+* the replacement disk is created **from** that snapshot, so every byte is
+  preserved (telemetry history included — do **not** "just delete the claim and
+  let it recreate": with `Retain` that orphans the old PD, bills forever, and the
+  new claim comes up empty);
+* the **old disk is kept until the new volume is verified**, and is the instant
+  rollback (`cause`: point the static PV back at it);
+* a logical backup is taken first where a tool exists (Postgres: `pg_dumpall`).
 
-### A. Telemetry stores (largest saving, bounded history loss)
+### Prerequisites (once, before any volume)
 
-The four claims are (names pinned by `observability-infra.test.js` /
-`observability-cleanup.sh`):
+1. Apply the code change so the class definitions are `pd-balanced` **first** —
+   new claims and the static PVs below reference `fleet-retained` /
+   `flexprice-retained` by name.
+2. `kubectl` pointed at `asia-south1-a`, and `gcloud` authenticated on the
+   project (`adlc-9e72f`, cluster `substrate-multitenant`).
+3. Inventory:
+   ```bash
+   kubectl get pvc -A -o custom-columns='NS:.metadata.namespace,CLAIM:.metadata.name,SC:.spec.storageClassName,PHASE:.status.phase'
+   gcloud compute disks list --zone asia-south1-a \
+     --format='table(name,sizeGb,type.basename(),users.basename())' --filter='name~^pvc-'
+   ```
 
-* `prometheus-<kps>-prometheus-db-prometheus-<kps>-prometheus-0` (50Gi)
-* `alertmanager-<kps>-alertmanager-db-alertmanager-<kps>-alertmanager-0` (2Gi)
-* `storage-loki-0` (30Gi)
-* `storage-tempo-0` (30Gi)
+### The swap, per volume
 
-These hold retention-bounded data (Prometheus/Loki 15d, Tempo 72h) and are not a
-system of record. Per claim:
-
-```bash
-NS=telemetry
-CLAIM=<claim from the list above>
-
-# 1. optional but cheap: snapshot the PD before deleting it
-PV=$(kubectl -n "$NS" get pvc "$CLAIM" -o jsonpath='{.spec.volumeName}')
-DISK=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
-gcloud compute disks snapshot "$DISK" --zone asia-south1-a --snapshot-names="${DISK}-pre-balanced"
-
-# 2. stop the writer (scale the owning StatefulSet/CR to 0; do it via the CR/values
-#    for the Prometheus and Alertmanager objects, which the operator reconciles)
-
-# 3. drop the claim and the PV record — the Retain policy leaves the PD behind
-kubectl -n "$NS" delete pvc "$CLAIM"
-kubectl delete pv "$PV"
-gcloud compute disks delete "$DISK" --zone asia-south1-a   # stops the SSD charge; snapshot stays
-
-# 4. scale back to 1: the controller recreates the claim, now on the fleet-retained
-#    class, which is pd-balanced after the terraform apply
-```
-
-The alternative, when the whole plane's recent history is expendable, is the
-existing CI primitive: `observability-nodepools.yml` cleanup with
-`destroy_pvc = true` (typed `destroy-stores`) then action `recreate`.
-
-### B. Databases — snapshot swap, no data loss
-
-Same recipe for `shared-stores/data-fleet-postgres-0` (20Gi) and the three
-FlexPrice claims (`kubectl -n flexprice get pvc`; ClickHouse/Kafka 5Gi, Redis
-1Gi). This one restores the snapshot into a `pd-balanced` disk and binds it via a
-static PV under the **same claim name**.
+Work one claim at a time. The commands below are the template; substitute the
+`NS` / `CLAIM` / `OWNER` from the table.
 
 ```bash
-NS=shared-stores
-CLAIM=data-fleet-postgres-0
+NS=<namespace>
+CLAIM=<claim>
 ZONE=asia-south1-a
 
 PV=$(kubectl -n "$NS" get pvc "$CLAIM" -o jsonpath='{.spec.volumeName}')
-DISK=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
+DISK="${HANDLE##*/}"   # the volumeHandle is projects/<p>/zones/<z>/disks/<name>
 SIZE=$(kubectl -n "$NS" get pvc "$CLAIM" -o jsonpath='{.spec.resources.requests.storage}')
+kubectl get pv "$PV" -o yaml > "/tmp/${PV}.yaml"     # copy spec.csi from here in step 5
+```
 
-# 1. stop the writer
-kubectl -n "$NS" scale statefulset/fleet-postgres --replicas=0
+**1. Quiesce the writer** so the disk is consistent and no write is lost. Find
+the owner with `kubectl -n "$NS" get sts` (or the CR for the operator-managed
+stores) and scale it to 0; wait until the pod is gone:
 
-# 2. snapshot, then create the replacement disk of the new type from it
-gcloud compute disks snapshot "$DISK" --zone "$ZONE" --snapshot-names="${DISK}-ssd-to-balanced"
+```bash
+kubectl -n "$NS" scale statefulset/<OWNER> --replicas=0
+kubectl -n "$NS" wait --for=delete pod/<OWNER>-0 --timeout=180s
+# Prometheus / Alertmanager are owned by the prometheus-operator:
+#   kubectl -n telemetry patch prometheus/<CR>  --type=merge -p '{"spec":{"replicas":0}}'
+#   kubectl -n telemetry patch alertmanager/<CR> --type=merge -p '{"spec":{"replicas":0}}'
+```
+
+**2. Snapshot the old disk.**
+
+```bash
+gcloud compute disks snapshot "$DISK" --zone "$ZONE" --snapshot-names="${DISK}-pre-balanced"
+```
+
+**3. Create the replacement disk from the snapshot, of the new type.** Same
+size, same zone.
+
+```bash
 gcloud compute disks create "${DISK}-balanced" --zone "$ZONE" \
-  --source-snapshot="${DISK}-ssd-to-balanced" --type=pd-balanced --size="$SIZE"
+  --source-snapshot="${DISK}-pre-balanced" --type=pd-balanced --size="$SIZE"
+```
 
-# 3. drop the claim and the PV object (the old Retain PD survives — do not delete it yet)
-kubectl -n "$NS" delete pvc "$CLAIM"
+**4. Drop the claim and the old PV object.** The `Retain` policy leaves the old
+disk behind — do not delete it (rollback depends on it).
+
+```bash
+kubectl -n "$NS" delete pvc "$CLAIM" --wait=true
 kubectl delete pv "$PV"
+```
 
-# 4. bind the new disk with a static PV under the SAME claim name the StatefulSet creates
+**5. Bind the restored disk under the SAME claim name via a static PV.** Copy
+the old PV's `spec.csi` block from `/tmp/${PV}.yaml` and replace only
+`volumeHandle`; set `claimRef` so the StatefulSet's recreated claim binds to it
+(Kubernetes pre-binding).
+
+```bash
 kubectl apply -f - <<YAML
 apiVersion: v1
 kind: PersistentVolume
 metadata:
   name: ${CLAIM}-balanced
 spec:
-  storageClassName: fleet-retained
+  storageClassName: fleet-retained        # flexprice-retained for the flexprice claims
   capacity:
     storage: ${SIZE}
   accessModes: [ReadWriteOnce]
@@ -158,33 +167,98 @@ spec:
     name: ${CLAIM}
   csi:
     driver: pd.csi.storage.gke.io
-    volumeHandle: ${DISK}-balanced
+    volumeHandle: ${HANDLE}-balanced      # the only field changed from the old PV
     fsType: ext4
 YAML
-
-# 5. bring the writer back; the claim binds to the static PV (name is unchanged)
-kubectl -n "$NS" scale statefulset/fleet-postgres --replicas=1
-kubectl -n "$NS" rollout status statefulset/fleet-postgres
-kubectl -n "$NS" get pvc "$CLAIM"          # Bound, same name
-
-# 6. verify the data through the app, then retire the old SSD disk and the snapshot
-gcloud compute disks delete "$DISK" --zone "$ZONE"
-gcloud compute snapshots delete "${DISK}-ssd-to-balanced"
 ```
 
-Notes:
+**6. Bring the writer back** and wait for readiness. The controller creates the
+claim with the original name, which binds to the static PV (the restored disk).
 
-* `storageClassName` in the static PV must be the claim's class name
-  (`fleet-retained` for Postgres, `flexprice-retained` for the chart claims) or
-  the claim will not bind.
-* If a logical dump is acceptable instead, the repo's existing backup/restore
-  flows work: `litellm-nodepools.yml` `backup` then `cleanup` with
-  `destroy_pvc = true` (typed `destroy-shared-db`) and `recreate`; FlexPrice has
-  the same pair in `flexprice-nodepools.yml` (typed `destroy-pvc`).
-* Do the class recreation (code change applied) **before** step 4 so the new
-  claim/static PV lands on a `pd-balanced` class definition.
+```bash
+kubectl -n "$NS" scale statefulset/<OWNER> --replicas=1
+kubectl -n "$NS" rollout status statefulset/<OWNER>
+kubectl -n "$NS" get pvc "$CLAIM"          # Bound, same name
+```
 
-## Verify
+**7. Verify the data before retiring anything** — see "Verify" below. Only then:
+
+```bash
+gcloud compute disks delete "$DISK" --zone "$ZONE"
+gcloud compute snapshots delete "${DISK}-pre-balanced"
+```
+
+`storageClassName` must match the claim's class (`fleet-retained` for Postgres
+and the telemetry stores; `flexprice-retained` for the FlexPrice chart claims) or
+the claim will not bind.
+
+### Volume list
+
+| Namespace | Claim | Owner to scale | Size | Extra before the swap |
+|---|---|---|---|---|
+| `shared-stores` | `data-fleet-postgres-0` | `statefulset/fleet-postgres` | 20Gi | `deploy/gcp/litellm-cleanup.sh --backup-only` (pg_dumpall of billing + temporal + litellm) and stop the writers (litellm proxy, flexprice, temporal) |
+| `flexprice` | ClickHouse claim (`kubectl -n flexprice get pvc`) | the chart StatefulSet | 5Gi | stop the FlexPrice API/worker so nothing writes mid-swap |
+| `flexprice` | Kafka claim | the chart StatefulSet | 5Gi | as above |
+| `flexprice` | Redis claim | the chart StatefulSet | 1Gi | as above |
+| `telemetry` | `prometheus-fleet-kps-prometheus-db-prometheus-fleet-kps-prometheus-0` | `prometheus/fleet-kps-prometheus` (operator CR) | 50Gi | — |
+| `telemetry` | `alertmanager-fleet-kps-alertmanager-db-alertmanager-fleet-kps-alertmanager-0` | `alertmanager/fleet-kps-alertmanager` (operator CR) | 2Gi | — |
+| `telemetry` | `storage-loki-0` | `statefulset/loki` | 30Gi | — |
+| `telemetry` | `storage-tempo-0` | `statefulset/tempo` | 30Gi | — |
+
+The claim names are the ones `observability-cleanup.sh` and the tests pin — read
+them back with `kubectl -n telemetry get pvc` rather than typing from memory.
+
+The shared Postgres backs FlexPrice's metadata, Temporal's schemas and LiteLLM's
+spend rows: stopping it is a short cutover for all three. Do it inside a quiet
+window, with the `pg_dumpall` from `--backup-only` already in the bucket, and
+bring the writers back only after the row checks pass.
+
+### Verify before deleting the old disk
+
+* **Prometheus:** forward its port and query the API:
+  ```bash
+  kubectl -n telemetry port-forward svc/fleet-kps-prometheus 9090:9090 &
+  curl -s 'http://127.0.0.1:9090/api/v1/query?query=up' | jq '.data.result | length'
+  ```
+  series present, and the TSDB on the new disk contains the blocks/WAL written
+  before the snapshot.
+* **Loki / Tempo:** `GET /ready` on `:3100` / `:3200`, then one query in Grafana
+  against a range inside the retention window.
+* **Alertmanager:** `GET /api/v2/status` — silences and the notification log
+  survived.
+* **Postgres:**
+  ```bash
+  kubectl -n shared-stores exec statefulset/fleet-postgres -- \
+    psql -U flexprice -d flexprice -Atc "select count(*) from information_schema.tables where table_schema='public'"
+  kubectl -n shared-stores exec statefulset/fleet-postgres -- \
+    psql -U flexprice -d litellm -Atc "select count(*) from \"LiteLLM_SpendLogs\""
+  ```
+  and compare the row counts with the pre-swap numbers (take them before step 4).
+* **FlexPrice stores:** the service health endpoint and one recent billing row /
+  produced+consumed Kafka offset via the chart's tools.
+* Then confirm the new disk type and that the old type still exists for rollback:
+  ```bash
+  gcloud compute disks describe "${DISK}-balanced" --zone asia-south1-a --format='value(type)'
+  ```
+
+### Rollback (immediate, while the old disk still exists)
+
+If a verification check fails, put the old disk back the same way — nothing has
+been deleted:
+
+```bash
+kubectl -n "$NS" scale statefulset/<OWNER> --replicas=0   # (or the CR replicas to 0)
+kubectl -n "$NS" delete pvc "$CLAIM" --wait=true
+kubectl delete pv "${CLAIM}-balanced"
+# create a static PV named ${CLAIM}-orig with claimRef=the same claim and
+# csi.volumeHandle=$DISK (the old SSD disk, untouched) — same YAML as step 5
+kubectl -n "$NS" scale statefulset/<OWNER> --replicas=1
+```
+
+Only writes accepted between step 6 and the rollback point are lost; the old
+disk's contents are exactly what the snapshot was taken from.
+
+## Verify the fleet
 
 ```bash
 # every pvc-* disk should read pd-balanced; the SSD filter should return nothing
@@ -194,10 +268,5 @@ gcloud compute disks list --zone asia-south1-a --filter='type~pd-ssd'
 ```
 
 The next day's bill moves the capacity from the SSD SKU to the Balanced SKU.
-Remember to delete snapshots taken for the migration — they bill separately.
-
-## Rollback
-
-There is no in-place reverse either: the same snapshot-swap with
-`--type=pd-ssd`. Keep the migration snapshots until the new volumes have served
-through a write cycle (a day or two of retention).
+Remember to delete migration snapshots once the new volumes have been through a
+write cycle — they bill separately.
