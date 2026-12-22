@@ -333,9 +333,9 @@ test('the recreate defaults and cleanup abort-gates mirror the module design', (
   assert.match(gate, /\[ "\$CONFIRM" = "\$REQUIRED" \]/);
 });
 
-test('storage is chart-owned Retain/pd-balanced, and Terraform does not also declare the class', () => {
+test('storage is chart-owned Retain/pd-standard, and Terraform does not also declare the class', () => {
   assert.match(helmInfra, /provisioner\s*=\s*"pd\.csi\.storage\.gke\.io"/);
-  assert.match(helmInfra, /type\s*=\s*"pd-balanced"/);
+  assert.match(helmInfra, /type\s*=\s*"pd-standard"/);
   assert.match(helmInfra, /name\s*=\s*var\.storage_class_name/);
   assert.doesNotMatch(readAllTf(), /resource "kubernetes_storage_class_v1"/,
     'one StorageClass with two owners is a conflicting field manager');

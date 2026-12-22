@@ -332,7 +332,7 @@ printf '  address:   %s\n' "$(gcloud compute addresses list --project "$PROJECT"
 printf '  disks:     %s\n' "$(gcloud compute disks list --project "$PROJECT" --filter="zone=$ZONE" --format='value(name,sizeGb,type)' 2>/dev/null | tr '\n' ' ')"
 printf '  backup:    %s/%s/\n' "$BACKUP_BUCKET_URL" "$PREFIX"
 if [ "$MODE" != park ]; then
-  note "the Retain PDs were kept on purpose: they are the whole billing data plane, and about \$3/month for five 5Gi pd-balanced disks."
+  note "the Retain PDs were kept on purpose: they are the whole billing data plane, and about \$1/month for five 5Gi pd-standard disks."
   note "Restore capacity with: deploy/gcp/flexprice-recreate.sh --snapshot=${BACKUP_BUCKET_URL}/${PREFIX}"
   note "  (or --snapshot=latest once this run's prefix is the newest one in the bucket)"
   note "Or from CI: the 'FlexPrice node pool (cleanup / recreate)' workflow, action=recreate."

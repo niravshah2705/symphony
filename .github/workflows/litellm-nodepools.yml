@@ -19,7 +19,7 @@ name: LiteLLM node pool (cleanup / recreate)
 #
 # The substrate scripts' order carries over — nothing is destroyed before the backup is proven —
 # and the Retain-PV proof is the precondition, exactly as in flexprice-cleanup.sh: this pool's
-# databases live on zonal pd-balanced PersistentDisks under the root-owned `fleet-retained`
+# databases live on zonal pd-standard PersistentDisks under the root-owned `fleet-retained`
 # StorageClass, so a node-pool delete takes the compute and leaves the data.
 #
 # There is deliberately no --release-ip here, unlike substrate-nodepools.yml: this root creates

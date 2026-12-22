@@ -99,7 +99,7 @@ six decisions:
 | `image.tag` | `lts` | from `var.image_tag` | the mirror step passes a content-derived tag |
 | `db.endpoint` | `flexprice-postgresql.flexprice…` | `fleet-postgres.shared-stores…` | the shared database |
 | `envVars.REDIS_HOST` | `flexprice-redis-master…` | `flexprice-redis.flexprice…` | kind's Redis is a master/replica chart; the GKE flexprice root renders a plain Service (the same alias `s03-litellm.sh` applies) |
-| `startupProbe.failureThreshold` | `90` | `30` | 90 was kind's slow-disk answer (fleet-local T-25). On a cloud Persistent Disk (`pd-balanced` or faster) a proxy needing 450s to become ready is broken, and masking that is worse than the restart it would have caused |
+| `startupProbe.failureThreshold` | `90` | `30` | 90 was kind's slow-disk answer (fleet-local T-25). On a cloud Persistent Disk (`pd-standard`) a proxy needing 450s to become ready is broken, and masking that is worse than the restart it would have caused |
 | `environmentSecrets` + `callbacks` | langfuse in both | both absent by default, both added together by `var.langfuse_enabled` | this root does not install Langfuse. When enabled it appends the `langfuse` callback (both lists are complete, never overlaid) and mounts `litellm-langfuse-keys` from the root stack's pair, with `LANGFUSE_HOST` from `var.langfuse_host` — required, no in-cluster fallback (APPLY.md §5) |
 | `migrationJob.enabled` + `ttlSecondsAfterFinished` | implicit chart defaults | pinned | APPLY.md §4 depends on the TTL: a default is not a contract |
 

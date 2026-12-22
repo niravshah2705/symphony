@@ -246,7 +246,7 @@ variable "postgres_size" {
   # 20Gi, not the 5Gi that terraform-flexprice sizes the single-app instance
   # with: this one now holds the FlexPrice metadata AND the LiteLLM spend-log
   # tables (LiteLLM writes a row per request when table copying is on), and a
-  # zonal pd-balanced PVC is expand-only in place, so starting larger is free.
+  # zonal pd-standard PVC is expand-only in place, so starting larger is free.
   description = "PersistentVolumeClaim size for the shared Postgres data volume."
   default     = "20Gi"
 }

@@ -1,6 +1,7 @@
-# Moving the fleet's Persistent Disks from `pd-ssd` to `pd-balanced`
+# Moving the fleet's Persistent Disks from `pd-ssd` to `pd-standard`
 
-Both retained StorageClasses now ask for **`pd-balanced`** instead of `pd-ssd`:
+Both retained StorageClasses now ask for **`pd-standard`** instead of `pd-ssd`
+(an interim choice — see "Why" for the trade-off and the upgrade path):
 
 | Class | Declared in | Bound by |
 |---|---|---|
@@ -13,20 +14,28 @@ that already exist **without losing any data**.
 
 ## Why
 
-* **Price.** `pd-balanced` is roughly 40% cheaper per GiB-month than `pd-ssd`
-  (list price: ~$0.10 vs ~$0.17/GiB-month in `us-central1`; `asia-south1` is
+* **Price.** `pd-standard` is roughly 4x cheaper per GiB-month than `pd-ssd`
+  (list price: ~$0.04 vs ~$0.17/GiB-month in `us-central1`; `asia-south1` is
   proportionally higher in both). At the default sizes — 112 GiB of telemetry
   stores + 20 GiB Postgres + 11 GiB FlexPrice = 143 GiB — that is roughly
-  $24 → $14/month.
-* **Latency is not needed as much as it was.** The databases are metadata-scale
-  (FlexPrice metadata, Temporal schemas, LiteLLM spend rows), and the telemetry
-  stores are retention-bounded writes (Prometheus 15d, Loki 15d, Tempo 72h). The
-  chart probes that used to assume SSD are already widened, and the deviation is
-  recorded in `docs/FLEXPRICE_LOCAL_TO_GKE.md` and `docs/LITELLM_LOCAL_TO_GKE.md`.
-* **The quota does not move.** `pd-balanced` bills against the same regional
-  `SSD_TOTAL_GB` quota bucket as `pd-ssd` (`deploy/gcp/substrate-check.sh` treats
-  `pd-ssd|pd-balanced` the same). This is a price change only — nothing about
-  quota headroom changes.
+  $24 → ~$6/month.
+* **Interim trade-off: `pd-standard` is HDD-backed.** Its IOPS and throughput
+  scale with volume size, so the small claims (1Gi Redis, 5Gi ClickHouse/Kafka)
+  get very little I/O headroom. The databases are metadata-scale (FlexPrice
+  metadata, Temporal schemas, LiteLLM spend rows) and the telemetry stores are
+  retention-bounded writes (Prometheus 15d, Loki 15d, Tempo 72h), so trading
+  latency for price is acceptable **for now**; the chart probes that used to
+  assume SSD are already widened (recorded in `docs/FLEXPRICE_LOCAL_TO_GKE.md`
+  and `docs/LITELLM_LOCAL_TO_GKE.md`). If a probe or query starts failing, the
+  next step is `pd-balanced` — the **same** snapshot swap below, with the class
+  `type` set to `pd-balanced` (use a `-balanced` suffix to keep the two
+  migrations distinguishable).
+* **The quota bucket changes — in our favour.** Unlike `pd-ssd` and
+  `pd-balanced`, which both bill against regional `SSD_TOTAL_GB`,
+  `pd-standard` bills against `DISKS_TOTAL_GB` and does **not** consume
+  `SSD_TOTAL_GB`. Moving the retained volumes therefore also frees regional SSD
+  quota headroom (`deploy/gcp/substrate-check.sh` treats `pd-ssd|pd-balanced`
+  as that bucket).
 
 Out of scope, deliberately:
 
@@ -48,7 +57,7 @@ Kubernetes forbids updating a StorageClass's `parameters` after creation
   `kubernetes_storage_class_v1.fleet_retained`: the class object is deleted and
   recreated with the same name. Bound PVCs and PVs are unaffected — they
   reference the class by name and hold their own disk. Only claims provisioned
-  **after** the recreate get a `pd-balanced` disk.
+  **after** the recreate get a `pd-standard` disk.
 * **Helm (`flexprice-retained`).** The class is rendered by the chart, so a plain
   `helm upgrade` tries to patch the immutable `parameters` field and the API
   rejects it. Delete the object first and let the normal reconcile recreate it:
@@ -66,7 +75,7 @@ Kubernetes forbids updating a StorageClass's `parameters` after creation
 
 ## The no-data-loss rule
 
-Every existing volume moves by **snapshot → new `pd-balanced` disk → static PV
+Every existing volume moves by **snapshot → new `pd-standard` disk → static PV
 rebind under the same claim name**. Nothing is dropped, nothing is re-provisioned
 blank:
 
@@ -82,7 +91,7 @@ blank:
 
 ### Prerequisites (once, before any volume)
 
-1. Apply the code change so the class definitions are `pd-balanced` **first** —
+1. Apply the code change so the class definitions are `pd-standard` **first** —
    new claims and the static PVs below reference `fleet-retained` /
    `flexprice-retained` by name.
 2. `kubectl` pointed at `asia-south1-a`, and `gcloud` authenticated on the
@@ -126,15 +135,15 @@ kubectl -n "$NS" wait --for=delete pod/<OWNER>-0 --timeout=180s
 **2. Snapshot the old disk.**
 
 ```bash
-gcloud compute disks snapshot "$DISK" --zone "$ZONE" --snapshot-names="${DISK}-pre-balanced"
+gcloud compute disks snapshot "$DISK" --zone "$ZONE" --snapshot-names="${DISK}-pre-standard"
 ```
 
 **3. Create the replacement disk from the snapshot, of the new type.** Same
 size, same zone.
 
 ```bash
-gcloud compute disks create "${DISK}-balanced" --zone "$ZONE" \
-  --source-snapshot="${DISK}-pre-balanced" --type=pd-balanced --size="$SIZE"
+gcloud compute disks create "${DISK}-standard" --zone "$ZONE" \
+  --source-snapshot="${DISK}-pre-standard" --type=pd-standard --size="$SIZE"
 ```
 
 **4. Drop the claim and the old PV object.** The `Retain` policy leaves the old
@@ -155,7 +164,7 @@ kubectl apply -f - <<YAML
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: ${CLAIM}-balanced
+  name: ${CLAIM}-standard
 spec:
   storageClassName: fleet-retained        # flexprice-retained for the flexprice claims
   capacity:
@@ -167,7 +176,7 @@ spec:
     name: ${CLAIM}
   csi:
     driver: pd.csi.storage.gke.io
-    volumeHandle: ${HANDLE}-balanced      # the only field changed from the old PV
+    volumeHandle: ${HANDLE}-standard      # the only field changed from the old PV
     fsType: ext4
 YAML
 ```
@@ -185,7 +194,7 @@ kubectl -n "$NS" get pvc "$CLAIM"          # Bound, same name
 
 ```bash
 gcloud compute disks delete "$DISK" --zone "$ZONE"
-gcloud compute snapshots delete "${DISK}-pre-balanced"
+gcloud compute snapshots delete "${DISK}-pre-standard"
 ```
 
 `storageClassName` must match the claim's class (`fleet-retained` for Postgres
@@ -238,7 +247,7 @@ bring the writers back only after the row checks pass.
   produced+consumed Kafka offset via the chart's tools.
 * Then confirm the new disk type and that the old type still exists for rollback:
   ```bash
-  gcloud compute disks describe "${DISK}-balanced" --zone asia-south1-a --format='value(type)'
+  gcloud compute disks describe "${DISK}-standard" --zone asia-south1-a --format='value(type)'
   ```
 
 ### Rollback (immediate, while the old disk still exists)
@@ -249,7 +258,7 @@ been deleted:
 ```bash
 kubectl -n "$NS" scale statefulset/<OWNER> --replicas=0   # (or the CR replicas to 0)
 kubectl -n "$NS" delete pvc "$CLAIM" --wait=true
-kubectl delete pv "${CLAIM}-balanced"
+kubectl delete pv "${CLAIM}-standard"
 # create a static PV named ${CLAIM}-orig with claimRef=the same claim and
 # csi.volumeHandle=$DISK (the old SSD disk, untouched) — same YAML as step 5
 kubectl -n "$NS" scale statefulset/<OWNER> --replicas=1
@@ -261,12 +270,24 @@ disk's contents are exactly what the snapshot was taken from.
 ## Verify the fleet
 
 ```bash
-# every pvc-* disk should read pd-balanced; the SSD filter should return nothing
+# every pvc-* disk should read pd-standard; the SSD filter should return nothing
 gcloud compute disks list --zone asia-south1-a \
   --format='table(name,sizeGb,type.basename(),users.basename())' --filter='name~^pvc-'
 gcloud compute disks list --zone asia-south1-a --filter='type~pd-ssd'
 ```
 
-The next day's bill moves the capacity from the SSD SKU to the Balanced SKU.
-Remember to delete migration snapshots once the new volumes have been through a
-write cycle — they bill separately.
+The next day's bill moves the capacity from the SSD SKU to the Standard SKU and
+frees the regional `SSD_TOTAL_GB` quota those volumes held. Remember to delete
+migration snapshots once the new volumes have been through a write cycle — they
+bill separately.
+
+## Moving up to `pd-balanced` later
+
+Identical procedure: change `parameters.type` to `pd-balanced` in
+`deploy/gcp/terraform-litellm/stores.tf` and
+`deploy/gcp/terraform-flexprice/helm_infra.tf`, replace the two StorageClass
+objects (Terraform replace for `fleet-retained`, delete-then-reconcile for
+`flexprice-retained`), then swap each existing `pd-*` volume with the snapshot
+procedure above using `-pre-balanced` / `-balanced` suffixes. Note that
+`pd-balanced` bills against `SSD_TOTAL_GB` again, so check that quota before
+moving.

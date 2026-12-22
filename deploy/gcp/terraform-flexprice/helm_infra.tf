@@ -144,12 +144,12 @@ resource "helm_release" "flexprice_infra" {
           name        = var.storage_class_name
           provisioner = "pd.csi.storage.gke.io"
           parameters = {
-            # pd-balanced, not pd-ssd: SSD capacity costs ~40% more per
-            # GiB-month and these claims are 5Gi/5Gi/1Gi of metadata-scale
-            # stores. Keep it balanced unless a measured probe timeout says
-            # otherwise — the widened infra probes already give the chart room
-            # (docs/GCP_PD_BALANCED_MIGRATION.md).
-            type = "pd-balanced"
+            # pd-standard, not pd-ssd: the cheapest capacity per GiB-month
+            # (~4x cheaper) for 5Gi/5Gi/1Gi metadata-scale stores. Standard is
+            # HDD-backed and its IOPS scale with volume size, so if a widened
+            # probe starts failing, the next step is pd-balanced — same swap
+            # (docs/GCP_PD_STANDARD_MIGRATION.md).
+            type = "pd-standard"
           }
         }
       }

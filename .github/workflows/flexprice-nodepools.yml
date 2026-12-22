@@ -9,7 +9,7 @@ name: FlexPrice node pool (cleanup / recreate)
 #
 # The substrate scripts' order of one thing at a time carries over — nothing is
 # destroyed before the backup is proven — but what "the backup" IS differs, and the
-# scripts encode that: FlexPrice's databases live on zonal pd-balanced PersistentDisks under
+# scripts encode that: FlexPrice's databases live on zonal pd-standard PersistentDisks under
 # the chart-owned Retain StorageClass, so a node-pool delete takes the compute and leaves
 # the data. cleanup therefore proves every bound PV is Retain BEFORE clearing (a Delete
 # PV is an unrecoverable ClickHouse WAL and aborts the run), and the pg_dump is

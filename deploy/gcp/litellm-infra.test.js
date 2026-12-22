@@ -171,7 +171,7 @@ test('cloud base.yaml is the values twin of fleet-local, with a closed list of d
     'environmentSecrets': 'langfuse is off until the platform installs it (helm.tf adds the second Secret)',
     'proxy_config.litellm_settings.callbacks': 'the langfuse entry is conditional in helm.tf',
     // 90 failures is kind's slow-disk answer (fleet-local T-25). On a cloud
-    // Persistent Disk (pd-balanced) a proxy that needs 90 x 5s to become ready
+    // Persistent Disk (pd-standard) a proxy that needs 90 x 5s to become ready
     // is broken, and masking that is worse than the restart it would have caused.
     'startupProbe.failureThreshold': 'cloud keeps the chart default 30: 90 was a kind I/O answer',
     // Redundant pins of the chart defaults (migrationJob.enabled true,
@@ -396,7 +396,7 @@ test('the shared store is Retain-backed and expandable, and destroy cannot take 
   assert.match(storesTf, /reclaim_policy         = "Retain"/);
   assert.match(storesTf, /"helm\.sh\/resource-policy" = "keep"/);
   assert.match(storesTf, /allow_volume_expansion = true/);
-  assert.match(storesTf, /type = "pd-balanced"/);
+  assert.match(storesTf, /type = "pd-standard"/);
   assert.match(storesTf, /PGDATA", value = "\/var\/lib\/postgresql\/data\/pgdata"/,
     'a Retain volume mounted at the data root carries lost+found and initdb refuses it');
   // Three clients now dial one server: the image default of 100 connections is what

@@ -171,7 +171,7 @@ half-applied run cannot install a gateway against missing Secrets.
 
 ## 4. The store is immutable in exactly the ways a plan cannot fix
 
-`fleet-postgres` is a StatefulSet on a zonal `pd-balanced` PVC with `Retain` reclaim and
+`fleet-postgres` is a StatefulSet on a zonal `pd-standard` PVC with `Retain` reclaim and
 `helm.sh/resource-policy: keep` on the claim. That combination is deliberate — it
 makes `helm uninstall` and `terraform destroy` both incapable of deleting billing
 data — and it means four operations are manual:
@@ -190,7 +190,7 @@ data — and it means four operations are manual:
   Kubernetes forbids updating a StorageClass's `parameters` — so editing the
   class replaces it and only claims provisioned afterwards get the new type.
   Existing volumes move by snapshot-and-recreate: the runbook is
-  [`docs/GCP_PD_BALANCED_MIGRATION.md`](../../../docs/GCP_PD_BALANCED_MIGRATION.md).
+  [`docs/GCP_PD_STANDARD_MIGRATION.md`](../../../docs/GCP_PD_STANDARD_MIGRATION.md).
 * **Changing anything in the pod template with the same Job/STS name.** Same class
   of problem as the `litellm-migrations` trap fleet-local documents as T-26: a
   finished Job's template is immutable. `stores.tf` avoids it by hashing the inputs
@@ -385,7 +385,7 @@ outage, and it is not in the substrate power workflow's inputs for that reason (
 other half of the same argument). What the scripts hold to:
 
 - nothing is cleared until every bound PV in `shared-stores` and `litellm` proves `Retain` — the
-  zonal pd-balanced disk is the backup, and a `Delete` policy here would take two stacks' data;
+  zonal pd-standard disk is the backup, and a `Delete` policy here would take two stacks' data;
 - `--destroy-pvc` additionally requires a `pg_dumpall` taken in the same run (and `--yes`), because
   a Retain PD left orphaned is billing history nobody can reach;
 - the restore waits on `statefulset/fleet-postgres` before `deploy/litellm`, then reports the
