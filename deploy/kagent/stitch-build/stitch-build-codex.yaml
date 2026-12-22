@@ -74,7 +74,7 @@ spec:
     you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/stitch-build-plugin@sha256:2743e4ccd28ce8602e679e9dd48cb27f8d2893503182d537f74ddc3bff36db0e'
+      oci: 'ghcr.io/niravshah2705/symphony/stitch-build-plugin@sha256:404962444c247ee270d2620c25d9cd77aeda7346becb002649aca2b14e40b92b'
     skills:
     - 'react-components'
     - 'react-native'

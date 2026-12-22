@@ -74,7 +74,7 @@ spec:
     credential into a file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/claude-seo-plugin@sha256:c044ebd7875724d4a23e8d0d7d21040d3b102a824afa8fb267542c5b2bbfaf8b'
+      oci: 'ghcr.io/niravshah2705/symphony/claude-seo-plugin@sha256:83e08a2b4a1eef069125c906c1b52f460f1406ec9815bdd7f96094309b3bc3f6'
     skills:
     - seo
     - 'seo-agentic'
