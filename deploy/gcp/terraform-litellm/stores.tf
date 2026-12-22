@@ -85,11 +85,15 @@ locals {
 # the object (the database is hand-rolled), so there is exactly one owner and no
 # conflicting field manager.
 #
-# `pd-ssd`, not a regional class: on a zonal cluster in asia-south1-a a regional
+# `pd-balanced`, not a regional class: on a zonal cluster in asia-south1-a a regional
 # PersistentDisk StorageClass is unavailable, which is the same deviation
-# ../terraform-flexprice/README.md records. ReclaimPolicy Retain + the keep
-# annotation on the claim are what make `terraform destroy` and `helm uninstall`
-# both incapable of deleting billing or spend data.
+# ../terraform-flexprice/README.md records. The type is `pd-balanced`, not
+# `pd-ssd`: this class backs a metadata-scale Postgres and the telemetry
+# stores, and balanced capacity is ~40% cheaper per GiB-month for latency the
+# workloads do not need SSD for (docs/GCP_PD_BALANCED_MIGRATION.md).
+# ReclaimPolicy Retain + the keep annotation on the claim are what make
+# `terraform destroy` and `helm uninstall` both incapable of deleting billing or
+# spend data.
 # ---------------------------------------------------------------------------
 
 resource "kubernetes_storage_class_v1" "fleet_retained" {
@@ -113,7 +117,11 @@ resource "kubernetes_storage_class_v1" "fleet_retained" {
   allow_volume_expansion = true
 
   parameters = {
-    type = "pd-ssd"
+    # Kubernetes forbids updating a StorageClass's parameters, so editing this
+    # line replaces the class object; only claims provisioned AFTER the recreate
+    # get a pd-balanced disk. Existing PVs keep their disk until migrated —
+    # docs/GCP_PD_BALANCED_MIGRATION.md is the procedure.
+    type = "pd-balanced"
   }
 
   # Expansion, not just provisioning: the claim is 20Gi on a store that now takes
@@ -211,7 +219,8 @@ resource "kubectl_manifest" "postgres_statefulset" {
           nodeSelector = local.litellm_placement.nodeSelector
           tolerations  = local.litellm_placement.tolerations
           # uid 999 is the postgres image's own `postgres` user, and fsGroup 999
-          # is what makes a freshly provisioned pd-ssd volume writable by it. The
+          # is what makes a freshly provisioned pd-balanced volume writable by
+          # it. The
           # upstream entrypoint needs CHOWN on that volume, which is why
           # shared-stores enforces `baseline` rather than `restricted`
           # (namespaces.tf).

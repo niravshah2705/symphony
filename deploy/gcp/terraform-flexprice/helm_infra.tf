@@ -144,11 +144,12 @@ resource "helm_release" "flexprice_infra" {
           name        = var.storage_class_name
           provisioner = "pd.csi.storage.gke.io"
           parameters = {
-            # pd-ssd, not pd-balanced: these are the databases every request
-            # waits on, and the probe timeouts the staged chart widened are
-            # measuring the same disk latency that a throughput-bursting
-            # balanced disk adds to them.
-            type = "pd-ssd"
+            # pd-balanced, not pd-ssd: SSD capacity costs ~40% more per
+            # GiB-month and these claims are 5Gi/5Gi/1Gi of metadata-scale
+            # stores. Keep it balanced unless a measured probe timeout says
+            # otherwise — the widened infra probes already give the chart room
+            # (docs/GCP_PD_BALANCED_MIGRATION.md).
+            type = "pd-balanced"
           }
         }
       }

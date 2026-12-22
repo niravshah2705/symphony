@@ -612,7 +612,7 @@ printf '  firewall:  %s\n' "$(gcloud compute firewall-rules list --project "$PRO
 printf '  lf bucket: %s\n' "$(gcloud storage buckets describe "gs://${LF_BUCKET}" --project "$PROJECT" --format='value(name.location)' 2>/dev/null || printf 'absent or not this project')"
 printf '  backup:    %s/%s/\n' "$BACKUP_BUCKET_URL" "$PREFIX"
 if [ "$MODE" != park ]; then
-  note "the Retain PDs were kept on purpose: they are the only copy of the plane's history. ~\$3/month per 100Gi pd-ssd."
+  note "the Retain PDs were kept on purpose: they are the only copy of the plane's history. ~\$10/month per 100Gi pd-balanced."
   note "Restore capacity with: deploy/gcp/observability-recreate.sh --snapshot=${BACKUP_BUCKET_URL}/${PREFIX}"
   note "  (or --snapshot=latest once this run's prefix is the newest one in the bucket)"
   note "Or from CI: the 'Observability node pool (cleanup / recreate)' workflow, action=recreate."
