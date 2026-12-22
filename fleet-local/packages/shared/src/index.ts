@@ -449,6 +449,151 @@ export function normalizeAgentSelection(
 }
 
 // ---------------------------------------------------------------------------
+// Create-time harness setup: ask runtime + model + features, DERIVE the row.
+//
+// The catalog deliberately carries several mappings per harness (qoder, qoder-a2ui,
+// qoder-a2ui-mcp and qoder-decision differ only in a row-level flag; one Nemotron model
+// spans four rows). A person creating a tenant knows which harness they want and how the
+// agent should behave — not which mapping row id encodes it — so the create form asks
+// {runtime, model, features} and this helper collapses that to one catalog row. The
+// answer lands in OrgOnboardConfig.agentIds, so the Harness tab stays the fine-tuning
+// surface afterwards, reading and writing the same field.
+
+export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+
+// The create-form checkboxes. `memory` is the one feature that is NOT a row predicate:
+// every row can carry the claude-mem plugin binding, so it moves pluginIds instead.
+export const HARNESS_FEATURES: readonly { id: HarnessFeature; label: string; note: string }[] = [
+  {
+    id: 'a2ui',
+    label: 'A2UI surfaces',
+    note: 'Choices and confirmations render as interactive A2UI surfaces instead of plain text. Needs a row marked for it (qoder today).',
+  },
+  {
+    id: 'decision',
+    label: 'Laya decision hook',
+    note: 'Adds the decision-specialist subagent: one tool call answers a judgement question and records the Q/A.',
+  },
+  {
+    id: 'memory',
+    label: 'Session memory (claude-mem)',
+    note: 'Binds the claude-mem server, which only exists when the deployment carries CLAUDE_MEM_URL. Leave unticked to ship the tenant without it.',
+  },
+  {
+    id: 'hitl',
+    label: 'Ask before tool calls',
+    note: 'A row whose harness can pause a turn for human approval (claude durable; qoder live in the shared catalog). Unticked auto-approves everything.',
+  },
+];
+
+export interface HarnessSetupAnswer {
+  runtime: HarnessRuntime;
+  /** Exact ModelCatalogEntry.model string. */
+  model: string;
+  features: HarnessFeature[];
+}
+
+export interface DerivedSelection {
+  rowId: string;
+  config: OrgOnboardConfig;
+  /** Dropped/adjusted features and twin-collision warnings, for the UI to display. */
+  notes: string[];
+}
+
+const ROW_FEATURE_PREDICATE: Record<Exclude<HarnessFeature, 'memory'>, (m: ModelCatalogEntry) => boolean> = {
+  a2ui: (m) => m.surfaces === 'a2ui',
+  decision: (m) => m.decisionHook === true,
+  hitl: (m) => m.hitl !== undefined,
+};
+
+// Keep-order when a combination no row covers: a2ui changes the agent's behavioral
+// contract with the user, decision is an additive server, hitl is a runner promise the
+// deployment may simply not make. Requirements are therefore dropped from the tail.
+const ROW_FEATURES_BY_KEEP_PRIORITY: readonly Exclude<HarnessFeature, 'memory'>[] = ['a2ui', 'decision', 'hitl'];
+
+function unmetFeatureNote(runtime: HarnessRuntime, model: string, feature: Exclude<HarnessFeature, 'memory'>): string {
+  switch (feature) {
+    case 'a2ui':
+      return `no ${runtime} row for ${model} renders A2UI surfaces — the agent will narrate its choices in plain text; fine-tune on the Harness tab.`;
+    case 'decision':
+      return `no ${runtime} row for ${model} carries the Laya decision hook — it was dropped.`;
+    case 'hitl':
+      return `no ${runtime} row for ${model} can pause for approvals — the agent auto-approves tool calls.`;
+  }
+}
+
+// Deterministic twin tie-break (qoder-a2ui vs qoder-a2ui-mcp are flag-identical):
+// settled before experimental, fewer unrequested row flags before more, then the
+// shortest id — `-a2ui` before `-a2ui-mcp`, i.e. the A2A twin: the `-mcp` row is the
+// hand-applied transport variant, not the supported default (deploy/bff/configmap.yaml).
+function pickDerivedRow(rows: readonly ModelCatalogEntry[], wanted: readonly Exclude<HarnessFeature, 'memory'>[]): ModelCatalogEntry {
+  const score = (m: ModelCatalogEntry): number =>
+    (m.experimental === true ? 1000 : 0) + ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => ROW_FEATURE_PREDICATE[f](m) && !wanted.includes(f)).length;
+  return [...rows].sort(
+    (a, b) =>
+      score(a) - score(b) ||
+      a.id.split('-').length - b.id.split('-').length ||
+      a.id.length - b.id.length ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  )[0]!;
+}
+
+export function deriveCatalogSelection(
+  catalog: readonly ModelCatalogEntry[],
+  answer: HarnessSetupAnswer,
+): DerivedSelection {
+  if (!HARNESS_RUNTIMES.includes(answer.runtime)) {
+    throw new Error(`unknown runtime "${answer.runtime}" — the fleet offers ${HARNESS_RUNTIMES.join(', ')}`);
+  }
+  if (typeof answer.model !== 'string' || answer.model.trim() === '') throw new Error('setup.model is required');
+  if (!Array.isArray(answer.features)) throw new Error('setup.features must be a list');
+  const features: HarnessFeature[] = [];
+  for (const f of answer.features) {
+    if (!HARNESS_FEATURES.some((h) => h.id === f)) throw new Error(`unknown feature "${f}" — the fleet offers ${HARNESS_FEATURES.map((h) => h.id).join(', ')}`);
+    if (!features.includes(f)) features.push(f);
+  }
+  const model = answer.model.trim();
+  const candidates = catalog.filter((m) => (m.runtime ?? 'kagent') === answer.runtime && m.model === model);
+  if (candidates.length === 0) {
+    const offered = [...new Set(catalog.map((m) => `${m.runtime ?? 'kagent'} × ${m.model}`))].join(', ');
+    throw new Error(`this cluster has no ${answer.runtime} row for model ${model} — it offers ${offered}`);
+  }
+
+  const wanted = ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => features.includes(f));
+  const notes: string[] = [];
+  let chosen: ModelCatalogEntry | undefined;
+  for (let kept = wanted.length; ; kept--) {
+    const required = wanted.slice(0, kept);
+    const covering = candidates.filter((m) => required.every((f) => ROW_FEATURE_PREDICATE[f](m)));
+    if (covering.length > 0) {
+      chosen = pickDerivedRow(covering, wanted);
+      for (const dropped of wanted.slice(kept)) notes.push(unmetFeatureNote(answer.runtime, model, dropped));
+      break;
+    }
+  }
+
+  if (chosen.surfaces === 'a2ui') {
+    const twin = candidates.find(
+      (m) => m.id !== chosen!.id && m.surfaces === chosen!.surfaces && m.decisionHook === chosen!.decisionHook && m.hitl === chosen!.hitl,
+    );
+    if (twin) {
+      notes.push(
+        `derived ${chosen.id}; the cluster may also carry a hand-applied ${twin.id} variant — delete those example agents before onboarding or their Agent names collide.`,
+      );
+    }
+  }
+
+  const config: OrgOnboardConfig = { agentIds: [chosen.id] };
+  // memory absent = an explicit pluginIds without claude-mem (the whole point of the
+  // checkbox); memory present = leave pluginIds unset so the deployment decides, which
+  // is honest on a cluster without CLAUDE_MEM_URL — a checkbox cannot conjure a server.
+  if (!features.includes('memory')) {
+    config.pluginIds = PLUGIN_CATALOG.map((p) => p.id).filter((id) => id !== CLAUDE_MEM_MCP_NAME);
+  }
+  return { rowId: chosen.id, config, notes };
+}
+
+// ---------------------------------------------------------------------------
 // Per-org onboarding configuration (the extended wizard + the Harness tab).
 //
 // Every field is optional and an absent field means "render exactly what the

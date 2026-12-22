@@ -3,14 +3,19 @@ import { requireAuth } from '../auth/plugin.ts';
 import { assertMember, orgsForUser } from '../db/users.ts';
 import { addMember, createOrg, findOrgById, orgNameTaken, setOrgOnboardConfig, setOrgStatus, type OrgRow } from '../db/orgs.ts';
 import {
+  applyModelConfig,
   byokProvidersForRows,
+  deriveCatalogSelection,
   EGRESS_PROFILES,
+  HARNESS_FEATURES,
+  HARNESS_RUNTIMES,
   MODEL_CONFIG_OPTIONS,
   normalizeAgentSelection,
   PLUGIN_CATALOG,
   resolveOnboardConfig,
   selectCatalog,
   SYSTEM_MESSAGE_PRESETS,
+  type HarnessSetupAnswer,
   type OrgOnboardConfig,
 } from '@fleet-local/shared';
 import { listProjects } from '../db/projects.ts';
@@ -19,6 +24,9 @@ import { loadOffboardStates, loadStates } from '../db/onboarding.ts';
 import { isOnboarding, runOrgOnboarding } from '../onboarding/run.ts';
 import { toYaml } from '../onboarding/to-yaml.ts';
 import { renderTenantValues } from '../tools/render-tenant-values.ts';
+import { renderTenantManifests } from '../onboarding/render-manifests.ts';
+import { discoverInstalledModels } from '../onboarding/availability.ts';
+import { tenantNaming } from '../tenant-naming.ts';
 import { sharedTenantStatus } from '../onboarding/sharedTenant.ts';
 import { parseLastEventId, tailOnboarding, type TailEvent } from '../onboarding/tail.ts';
 import { isOnboardBusy } from '../queue/onboard-lease.ts';
@@ -169,10 +177,58 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     return { orgs: await orgsForUser(request.fleetUser!.id) };
   });
 
+  // The New-org form's data, without an org: the deployment's live catalog collapsed into
+  // runtimes × models, plus the feature checkboxes the derivation understands. This is what
+  // retires the SPA's static AGENT_CHOICES list — one source for what a cluster can run.
+  app.get('/api/onboard/create-options', { preHandler: requireAuth }, async () => {
+    return {
+      rows: config.modelCatalog.map((m) => ({
+        id: m.id,
+        label: m.label,
+        model: m.model,
+        runtime: m.runtime ?? 'kagent',
+        experimental: m.experimental === true,
+        surfaces: m.surfaces ?? null,
+        hitl: m.hitl ?? null,
+        decisionHook: m.decisionHook === true,
+      })),
+      features: HARNESS_FEATURES,
+    };
+  });
+
   app.post('/api/orgs', { preHandler: requireAuth }, async (request, reply) => {
-    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean; agents?: string[] };
+    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean; agents?: string[]; setup?: unknown };
     if (!body.name?.trim()) return refused(reply, 400, 'name is required');
     const dedicatedPool = body.dedicatedPool === true;
+    // `setup` is the simplified create ask — {runtime, model, features} — and the catalog
+    // row is DERIVED here, so nobody has to choose among the mapping-row twins (qoder vs
+    // qoder-a2ui vs -mcp vs -decision) at creation. It lands as an ordinary
+    // OrgOnboardConfig, which is exactly what makes the Harness tab the fine-tuning
+    // surface afterwards: same field, richer form.
+    let setupConfig: OrgOnboardConfig = {};
+    let setupNotes: string[] = [];
+    if (body.setup !== undefined) {
+      if (body.agents !== undefined) return refused(reply, 400, 'send either agents or setup, not both');
+      const s = body.setup as Partial<HarnessSetupAnswer>;
+      if (!s || typeof s !== 'object' || !HARNESS_RUNTIMES.includes((s.runtime ?? '') as never)) {
+        return refused(reply, 400, `setup.runtime must be one of ${HARNESS_RUNTIMES.join(', ')}`);
+      }
+      if (!Array.isArray(s.features)) return refused(reply, 400, 'setup.features must be a list');
+      try {
+        const derived = deriveCatalogSelection(config.modelCatalog, {
+          runtime: s.runtime!,
+          model: typeof s.model === 'string' ? s.model : '',
+          features: s.features as HarnessSetupAnswer['features'],
+        });
+        setupConfig = derived.config;
+        setupNotes = derived.notes;
+        // Defense in depth: the derived document must pass the same validator the PUT
+        // route holds every saved config to.
+        setupConfig = resolveOnboardConfig(setupConfig);
+      } catch (err) {
+        return refused(reply, 400, err instanceof Error ? err.message : String(err));
+      }
+    }
     // The create dialog's agent list is fixed in the SPA while the catalog is configured
     // per deployment (FLEET_MODELS plus a BYO row only when its image is set). Validating
     // here is what turns that drift into one loud 400 instead of an org silently missing
@@ -190,6 +246,9 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       }
       agentIds = selection.ids;
     }
+    // A setup answer's row must exist in the org restriction too: normalizeAgentSelection
+    // keeps the full-coverage-as-empty semantics, so a one-row setup stores that id.
+    if (setupConfig.agentIds?.length) agentIds = normalizeAgentSelection(setupConfig.agentIds, config.modelCatalog).ids;
     // Nothing user-typed names a cluster object any more — the id is a uuid the DB mints
     // — so a double submit cannot be caught by a slug conflict. The name is what a
     // second click collides on, and it is the only thing the operator recognises.
@@ -213,9 +272,9 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         );
       }
     }
-    const org = await createOrg(body.name.trim(), dedicatedPool, agentIds);
+    const org = await createOrg(body.name.trim(), dedicatedPool, agentIds, setupConfig);
     await addMember(org.id, request.fleetUser!.id, 'owner');
-    return reply.code(201).send({ org });
+    return reply.code(201).send({ org, setupNotes });
   });
 
   // Disable / re-enable. A pure status write: no infrastructure is touched, which is
@@ -311,11 +370,15 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
 
   // The Advance view: the exact values document the next run would render, plus its
   // YAML. A draft config in the body previews unsaved selections; absent previews the
-  // saved row. Read-only — it never touches the cluster.
+  // saved row. Read-only — it never touches the cluster. With `render: "manifests"` it
+  // additionally runs the vendored chart through `helm template` IN-PROCESS (client-side
+  // only, same as the fix scripts' in-pod renders) and returns the multi-doc manifest set
+  // the install would create — `kubectl apply`-able, secrets referenced by name only.
+  // Apply itself stays helm-managed.
   app.post('/api/orgs/:orgId/onboard/preview', { preHandler: requireAuth }, async (request, reply) => {
     const { orgId } = request.params as { orgId: string };
     const { org } = await orgContext(request, orgId);
-    const body = (request.body ?? {}) as { config?: unknown };
+    const body = (request.body ?? {}) as { config?: unknown; render?: unknown };
     let cfg: OrgOnboardConfig;
     if (body.config !== undefined) {
       try {
@@ -349,10 +412,43 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         agentIds: cfg.agentIds ?? org.agent_ids,
         overrides: cfg,
       });
-      return { values, yaml: toYaml(values) };
+      const out: Record<string, unknown> = { values, yaml: toYaml(values) };
+      if (body.render === 'manifests') {
+        // The rows this document renders, for the preamble's Secret-key inventory.
+        const rows = applyModelConfig(selectCatalog(config.modelCatalog, cfg.agentIds ?? org.agent_ids), cfg.modelConfigId);
+        const naming = tenantNaming({
+          orgId,
+          orgSlug: org.slug,
+          dedicatedPool: org.dedicated_pool,
+          projectSlug: projects[0]?.slug ?? 'default',
+        });
+        const rendered = await renderTenantManifests({ values, naming, orgId, orgSlug: org.slug, catalog: rows });
+        Object.assign(out, {
+          manifests: rendered.manifests,
+          release: rendered.release,
+          namespace: rendered.namespace,
+          mode: rendered.mode,
+          ...(rendered.degraded ? { degraded: rendered.degraded } : {}),
+        });
+      }
+      return out;
     } catch (err) {
       return refused(reply, 422, `this configuration cannot render: ${err instanceof Error ? err.message : String(err)}`);
     }
+  });
+
+  // Manual-apply escape hatch: after `kubectl apply` of a previewed document (or any
+  // hand-installed Agent), re-read the cluster and return the picker's merged answer.
+  // Owner-only beside the config routes; the background TTL refresh covers everyone else.
+  app.post('/api/orgs/:orgId/onboard/discover', { preHandler: requireAuth }, async (request) => {
+    const { orgId } = request.params as { orgId: string };
+    const { user, org } = await orgContext(request, orgId);
+    await assertOwner(orgId, user.id);
+    const projects = await listProjects(orgId);
+    const project = projects[0];
+    if (!project) return { models: [], note: 'no project yet — run onboarding first; discovery merges per project namespace' };
+    const availability = await discoverInstalledModels(orgId, project);
+    return { models: availability?.models ?? [], clusterLabel: `fleet.local/org-id=${orgId}` };
   });
 
   // Live onboarding: stream each step transition, then a terminal done/error event.

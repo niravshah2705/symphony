@@ -102,6 +102,25 @@ export function Harness({ org }: { org: Org }) {
     }
   }
 
+  async function discover() {
+    setBusy(true);
+    setError('');
+    try {
+      // Forces the cluster re-read past the picker's 60s cache: agents applied by hand
+      // (the review manifests) show up in the chat picker without an onboarding run.
+      const { models, note } = await api.discoverOnboard(org.id);
+      setNotice(
+        models.length > 0
+          ? `Discovered models: ${models.join(', ')}.${note ? ' ' + note : ''}`
+          : note || 'No org-labelled Agent CRs found in the cluster yet.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!catalog) {
     return <section>{error ? <p className="error">{error}</p> : <p className="muted">Loading harness catalog…</p>}</section>;
   }
@@ -119,6 +138,9 @@ export function Harness({ org }: { org: Org }) {
         <span className="muted small">{doneCount}/{STEP_META.length} onboarding steps</span>
         {owner ? (
           <>
+            <button disabled={busy || running} onClick={() => void discover()} title="Re-read the cluster's Agent CRs for this org (bypasses the picker cache)">
+              {busy ? 'Working…' : 'Discover installed agents'}
+            </button>
             <button disabled={busy || running || !dirty} onClick={() => void save()}>
               {busy ? 'Saving…' : 'Save defaults'}
             </button>

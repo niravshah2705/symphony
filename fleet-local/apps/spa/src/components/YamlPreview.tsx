@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { OrgOnboardConfig } from '../types';
 
-// The Advance view: the exact tenant-values document the next run would render, as YAML.
-// Debounced because it follows the form's every keystroke; collapsed by default because
-// it is an inspection surface, not a step everyone has to read. The preview is read-only
-// server-side — it renders against the same function onboarding applies, but moves nothing.
+// The Advance view: what the next run would apply, rendered server-side. The primary
+// section is the full kubectl-applyable manifest set (helm template of the same values the
+// release ships, plus a preamble naming the raw objects and Secret keys onboarding owns
+// outside the chart) — so a reviewer can apply by hand and see the tenant in the UI. The
+// values document stays as the collapsed underlying input. Read-only server-side: it
+// renders, it never applies.
 export type PreviewStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export function YamlPreview({
@@ -19,6 +21,9 @@ export function YamlPreview({
   onStatus?: (s: PreviewStatus) => void;
 }) {
   const [yaml, setYaml] = useState('');
+  const [manifests, setManifests] = useState<string | null>(null);
+  const [degraded, setDegraded] = useState('');
+  const [target, setTarget] = useState<{ release: string; namespace: string } | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [ready, setReady] = useState(false);
@@ -39,10 +44,15 @@ export function YamlPreview({
     const t = setTimeout(() => {
       setLoading(true);
       api
-        .previewOnboard(orgId, config)
-        .then(({ yaml }) => {
+        .previewOnboard(orgId, config, true)
+        .then((res) => {
           if (generation.current !== gen) return;
-          setYaml(yaml);
+          setYaml(res.yaml);
+          setManifests(res.manifests ?? null);
+          setDegraded(res.degraded ?? '');
+          setTarget(
+            res.release && res.namespace ? { release: res.release, namespace: res.namespace } : null,
+          );
           setReady(true);
           onStatus?.('ready');
         })
@@ -65,14 +75,40 @@ export function YamlPreview({
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
     >
       <summary>
-        <strong>Advanced — template YAML before apply</strong>
-        <span className="muted small"> {loading ? 'rendering…' : ready ? '' : open ? '' : 'expand to render'}</span>
+        <strong>Advanced — manifests before apply</strong>
+        <span className="muted small"> {loading ? 'rendering…' : open ? '' : 'expand to render'}</span>
       </summary>
       {error ? <p className="error">{error}</p> : null}
       {ready ? (
-        <pre className="yaml-preview" style={{ overflowX: 'auto', fontSize: 12 }}>
-          {yaml}
-        </pre>
+        <>
+          <details className="card" open={manifests !== null}>
+            <summary>
+              <strong>Manifests (kubectl apply)</strong>
+              {target ? <span className="muted small"> · namespace {target.namespace}</span> : null}
+            </summary>
+            {degraded ? <p className="muted small">{degraded}</p> : null}
+            <p className="muted small">
+              Apply this set after creating the Secret named in the preamble (the review artifact lists
+              its keys; values never leave the cluster). Helm-managed Apply upserts the same objects by
+              release; a manual apply is tracked outside the release, so re-running Apply later overwrites
+              the chart-owned objects and leaves anything added by hand in place.
+            </p>
+            {manifests ? (
+              <pre className="yaml-preview" style={{ overflowX: 'auto', fontSize: 12 }}>
+                {manifests}
+              </pre>
+            ) : null}
+          </details>
+          <details className="card">
+            <summary>
+              <strong>Values document</strong>
+              {target ? <span className="muted small"> · helm release {target.release}</span> : null}
+            </summary>
+            <pre className="yaml-preview" style={{ overflowX: 'auto', fontSize: 12 }}>
+              {yaml}
+            </pre>
+          </details>
+        </>
       ) : null}
     </details>
   );
