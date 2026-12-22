@@ -139,11 +139,12 @@ gcloud compute disks snapshot "$DISK" --zone "$ZONE" --snapshot-names="${DISK}-p
 ```
 
 **3. Create the replacement disk from the snapshot, of the new type.** Same
-size, same zone.
+size, same zone. Omit `--size` — restore inherits the snapshot's size, while
+`gcloud` rejects `--size` values under 10 GB and `$SIZE` carries a `Gi` suffix.
 
 ```bash
 gcloud compute disks create "${DISK}-standard" --zone "$ZONE" \
-  --source-snapshot="${DISK}-pre-standard" --type=pd-standard --size="$SIZE"
+  --source-snapshot="${DISK}-pre-standard" --type=pd-standard
 ```
 
 **4. Drop the claim and the old PV object.** The `Retain` policy leaves the old
@@ -209,6 +210,7 @@ the claim will not bind.
 | `flexprice` | ClickHouse claim (`kubectl -n flexprice get pvc`) | the chart StatefulSet | 5Gi | stop the FlexPrice API/worker so nothing writes mid-swap |
 | `flexprice` | Kafka claim | the chart StatefulSet | 5Gi | as above |
 | `flexprice` | Redis claim | the chart StatefulSet | 1Gi | as above |
+| `flexprice` | `data-flexprice-postgres-0` (orphan claim, no owner) | — (no consuming pod) | 5Gi | swap the PV/disk, then recreate the claim bound to the static PV (`spec.volumeName`) |
 | `telemetry` | `prometheus-fleet-kps-prometheus-db-prometheus-fleet-kps-prometheus-0` | `prometheus/fleet-kps-prometheus` (operator CR) | 50Gi | — |
 | `telemetry` | `alertmanager-fleet-kps-alertmanager-db-alertmanager-fleet-kps-alertmanager-0` | `alertmanager/fleet-kps-alertmanager` (operator CR) | 2Gi | — |
 | `telemetry` | `storage-loki-0` | `statefulset/loki` | 30Gi | — |
