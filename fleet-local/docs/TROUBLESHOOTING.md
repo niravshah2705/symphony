@@ -2429,3 +2429,102 @@ So after any Harness image change:
 `/api/v1/jobToken/exchange` lines violate the invariant at `SETUP-ENVIRONMENT.md:517` ("a `jt-…`
 never exchanges, and seeing that line means the actor is holding a PAT again"). `tenant-common`
 was clean, so it is a `demo-blue`-side leak, not a universal one.
+
+## T-30 `convert_to_markdown` is missing, wrong, or OOM-killed — markitdown MCP (t38)
+
+The server is one Deployment in ns `kagent` plus one `RemoteMCPServer` per org
+(`deploy/markitdown-mcp/`, `SETUP-ENVIRONMENT.md` → "Document conversion — markitdown MCP").
+Four failures look alike and are not the same problem.
+
+### "The tool does not exist" — registered is not bound
+
+This is the default state, not a defect. `MARKITDOWN_MCP` clears the `pluginOn()` gate by default so
+the CR exists on the tenant, but unlike `webfetch` and `a2ui-tools` it is **absent from
+`templates[].mcp`**: a conversion drops a whole public document into context, so binding is
+opt-in per workflow. If the CR is missing outright rather than merely unbound, the org's harness
+config declined the "Document conversion" plugin — that is the third state, and it is the one the
+gate exists for. Tell them apart in one command each:
+
+```bash
+kubectl --context kind-flexprice-local -n org-test get remotemcpserver | grep markitdown   # the CR
+kubectl --context kind-flexprice-local -n org-test get agenttemplate -o json \
+  | grep -c mcp-markitdown-mcp                                                            # bindings: 0 by design
+```
+
+No CR at all after `t38` step 7 means the render never reached the cluster: the renderer runs
+**inside the BFF pod** (`dist/tools/render-tenant-values.js`), so a `tenant-values.ts` edit with no
+`scripts/50-bff-spa.sh` in front of `t26-tenant-model-catalog.sh` is invisible — the trap recorded
+at `t37b-qoder-decision.sh:8-10`. Bind one template with the patch snippet in
+`SETUP-ENVIRONMENT.md`, then re-run `t26` to hand it back.
+
+Do not conclude anything from `tools/list` on a bundle `mcp.json` either: there is no markitdown
+pack, so a runtime that only reads plugin bundles will never see this server. The
+`RemoteMCPServer` is the only path in.
+
+### Every call fails with `blocked_host`, including a URL that works in a browser
+
+Read it as the guard working. `server.py` refuses `file:`/`data:` (`unsupported_scheme`), any
+`*.svc.cluster.local` / `localhost` / `metadata.google.internal` **by name**, and any host whose DNS
+answer is not public — and it revalidates every redirect hop, because upstream's `convert_uri` is
+exactly the thing that follows a `302 → http://169.254.169.254/latest/meta-data/` from a public
+host. `t38` step 5 asserts that chain over the wire.
+
+Two ways this bites legitimately:
+
+* the document is on an internal host (a wiki, a NAS, `*.svc.cluster.local`) — this pod is
+  cluster-isolated by design, so paste the text or publish a link instead;
+* the host resolves through a VPN-only or CGNAT address. `100.64.0.0/10` is refused on purpose:
+  it is the kind node network. Do not "fix" it by relaxing `ip_is_public`; the NetworkPolicy would
+  drop the packet anyway, so the check is the only thing making the failure legible.
+
+`unsupported_port` is the sibling trap: only 80 and 443 are allowed, so `https://host:8443/doc.pdf`
+is refused even though the host is public. The egress policy has no other port to use.
+
+### The pod OOMKills, or a large PDF "hangs" then the caller times out
+
+Memory: limits are `1Gi` (`markitdown-mcp.yaml`) because the image carries pandas (via the
+`xlsx`/`xls` extras) plus magika's model, and `pdf_limits`/`archive_limits` in `server.py` are
+tightened well below upstream's defaults (upstream allows 128 MiB in / 10 M chars out and 10 000 zip
+entries, which a 1 Gi pod cannot survive twice at once). If a conversion is killed rather than
+refused, the object is genuinely big: `kubectl -n kagent describe pod -l app=markitdown-mcp | grep
+Last State -A4` shows `OOMKilled`, and the answer is a smaller document — not a bigger limit, since
+`MAX_CONCURRENT=2` assumes the ceiling.
+
+A slow call is not the same failure. `CONVERT_TIMEOUT_S` is 90s in-process, the CR's `timeout` is
+**120s** (the chart default of 30s, `remotemcpserver.yaml:15`, is a web-fetch budget and makes a
+200-page PDF look broken), and `asyncio.wait_for` cannot kill a worker thread — so a wedged
+pdfminer keeps its limiter slot and the *next* caller queues behind it. That costs throughput,
+never correctness, and shows up as one slow call after one timeout.
+
+`ImagePullBackOff` / `ErrImagePull` instead of any of the above: the image is
+`imagePullPolicy: Never` and only exists because `kind load` put it in the node, so a recreated
+cluster needs `t38` step 2 re-run before the Deployment can schedule.
+
+### Suspecting the pod of reaching something it should not
+
+Check the policy before the code — the in-pod DNS check is TOCTOU-vulnerable (a short-TTL record
+can answer public on the validation lookup and private on the one httpx makes), which is why
+`markitdown-mcp-egress-public-only` is the layer that actually holds. Prove it from the pod:
+
+```bash
+kubectl --context kind-flexprice-local -n kagent exec -i deploy/markitdown-mcp -- python3 - <<'PY'
+import socket
+for host, port in [("litellm.litellm.svc.cluster.local", 4000), ("169.254.169.254", 80),
+                   ("kubernetes.default.svc.cluster.local", 443), ("example.com", 443)]:
+    try:
+        socket.create_connection((host, port), timeout=4).close(); got = "open"
+    except OSError as e:
+        got = f"blocked({type(e).__name__})"
+    print(f"  {host}:{port} -> {got}")
+PY
+```
+
+`example.com:443` must be open and the three internal ones blocked. If an internal host is open,
+CoreDNS answered a public IP for it or the policy was never applied (`t38` step 3 exits non-zero on
+exactly this). Note the policy cannot stop the Azure converters — their endpoints are public — so
+the reason documents never leave the cluster is the **install list** in `Dockerfile`, which omits
+`az-doc-intel`/`az-content-understanding`; a `MissingDependencyException` there maps to
+`unsupported_format`, which is the intended answer, not a bug to fix by installing the extra.
+
+**Script:** `bash scripts/fixes/t38-markitdown.sh` (whole chain, `SKIP_TURN=1` to stop before the
+tenant round trip). Offline first: `python3 -m unittest discover -s fleet-local/deploy/markitdown-mcp`.

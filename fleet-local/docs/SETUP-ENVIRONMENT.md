@@ -588,6 +588,83 @@ t28 probe with `PROMPT=… EXPECT=P9-WEBFETCH-OK` on one agent per harness).
 T-16 records the transport choice, the Debian-trixie-npm trap, and the
 `exec -i` / `node -e` argv gotchas.
 
+## Document conversion — markitdown MCP (t38)
+
+`bash scripts/fixes/t38-markitdown.sh` puts a document-to-Markdown tool in front of every
+harness: `deploy/markitdown-mcp/` builds a streamable-HTTP FastMCP server on
+`markitdown-mcp.kagent.svc.cluster.local:8089/mcp`, one platform-wide Deployment in ns `kagent`
+next to `webfetch` (:8087) and `a2ui-tools` (:8000). Bring the siblings up the same way with
+`t29-agent-web-access.sh` and `t35-a2ui-tools.sh`.
+
+Steps, in order: host unit tests → image build + `kind load` → apply the manifest → socket-layer
+SSRF proof from the pod → the MCP contract from the BFF pod → zombie/thread check → BFF rebuild +
+`t26` → cluster-side assertions → the opt-in round trip. `SKIP_TURN=1` stops before the round trip,
+which never leaves a tenant patched.
+
+**It is a wrapper we authored, not upstream's `markitdown-mcp`.** That package (0.0.1a9) exposes
+`convert_uri(uri)` and hands the URI to MarkItDown, which fetches it with a redirect-following
+`requests` session that validates no address and accepts `file:`/`data:` — an SSRF plus
+local-file-read primitive on a pod with no authentication. Here the server owns the fetch, so the
+only parameter is `url`, every redirect hop is re-validated, and MarkItDown only ever sees an
+in-memory buffer. Pinned MarkItDown is **0.1.10** (upstream commit
+`06dd724d5ea980f03a25de87a02f5d25c68addd3`) with the `pdf,docx,pptx,xlsx,xls,outlook` extras —
+so `.msg` works, and audio/YouTube/Azure Document Intelligence deliberately do not (the Azure
+extras would POST tenant documents to Azure, and the egress policy would *not* catch that, because
+Azure endpoints are public).
+
+**The contract, as an agent meets it.** There is no plugin bundle and therefore no SKILL.md: the
+rules ride in the protocol — `initialize`'s `instructions` string plus the tool's own docstring.
+`convert_to_markdown(url, filename?, max_chars?)` accepts a public http(s) URL, follows at most 3
+redirects, caps the body at 20 MiB and the output at 200 000 characters (ceiling 500 000), and
+answers each failure with a code the caller can act on: `unsupported_scheme` (`file:`, `data:`),
+`blocked_host` (private/loopback/link-local/`*.svc.cluster.local`), `unsupported_port`,
+`credentials_in_url`, `invalid_url`, `dns_failure`, `too_many_redirects`, `http_status`, `response_too_large`,
+`fetch_failed`, `unsupported_format`, `resource_limit`, `convert_timeout`, `conversion_failed`,
+`invalid_max_chars`. Truncated output is a **success** with a `[truncated: …]` marker, so the agent
+asks for a section instead of giving up.
+
+**Why egress is public-only:** `deploy/markitdown-mcp/markitdown-mcp.yaml` denies the pod every
+private CIDR at the data plane. The in-pod DNS check is the cheap layer and it is
+TOCTOU-vulnerable to a short-TTL rebinding; the NetworkPolicy is the one that cannot be raced. The
+same file sets `automountServiceAccountToken: false` — a pod that parses attacker-chosen bytes has
+no business holding cluster credentials.
+
+**Registered by default, bound on opt-in.** `MARKITDOWN_MCP` lives with the other platform servers
+in `packages/shared/src/index.ts` and is gated by `pluginOn(MARKITDOWN_MCP.name)` like webfetch and
+a2ui-tools, so a fresh tenant renders a `RemoteMCPServer` named `<prefix>mcp-markitdown-mcp` with
+`timeout: 120s` unless its harness config declines the "Document conversion" plugin. What makes it
+different is the *other* half: it is absent from `templates[].mcp`, where webfetch and a2ui-tools
+are bound — a conversion pulls a whole public document into context, so a workflow decides that, not
+the platform. To opt a template in:
+
+```bash
+# the workflow-node path (what the designer writes; kagent.js compiles it to spec.tools[]):
+#   kagentSpec.tools[] = { kind: "mcp", server: "<prefix>mcp-markitdown-mcp" }
+# the server name is discoverable in the designer's MCP picker (workflows.js reads the CRs).
+
+# or bind one live template by hand, for a probe only — t26 will re-render it away:
+CR=$(kubectl --context kind-flexprice-local -n org-test get remotemcpserver \
+      -o jsonpath='{.items[*].metadata.name}' | tr ' ' '\n' | grep markitdown)
+TPL=$(kubectl --context kind-flexprice-local -n org-test get agent test-agent-nemotron-worker \
+      -o jsonpath='{.spec.template.ref.name}')
+kubectl --context kind-flexprice-local -n org-test patch agenttemplate "$TPL" --type=json \
+  -p="[{\"op\":\"add\",\"path\":\"/spec/tools/-\",\"value\":{\"mcp\":{\"server\":{\"kind\":\"RemoteMCPServer\",\"name\":\"$CR\"}}}}]"
+```
+
+Redeploy after an edit: `server.py` or `Dockerfile` → `bash scripts/fixes/t38-markitdown.sh`
+(steps 1-6 are enough if you only want the pod, i.e. skip 7 onward); `MARKITDOWN_MCP` or the
+`mcp[]` render list → the BFF image must be rebuilt *before* `t26`, because the render runs inside
+the BFF pod — see `t37b-qoder-decision.sh:8-10`. T-30 covers the failures.
+
+**This does not serve the upload path, and should not be wired to it by analogy.** An attached file
+still goes through `packages/shared-core/src/attachments/{types.js,extract.js}` (Node, mammoth +
+pdf-parse), because that code holds bytes the agent never had and this server can only fetch a URL.
+If uploads ever gain `xlsx`/`pptx`, the honest shape is a `SUPPORTED_ATTACHMENT_TYPES` entry plus an
+HTTP call to this service for a URL the upload already published — and keep the two caps separate:
+this server's are 20 MiB in / 200k chars out, the attachment pipeline's are
+`MAX_ATTACHMENT_BYTES` / `MAX_EXTRACTED_TEXT_CHARS`. Sharing one number would silently change the
+other path's behavior.
+
 ## Self-hosted billing UIs — Flexprice dashboard + Temporal (t30)
 
 The Flexprice chart ships no frontend and `temporalio/auto-setup` no web UI;

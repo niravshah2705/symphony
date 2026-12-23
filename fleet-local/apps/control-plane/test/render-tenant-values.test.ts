@@ -60,6 +60,14 @@ test('excludeByo renders only the rows a sync script is allowed to build', () =>
       description: 'A2UI v1.0 interactive choice and confirmation surfaces',
       url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
     },
+    // Registered, never bound — see the templates assertion above, where no row names it.
+    // The timeout rides through to the CR because a 30s default cannot convert a large PDF.
+    {
+      name: 'markitdown-mcp',
+      description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)',
+      url: 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp',
+      timeout: '120s',
+    },
   ]);
 });
 

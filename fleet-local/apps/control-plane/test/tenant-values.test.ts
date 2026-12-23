@@ -410,6 +410,9 @@ test('no claude-mem server or binding renders when the URL is empty', () => {
   assert.deepEqual(v.mcp, [
     { name: 'webfetch', description: 'Web page fetch (public internet only)', url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp' },
     { name: 'a2ui-tools', description: 'A2UI v1.0 interactive choice and confirmation surfaces', url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp' },
+    // Registered with no binding to go with it: the one entry this list carries that no
+    // template below references, which is what makes the converter opt-in rather than default.
+    { name: 'markitdown-mcp', description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)', url: 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp', timeout: '120s' },
   ]);
   for (const t of v.templates) {
     assert.deepEqual(t.mcp, ['webfetch', 'a2ui-tools'], `template ${t.name} must not bind claude-mem`);

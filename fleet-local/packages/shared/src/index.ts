@@ -639,6 +639,30 @@ export const A2UI_TOOLS_MCP = {
   url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
 };
 
+// markitdown-mcp (fleet-local/deploy/markitdown-mcp): document -> Markdown. Our own hardened
+// wrapper, not upstream's `markitdown-mcp` package — that one hands the URI to a
+// redirect-following fetch that validates no address, which on an unauthenticated shared pod
+// is an SSRF primitive (server.py's module docstring holds the detail).
+//
+// Two departures from the constants above. It carries a `timeout`, because the chart's 30s
+// default (deploy/charts/kagent-tenant/templates/remotemcpserver.yaml) is a web-fetch budget
+// and pdfminer plus magika on a 300-page PDF is not a web fetch — and `PluginEntry.mcp` has no
+// timeout field, which is why its PLUGIN_CATALOG row omits `mcp:` the way claude-mem's does
+// and the gate below reads this object's shape off the constant, not off the row.
+//
+// It is also the ONLY registered server that no `templates[].mcp` binds. A conversion drops a
+// whole public document into context, so a workflow opts a template in rather than every agent
+// inheriting the tool; declining the plugin drops the RemoteMCPServer as it does for the rest.
+//
+// The name equals the URL's first DNS label on purpose. go/harness/qoder/config/config.go
+// derives a BYO runtime's MCP server name from that label, and a mismatch is a silent failure.
+export const MARKITDOWN_MCP = {
+  name: 'markitdown-mcp',
+  description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)',
+  url: 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp',
+  timeout: '120s',
+};
+
 export const DECISION_MCP = {
   name: 'decision',
   description: 'Laya decision model: answer one question and record the Q/A',
@@ -688,6 +712,13 @@ export const PLUGIN_CATALOG: readonly PluginEntry[] = [
     label: 'Laya decision hook',
     note: 'The decision subagent for rows marked decisionHook: one tool call answers the judgement question and records the Q/A. No decisionHook row selected means the server renders nothing regardless.',
     mcp: DECISION_MCP,
+  },
+  {
+    // No `mcp:` field, so this row gates the server and nothing else — the render takes the
+    // shape from MARKITDOWN_MCP above, which also carries the timeout PluginEntry.mcp cannot.
+    id: MARKITDOWN_MCP.name,
+    label: 'Document conversion',
+    note: 'One convert_to_markdown tool for public http(s) documents (pdf/docx/pptx/xlsx/html/zip). Registered when on, but bound on opt-in only: no template inherits it, so a workflow node has to ask for it by name. Declining it removes the server agents can call to pull a whole document into context.',
   },
   {
     id: CLAUDE_MEM_MCP_NAME,

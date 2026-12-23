@@ -12,6 +12,7 @@ import {
   applyModelConfig,
   A2UI_SYSTEM_PROMPT,
   A2UI_TOOLS_MCP,
+  MARKITDOWN_MCP,
   CLAUDE_MEM_MCP_NAME,
   DECISION_MCP,
   DECISION_SUBAGENT_DESCRIPTION,
@@ -245,6 +246,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   const pluginOn = (id: string) => !pluginSet || pluginSet.has(id);
   const webfetchOn = pluginOn(WEBFETCH_MCP.name);
   const a2uiToolsOn = pluginOn(A2UI_TOOLS_MCP.name);
+  const markitdownOn = pluginOn(MARKITDOWN_MCP.name);
   const memoryOn = pluginOn(CLAUDE_MEM_MCP_NAME);
   const npmOn = ov.egressProfile !== 'restricted';
   const secretName = naming.secret;
@@ -580,6 +582,11 @@ export function buildTenantValues(input: TenantValuesInput) {
     mcp: [
       ...(webfetchOn ? [WEBFETCH_MCP] : []),
       ...(a2uiToolsOn ? [A2UI_TOOLS_MCP] : []),
+      // Gated like its neighbours, and the odd one out for a different reason: it is the only
+      // server here that no `templates[].mcp` below binds. Registration means a workflow CAN
+      // ask for the converter; the missing binding means no agent inherits a tool that drops
+      // a whole public document into context. Declining the plugin removes both halves.
+      ...(markitdownOn ? [MARKITDOWN_MCP] : []),
       ...(memoryMcp ? [memoryMcp] : []),
       ...(decisionOn ? [DECISION_MCP] : []),
     ],
