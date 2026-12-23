@@ -197,6 +197,7 @@ test('the facade default agent follows the org row restriction', () => {
     status: 'active',
     dedicated_pool: false,
     agent_ids: [],
+    onboard_config: {},
     ...over,
   });
   const project = (over: Partial<ProjectRow> = {}): ProjectRow => ({

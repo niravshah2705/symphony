@@ -70,7 +70,7 @@ spec:
     file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/stitch-utilities-plugin@sha256:2dae64bbb28185ddca320573ad6a3c8d388aa669ee7d06c6505ea7a9a8517538'
+      oci: 'ghcr.io/niravshah2705/symphony/stitch-utilities-plugin@sha256:64775d77e9d791f2cf3a2ef2642c22cac6a5c2bea2fc43eb5a469f98ce441551'
     skills:
     - 'design-md'
     - 'enhance-prompt'

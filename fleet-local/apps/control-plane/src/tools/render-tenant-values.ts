@@ -15,7 +15,7 @@
 // The request is a JSON object on stdin — the facts only a database row holds:
 //   { orgId, orgSlug, projectId, dedicatedPool?, projectSlug?, agentIds?, excludeByo? }
 import { readFileSync } from 'node:fs';
-import { BYO_RUNTIMES, selectCatalog } from '@fleet-local/shared';
+import { BYO_RUNTIMES, selectCatalog, type OrgOnboardConfig } from '@fleet-local/shared';
 import { config } from '../config.ts';
 import { tenantNaming } from '../tenant-naming.ts';
 import { assertNamesFit } from '../onboarding/names.ts';
@@ -49,6 +49,13 @@ export interface RenderRequest {
    * from, so it reads them back from here.
    */
   deployCatalog?: boolean;
+  /**
+   * The org's saved harness config, applied as render overrides exactly as the
+   * workflow step does. Its agentIds (when present) replace `agentIds`: the route
+   * keeps orgs.agent_ids in sync with the saved config, but a preview of an
+   * unsaved draft must render the draft.
+   */
+  overrides?: OrgOnboardConfig;
 }
 
 export function renderTenantValues(request: RenderRequest) {
@@ -61,7 +68,10 @@ export function renderTenantValues(request: RenderRequest) {
     dedicatedPool: request.dedicatedPool === true,
     projectSlug: request.projectSlug ?? 'default',
   });
-  let catalog = selectCatalog(config.modelCatalog, request.agentIds ?? []);
+  let catalog = selectCatalog(
+    config.modelCatalog,
+    request.overrides?.agentIds ?? request.agentIds ?? [],
+  );
   if (request.excludeByo) {
     const byo: readonly string[] = BYO_RUNTIMES;
     catalog = catalog.filter((m) => !byo.includes(m.runtime ?? ''));
@@ -75,6 +85,7 @@ export function renderTenantValues(request: RenderRequest) {
     naming,
     projectId,
     catalog,
+    overrides: request.overrides,
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,

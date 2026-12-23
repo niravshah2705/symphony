@@ -448,6 +448,427 @@ export function normalizeAgentSelection(
   return { ids: ids.length === known.size ? [] : ids, unknown };
 }
 
+// ---------------------------------------------------------------------------
+// Create-time harness setup: ask runtime + model + features, DERIVE the row.
+//
+// The catalog deliberately carries several mappings per harness (qoder, qoder-a2ui,
+// qoder-a2ui-mcp and qoder-decision differ only in a row-level flag; one Nemotron model
+// spans four rows). A person creating a tenant knows which harness they want and how the
+// agent should behave — not which mapping row id encodes it — so the create form asks
+// {runtime, model, features} and this helper collapses that to one catalog row. The
+// answer lands in OrgOnboardConfig.agentIds, so the Harness tab stays the fine-tuning
+// surface afterwards, reading and writing the same field.
+
+export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+
+// The create-form checkboxes. `memory` is the one feature that is NOT a row predicate:
+// every row can carry the claude-mem plugin binding, so it moves pluginIds instead.
+export const HARNESS_FEATURES: readonly { id: HarnessFeature; label: string; note: string }[] = [
+  {
+    id: 'a2ui',
+    label: 'A2UI surfaces',
+    note: 'Choices and confirmations render as interactive A2UI surfaces instead of plain text. Needs a row marked for it (qoder today).',
+  },
+  {
+    id: 'decision',
+    label: 'Laya decision hook',
+    note: 'Adds the decision-specialist subagent: one tool call answers a judgement question and records the Q/A.',
+  },
+  {
+    id: 'memory',
+    label: 'Session memory (claude-mem)',
+    note: 'Binds the claude-mem server, which only exists when the deployment carries CLAUDE_MEM_URL. Leave unticked to ship the tenant without it.',
+  },
+  {
+    id: 'hitl',
+    label: 'Ask before tool calls',
+    note: 'A row whose harness can pause a turn for human approval (claude durable; qoder live in the shared catalog). Unticked auto-approves everything.',
+  },
+];
+
+export interface HarnessSetupAnswer {
+  runtime: HarnessRuntime;
+  /** Exact ModelCatalogEntry.model string. */
+  model: string;
+  features: HarnessFeature[];
+}
+
+export interface DerivedSelection {
+  rowId: string;
+  config: OrgOnboardConfig;
+  /** Dropped/adjusted features and twin-collision warnings, for the UI to display. */
+  notes: string[];
+}
+
+const ROW_FEATURE_PREDICATE: Record<Exclude<HarnessFeature, 'memory'>, (m: ModelCatalogEntry) => boolean> = {
+  a2ui: (m) => m.surfaces === 'a2ui',
+  decision: (m) => m.decisionHook === true,
+  hitl: (m) => m.hitl !== undefined,
+};
+
+// Keep-order when a combination no row covers: a2ui changes the agent's behavioral
+// contract with the user, decision is an additive server, hitl is a runner promise the
+// deployment may simply not make. Requirements are therefore dropped from the tail.
+const ROW_FEATURES_BY_KEEP_PRIORITY: readonly Exclude<HarnessFeature, 'memory'>[] = ['a2ui', 'decision', 'hitl'];
+
+function unmetFeatureNote(runtime: HarnessRuntime, model: string, feature: Exclude<HarnessFeature, 'memory'>): string {
+  switch (feature) {
+    case 'a2ui':
+      return `no ${runtime} row for ${model} renders A2UI surfaces — the agent will narrate its choices in plain text; fine-tune on the Harness tab.`;
+    case 'decision':
+      return `no ${runtime} row for ${model} carries the Laya decision hook — it was dropped.`;
+    case 'hitl':
+      return `no ${runtime} row for ${model} can pause for approvals — the agent auto-approves tool calls.`;
+  }
+}
+
+// Deterministic twin tie-break (qoder-a2ui vs qoder-a2ui-mcp are flag-identical):
+// settled before experimental, fewer unrequested row flags before more, then the
+// shortest id — `-a2ui` before `-a2ui-mcp`, i.e. the A2A twin: the `-mcp` row is the
+// hand-applied transport variant, not the supported default (deploy/bff/configmap.yaml).
+function pickDerivedRow(rows: readonly ModelCatalogEntry[], wanted: readonly Exclude<HarnessFeature, 'memory'>[]): ModelCatalogEntry {
+  const score = (m: ModelCatalogEntry): number =>
+    (m.experimental === true ? 1000 : 0) + ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => ROW_FEATURE_PREDICATE[f](m) && !wanted.includes(f)).length;
+  return [...rows].sort(
+    (a, b) =>
+      score(a) - score(b) ||
+      a.id.split('-').length - b.id.split('-').length ||
+      a.id.length - b.id.length ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  )[0]!;
+}
+
+export function deriveCatalogSelection(
+  catalog: readonly ModelCatalogEntry[],
+  answer: HarnessSetupAnswer,
+): DerivedSelection {
+  if (!HARNESS_RUNTIMES.includes(answer.runtime)) {
+    throw new Error(`unknown runtime "${answer.runtime}" — the fleet offers ${HARNESS_RUNTIMES.join(', ')}`);
+  }
+  if (typeof answer.model !== 'string' || answer.model.trim() === '') throw new Error('setup.model is required');
+  if (!Array.isArray(answer.features)) throw new Error('setup.features must be a list');
+  const features: HarnessFeature[] = [];
+  for (const f of answer.features) {
+    if (!HARNESS_FEATURES.some((h) => h.id === f)) throw new Error(`unknown feature "${f}" — the fleet offers ${HARNESS_FEATURES.map((h) => h.id).join(', ')}`);
+    if (!features.includes(f)) features.push(f);
+  }
+  const model = answer.model.trim();
+  const candidates = catalog.filter((m) => (m.runtime ?? 'kagent') === answer.runtime && m.model === model);
+  if (candidates.length === 0) {
+    const offered = [...new Set(catalog.map((m) => `${m.runtime ?? 'kagent'} × ${m.model}`))].join(', ');
+    throw new Error(`this cluster has no ${answer.runtime} row for model ${model} — it offers ${offered}`);
+  }
+
+  const wanted = ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => features.includes(f));
+  const notes: string[] = [];
+  let chosen: ModelCatalogEntry | undefined;
+  for (let kept = wanted.length; ; kept--) {
+    const required = wanted.slice(0, kept);
+    const covering = candidates.filter((m) => required.every((f) => ROW_FEATURE_PREDICATE[f](m)));
+    if (covering.length > 0) {
+      chosen = pickDerivedRow(covering, wanted);
+      for (const dropped of wanted.slice(kept)) notes.push(unmetFeatureNote(answer.runtime, model, dropped));
+      break;
+    }
+  }
+
+  if (chosen.surfaces === 'a2ui') {
+    const twin = candidates.find(
+      (m) => m.id !== chosen!.id && m.surfaces === chosen!.surfaces && m.decisionHook === chosen!.decisionHook && m.hitl === chosen!.hitl,
+    );
+    if (twin) {
+      notes.push(
+        `derived ${chosen.id}; the cluster may also carry a hand-applied ${twin.id} variant — delete those example agents before onboarding or their Agent names collide.`,
+      );
+    }
+  }
+
+  const config: OrgOnboardConfig = { agentIds: [chosen.id] };
+  // memory absent = an explicit pluginIds without claude-mem (the whole point of the
+  // checkbox); memory present = leave pluginIds unset so the deployment decides, which
+  // is honest on a cluster without CLAUDE_MEM_URL — a checkbox cannot conjure a server.
+  if (!features.includes('memory')) {
+    config.pluginIds = PLUGIN_CATALOG.map((p) => p.id).filter((id) => id !== CLAUDE_MEM_MCP_NAME);
+  }
+  return { rowId: chosen.id, config, notes };
+}
+
+// ---------------------------------------------------------------------------
+// Per-org onboarding configuration (the extended wizard + the Harness tab).
+//
+// Every field is optional and an absent field means "render exactly what the
+// renderer renders with no config at all", so `{}` — and every org row predating
+// this feature — reproduces today's values document byte-for-byte. The renderer
+// (apps/control-plane/src/onboarding/tenant-values.ts) applies these as
+// undefined-guarded overrides; the SPA reads the same catalogs below so the
+// dropdowns and the render can never disagree about what an id means.
+export interface OrgOnboardConfig {
+  /** Catalog row ids (harness × model pairs) to render. Empty/absent = the whole
+   *  catalog, the same restriction semantics as orgs.agent_ids. */
+  agentIds?: string[];
+  /** Which entries of PLUGIN_CATALOG bind on the tenant's templates. Absent =
+   *  every plugin the deployment already renders. */
+  pluginIds?: string[];
+  /** Outbound grants for BYO agents. Absent = 'default'. */
+  egressProfile?: EgressProfile;
+  /** Which model class the org runs on (MODEL_CONFIG_OPTIONS). Absent = 'all'. */
+  modelConfigId?: string;
+  /** Literal replacement for the coding templates' systemPrompt. */
+  systemMessage?: string;
+  /** UI-only: which preset the textarea was filled from ('' = custom). Never
+   *  read by the renderer — systemMessage carries the truth. */
+  systemMessagePreset?: string;
+  /** UI-only: providers the org declared BYOK intent for. The keys themselves
+   *  travel the secure-credential flow, never this config. */
+  byokProviders?: string[];
+}
+
+// The MCP servers a tenant can opt into. The static entries carry their exact
+// render shape (moved out of tenant-values.ts verbatim — the values here ARE the
+// committed render contract); claude-mem carries no `mcp` shape because its URL
+// is operator-supplied (CLAUDE_MEM_URL) and its binding needs a Secret header.
+export const WEBFETCH_MCP = {
+  name: 'webfetch',
+  description: 'Web page fetch (public internet only)',
+  url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp',
+};
+
+export const A2UI_TOOLS_MCP = {
+  name: 'a2ui-tools',
+  description: 'A2UI v1.0 interactive choice and confirmation surfaces',
+  url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
+};
+
+export const DECISION_MCP = {
+  name: 'decision',
+  description: 'Laya decision model: answer one question and record the Q/A',
+  url: 'http://decision-mcp.kagent.svc.cluster.local:8000/mcp',
+};
+
+export const CLAUDE_MEM_MCP_NAME = 'claude-mem';
+
+export const DECISION_SUBAGENT_NAME = 'decision-specialist';
+export const DECISION_SUBAGENT_DESCRIPTION =
+  'Ask this for any judgement call (ship/hold, retry/fix, accept/reject). It answers from the Laya decision model, not its own knowledge, and records the question and answer.';
+
+// The system prompt a catalog row with `surfaces: 'a2ui'` renders with, and the
+// plain default every other row gets. Both are here because the preset dropdown
+// and the render must show the same bytes.
+export const DEFAULT_CODING_SYSTEM_PROMPT = 'You are a concise coding agent. Plan, then act.\n';
+
+export const A2UI_SYSTEM_PROMPT =
+  DEFAULT_CODING_SYSTEM_PROMPT +
+  'When a step needs the user to choose between options or confirm an action, do not ask in ' +
+  'plain text: call the a2ui-tools `render_choices` (for a selection) or `render_confirmation` ' +
+  '(for a yes/no) tool so the answer arrives as an interactive surface.\n';
+
+export interface PluginEntry {
+  /** Same string as the RemoteMCPServer name and the template binding key. */
+  id: string;
+  label: string;
+  note: string;
+  mcp?: { name: string; description: string; url: string };
+}
+
+export const PLUGIN_CATALOG: readonly PluginEntry[] = [
+  {
+    id: WEBFETCH_MCP.name,
+    label: 'Web fetch',
+    note: 'Shared streamable-HTTP fetch server (public internet only). The durable-approval rows pause on this tool before it leaves the workspace.',
+    mcp: WEBFETCH_MCP,
+  },
+  {
+    id: A2UI_TOOLS_MCP.name,
+    label: 'A2UI surfaces',
+    note: 'render_choices / render_confirmation tools for every harness. Turning it off while an a2ui row is selected leaves that row narrating its options in plain text.',
+    mcp: A2UI_TOOLS_MCP,
+  },
+  {
+    id: DECISION_MCP.name,
+    label: 'Laya decision hook',
+    note: 'The decision subagent for rows marked decisionHook: one tool call answers the judgement question and records the Q/A. No decisionHook row selected means the server renders nothing regardless.',
+    mcp: DECISION_MCP,
+  },
+  {
+    id: CLAUDE_MEM_MCP_NAME,
+    label: 'claude-mem session memory',
+    note: 'Recall/save memory mid-session, plus capture from the qoder runtime hooks. Only renders when the deployment carries CLAUDE_MEM_URL; declining it here leaves the tenant memory-less on a deployment that has it.',
+  },
+];
+
+export type EgressProfile = 'default' | 'restricted';
+
+export const EGRESS_PROFILES: readonly { id: EgressProfile; label: string; note: string }[] = [
+  {
+    id: 'default',
+    label: 'Default (platform)',
+    note: 'What every tenant has today: the OTel collector grant, and the npm registry allowlist so a BYO sandbox can install packages mid-turn.',
+  },
+  {
+    id: 'restricted',
+    label: 'Restricted (no package installs)',
+    note: 'Drops the npm registry grants: a BYO sandbox runs offline against what its image ships. The telemetry grant stays — billing attribution depends on it.',
+  },
+];
+
+export interface ModelConfigOption {
+  id: string;
+  label: string;
+  note: string;
+}
+
+export const MODEL_CONFIG_OPTIONS: readonly ModelConfigOption[] = [
+  { id: 'all', label: 'All models (platform default)', note: 'Every catalog row the org was given, whatever it costs the platform.' },
+  {
+    id: 'free',
+    label: 'Free tier only',
+    note: 'Rows dialing the :free OpenRouter aliases plus the offline mock — no per-token spend on the platform key.',
+  },
+  {
+    id: 'paid',
+    label: 'Paid models only',
+    note: 'The complement of the free tier: Claude Sonnet, Qoder, and any alias without the :free suffix.',
+  },
+];
+
+export function isFreeTierModelRow(m: ModelCatalogEntry): boolean {
+  return m.id === 'mock' || m.model === MODELS.mock || m.model.endsWith(':free');
+}
+
+// Filters the org's catalog rows by model class. A filter that matches nothing
+// falls back to the whole catalog — the same philosophy as selectCatalog: an
+// empty render has no agent to attach and no model to offer, which is a worse
+// failure than keeping a row the class excludes.
+export function applyModelConfig(
+  catalog: readonly ModelCatalogEntry[],
+  id: string | undefined,
+): ModelCatalogEntry[] {
+  if (!id || id === 'all') return [...catalog];
+  const keep = (m: ModelCatalogEntry): boolean =>
+    id === 'free' ? isFreeTierModelRow(m) : id === 'paid' ? !isFreeTierModelRow(m) : true;
+  const picked = catalog.filter(keep);
+  return picked.length > 0 ? picked : [...catalog];
+}
+
+export interface SystemMessagePreset {
+  id: string;
+  label: string;
+  text: string;
+}
+
+export const SYSTEM_MESSAGE_PRESETS: readonly SystemMessagePreset[] = [
+  { id: 'default', label: 'Concise coding agent (platform default)', text: DEFAULT_CODING_SYSTEM_PROMPT },
+  { id: 'a2ui', label: 'Concise + A2UI surfaces', text: A2UI_SYSTEM_PROMPT },
+  {
+    id: 'planner',
+    label: 'Plan-first reviewer',
+    text:
+      'You are a methodical coding agent. Draft a short plan before touching files, run the ' +
+      'narrowest check that proves each step, and end every task with what changed and what ' +
+      'was verified.\n',
+  },
+];
+
+// The providers the fleet collects BYOK keys for. qoder's lives in the tenant
+// Secret (rotated job tokens); openrouter's lives in the LiteLLM credential
+// store. Keys never travel through OrgOnboardConfig — only the declared intent.
+export const BYOK_PROVIDERS = ['qoder', 'openrouter'] as const;
+export type ByokProvider = (typeof BYOK_PROVIDERS)[number];
+
+// Which BYOK providers a set of catalog rows can actually use: qoder for the
+// qoder-runtime rows (their leg dials qoder.sh with the org's own token),
+// openrouter for BYO rows whose alias is an OpenRouter one (the org key rides
+// the `<orgToken>/` prefix through the tenant LiteLLM). A kagent/claude/codex row
+// is excluded on purpose — per-tenant BYOK is not wired for those runtimes.
+export function byokProvidersForRows(rows: readonly ModelCatalogEntry[]): ByokProvider[] {
+  const out: ByokProvider[] = [];
+  if (rows.some((m) => m.runtime === 'qoder')) out.push('qoder');
+  if (
+    rows.some(
+      (m) =>
+        m.runtime !== undefined &&
+        (BYO_RUNTIMES as readonly string[]).includes(m.runtime) &&
+        isLiteLlmOpenRouterAlias(m.model),
+    )
+  ) {
+    out.push('openrouter');
+  }
+  return out;
+}
+
+// Strict allowlist validator for a submitted config. Anything malformed or an id
+// this file's catalogs do not carry throws — the route turns the message into one
+// loud 400 rather than persisting a config the renderer would silently ignore.
+// (agentIds is shape-validated only: the live catalog is deployment configuration,
+// so the route matches those against config.modelCatalog itself.)
+export function resolveOnboardConfig(raw: unknown): OrgOnboardConfig {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('config must be an object');
+  const o = raw as Record<string, unknown>;
+  const out: OrgOnboardConfig = {};
+
+  const idList = (field: string, known?: readonly string[]): string[] => {
+    const value = o[field];
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) throw new Error(`config.${field} must be a list of ids`);
+    const ids: string[] = [];
+    for (const item of value as unknown[]) {
+      if (typeof item !== 'string') throw new Error(`config.${field} must be a list of strings`);
+      const id = item.trim();
+      if (!id || ids.includes(id)) continue;
+      if (known && !known.includes(id)) {
+        throw new Error(`config.${field}: "${id}" is not one of ${known.join(', ')}`);
+      }
+      ids.push(id);
+    }
+    return ids;
+  };
+
+  if (o.agentIds !== undefined) {
+    const ids = idList('agentIds');
+    for (const id of ids) {
+      if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(id)) throw new Error(`config.agentIds: "${id}" is not a catalog id`);
+    }
+    out.agentIds = ids;
+  }
+  if (o.pluginIds !== undefined) out.pluginIds = idList('pluginIds', PLUGIN_CATALOG.map((p) => p.id));
+  if (o.byokProviders !== undefined) out.byokProviders = idList('byokProviders', BYOK_PROVIDERS);
+  if (o.egressProfile !== undefined) {
+    const p = typeof o.egressProfile === 'string' ? o.egressProfile.trim() : '';
+    if (!EGRESS_PROFILES.some((e) => e.id === p)) {
+      throw new Error(`config.egressProfile must be one of ${EGRESS_PROFILES.map((e) => e.id).join(', ')}`);
+    }
+    out.egressProfile = p as EgressProfile;
+  }
+  if (o.modelConfigId !== undefined) {
+    const id = typeof o.modelConfigId === 'string' ? o.modelConfigId.trim() : '';
+    if (!MODEL_CONFIG_OPTIONS.some((m) => m.id === id)) {
+      throw new Error(`config.modelConfigId must be one of ${MODEL_CONFIG_OPTIONS.map((m) => m.id).join(', ')}`);
+    }
+    out.modelConfigId = id;
+  }
+  if (o.systemMessagePreset !== undefined) {
+    const id = typeof o.systemMessagePreset === 'string' ? o.systemMessagePreset.trim() : '\u0000';
+    if (id !== '' && !SYSTEM_MESSAGE_PRESETS.some((p) => p.id === id)) {
+      throw new Error(`config.systemMessagePreset must be one of ${SYSTEM_MESSAGE_PRESETS.map((p) => p.id).join(', ')} or ""`);
+    }
+    out.systemMessagePreset = id;
+  }
+  if (o.systemMessage !== undefined) {
+    if (typeof o.systemMessage !== 'string') throw new Error('config.systemMessage must be a string');
+    // Whitespace-only means "no override", stored as absent: an empty
+    // systemPrompt renders a template with no instruction at all.
+    if (o.systemMessage.trim() !== '') {
+      if (o.systemMessage.length > 4000) throw new Error('config.systemMessage is too long (4000 character limit)');
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(o.systemMessage)) {
+        throw new Error('config.systemMessage must not contain control characters');
+      }
+      out.systemMessage = o.systemMessage;
+    }
+  }
+  return out;
+}
+
 export function encodeBaggage(entries: Record<string, string | undefined>): string {
   return Object.entries(entries)
     .filter(([, v]) => v !== undefined && v !== '')

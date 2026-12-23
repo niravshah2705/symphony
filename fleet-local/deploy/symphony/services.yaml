@@ -1,0 +1,113 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-gateway
+  namespace: symphony
+spec:
+  selector: { app: symphony-gateway }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-agent
+  namespace: symphony
+spec:
+  selector: { app: symphony-agent }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-orchestrator
+  namespace: symphony
+spec:
+  selector: { app: symphony-orchestrator }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-provisioner
+  namespace: symphony
+spec:
+  selector: { app: symphony-provisioner }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: symphony-provisioner
+  namespace: symphony
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-org
+  namespace: symphony
+spec:
+  selector: { app: symphony-org }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-settings
+  namespace: symphony
+spec:
+  selector: { app: symphony-settings }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-admin
+  namespace: symphony
+spec:
+  selector: { app: symphony-admin }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-billing
+  namespace: symphony
+spec:
+  selector: { app: symphony-billing }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-email
+  namespace: symphony
+spec:
+  selector: { app: symphony-email }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-identity
+  namespace: symphony
+spec:
+  selector: { app: symphony-identity }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-clm-inference
+  namespace: symphony
+spec:
+  selector: { app: symphony-clm-inference }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-sites
+  namespace: symphony
+spec:
+  selector: { app: symphony-sites }
+  ports: [{ port: 80, targetPort: 80 }]

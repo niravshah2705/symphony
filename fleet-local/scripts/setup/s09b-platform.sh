@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# s09b — deploy ALL platform services (Cloud Run set + org/settings/clm) into the
+# flexprice-local kind cluster as normal Deployments, plus the four Firebase
+# Hosting targets (public/, marketing/, secrets/, admin/) served by nginx in the
+# cluster, reachable at the real archagentix.com hostnames via /etc/hosts.
+#
+# Idempotent (tokens/certs kept on re-run), like 50-bff-spa.sh. Nothing plaintext
+# is written to a repo file or printed.
+#
+# Auth model: gateway runs AUTH_MODE=disabled (full admin, no Firebase Auth);
+# fixed dev tokens give every service its S2S access. Provider keys for the
+# egress proxy are seeded through the settings vault UI (env fallback is
+# forbidden by design — services/proxy/AGENTS.md).
+set -euo pipefail
+SD="$(cd "$(dirname "$0")" && pwd)"; cd "$SD/../.."
+FLEET_ROOT=$PWD
+REPO_ROOT=$(cd .. && pwd)
+NS=symphony
+KIND_CLUSTER=${KIND_CLUSTER:-flexprice-local}
+MANIFESTS=deploy/symphony
+HOSTS="platform.archagentix.com www.archagentix.com secrets.archagentix.com admin.archagentix.com"
+
+command -v docker >/dev/null 2>&1 || { echo "docker required to build the service images" >&2; exit 1; }
+command -v kind   >/dev/null 2>&1 || { echo "kind required" >&2; exit 1; }
+kind get clusters | grep -qx "$KIND_CLUSTER" || { echo "kind cluster '$KIND_CLUSTER' not found — run setup steps 1+ first" >&2; exit 1; }
+
+kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+
+# --- TLS cert (mkcert) for the four archagentix.com hosts ---------------------
+if kubectl -n "$NS" get secret platform-tls >/dev/null 2>&1; then
+  echo "secret platform-tls exists — keeping existing cert"
+else
+  command -v mkcert >/dev/null 2>&1 || { echo "mkcert absent: brew install mkcert && mkcert -install" >&2; exit 1; }
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  # shellcheck disable=SC2086
+  mkcert -cert-file "$tmp/tls.crt" -key-file "$tmp/tls.key" $HOSTS >/dev/null 2>&1
+  kubectl -n "$NS" create secret tls platform-tls --cert="$tmp/tls.crt" --key="$tmp/tls.key" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  echo "created secret platform-tls ($HOSTS)"
+fi
+
+# --- local DNS: /etc/hosts -> the kind ingress on 127.0.0.1:443 ---------------
+if grep -qE 'platform\.archagentix\.com' /etc/hosts; then
+  echo "/etc/hosts already maps the archagentix.com hosts"
+else
+  echo "adding $HOSTS to /etc/hosts (sudo)"
+  printf '127.0.0.1 %s\n' "$HOSTS" | sudo tee -a /etc/hosts >/dev/null \
+    || echo "WARN: could not edit /etc/hosts — add '127.0.0.1 $HOSTS' manually"
+fi
+
+# --- fleet control-plane front for the SPA's Fleet view ------------------------
+# fleet.archagentix.com → fleet-bff DIRECT (bearer auth, no oauth2-proxy), mirroring
+# production's __FLEET_BFF__. Cert + ingress + the BFF's Firebase-token settings.
+if ! kubectl -n fleet-system get secret fleet-archagentix-tls >/dev/null 2>&1; then
+  command -v mkcert >/dev/null 2>&1 || { echo "mkcert absent: brew install mkcert && mkcert -install" >&2; exit 1; }
+  tmpf=$(mktemp -d); trap 'rm -rf "$tmpf"' EXIT
+  mkcert -cert-file "$tmpf/tls.crt" -key-file "$tmpf/tls.key" fleet.archagentix.com >/dev/null 2>&1
+  kubectl -n fleet-system create secret tls fleet-archagentix-tls --cert="$tmpf/tls.crt" --key="$tmpf/tls.key" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  echo "created secret fleet-archagentix-tls (fleet.archagentix.com)"
+fi
+grep -qE 'fleet\.archagentix\.com' /etc/hosts \
+  || { echo "adding fleet.archagentix.com to /etc/hosts (sudo)"; printf '127.0.0.1 fleet.archagentix.com\n' | sudo tee -a /etc/hosts >/dev/null \
+       || echo "WARN: add '127.0.0.1 fleet.archagentix.com' to /etc/hosts manually"; }
+
+# --- fixed dev tokens (create once, reuse on re-run) --------------------------
+if kubectl -n "$NS" get secret symphony-dev-tokens >/dev/null 2>&1; then
+  echo "secret symphony-dev-tokens exists — keeping existing tokens"
+else
+  kubectl -n "$NS" create secret generic symphony-dev-tokens \
+    --from-literal=INTERNAL_API_TOKEN="$(openssl rand -hex 32)" \
+    --from-literal=ORG_INTERNAL_API_TOKEN="$(openssl rand -hex 32)" \
+    --from-literal=STREAM_TOKEN_SECRET="$(openssl rand -hex 32)" \
+    --from-literal=JWT_SECRET="$(openssl rand -hex 32)" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  echo "created secret symphony-dev-tokens (4 keys)"
+fi
+
+# --- platform-managed provider keys (from the root .env, never printed) -------
+# Mirrors services/settings/app/services/secrets_service.py MANAGED_ENV; the
+# egress sidecar (no PROXY_ORG_ID) resolves these via /internal/s2s/managed-secrets.
+MANAGED_KEYS=(GEMINI_API_KEY GITHUB_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY HUGGINGFACE_API_KEY LANGSMITH_API_KEY OPENROUTER_API_KEY LANGSMITH_GATEWAY_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY DIGILOCKER_CLIENT_ID DIGILOCKER_CLIENT_SECRET)
+ARGS=()
+if [ -f "$REPO_ROOT/.env" ]; then
+  while IFS='=' read -r k v; do
+    for m in "${MANAGED_KEYS[@]}"; do
+      [ "$k" = "$m" ] && [ -n "$v" ] && ARGS+=("--from-literal=$k=$v")
+    done
+  done < <(grep -E "^[A-Z_]+=" "$REPO_ROOT/.env")
+fi
+if [ "${#ARGS[@]}" -gt 0 ]; then
+  kubectl -n "$NS" create secret generic symphony-managed-keys "${ARGS[@]}" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  echo "secret symphony-managed-keys updated (${#ARGS[@]} keys from .env)"
+else
+  echo "no provider keys in $REPO_ROOT/.env — skipping symphony-managed-keys (agent egress will fail closed until keys are added)"
+fi
+
+# --- build + load images (kind has no registry; --name transfer as in 50-bff) --
+# build <image-tag> <dockerfile> [context-dir] — skipped unless FORCE_BUILD=1 or
+# the local image is missing (source changes => pass FORCE_BUILD=1).
+build() {
+  local tag=$1 dockerfile=$2 ctx=${3:-$REPO_ROOT}
+  if [ "${FORCE_BUILD:-0}" != "1" ] && docker image inspect "$tag" >/dev/null 2>&1; then
+    echo "image $tag exists — skipping build (FORCE_BUILD=1 to rebuild)"
+  else
+    echo "building $tag from $dockerfile (context $ctx)"
+    docker build -f "$dockerfile" -t "$tag" "$ctx"
+  fi
+  kind load docker-image "$tag" --name "$KIND_CLUSTER"
+}
+
+echo "node scripts/build-marketing-site.js (fresh marketing/ for the sites image)"
+node "$REPO_ROOT/scripts/build-marketing-site.js"
+
+# The Fleet view mounts the fleet app as an ES module at /fleet-embed/ — built
+# from fleet-local/apps/spa and staged into public/ exactly like deploy.yml's
+# deploy-spa job (public/fleet-embed/ is gitignored). Skipped when already staged
+# unless FORCE_BUILD=1.
+if [ "${FORCE_BUILD:-0}" = "1" ] || [ ! -f "$REPO_ROOT/public/fleet-embed/fleet-embed.js" ]; then
+  echo "npm ci --prefix fleet-local && build:embed (@fleet-local/spa)"
+  npm ci --prefix "$FLEET_ROOT" --no-audit --no-fund
+  npm --prefix "$FLEET_ROOT" run build:embed -w @fleet-local/spa
+  rm -rf "$REPO_ROOT/public/fleet-embed"
+  cp -R "$FLEET_ROOT/apps/spa/dist-embed" "$REPO_ROOT/public/fleet-embed"
+fi
+
+build symphony-gateway:local            "$REPO_ROOT/deploy/gcp/Dockerfile.gateway"
+build symphony-orchestrator:local       "$REPO_ROOT/deploy/gcp/Dockerfile.orchestrator"
+build symphony-provisioner:local        "$REPO_ROOT/deploy/gcp/Dockerfile.provisioner"
+build symphony-proxy:local              "$REPO_ROOT/deploy/gcp/Dockerfile.proxy"
+build symphony-admin:local              "$REPO_ROOT/deploy/gcp/Dockerfile.admin"
+build symphony-billing:local            "$REPO_ROOT/deploy/gcp/Dockerfile.billing"
+build symphony-email:local              "$REPO_ROOT/deploy/gcp/Dockerfile.email"
+build symphony-identity:local           "$REPO_ROOT/deploy/gcp/Dockerfile.identity-verification"
+build symphony-settings:local           "$REPO_ROOT/services/settings/Dockerfile"
+build symphony-org:local                "$REPO_ROOT/services/org/Dockerfile"          "$REPO_ROOT/services/org"
+build symphony-clm-inference:local      "$REPO_ROOT/services/clm-inference/Dockerfile" "$REPO_ROOT/services/clm-inference"
+build symphony-firestore-emulator:local "$MANIFESTS/firestore-emulator/Dockerfile"     "$FLEET_ROOT/$MANIFESTS/firestore-emulator"
+build symphony-sites:local              "$MANIFESTS/sites/Dockerfile"                  "$REPO_ROOT"
+
+# --- apply + wait --------------------------------------------------------------
+kubectl apply -f "$MANIFESTS/configmap.yaml"
+kubectl apply -f "$MANIFESTS/firestore.yaml"
+kubectl apply -f "$MANIFESTS/postgres.yaml"
+kubectl apply -f "$MANIFESTS/deployments.yaml"
+kubectl apply -f "$MANIFESTS/services.yaml"
+kubectl apply -f "$MANIFESTS/ingress.yaml"
+kubectl apply -f "$MANIFESTS/fleet-bff-ingress.yaml"
+# The BFF verifies the platform-forwarded Firebase ID tokens itself; point it at
+# the same project the gateway validates against and allow the SPA's origin.
+kubectl -n fleet-system set env deploy/fleet-bff \
+  FLEET_AUTH_PROJECT_ID=adlc-9e72f \
+  FLEET_ALLOWED_ORIGINS=https://platform.archagentix.com >/dev/null
+
+for d in symphony-firestore-emulator symphony-postgres symphony-gateway symphony-agent \
+         symphony-orchestrator symphony-provisioner symphony-org symphony-settings \
+         symphony-admin symphony-billing symphony-email symphony-identity \
+         symphony-clm-inference symphony-sites; do
+  # Mutable :local tags: `apply` alone rolls nothing when the manifest bytes are
+  # unchanged but the image was rebuilt — restart so the new image serves.
+  kubectl -n "$NS" rollout restart "deploy/$d" >/dev/null
+  kubectl -n "$NS" rollout status "deploy/$d" --timeout=300s
+done
+
+# --- operator follow-ups -------------------------------------------------------
+cat <<'GUIDE'
+
+symphony namespace is up. Giving the agent egress real credentials, two ways:
+
+  A. Platform-managed keys (default, zero UI work): put the keys in the repo-root
+     .env (OPENROUTER_API_KEY, GITHUB_TOKEN, ANTHROPIC_API_KEY, ...), re-run this
+     step, then:
+       kubectl -n symphony rollout restart deploy/symphony-settings deploy/symphony-agent
+     The settings pod mounts them; the egress sidecar (no PROXY_ORG_ID) resolves
+     them via /internal/s2s/managed-secrets. Fail-closed per key when missing.
+
+  B. Per-org customer keys (mirrors production): create an organization through
+     the UI (an org UUID is generated — it cannot be named "org-local"), open
+     Settings -> Secrets for that org and store the keys (they land in the
+     settings vault on the Firestore emulator). Then pin the sidecar to that org:
+       kubectl -n symphony patch deploy symphony-agent --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/1/env/-","value":{"name":"PROXY_ORG_ID","value":"<org-uuid>"}}]'
+       kubectl -n symphony rollout restart deploy/symphony-agent
+
+Verify:
+  curl -ks https://platform.archagentix.com/api/auth/config   # -> "mode":"disabled"
+  curl -ks https://platform.archagentix.com/ | head -c 200    # -> SPA html
+  # after an agent run:
+  kubectl -n symphony logs deploy/symphony-agent -c egress-proxy | tail -5
+GUIDE
+
+echo "PLATFORM SERVICES OK — $NS deployed on $KIND_CLUSTER; sites served at https://platform.archagentix.com"

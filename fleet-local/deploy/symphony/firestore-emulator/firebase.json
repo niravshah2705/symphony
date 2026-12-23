@@ -1,0 +1,6 @@
+{
+  "projectId": "local",
+  "emulators": {
+    "firestore": { "port": 8087, "host": "0.0.0.0" }
+  }
+}

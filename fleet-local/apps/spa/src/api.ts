@@ -1,9 +1,13 @@
 import type {
   ContextReport,
+  CreateOptions,
+  HarnessSetupAnswer,
   LangfuseTrace,
   ModelOption,
   OffboardStates,
+  OnboardCatalog,
   Org,
+  OrgOnboardConfig,
   OrgRow,
   OrgStatus,
   PendingInterrupt,
@@ -131,11 +135,17 @@ export const api = {
   // No slug: the server mints the uuid that names every cluster object for this org.
   // `agentIds` is omitted — not sent empty — when everything is ticked, so the row stores
   // the whole-catalog restriction and a model added to the catalog later still reaches it.
-  createOrg: (name: string, dedicatedPool = false, agentIds?: string[]) =>
-    json<{ org: OrgRow }>('/api/orgs', {
+  // `setup` is the simplified create ask; the server DERIVES the catalog row from it and
+  // persists the resulting config in the same write (mutually exclusive with agentIds).
+  createOrg: (name: string, dedicatedPool = false, agentIds?: string[], setup?: HarnessSetupAnswer) =>
+    json<{ org: OrgRow; setupNotes?: string[] }>('/api/orgs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, dedicatedPool, ...(agentIds && agentIds.length > 0 ? { agents: agentIds } : {}) }),
+      body: JSON.stringify({
+        name,
+        dedicatedPool,
+        ...(setup !== undefined ? { setup } : agentIds && agentIds.length > 0 ? { agents: agentIds } : {}),
+      }),
     }),
   // Owner-only. Disable is a pure status write, so nothing in the cluster moves and
   // re-enabling needs no re-onboarding.
@@ -146,8 +156,51 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
   getOnboard: (orgId: string) => json<{ states: States }>(`/api/orgs/${orgId}/onboard`),
-  runOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
-    postSSE(`/api/orgs/${orgId}/onboard`, {}, onEvent, signal),
+  // The New-org form's data: the live catalog collapsed into rows + the feature axes the
+  // server-side derivation understands. No org needed — this is what retires the old
+  // static AGENT_CHOICES list.
+  getCreateOptions: () => json<CreateOptions>('/api/onboard/create-options'),
+  // The Harness tab's dropdown data plus the org's saved config.
+  getOnboardCatalog: (orgId: string) => json<OnboardCatalog>(`/api/orgs/${orgId}/onboard/catalog`),
+  // Owner-only: persists the whole document and keeps orgs.agent_ids in sync with it.
+  putOnboardConfig: (orgId: string, config: OrgOnboardConfig) =>
+    json<{ config: OrgOnboardConfig; agentIds: string[] }>(`/api/orgs/${orgId}/onboard-config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    }),
+  // Read-only render of what the next run would apply: a draft in the body, else the saved
+  // row. `manifests: true` additionally runs the vendored chart through `helm template`
+  // server-side and returns the kubectl-applyable multi-doc set (Apply stays helm-managed).
+  previewOnboard: (orgId: string, config?: OrgOnboardConfig, manifests = false) =>
+    json<{
+      values: unknown;
+      yaml: string;
+      manifests?: string | null;
+      release?: string;
+      namespace?: string;
+      mode?: string;
+      degraded?: string;
+    }>(`/api/orgs/${orgId}/onboard/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(config === undefined ? {} : { config }),
+        ...(manifests ? { render: 'manifests' } : {}),
+      }),
+    }),
+  // Owner-only: re-read the cluster's Agent CRs now (bypassing the picker's 60s cache) so a
+  // hand-applied manifest set shows up without waiting. Returns the merged picker answer.
+  discoverOnboard: (orgId: string) =>
+    json<{ models: string[]; note?: string }>(`/api/orgs/${orgId}/onboard/discover`, { method: 'POST' }),
+  // `config` applies the (unsaved) harness selections: the route validates and persists
+  // them BEFORE starting the run, so the SSE machine renders the same document.
+  runOnboard: (
+    orgId: string,
+    onEvent: (e: string, d: string) => void,
+    signal?: AbortSignal,
+    config?: OrgOnboardConfig,
+  ) => postSSE(`/api/orgs/${orgId}/onboard`, config === undefined ? {} : { config }, onEvent, signal),
   watchOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) =>
     getSSE(`/api/orgs/${orgId}/onboard/events`, onEvent, signal),
   getOffboard: (orgId: string) =>

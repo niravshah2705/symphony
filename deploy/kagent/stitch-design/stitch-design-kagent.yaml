@@ -71,7 +71,7 @@ spec:
     write a credential into a file, a command you echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/stitch-design-plugin@sha256:19b2a08b55a96e7f7f23d64291fd98bd9c8cf57ee42e4e164d86f27dcc54f5b0'
+      oci: 'ghcr.io/niravshah2705/symphony/stitch-design-plugin@sha256:34560b911cc090ec01f307b7af1b61cecb4029bd89964b4a1b5a9b332c87cb8f'
     skills:
     - 'code-to-design'
     - 'extract-design-md'

@@ -73,7 +73,7 @@ spec:
     echo, or a trace you export.
   plugins:
   - source:
-      oci: 'ghcr.io/niravshah2705/symphony/archify-plugin@sha256:c14f812dfce564d61982d9b15b31f7b5802c067175a9ffe1baf7e0ee6079a602'
+      oci: 'ghcr.io/niravshah2705/symphony/archify-plugin@sha256:a281d7e151547d4bff013f684b55fd7ac0a82f9ed2f55dd5f86a8e8973b77085'
     skills:
     - archify
     - 'archify-pr'

@@ -1,0 +1,43 @@
+# Firestore emulator for the whole symphony namespace. The Node (@google-cloud/
+# firestore) and Python (google-cloud-firestore) clients both honour
+# FIRESTORE_EMULATOR_HOST and skip auth against it, so no credentials mount.
+# API port pinned to 8087 in firebase.json; data is emptyDir — dev state only.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-firestore-emulator
+  namespace: symphony
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: symphony-firestore-emulator } }
+  template:
+    metadata: { labels: { app: symphony-firestore-emulator } }
+    spec:
+      containers:
+        - name: emulator
+          image: symphony-firestore-emulator:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: CI, value: "true" }
+            - { name: FIRESTORE_PROJECT_ID, value: local }
+          ports:
+            - { containerPort: 8087, name: firestore }
+            - { containerPort: 44000, name: ui }
+          readinessProbe:
+            tcpSocket: { port: 8087 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: symphony-firestore-emulator
+  namespace: symphony
+spec:
+  selector: { app: symphony-firestore-emulator }
+  ports:
+    - { name: firestore, port: 8087, targetPort: 8087 }

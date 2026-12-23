@@ -1,0 +1,428 @@
+# All 12 platform services as ordinary Deployments. Two pods deliberately
+# mirror the Cloud Run multi-container (shared loopback) contract that the
+# code enforces:
+#   - gateway pod: the stream-token broker as a sidecar, because
+#     services/gateway/src/stream-token.js only accepts HTTPS or LOOPBACK http.
+#   - agent pod: the egress proxy as a sidecar on 127.0.0.1:4030, because
+#     EGRESS_PROXY_URL is a same-pod sidecar URL (packages/shared/src/config.js).
+# Secrets come from Secret/symphony-dev-tokens (minted by s09b-platform.sh).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-gateway
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-gateway } }
+  template:
+    metadata: { labels: { app: symphony-gateway } }
+    spec:
+      containers:
+        - name: gateway
+          image: symphony-gateway:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PORT, value: "8080" }
+            - { name: STREAM_TOKEN_SERVICE_URL, value: "http://127.0.0.1:4031" }
+            # Public Firebase web config for project adlc-9e72f (same values the
+            # production /api/auth/config serves — not secrets). With these in
+            # place, flip the login view on/off with:
+            #   kubectl -n symphony set env deploy/symphony-gateway AUTH_MODE=firebase
+            #   kubectl -n symphony set env deploy/symphony-gateway AUTH_MODE=disabled
+            - { name: FIREBASE_PROJECT_ID, value: adlc-9e72f }
+            - { name: FIREBASE_API_KEY, value: AIzaSyBBofGcIZP_JzcCHmuhAkoa_sMpdTWj5_8 }
+            - { name: FIREBASE_AUTH_DOMAIN, value: adlc-9e72f.firebaseapp.com }
+            - { name: FIREBASE_CUSTOM_DOMAIN, value: platform.archagentix.com }
+            - { name: FIREBASE_GOOGLE_CLIENT_ID, value: "819642330335-mbth05n2h5mlv1bh7p94813itk4ht585.apps.googleusercontent.com" }
+            # Dev profile: every signed-in identity gets the admin role (authz.js
+            # resolveRole fallback) so the settings:write-gated Fleet surface opens
+            # without minting Firebase custom claims. Prod keys this off
+            # AUTH_ADMIN_EMAILS instead.
+            - { name: AUTH_DEFAULT_ROLE, value: admin }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: "1", memory: 768Mi }
+        - name: stream-token-broker
+          image: symphony-proxy:local
+          imagePullPolicy: IfNotPresent
+          command: ["node", "services/proxy/src/stream-token-server.js"]
+          env:
+            - { name: PORT, value: "4031" }
+            # 0.0.0.0 only so the kubelet readiness probe (pod IP) passes; the
+            # gateway still dials it over the shared loopback (Cloud Run pattern).
+            - { name: STREAM_TOKEN_BIND_HOST, value: "0.0.0.0" }
+            - name: STREAM_TOKEN_SECRET
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: STREAM_TOKEN_SECRET } }
+          ports: [{ containerPort: 4031 }]
+          # The broker must not inherit the store env; give it only what it reads.
+          readinessProbe:
+            httpGet: { path: /healthz, port: 4031 }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-agent
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-agent } }
+  template:
+    metadata: { labels: { app: symphony-agent } }
+    spec:
+      containers:
+        - name: agent
+          image: symphony-orchestrator:local
+          imagePullPolicy: IfNotPresent
+          command: ["node", "services/orchestrator/src/agent-server.js"]
+          env:
+            - { name: AGENT_SERVICE_PORT, value: "8080" }
+            - { name: EGRESS_PROXY_URL, value: "http://127.0.0.1:4030" }
+            - { name: DEMO_GITHUB_REPO, value: "" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: "2", memory: 1536Mi }
+        - name: egress-proxy
+          image: symphony-proxy:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PROXY_PORT, value: "4030" }
+            - { name: PROXY_CAPABILITIES, value: egress }
+            # 0.0.0.0 = the Cloud Run bind value, needed only so the kubelet can
+            # probe via the pod IP; the agent still uses 127.0.0.1:4030.
+            - { name: PROXY_BIND_HOST, value: "0.0.0.0" }
+            # PROXY_ORG_ID deliberately unset: the shared-stack form resolves
+            # platform-managed keys via /internal/s2s/managed-secrets (settings
+            # MANAGED_ENV). Per-org customer keys would need the real org UUID
+            # here — see the s09b script footer.
+            - name: ORG_INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: ORG_INTERNAL_API_TOKEN } }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 4030 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 4030 }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-orchestrator
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-orchestrator } }
+  template:
+    metadata: { labels: { app: symphony-orchestrator } }
+    spec:
+      containers:
+        - name: orchestrator
+          image: symphony-orchestrator:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: ORCHESTRATOR_SERVICE_PORT, value: "8080" }
+            - { name: PIPELINE_ORCHESTRATOR_ENABLED, value: "true" }
+            - { name: MESSAGING_MODE, value: direct }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: "1", memory: 768Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-provisioner
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-provisioner } }
+  template:
+    metadata: { labels: { app: symphony-provisioner } }
+    spec:
+      serviceAccountName: symphony-provisioner
+      containers:
+        - name: provisioner
+          image: symphony-provisioner:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PORT, value: "8080" }
+            - { name: PROVISIONING_ENABLED, value: "false" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-org
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-org } }
+  template:
+    metadata: { labels: { app: symphony-org } }
+    spec:
+      containers:
+        - name: org
+          image: symphony-org:local
+          imagePullPolicy: IfNotPresent
+          # The org service is Firestore-backed now (app/core/database.py Uow over
+          # Firestore); the alembic/postgres boot line in its docker-compose is
+          # legacy. Default CMD: uvicorn app.main:app --port 8000.
+          env:
+            - { name: APP_ENV, value: local }
+            # Accept the Firebase ID token the gateway forwards as
+            # X-Forwarded-Authorization (middleware/auth.py:98) — without this the
+            # org refuses every bearer and /api/org/me/* 401s in AUTH_MODE=firebase.
+            - { name: IDP_ENABLED, value: "true" }
+            - { name: IDP_FIREBASE_PROJECT, value: adlc-9e72f }
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: JWT_SECRET } }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8000 }]
+          readinessProbe:
+            httpGet: { path: /api/v1/health, port: 8000 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-settings
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-settings } }
+  template:
+    metadata: { labels: { app: symphony-settings } }
+    spec:
+      containers:
+        - name: settings
+          image: symphony-settings:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: APP_ENV, value: local }
+            - { name: FIRESTORE_NAMESPACE, value: settings_service }
+            # Same Firebase bearer trust as the org service (signed-in Settings
+            # pages call /api/settings/* through the gateway).
+            - { name: IDP_ENABLED, value: "true" }
+            - { name: IDP_FIREBASE_PROJECT, value: adlc-9e72f }
+            - { name: ORG_URL, value: "http://symphony-org:8000" }
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: JWT_SECRET } }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+            - name: ORG_INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: ORG_INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+            # Platform-managed provider keys (services/settings MANAGED_ENV),
+            # sourced from the root .env by s09b-platform.sh. Optional: the
+            # service boots without it and each key fails closed on use.
+            - secretRef: { name: symphony-managed-keys, optional: true }
+          ports: [{ containerPort: 8000 }]
+          readinessProbe:
+            httpGet: { path: /api/v1/health, port: 8000 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-admin
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-admin } }
+  template:
+    metadata: { labels: { app: symphony-admin } }
+    spec:
+      containers:
+        - name: admin
+          image: symphony-admin:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: ADMIN_SERVICE_PORT, value: "8080" }
+            - { name: ADMIN_ALLOWED_EMAILS, value: "dev@archagentix.local" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-billing
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-billing } }
+  template:
+    metadata: { labels: { app: symphony-billing } }
+    spec:
+      containers:
+        - name: billing
+          image: symphony-billing:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: BILLING_SERVICE_PORT, value: "8080" }
+            # Flexprice legs stay off unless FLEXPRICE_ENABLED=true is set with
+            # the in-cluster provisioned keys (scripts/flexprice-provision.js).
+            - { name: FLEXPRICE_ENABLED, value: "false" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-email
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-email } }
+  template:
+    metadata: { labels: { app: symphony-email } }
+    spec:
+      containers:
+        - name: email
+          image: symphony-email:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: EMAIL_SERVICE_PORT, value: "8080" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-identity
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-identity } }
+  template:
+    metadata: { labels: { app: symphony-identity } }
+    spec:
+      containers:
+        - name: identity
+          image: symphony-identity:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: IDENTITY_SERVICE_PORT, value: "8080" }
+            - name: INTERNAL_API_TOKEN
+              valueFrom: { secretKeyRef: { name: symphony-dev-tokens, key: INTERNAL_API_TOKEN } }
+          envFrom:
+            - configMapRef: { name: symphony-common }
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-clm-inference
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-clm-inference } }
+  template:
+    metadata: { labels: { app: symphony-clm-inference } }
+    spec:
+      containers:
+        - name: clm
+          image: symphony-clm-inference:local
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 25m, memory: 128Mi }
+            limits: { cpu: "1", memory: 1Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: symphony-sites
+  namespace: symphony
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: symphony-sites } }
+  template:
+    metadata: { labels: { app: symphony-sites } }
+    spec:
+      containers:
+        - name: sites
+          image: symphony-sites:local
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 80 }]
+          readinessProbe:
+            httpGet: { path: /, port: 80 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }

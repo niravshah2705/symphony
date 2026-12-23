@@ -50,6 +50,7 @@ export const workflowStep: StepExecutor = async (ctx) => {
     naming,
     projectId,
     catalog,
+    overrides: ctx.config,
     cfg: {
       snapshotRoot: config.snapshotRoot,
       litellmUrl: config.litellmUrl,

@@ -22,6 +22,71 @@ export interface SharedTenantStatus {
   owner: string;
 }
 
+// Mirrors OrgOnboardConfig in packages/shared/src/index.ts (the fleet-local shared
+// workspace package). Everything is optional: an absent field means "render today's
+// document", and the whole config {} is byte-identical to the pre-feature tenant values.
+export type EgressProfile = 'default' | 'restricted';
+
+export interface OrgOnboardConfig {
+  agentIds?: string[];
+  pluginIds?: string[];
+  egressProfile?: EgressProfile;
+  modelConfigId?: string;
+  systemMessage?: string;
+  /** UI-only: preset id the textarea was filled from, '' for custom. */
+  systemMessagePreset?: string;
+  /** UI-only: BYOK intent; the keys travel the secure-credential flow. */
+  byokProviders?: string[];
+}
+
+/** One row of GET /onboard/catalog: a harness×model pair from the org's selection. */
+export interface OnboardHarness {
+  id: string;
+  label: string;
+  model: string;
+  runtime: string;
+  experimental: boolean;
+  surfaces: string | null;
+  hitl: string | null;
+  byokProviders: string[];
+}
+
+export interface OnboardCatalog {
+  harnesses: OnboardHarness[];
+  plugins: { id: string; label: string; note: string }[];
+  egressProfiles: { id: EgressProfile; label: string; note: string }[];
+  modelConfigs: { id: string; label: string; note: string }[];
+  systemPresets: { id: string; label: string; text: string }[];
+  saved: OrgOnboardConfig;
+}
+
+// --- create-time harness setup (runtime × model × features → derived row) ---
+
+export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+
+export interface HarnessSetupAnswer {
+  runtime: string;
+  model: string;
+  features: HarnessFeature[];
+}
+
+/** One catalog row from GET /api/onboard/create-options. */
+export interface CreateOptionRow {
+  id: string;
+  label: string;
+  model: string;
+  runtime: string;
+  experimental: boolean;
+  surfaces: string | null;
+  hitl: string | null;
+  decisionHook: boolean;
+}
+
+export interface CreateOptions {
+  rows: CreateOptionRow[];
+  features: { id: HarnessFeature; label: string; note: string }[];
+}
+
 export interface OrgRow {
   id: string;
   /** The uuid id. It differs only for orgs created before uuid slugs, whose names the
@@ -33,6 +98,7 @@ export interface OrgRow {
   /** The create-time agent selection: a restriction on the catalog, so an empty list
    *  means every row the cluster offers — including rows added after this org was made. */
   agent_ids: string[];
+  onboard_config: OrgOnboardConfig;
 }
 
 export interface Org extends OrgRow {
