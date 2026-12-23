@@ -269,6 +269,15 @@ export const config = {
   // TOKEN_EXPIRE and the turn aborts.
   qoderPatSecretKey: opt('QODER_PAT_SECRET_KEY', 'QODER_PAT'),
   qoderRefreshSecretKey: opt('QODER_REFRESH_SECRET_KEY', 'QODER_REFRESH_TOKEN'),
+  // The platform-wide PAT a tenant falls back to when its own Secret carries none, in the
+  // namespace the OpenRouter management key already uses (platformSecretNamespace). ONE home
+  // for it: the fallback is read at mint time and never copied into a tenant Secret, which
+  // only ever holds the derived `jt-...` — so revoking this Secret ends every fallback mint
+  // at once, while an org that seeded its own PAT keeps its spend on its own account. An
+  // absent Secret restores the earlier behavior exactly: a tenant with no PAT stays
+  // `skipped: no_pat` rather than failing the run.
+  qoderDefaultPatSecretName: opt('QODER_DEFAULT_PAT_SECRET_NAME', 'fleet-platform-qoder'),
+  qoderDefaultPatSecretKey: opt('QODER_DEFAULT_PAT_SECRET_KEY', 'QODER_PAT'),
   // Where the exchange lives, and the origins that carry a `Bearer jt-...`: the API
   // host (userinfo) plus the control host (region/endpoint election, metrics).
   qoderAuthBaseUrl: opt('QODER_AUTH_BASE_URL', 'https://openapi.qoder.sh'),
