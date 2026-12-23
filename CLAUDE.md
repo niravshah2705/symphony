@@ -97,7 +97,11 @@ code, Tempo, Loki, optional agentevals judge) on a dedicated tainted pool. **Met
 are the shared contract — never invent one in a panel or a rule.**
 [`docs/OBSERVABILITY_LOCAL_TO_GKE.md`](./docs/OBSERVABILITY_LOCAL_TO_GKE.md) is the parity
 map and open-gap list; [`docs/SUBSTRATE_METRICS.md`](./docs/SUBSTRATE_METRICS.md) §4 is the
-pushed-vs-scraped label rule (`exported_job` versus `service_name`).
+pushed-vs-scraped label rule (`exported_job` versus `service_name`). Per-turn **context**
+telemetry is a third shape of the same rule: one writer-owned key set
+(`packages/shared/src/agent/context-keys.js`) shared by the harness that writes it and the BFF
+that reads it, and `null` never rendered as `0` —
+[`docs/CONTEXT_INSPECTOR.md`](./docs/CONTEXT_INSPECTOR.md).
 
 ## 3. Egress isolation — hard invariants
 
