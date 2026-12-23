@@ -61,6 +61,8 @@ export function Workspace({
           activeThreadId={ws.threadId}
           onResume={ws.resume}
           onNewChat={ws.newChat}
+          contextOpen={ws.contextOpen}
+          onToggleContext={ws.toggleContext}
         />
         <div className="flex-1 min-w-0 min-h-0">
           <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>
@@ -106,6 +108,8 @@ export function Workspace({
             activeThreadId={ws.threadId}
             onResume={ws.resume}
             onNewChat={ws.newChat}
+            contextOpen={ws.contextOpen}
+            onToggleContext={ws.toggleContext}
           />
           <div className="flex-1 min-w-0 min-h-0">
             <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>

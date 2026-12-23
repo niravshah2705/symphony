@@ -19,6 +19,7 @@ import { A2uiSurfaces } from './A2uiSurfaces';
 import { InterruptCard, approvalRequest, askRequest, type Answer } from './InterruptCard';
 import { useCustomEvents } from './useCustomEvents';
 import { Composer } from '../composer/Composer';
+import { ContextPanel } from '../context/ContextPanel';
 import { QueueStrip } from '../composer/QueueStrip';
 import { useAllowQueue, usePromptQueue } from '../composer/usePromptQueue';
 
@@ -345,43 +346,60 @@ function ChatSurface() {
     ) : null);
 
   return (
-    <div className="h-full min-h-0 flex flex-col">
-      <MessageList
-        messages={agent.messages}
-        running={running}
-        store={store}
-        seeding={(seeding || !isReady) && !runtimeDown}
-        errorText={errorText || (runtimeDown ? 'The agent runtime is not responding. Check the control plane, then reload this page.' : '')}
-        agentLabel={modelOption?.label ?? ws.model}
-        queue={<QueueStrip running={running} startedAt={runStartedAt} queued={queue} />}
-        interrupts={interruptSlot}
-        a2ui={
-          <A2uiSurfaces
-            store={store}
-            onAction={submit}
-            onAnswered={(toolCallId) => setAnsweredSurfaces((prev) => (prev[toolCallId] ? prev : { ...prev, [toolCallId]: true }))}
+    // The transcript column and the Context Inspector share this box, and the rail is an overlay below
+    // lg rather than a fixed sheet: inside the platform shell the mount sits in a shadow root, where
+    // `position: fixed` escapes the box it was asked to stay in and covers the host's own chrome.
+    <div className="relative h-full min-h-0 flex">
+      <div className="flex-1 min-w-0 h-full min-h-0 flex flex-col">
+        <MessageList
+          messages={agent.messages}
+          running={running}
+          store={store}
+          seeding={(seeding || !isReady) && !runtimeDown}
+          errorText={errorText || (runtimeDown ? 'The agent runtime is not responding. Check the control plane, then reload this page.' : '')}
+          agentLabel={modelOption?.label ?? ws.model}
+          queue={<QueueStrip running={running} startedAt={runStartedAt} queued={queue} />}
+          interrupts={interruptSlot}
+          a2ui={
+            <A2uiSurfaces
+              store={store}
+              onAction={submit}
+              onAnswered={(toolCallId) => setAnsweredSurfaces((prev) => (prev[toolCallId] ? prev : { ...prev, [toolCallId]: true }))}
+            />
+          }
+          surfaceOpen={openSurface}
+        />
+        <Composer
+          disabled={!isReady || seeding}
+          running={running}
+          blocked={ws.readyState.state === 'blocked'}
+          blockedDetail={ws.readyState.detail}
+          capabilities={ws.capabilities}
+          allowQueue={allowQueue}
+          onToggleAllowQueue={toggleAllowQueue}
+          model={modelOption?.label ?? ws.model}
+          contextWindow={modelOption?.contextWindow}
+          usage={store.lastRun}
+          forkSeed={ws.forkSeed}
+          runtimeUrl={copilotRuntimeUrl(ws.org.id, ws.projectId)}
+          transcriptionEnabled={copilotkit.audioFileTranscriptionEnabled}
+          onSend={submit}
+          onQueue={enqueue}
+          onStop={() => copilotkit.stopAgent({ agent })}
+        />
+      </div>
+      {ws.contextOpen ? (
+        <div className="absolute inset-y-0 right-0 z-20 w-[min(360px,90%)] lg:static lg:w-[var(--container-inspector)] lg:shrink-0">
+          <ContextPanel
+            orgId={ws.org.id}
+            projectId={ws.projectId}
+            threadId={ws.threadId}
+            started={ws.started}
+            running={running}
+            onClose={ws.toggleContext}
           />
-        }
-        surfaceOpen={openSurface}
-      />
-      <Composer
-        disabled={!isReady || seeding}
-        running={running}
-        blocked={ws.readyState.state === 'blocked'}
-        blockedDetail={ws.readyState.detail}
-        capabilities={ws.capabilities}
-        allowQueue={allowQueue}
-        onToggleAllowQueue={toggleAllowQueue}
-        model={modelOption?.label ?? ws.model}
-        contextWindow={modelOption?.contextWindow}
-        usage={store.lastRun}
-        forkSeed={ws.forkSeed}
-        runtimeUrl={copilotRuntimeUrl(ws.org.id, ws.projectId)}
-        transcriptionEnabled={copilotkit.audioFileTranscriptionEnabled}
-        onSend={submit}
-        onQueue={enqueue}
-        onStop={() => copilotkit.stopAgent({ agent })}
-      />
+        </div>
+      ) : null}
     </div>
   );
 }

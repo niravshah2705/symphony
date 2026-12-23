@@ -71,6 +71,11 @@ export function useWorkspace(org: Org, userId: string | null) {
   const [forkSeed, setForkSeed] = useState<string | undefined>();
   const [capabilities, setCapabilities] = useState<WorkspaceCapabilities | null>(null);
   const [error, setError] = useState('');
+  // The Context Inspector rail. Not remembered across loads on purpose: it is a reading tool you open
+  // against a conversation you are already in, and a rail that reappears for someone who closed it
+  // takes width off the transcript on every reload until they find the control that turns it off.
+  const [contextOpen, setContextOpen] = useState(false);
+  const toggleContext = useCallback(() => setContextOpen((open) => !open), []);
 
   useEffect(() => {
     api
@@ -215,6 +220,8 @@ export function useWorkspace(org: Org, userId: string | null) {
     error,
     ready,
     readyState,
+    contextOpen,
+    toggleContext,
     newChat,
     fork,
     switchBranch,

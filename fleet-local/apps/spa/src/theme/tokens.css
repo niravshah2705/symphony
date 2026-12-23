@@ -102,6 +102,26 @@
   --c-code-bg: #f1f0fa;
   --c-code-ink: #2b2f3d;
 
+  /* Context Inspector categories. Hues, not a ramp: `Files` is not "more" than `Skills`, and eleven
+     categories in a 360px rail cannot be one gradient and stay distinguishable. Each is re-derived
+     per mode the way the status colours are — hue held, lightness and chroma moved — and every one is
+     drawn as a tint with --c-on-surface ink over it, because a 12px label on the full hue measures
+     under 3:1. The identity of a tile is its words in the table beside it, never the hue alone. */
+  --c-ctx-code-mode: #1e5eff;
+  --c-ctx-thinking: #7c3aed;
+  --c-ctx-files: #0f766e;
+  --c-ctx-messages: #15803d;
+  --c-ctx-tool-catalog: #a16207;
+  --c-ctx-skills: #c2410c;
+  --c-ctx-system: #475569;
+  --c-ctx-agents-md: #8a5a2b;
+  --c-ctx-mcp: #0e7490;
+  --c-ctx-unattributed: #6b6e82;
+  /* The colour of "we do not know": a category the writer added that this mirror has not caught up
+     with, and an unmeasured turn in the bar chart. Never a new hue, or an unknown reads as a fact. */
+  --c-ctx-neutral: #6b6e82;
+  --c-ctx-remainder: #c3c5d9;
+
   /* The keycap edge under a control, and the scrim behind the mobile drawer. */
   --c-edge-below: #b9c0d8;
   --c-scrim: rgb(25 27 36 / 0.42);
@@ -171,6 +191,21 @@
   --c-code-bg: #0c0e17;
   --c-code-ink: #c9cddb;
 
+  /* Same hues as light, lifted and desaturated: the light-mode set sits at 3.4:1 against the dark
+     paper, which is fine for a tint's edge and not fine for anything read as text. */
+  --c-ctx-code-mode: #89a8ff;
+  --c-ctx-thinking: #b9a3ff;
+  --c-ctx-files: #6fd0c3;
+  --c-ctx-messages: #74d68f;
+  --c-ctx-tool-catalog: #e0b25c;
+  --c-ctx-skills: #ffb59c;
+  --c-ctx-system: #a8b0c8;
+  --c-ctx-agents-md: #d9b48a;
+  --c-ctx-mcp: #7cc9ea;
+  --c-ctx-unattributed: #8d90a2;
+  --c-ctx-neutral: #8d90a2;
+  --c-ctx-remainder: #434656;
+
   --c-edge-below: #3d4050;
   --c-scrim: rgb(0 0 0 / 0.6);
 
@@ -233,6 +268,23 @@
   --color-code: var(--c-code-bg);
   --color-on-code: var(--c-code-ink);
   --color-scrim: var(--c-scrim);
+
+  /* Mapped, then read as `var(--color-ctx-…)` from an inline SVG style rather than through a class:
+     a Tailwind utility has to appear literally in a source file to be generated, and a tile's colour
+     is chosen from a payload string at render time. This block is what makes the per-mode flip above
+     reach the chart at all. */
+  --color-ctx-code-mode: var(--c-ctx-code-mode);
+  --color-ctx-thinking: var(--c-ctx-thinking);
+  --color-ctx-files: var(--c-ctx-files);
+  --color-ctx-messages: var(--c-ctx-messages);
+  --color-ctx-tool-catalog: var(--c-ctx-tool-catalog);
+  --color-ctx-skills: var(--c-ctx-skills);
+  --color-ctx-system: var(--c-ctx-system);
+  --color-ctx-agents-md: var(--c-ctx-agents-md);
+  --color-ctx-mcp: var(--c-ctx-mcp);
+  --color-ctx-unattributed: var(--c-ctx-unattributed);
+  --color-ctx-neutral: var(--c-ctx-neutral);
+  --color-ctx-remainder: var(--c-ctx-remainder);
 
   --font-display: "Space Grotesk", sans-serif;
   --font-headline: "Space Grotesk", sans-serif;
@@ -305,6 +357,9 @@
   --container-pane: 1120px;
   --container-reading: 68ch;
   --container-rail: 248px;
+  /* The Context Inspector: wide enough for the treemap's smallest legible tile and a
+     four-column table, narrow enough that the transcript keeps the measure. */
+  --container-inspector: 360px;
 
   --shadow-keycap: var(--c-shadow-keycap);
   --shadow-panel: var(--c-shadow-panel);
