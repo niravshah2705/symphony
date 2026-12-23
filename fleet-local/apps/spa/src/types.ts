@@ -60,6 +60,33 @@ export interface OnboardCatalog {
   saved: OrgOnboardConfig;
 }
 
+// --- create-time harness setup (runtime × model × features → derived row) ---
+
+export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+
+export interface HarnessSetupAnswer {
+  runtime: string;
+  model: string;
+  features: HarnessFeature[];
+}
+
+/** One catalog row from GET /api/onboard/create-options. */
+export interface CreateOptionRow {
+  id: string;
+  label: string;
+  model: string;
+  runtime: string;
+  experimental: boolean;
+  surfaces: string | null;
+  hitl: string | null;
+  decisionHook: boolean;
+}
+
+export interface CreateOptions {
+  rows: CreateOptionRow[];
+  features: { id: HarnessFeature; label: string; note: string }[];
+}
+
 export interface OrgRow {
   id: string;
   /** The uuid id. It differs only for orgs created before uuid slugs, whose names the

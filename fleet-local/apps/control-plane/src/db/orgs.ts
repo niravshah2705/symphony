@@ -53,6 +53,7 @@ export async function createOrg(
   name: string,
   dedicatedPool = false,
   agentIds: readonly string[] = [],
+  onboardConfig: OrgOnboardConfig = {},
 ): Promise<OrgRow> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const id = randomUUID();
@@ -60,10 +61,12 @@ export async function createOrg(
     // The two casts are load-bearing, not decoration: `id` is uuid and `slug` is text, and
     // Postgres deduces ONE type per numbered parameter — `$1, $1` fails with
     // "inconsistent types deduced for parameter $1" before a row is ever written.
+    // `onboard_config` rides the same INSERT so a create-with-setup cannot leave a row
+    // with restriction ids and no config (or vice versa) if the second write is lost.
     const row = await one<OrgRow>(
-      `INSERT INTO orgs (id, slug, name, dedicated_pool, agent_ids) VALUES ($1::uuid, $1::text, $2, $3, $4::text[])
+      `INSERT INTO orgs (id, slug, name, dedicated_pool, agent_ids, onboard_config) VALUES ($1::uuid, $1::text, $2, $3, $4::text[], $5::jsonb)
        RETURNING ${COLS}`,
-      [id, name, dedicatedPool, agentIds],
+      [id, name, dedicatedPool, agentIds, JSON.stringify(onboardConfig)],
     );
     if (row) return row;
   }
