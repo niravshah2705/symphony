@@ -529,6 +529,9 @@ async function executeTestingStage(command, dependencies = {}) {
       // preference snapshot. Fresh store settings are used only to resolve the
       // live model/credential descriptor above.
       settings: agent.prefs,
+      // No userId on a stage run either: `command` is a durable pipeline record and the
+      // start request never recorded who asked, so the tester trace is attributable to a
+      // tenant and a work item only. Same gap as the planner (see agent/plan.js).
       attribution: {
         orgId: command.organizationId,
         projectId: command.projectId,

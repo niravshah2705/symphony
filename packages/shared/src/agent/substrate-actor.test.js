@@ -590,3 +590,92 @@ test('substrate-actor: the real verifier rejects a well-signed token from anothe
     assert.equal((await res.json()).error, 'issuer_mismatch');
   } finally { server.close(); }
 });
+
+// Phase A — the attribution spine across the actor boundary. An actor re-enters the
+// dispatcher from this body alone, so what the body does not carry is a trace with no
+// user, no session and no org tag on the run that actually spent the tokens.
+test('substrate-actor: attribution rides the body and reaches the dispatcher', async () => {
+  let seen = null;
+  const router = createSubstrateActorRouter({
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
+    runner: async (options) => { seen = options; return { finalText: 'ok', messages: [] }; },
+    jwks: jwksUnused,
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'plan',
+        organizationId: 'org:acme',
+        projectId: 'proj_1',
+        projectName: 'OTA Portal',
+        workflow: 'planning',
+        runtime: 'deepagent',
+        runId: 'run-7',
+        runContext: {
+          userId: 'user_9', orgId: 'org:acme', projectId: 'proj_1', projectName: 'OTA Portal',
+          agent: 'planning', harness: 'DeepAgent', runtime: 'deepagent', runId: 'run-7', sessionId: 'conv_b9e4',
+        },
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(seen.runContext.userId, 'user_9');
+    assert.equal(seen.runContext.sessionId, 'conv_b9e4', 'the conversation survives the process boundary');
+    assert.equal(seen.runContext.orgId, 'org:acme');
+    assert.equal(seen.runContext.projectName, 'OTA Portal');
+    assert.equal(seen.ctx.userId, 'user_9');
+  } finally { server.close(); }
+});
+
+test('substrate-actor: an un-upgraded caller still runs, and still gets an org on its trace', async () => {
+  // An old actor image sends no runContext. The run must not break — but a body that
+  // named this actor's own organization is enough to keep the trace tenant-findable.
+  let seen = null;
+  const router = createSubstrateActorRouter({
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
+    runner: async (options) => { seen = options; return { finalText: 'ok', messages: [] }; },
+    jwks: jwksUnused,
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'plan', organizationId: 'org:acme', projectId: 'proj_1', runId: 'run-7' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(seen.runContext.orgId, 'org:acme');
+    assert.equal(seen.runContext.projectId, 'proj_1');
+    assert.equal(seen.runContext.runId, 'run-7');
+    assert.equal(seen.runContext.sessionId, 'run-7', 'with no conversation, the run is the session');
+    assert.equal(seen.runContext.userId, '', 'unknown stays unknown rather than being guessed');
+  } finally { server.close(); }
+});
+
+test('substrate-actor: a body cannot invent an org the actor does not serve', async () => {
+  // The tenancy gate predates runContext and must still hold against a body that
+  // carries attribution claiming another tenant.
+  let ran = false;
+  const router = createSubstrateActorRouter({
+    verify: async () => ({ valid: true, claims: { sub: 'actor/tenant-a/a1' } }),
+    runner: async () => { ran = true; return { finalText: 'no', messages: [] }; },
+    jwks: jwksUnused,
+    resolveAtespace: atespaceResolverFor('tenant-a'),
+  });
+  const { server, url } = await startApp(router);
+  try {
+    const res = await fetch(`${url}/internal/plan/run`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'plan',
+        organizationId: 'org:victim',
+        runContext: { orgId: 'org:victim', userId: 'someone-else' },
+      }),
+    });
+    assert.equal(res.status, 404);
+    assert.equal(ran, false);
+  } finally { server.close(); }
+});

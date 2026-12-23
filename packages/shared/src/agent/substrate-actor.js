@@ -24,6 +24,7 @@
 
 const express = require('express');
 const { executeAgentRuntime } = require('./runtimes');
+const runContext = require('./run-context');
 const { verifyActorJwt, parseActorSubject } = require('./substrate-runner');
 const { resolveSubstrateAtespace } = require('./substrate');
 const { runWithRemoteTraceparent } = require('./langfuse');
@@ -129,6 +130,26 @@ function createSubstrateActorRouter({
     // and an actor that starts its own trace makes every run look like two.
     const traceparent = cleanTraceparent(req.headers.traceparent);
 
+    // Attribution is the other half of that sentence, and it can only come from the
+    // body: this process has no settings store and no request-context middleware. A
+    // dispatcher that ignored it stamped the run with `userId: null` and no `org:` tag,
+    // so the trace of the workload that actually spent the tokens was unfindable from
+    // the tenant it was spent for. fromWire() bounds and whitelists what arrives.
+    const wireContext = runContext.fromWire(body.runContext);
+    // The org is the tenant boundary this route has already checked against the actor's
+    // own atespace, so it is taken from the verified claim chain rather than the free-
+    // form context: a body that named another tenant was refused above.
+    const runContextForRun = runContext.mergeRunContext(wireContext, runContext.buildRunContext({
+      organizationId: body.organizationId,
+      projectId: body.projectId,
+      projectName: body.projectName,
+      userId: body.userId,
+      workflow: body.workflow,
+      runtime: body.runtime || body.agentRuntime,
+      taskId: body.taskId,
+      runId: body.runId,
+    }));
+
     // Never route through dispatchPlanning here — that would send the request
     // back out to substrate and loop. Run the harness directly.
     async function execute() {
@@ -145,10 +166,14 @@ function createSubstrateActorRouter({
           projectName: body.projectName,
           settings: body.settings || {},
           invokeConfig: { runId: body.runId, actorVerified: true, actorSub: check.claims && check.claims.sub },
+          // The spine, so the actor-side trace carries the same dimensions the caller
+          // would have stamped had the run stayed in-process.
+          runContext: runContextForRun,
           ctx: {
             organizationId: body.organizationId,
             projectId: body.projectId,
             projectName: body.projectName,
+            userId: runContextForRun.userId || undefined,
             stage: body.stage || 'planning',
           },
         });

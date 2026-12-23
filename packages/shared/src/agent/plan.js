@@ -425,6 +425,10 @@ async function generatePlan({ project, assumedRole, config, llm, keys, onStep, s
       runtime: planningHarness,
       workflowPattern: keys.workflowPattern || 'sequential',
       // Billing attribution for first-party usage metering (see billing/usage.js).
+      // No userId: a planner run is started by a scheduler or an enrichment request and
+      // nothing on `settings`/`project`/`assumedRole` names a person, so the trace says
+      // nothing about one. The Context Inspector renders that as "not collected" — the
+      // pipeline start contract carrying a requester is the change that fills it.
       attribution: {
         orgId: settings.orgId || null,
         projectId: project.id || null,

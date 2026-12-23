@@ -9,6 +9,7 @@
 
 const registry = require('./registry');
 const langfuse = require('../langfuse');
+const { buildRunContext, mergeRunContext, runContextMetadata, runContextTags } = require('../run-context');
 const {
   AgentRuntimeError,
   normalizeWorkflowPattern,
@@ -131,9 +132,27 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
     const invokeConfig = options.invokeConfig || {};
     const harness = runtimeRegistry.harnessLabel(runtime);
     const modelName = (options.llm && options.llm.model) || '';
-    const attribution = options.attribution || {};
+    // One shape for who this run belongs to, resolved from every source the caller had
+    // (see run-context.js). A substrate actor reaches this file with only what the
+    // dispatch body carried, so the dimensions have to be built here rather than
+    // assumed from the pod that started the run.
+    const runContext = mergeRunContext(
+      options.runContext,
+      buildRunContext({
+        attribution: options.attribution,
+        invokeConfig,
+        ctx: options.ctx,
+        body: options.actorBody,
+        workflow: options.workflow,
+        harness,
+        runtime,
+        conversationId: options.conversationId,
+      }),
+    );
+    const attribution = options.attribution || runContext;
     const metadata = {
       ...(invokeConfig.metadata || {}),
+      ...runContextMetadata(runContext),
       agent_runtime: runtime,
       harness,
       ...(requestedRuntime !== runtime
@@ -151,13 +170,14 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
       ...new Set([
         ...(invokeConfig.tags || []),
         ...(options.tags || []),
+        ...runContextTags(runContext),
         `runtime:${runtime}`,
         `harness:${harness}`,
         `pattern:${workflowPattern}`,
         ...(modelName ? [`model:${modelName}`] : []),
         // One shared Langfuse project: tenancy is a dimension, not a partition.
-        ...(attribution.orgId ? [`org:${attribution.orgId}`] : []),
-        ...(attribution.projectId ? [`project:${attribution.projectId}`] : []),
+        ...(runContext.orgId ? [`org:${runContext.orgId}`] : []),
+        ...(runContext.projectId ? [`project:${runContext.projectId}`] : []),
       ]),
     ];
     let traceId = null;
@@ -169,12 +189,11 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
         input: String(prompt).slice(0, 20_000),
         metadata,
         tags,
-        userId: attribution.userId || null,
-        // The caller-supplied run session groups every observation of one planner
-        // or coder job; the harness's own conversation id rides in the output.
-        sessionId: invokeConfig.metadata && invokeConfig.metadata.session_id
-          ? invokeConfig.metadata.session_id
-          : attribution.taskId || null,
+        userId: runContext.userId || null,
+        // The session is the conversation when one exists, else the run the caller
+        // grouped by, else the task — in that order, from run-context.js. `runId`
+        // rides separately so many runs can be read as one session (turn #1 … #13).
+        sessionId: runContext.sessionId || null,
         model: modelName,
         llm: options.llm,
         describe: traceDetail,

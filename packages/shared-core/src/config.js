@@ -379,6 +379,37 @@ const CONTEXT_BUDGET = Object.freeze({
 });
 
 /**
+ * Context-Inspector telemetry — the per-turn context split written onto traces
+ * (see the Context Inspector plan, Phases A/B). Opt-in and INERT by default, the
+ * same posture as `MEMORY.enabled` and `BILLING.sweepEnabled`: a deployment that
+ * has not asked for it produces byte-identical traces to before.
+ *
+ *   CONTEXT_TELEMETRY_ENABLED        master switch for the extra spans and the chat
+ *                                    path's root trace. Off is normal.
+ *   CONTEXT_TELEMETRY_MAX_TURN_SPANS ceiling on per-turn generations for one run.
+ *                                    This is NOT a cost knob any more: after the
+ *                                    self-hosted cutover the spans land on our own
+ *                                    ClickHouse disk, so a bound is a disk decision
+ *                                    (`docs/LANGFUSE_LOCAL_TO_GKE.md` §5). A run that
+ *                                    exceeds it reports `truncated: true` rather than
+ *                                    silently dropping the tail.
+ *   CONTEXT_TELEMETRY_ORG_ALLOWLIST  comma-separated org ids. Empty means every org;
+ *                                    a non-empty list enables one tenant at a time,
+ *                                    which is how this ships to a busy page without
+ *                                    becoming a fleet-wide write amplification.
+ */
+const CONTEXT_TELEMETRY = Object.freeze({
+  enabled: boolEnv(process.env, 'CONTEXT_TELEMETRY_ENABLED', false),
+  // A plain parse, not `toPositiveNumber`: that helper is declared further down the
+  // module and this object is evaluated at load, so referencing it is a TDZ throw.
+  maxTurnSpans: Math.max(1, Math.round(Number(process.env.CONTEXT_TELEMETRY_MAX_TURN_SPANS) || 24)),
+  orgAllowlist: String(process.env.CONTEXT_TELEMETRY_ORG_ALLOWLIST || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+});
+
+/**
  * Hugging Face hosted inference. The router exposes an OpenAI-compatible Chat
  * Completions API (`https://router.huggingface.co/v1/chat/completions`) that
  * fans out to serverless Inference Providers, authenticated with an HF access
@@ -1017,6 +1048,8 @@ const CONFIG = Object.freeze({
   OAUTH,
   CLAUDE,
   CONTEXT_BUDGET,
+  // Opt-in per-turn context split for the Context Inspector (off = unchanged traces).
+  CONTEXT_TELEMETRY,
   HUGGINGFACE,
   ANTIGRAVITY,
   QODER,
