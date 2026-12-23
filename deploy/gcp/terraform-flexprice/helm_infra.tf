@@ -144,11 +144,12 @@ resource "helm_release" "flexprice_infra" {
           name        = var.storage_class_name
           provisioner = "pd.csi.storage.gke.io"
           parameters = {
-            # pd-ssd, not pd-balanced: these are the databases every request
-            # waits on, and the probe timeouts the staged chart widened are
-            # measuring the same disk latency that a throughput-bursting
-            # balanced disk adds to them.
-            type = "pd-ssd"
+            # pd-standard, not pd-ssd: the cheapest capacity per GiB-month
+            # (~4x cheaper) for 5Gi/5Gi/1Gi metadata-scale stores. Standard is
+            # HDD-backed and its IOPS scale with volume size, so if a widened
+            # probe starts failing, the next step is pd-balanced — same swap
+            # (docs/GCP_PD_STANDARD_MIGRATION.md).
+            type = "pd-standard"
           }
         }
       }

@@ -85,9 +85,15 @@ locals {
 # the object (the database is hand-rolled), so there is exactly one owner and no
 # conflicting field manager.
 #
-# `pd-ssd`, not a regional class: on a zonal cluster in asia-south1-a a regional
+# `pd-standard`, not a regional class: on a zonal cluster in asia-south1-a a regional
 # PersistentDisk StorageClass is unavailable, which is the same deviation
-# ../terraform-flexprice/README.md records. ReclaimPolicy Retain + the keep
+# ../terraform-flexprice/README.md records. The type is `pd-standard`, not
+# `pd-ssd`: it is the cheapest capacity per GiB-month (~4x cheaper than SSD)
+# and the workloads this class backs — a metadata-scale Postgres and the
+# retention-bounded telemetry stores — can trade IOPS for price for now.
+# pd-standard is HDD-backed and its IOPS scale with volume size, so a slow
+# probe is the signal to move to `pd-balanced` (same migration procedure in
+# docs/GCP_PD_STANDARD_MIGRATION.md). ReclaimPolicy Retain + the keep
 # annotation on the claim are what make `terraform destroy` and `helm uninstall`
 # both incapable of deleting billing or spend data.
 # ---------------------------------------------------------------------------
@@ -113,7 +119,12 @@ resource "kubernetes_storage_class_v1" "fleet_retained" {
   allow_volume_expansion = true
 
   parameters = {
-    type = "pd-ssd"
+    # Kubernetes forbids updating a StorageClass's parameters, so editing this
+    # line replaces the class object; only claims provisioned AFTER the recreate
+    # get a pd-standard disk. Existing PVs keep their disk until migrated —
+    # docs/GCP_PD_STANDARD_MIGRATION.md is the procedure (and the move to
+    # pd-balanced if standard proves too slow).
+    type = "pd-standard"
   }
 
   # Expansion, not just provisioning: the claim is 20Gi on a store that now takes
@@ -211,7 +222,8 @@ resource "kubectl_manifest" "postgres_statefulset" {
           nodeSelector = local.litellm_placement.nodeSelector
           tolerations  = local.litellm_placement.tolerations
           # uid 999 is the postgres image's own `postgres` user, and fsGroup 999
-          # is what makes a freshly provisioned pd-ssd volume writable by it. The
+          # is what makes a freshly provisioned pd-standard volume writable by
+          # it. The
           # upstream entrypoint needs CHOWN on that volume, which is why
           # shared-stores enforces `baseline` rather than `restricted`
           # (namespaces.tf).

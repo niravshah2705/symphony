@@ -184,15 +184,22 @@ alternative is a namespace where the databases cannot start.
 ## Storage and the zonal reality
 
 `dataProtection.retainStorage=true` makes the chart create the
-`flexprice-retained` StorageClass (`pd.csi.storage.gke.io`, `pd-ssd`,
+`flexprice-retained` StorageClass (`pd.csi.storage.gke.io`, `pd-standard`,
 `Reclaim=Retain`, `WaitForFirstConsumer`) and claim it for every component
 through `flexprice.componentStorageClass`, with `helm.sh/resource-policy: keep` on
 the PVCs. Terraform deliberately does **not** also declare that class: one object
 with two owners is a conflicting field manager.
 
 The plan said "regional class"; on `asia-south1-a` a regional PD StorageClass is
-not available on a zonal cluster, so this is `pd-ssd` and that deviation is
-intentional. Sizes mirror the local shape (CH 5Gi, Kafka 5Gi, Redis 1Gi). The
+not available on a zonal cluster, so this is `pd-standard` and that deviation is
+intentional. The type is `pd-standard`, not `pd-ssd`: it is ~4x cheaper per
+GiB-month (HDD-backed, with IOPS scaling with volume size — acceptable for these
+metadata-scale claims for now: 5Gi ClickHouse, 5Gi Kafka, 1Gi Redis; move to
+`pd-balanced` with the same swap if they prove too slow). StorageClass `parameters` are immutable — a helm upgrade that changes
+them fails unless the class object is deleted first — and existing PVs keep their
+old disk until migrated; the procedure is
+[`docs/GCP_PD_STANDARD_MIGRATION.md`](../../../docs/GCP_PD_STANDARD_MIGRATION.md).
+Sizes mirror the local shape (CH 5Gi, Kafka 5Gi, Redis 1Gi). The
 Postgres claim is not in that list: the shared database's volume is
 `var.postgres_size` (20Gi, expand-only) on **that** root's own `fleet-retained`
 class, declared in `../terraform-litellm/stores.tf`. Two StorageClasses, because one

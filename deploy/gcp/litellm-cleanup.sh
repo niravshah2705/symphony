@@ -357,7 +357,7 @@ printf '  instances: %s\n' "$(gcloud compute instances list --project "$PROJECT"
 printf '  disks:     %s\n' "$(gcloud compute disks list --project "$PROJECT" --filter="zone=$ZONE" --format='value(name,sizeGb,type)' 2>/dev/null | tr '\n' ' ')"
 printf '  backup:    %s/%s/\n' "$BACKUP_BUCKET_URL" "$PREFIX"
 if [ "$MODE" != park ]; then
-  note "the Retain PD was kept on purpose: it is the shared billing + spend data, and about \$3/month for one 20Gi pd-ssd disk."
+  note "the Retain PD was kept on purpose: it is the shared billing + spend data, and about \$1/month for one 20Gi pd-standard disk."
   note "Restore capacity with: deploy/gcp/litellm-recreate.sh --snapshot=${BACKUP_BUCKET_URL}/${PREFIX}"
   note "  (or --snapshot=latest once this run's prefix is the newest one in the bucket)"
   note "Or from CI: the 'LiteLLM node pool (cleanup / recreate)' workflow, action=recreate."
