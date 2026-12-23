@@ -10,6 +10,8 @@ const toolRegistry = require('./tools');
 const { executeAgentRuntime, normalizeAgentRuntime, effectiveAgentRuntime } = require('./runtimes');
 const { dispatchPlanning } = require('./pattern-router');
 const deepAgentHarness = require('./harnesses/deepagent');
+const { measureStaticContext } = require('./context-attribution');
+const { contextTelemetryEnabled } = require('./run-context');
 const { applyPolicyToWorkflow, skillNameFromPath } = require('./settings-policy');
 const { withResources } = require('./trace-annotations');
 
@@ -286,6 +288,7 @@ async function runWorkflow({
     let deepAgentInvoke;
     let resolvedTools = null;
     let resolvedSkills = null;
+    let staticContext = null;
     let routingMetrics = null;
     let activeSkillPaths = skillPaths;
     if (userMessage) {
@@ -316,6 +319,25 @@ async function runWorkflow({
       });
       resolvedTools = tools;
       resolvedSkills = builtSkills;
+      // Measure the fixed part of the prompt while the real objects are in hand: the serialized
+      // schemas of the tools that were actually built (a count was all that existed before), the
+      // workflow prompt, and the skill disclosure that was actually injected rather than the
+      // SKILL.md files on disk. Gated, because it reads skill files — a panel that is switched
+      // off must not cost a run anything.
+      if (contextTelemetryEnabled({ orgId: ctx.organizationId || (attribution && attribution.orgId) || null })) {
+        try {
+          staticContext = measureStaticContext({
+            tools,
+            mcpTools,
+            systemPrompt: effectiveWorkflow.systemPrompt,
+            ctx,
+            skillPaths: activeSkillPaths,
+            rootDir,
+          });
+        } catch (_) {
+          staticContext = null;
+        }
+      }
       deepAgentInvoke = (prompt, tracedConfig) => {
         // The runtime wrapper owns the Langfuse root trace id. Passing the same
         // id into the nested LangGraph invocation would create a duplicate run.
@@ -344,6 +366,11 @@ async function runWorkflow({
       organizationId: ctx.organizationId,
       projectId: ctx.projectId,
       projectName: ctx.projectName,
+      // A workflow started from a chat is that conversation's run, not an orphan trace.
+      // Absent everywhere else, and agent/run-context.js then falls back to the run id
+      // the caller already annotated — so this only ever adds grouping.
+      conversationId: ctx.conversationId,
+      sessionId: ctx.sessionId,
       llm,
       rootDir,
       backendKind: effectiveWorkflow.backend,
@@ -357,6 +384,9 @@ async function runWorkflow({
       lastText,
       skillPaths: activeSkillPaths,
       skillRouterMetrics: routingMetrics,
+      // Pre-run measurement of the Setup tiles, deepagent path only (see above). Absent means
+      // dispatch falls back to what it can measure itself, never that nothing was collected.
+      staticContext,
       // Optional RubricMiddleware completion review. Absent → no review runs.
       rubric,
       rubricOptions,

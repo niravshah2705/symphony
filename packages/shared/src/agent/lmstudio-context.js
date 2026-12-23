@@ -72,16 +72,27 @@ function messageCharLength(message) {
   return chars;
 }
 
+/**
+ * The one char→token formula in this codebase.
+ *
+ * Everything that estimates size goes through here, including callers that already know a
+ * character count and would otherwise re-spell `Math.ceil(n / 3)` (the Context Inspector's
+ * category split does this per tile, and a second estimator on a screen that prints a
+ * percentage is a screen where two numbers disagree).
+ */
+function estimateTokensForLength(charLength, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
+  const cpt = Number(charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
+  return Math.ceil(Math.max(0, Number(charLength) || 0) / cpt);
+}
+
 /** Token estimate for a free-text string. */
 function estimateTextTokens(text, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
-  const cpt = Number(charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
-  return Math.ceil((typeof text === 'string' ? text.length : 0) / cpt);
+  return estimateTokensForLength(typeof text === 'string' ? text.length : 0, charsPerToken);
 }
 
 /** Model-agnostic token estimate for a single chat message (over-estimates by design). */
 function estimateMessageTokens(message, charsPerToken = CONFIG.CONTEXT_BUDGET.charsPerToken) {
-  const cpt = Number(charsPerToken) || CONFIG.CONTEXT_BUDGET.charsPerToken;
-  return Math.ceil(messageCharLength(message) / cpt) + LMSTUDIO_MESSAGE_TOKEN_OVERHEAD;
+  return estimateTokensForLength(messageCharLength(message), charsPerToken) + LMSTUDIO_MESSAGE_TOKEN_OVERHEAD;
 }
 
 /** Total estimated token cost of a message list. */
@@ -227,6 +238,7 @@ async function prepareMessages({ messages, mode, budget, charsPerToken, summaryM
 module.exports = {
   messageType,
   contentToText,
+  estimateTokensForLength,
   estimateTextTokens,
   estimateMessageTokens,
   serializeMessageForSummary,

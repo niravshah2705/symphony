@@ -12,12 +12,17 @@
  */
 
 const express = require('express');
+const { randomUUID } = require('node:crypto');
 const { getConversation } = require('@software-factory/shared/store');
 const { asyncHandler } = require('@software-factory/shared/util');
 const { CONFIG } = require('@software-factory/shared/config');
 const { SENTINEL_TOKEN } = require('@software-factory/shared/egress');
 const { getSettings } = require('@software-factory/shared/store');
 const { resolveLlm, createChatModel } = require('@software-factory/shared/agent/llm');
+const langfuse = require('@software-factory/shared/agent/langfuse');
+const {
+  buildRunContext, runContextMetadata, runContextTags, contextTelemetryEnabled,
+} = require('@software-factory/shared/agent/run-context');
 const { normalizeEventContext, matchesEventContext } = require('@software-factory/shared/messaging/events');
 const { redactSecrets } = require('@software-factory/shared/agent/tools/exec');
 const attachmentsService = require('@software-factory/shared/attachments/service');
@@ -244,7 +249,8 @@ router.post(
       return res.json({ answer: "I couldn't find anything in this conversation's attachments to answer that.", citations: [] });
     }
 
-    const llm = await resolveLlm(getSettings(), 'thinking');
+    const settings = getSettings();
+    const llm = await resolveLlm(settings, 'thinking');
     if (!llm || !llm.provider) return res.status(400).json({ error: 'No thinking model is configured.' });
     const model = createChatModel(llm, { json: false });
     const excerpts = chunks.map((c, i) => `[${i + 1}] (${c.filename})\n${c.text}`).join('\n\n');
@@ -253,12 +259,64 @@ router.post(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     let answer;
+    // This is the workspace chat's only hosted model call, and until now it emitted no
+    // trace at all — the conversation the person is looking at was invisible to the
+    // trace sink while the planner and coder runs from the same org were not. The session
+    // is the conversation id itself, so a chat turn groups with the kagent turns the
+    // fleet path already stamps on `conv_*` (services/gateway/src/kagent-a2a.js).
+    //
+    // Opt-in, and inert in both directions it can fail: with the gate off, or with
+    // Langfuse unconfigured, `traceAgentRun` runs the callback untouched. Nothing about
+    // the answer changes.
+    const runCtx = buildRunContext({
+      orgId: context.organizationId,
+      projectId: context.projectId,
+      conversationId: id,
+      workflow: 'agent-chat',
+      agent: 'agent-chat',
+      harness: 'chat-rag',
+      runtime: 'chat-rag',
+      runId: `ask_${randomUUID()}`,
+    });
+    // Tracing bootstraps lazily and per process, so a chat turn has to ask for it the
+    // same way a planner run does. A false return means "not configured", and the run
+    // proceeds untraced exactly as it did before this block existed.
+    const traced = contextTelemetryEnabled(runCtx) && langfuse.configureLangfuse(settings);
     try {
-      const response = await model.invoke(
-        [['system', system], ['human', `${excerpts}\n\nQuestion: ${question}`]],
-        { signal: controller.signal, runName: 'attachments-ask' }
-      );
-      answer = messageText(response);
+      const run = async () => {
+        const response = await model.invoke(
+          [['system', system], ['human', `${excerpts}\n\nQuestion: ${question}`]],
+          { signal: controller.signal, runName: 'attachments-ask' }
+        );
+        return { response };
+      };
+      // Per-turn token usage is deliberately not stamped here: that is the one-generation-
+      // per-turn work, and a half-shaped usage block on a trace is worse than none because
+      // the panel would render it as a real number.
+      const outcome = traced
+        ? await langfuse.traceAgentRun(
+          {
+            name: 'agent-chat:attachments-ask',
+            traceName: 'agent-chat',
+            // The question is tenant content on a path that already sends it to a hosted
+            // provider, bounded the same way a harness bounds a prompt. Credential-shaped
+            // text was redacted above by redactUserText.
+            input: question.slice(0, 20_000),
+            metadata: { ...runContextMetadata(runCtx), citations: chunks.length },
+            tags: runContextTags(runCtx),
+            userId: runCtx.userId || null,
+            sessionId: runCtx.sessionId || null,
+            model: llm.model || '',
+            llm,
+            describe: (value) => ({
+              output: { answer: String((value && value.response && messageText(value.response)) || '').slice(0, 4_000), citations: chunks.length },
+              metadata: runContextMetadata(runCtx),
+            }),
+          },
+          run
+        )
+        : await run();
+      answer = messageText(outcome && outcome.response);
     } finally {
       clearTimeout(timer);
     }

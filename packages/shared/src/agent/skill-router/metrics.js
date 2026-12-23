@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { estimateTokensForLength } = require('../lmstudio-context');
 
 /**
  * Resolve a skill path or name to its target file on disk.
@@ -36,7 +37,11 @@ function resolveSkillPathOnDisk(sp, rootDir = null) {
 }
 
 /**
- * Measure context size in characters and approximate tokens (~4 chars per token).
+ * Measure context size in characters and approximate tokens (one shared estimator).
+ *
+ * Note what this measures: the SKILL.md files ON DISK, which is the cost of reading a skill,
+ * not the cost of disclosing it. deepagents injects name + description only, so this figure
+ * is the `onDiskTokens` extra in the Context Inspector's raw view — never its Skills tile.
  * @param {string[]} skillPaths - Array of filesystem paths to skills or SKILL.md.
  * @param {string} [rootDir] - Workspace root directory if paths are relative.
  * @returns {{ charCount: number, estimatedTokens: number, skillCount: number }}
@@ -63,7 +68,10 @@ function measureSkillContextSize(skillPaths = [], rootDir = null) {
     }
   }
 
-  const estimatedTokens = Math.ceil(charCount / 4);
+  // The repo's one char→token formula, not a local `/4`. This number reaches the Context
+  // Inspector's `Raw` view, where a second estimator would disagree with every other tile on
+  // the same screen (see lmstudio-context.js `estimateTokensForLength`).
+  const estimatedTokens = estimateTokensForLength(charCount);
   return {
     charCount,
     estimatedTokens,

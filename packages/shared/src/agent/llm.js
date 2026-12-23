@@ -613,6 +613,11 @@ async function resolveLlm(settings, role = 'global') {
         model: settings.claudeModel || CONFIG.CLAUDE.defaultModel,
         baseUrl: gatewayEntry(gateway).block.claudeBaseUrl,
         accessToken: gatewayCredential(settings, gateway),
+        // The Inspector's denominator. Codex/huggingface/qoder already carried a window;
+        // Claude did not, so the header percentage for the most-used provider was a guess.
+        // 200k is the store's own seed (`shared-core/src/store.js`), and a model-family change
+        // rewrites it (`routes/claude.js`), so this fallback only applies to an unset setting.
+        contextWindow: Number(settings.claudeContextWindow) || 200_000,
         numTokens: settings.claudeMaxTokens || 65536,
         temperature: settings.claudeTemperature ?? null,
         reasoningEffort: settings.claudeReasoningEffort ?? null,
@@ -631,6 +636,7 @@ async function resolveLlm(settings, role = 'global') {
       model: settings.claudeModel || CONFIG.CLAUDE.defaultModel,
       baseUrl: CONFIG.CLAUDE.baseUrl,
       accessToken,
+      contextWindow: Number(settings.claudeContextWindow) || 200_000,
       numTokens: settings.claudeMaxTokens || 65536,
       temperature: settings.claudeTemperature ?? null,
       reasoningEffort: settings.claudeReasoningEffort ?? null,
@@ -750,6 +756,9 @@ async function resolveLlm(settings, role = 'global') {
       agentId: settings.antigravityAgentId || CONFIG.ANTIGRAVITY.agentId,
       // OpenAI-compatible Gemini endpoint used by the deep-agent (createChatModel) path.
       baseUrl: CONFIG.ANTIGRAVITY.openaiBaseUrl,
+      // Same reason as Claude: without a window the header percentage is unreportable rather
+      // than wrong. 32768 is the figure `model-presets.js` already falls back to.
+      contextWindow: Number(settings.antigravityContextWindow) || 32_768,
       numTokens: settings.antigravityMaxTokens || 8192,
       temperature: settings.antigravityTemperature ?? null,
       reasoningEffort: settings.antigravityReasoningEffort || 'none',

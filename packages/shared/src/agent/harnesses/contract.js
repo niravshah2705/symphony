@@ -174,6 +174,60 @@ function normalizeUsage(value) {
   };
 }
 
+/**
+ * The trace-path reader of the SAME usage object, and a sibling rather than an edit to
+ * `normalizeUsage` — deliberately.
+ *
+ * LangGraph puts the interesting halves one level down:
+ * `usage_metadata.input_token_details.{cache_read,cache_creation}` and
+ * `usage_metadata.output_token_details.reasoning` (verified in `@langchain/anthropic`'s
+ * `buildUsageMetadata` and `@langchain/openai`'s `input_token_details`, which both spell
+ * it the same way). `normalizeUsage` reads flat keys only, so for every deepagent run
+ * `cachedInputTokens` is null and a cache hit reads as zero — on a screen whose header
+ * line is `Cache hit 87.53%`.
+ *
+ * Why not fix it in place: `cachedInputTokens → cacheReadTokens` in
+ * `packages/shared-core/src/billing/pricing.js` feeds `priceRun → costTokenCredits`, the
+ * only quantity FlexPrice is sent, and a cache-read token is priced far below an input
+ * token. Making `normalizeUsage` see the nested field would silently LOWER every deepagent
+ * bill — a billing change wearing a telemetry ticket. That cutover is separate, flag-gated
+ * and shadow-logged (Context Inspector plan, step 8).
+ *
+ * The semantics that make these numbers safe to divide: both adapters fold cache reads and
+ * cache writes INTO `input_tokens` (Anthropic: `input_tokens + cache_creation + cache_read`),
+ * so `input_tokens` is the full prompt size — which is what a context-window percentage and
+ * `cacheRead / input` are both computed against.
+ *
+ * @returns the same six keys as `normalizeUsage`, so `mergeUsage` still works on it, with
+ *          an unknown dimension kept as null rather than 0.
+ */
+function normalizeUsageDetailed(value) {
+  const base = normalizeUsage(value);
+  if (!value || typeof value !== 'object') return base;
+  const inputDetails = value.input_token_details || value.inputTokenDetails || {};
+  const outputDetails = value.output_token_details || value.outputTokenDetails || {};
+  const cacheRead = finiteNumber(inputDetails.cache_read ?? inputDetails.cacheRead ?? inputDetails.cached_tokens);
+  const cacheCreation = finiteNumber(inputDetails.cache_creation ?? inputDetails.cacheCreation);
+  const reasoning = finiteNumber(outputDetails.reasoning ?? outputDetails.reasoningTokens);
+  if (!base) {
+    if (cacheRead === null && cacheCreation === null && reasoning === null) return null;
+    return {
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cachedInputTokens: cacheRead,
+      cacheCreationInputTokens: cacheCreation,
+      reasoningOutputTokens: reasoning,
+    };
+  }
+  return {
+    ...base,
+    cachedInputTokens: base.cachedInputTokens ?? cacheRead,
+    cacheCreationInputTokens: base.cacheCreationInputTokens ?? cacheCreation,
+    reasoningOutputTokens: base.reasoningOutputTokens ?? reasoning,
+  };
+}
+
 function mergeUsage(target, source) {
   if (!source) return target;
   const next = target || {
@@ -194,6 +248,22 @@ function deepAgentUsage(messages) {
     usage = mergeUsage(usage, normalizeUsage(message && (message.usage_metadata || message.usage)));
   }
   return usage;
+}
+
+/**
+ * Per-turn usage, in message order — the shape `deepAgentUsage` collapses. One LangGraph
+ * turn is one AIMessage carrying its own `usage_metadata`, and its `input_tokens` is the
+ * whole prompt that turn sent (cache reads included), so the series is the context growth
+ * the Inspector plots. Entries with no usage are skipped rather than zero-filled: a tool
+ * message is not a turn.
+ */
+function deepAgentTurnUsage(messages) {
+  const turns = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const usage = normalizeUsageDetailed(message && (message.usage_metadata || message.usage));
+    if (usage) turns.push(usage);
+  }
+  return turns;
 }
 
 function deepAgentCost(messages) {
@@ -551,8 +621,10 @@ module.exports = {
   loadSdk,
   finiteNumber,
   normalizeUsage,
+  normalizeUsageDetailed,
   mergeUsage,
   deepAgentUsage,
+  deepAgentTurnUsage,
   deepAgentCost,
   assistantMessagesFromText,
   publicExecution,

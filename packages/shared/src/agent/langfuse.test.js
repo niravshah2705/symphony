@@ -250,3 +250,114 @@ test('direct mode needs a real secret pair before tracing can be enabled', () =>
   assert.equal(langfuse.configureLangfuse({ langfusePublicKey: 'pk-lf-test' }, { exporter }), false);
   langfuse.configureLangfuse(KEYS, { exporter });
 });
+
+/**
+ * Phase B of the Context Inspector: `describe` may hand back one entry per model call, and
+ * each becomes a generation child of the root. The aggregate `llm` child above stays in the
+ * same trace either way, so a reader that only wants the run total never has to sum N spans,
+ * and a caller that reports nothing emits exactly what it emitted before this existed.
+ */
+test('a per-turn report becomes one generation span per model call', async () => {
+  const result = { text: 'done' };
+
+  await langfuse.traceAgentRun(
+    {
+      name: 'agent-runtime:deepagent',
+      model: 'claude-sonnet-5',
+      llm: { provider: 'anthropic', model: 'claude-sonnet-5' },
+      describe: () => ({
+        output: { text: 'done' },
+        usageDetails: { input: 42_000, output: 600 },
+        generations: [
+          { name: 'llm #1', model: 'claude-sonnet-5', usageDetails: { input: 12_000, output: 300, cache_read_input_tokens: 0 }, metadata: { turn: 1, turn_context_tokens: 12_000 } },
+          { name: 'llm #2', model: 'claude-sonnet-5', usageDetails: { input: 30_000, output: 300, cache_read_input_tokens: 20_000 }, costDetails: { total: 0.01 }, metadata: { turn: 2, turn_context_tokens: 30_000 } },
+        ],
+      }),
+    },
+    async () => result
+  );
+
+  const emitted = spans();
+  const root = byName(emitted, 'agent-runtime:deepagent');
+  const first = byName(emitted, 'llm #1');
+  const second = byName(emitted, 'llm #2');
+  assert.ok(root && first && second, 'both turns are observations of their own');
+  const aggregate = byName(emitted, 'llm');
+  assert.ok(aggregate, 'the aggregate usage child survives alongside the per-turn ones');
+  assert.deepEqual(JSON.parse(aggregate.attributes['langfuse.observation.usage_details']), { input: 42_000, output: 600 });
+  for (const turn of [first, second]) {
+    assert.equal(turn.attributes['langfuse.observation.type'], 'generation');
+    assert.equal(turn.parentSpanContext.spanId, root.spanContext().spanId, 'turns hang off the run, not off each other');
+    assert.equal(turn.spanContext().traceId, root.spanContext().traceId, 'one trace per run, N generations inside it');
+  }
+  assert.deepEqual(JSON.parse(second.attributes['langfuse.observation.usage_details']), { input: 30_000, output: 300, cache_read_input_tokens: 20_000 });
+  assert.deepEqual(JSON.parse(second.attributes['langfuse.observation.cost_details']), { total: 0.01 });
+  assert.equal(second.attributes['langfuse.observation.model.name'], 'claude-sonnet-5');
+  assert.equal(second.attributes['langfuse.observation.metadata.turn'], '2', 'the ordinal is what the panel orders turns by');
+});
+
+test('the ceiling bounds how many spans one run may write', async () => {
+  const cap = Math.max(1, Number(require('../config').CONFIG.CONTEXT_TELEMETRY.maxTurnSpans) || 24);
+  const generations = Array.from({ length: cap + 16 }, (_, index) => ({
+    name: `llm #${index + 1}`,
+    usageDetails: { input: 1_000 * (index + 1) },
+    metadata: { turn: index + 1 },
+  }));
+
+  await langfuse.traceAgentRun(
+    { name: 'agent-runtime:deepagent', describe: () => ({ generations }) },
+    async () => ({ text: 'done' })
+  );
+
+  const emitted = spans().filter((span) => span.name.startsWith('llm #'));
+  assert.equal(emitted.length, cap, 'a 40-turn run does not write 40 spans into the instance');
+  assert.deepEqual(emitted.map((span) => span.name), generations.slice(-cap).map((turn) => turn.name),
+    'the newest turns are kept, as the reported series keeps them');
+});
+
+test('a caller that reports no generations writes exactly the spans it wrote before', async () => {
+  await langfuse.traceAgentRun(
+    { name: 'agent-runtime:codex-sdk', model: 'gpt-5', describe: () => ({ output: { text: 'x' }, usageDetails: { input: 4, output: 2 } }) },
+    async () => ({ text: 'x' })
+  );
+
+  const emitted = spans();
+  assert.deepEqual(emitted.map((span) => span.name).sort(), ['agent-runtime:codex-sdk', 'llm']);
+});
+
+test('a broken turn entry costs a span, not the run', async () => {
+  const observed = await langfuse.traceAgentRun(
+    {
+      name: 'agent-runtime:deepagent',
+      describe: () => ({ generations: [null, 7, { name: 'llm #4', usageDetails: { input: 10 } }] }),
+    },
+    async () => ({ text: 'done' })
+  );
+
+  assert.deepEqual(observed, { text: 'done' });
+  const emitted = spans().map((span) => span.name);
+  assert.ok(emitted.includes('llm #4'), 'the entries that parse still land');
+  assert.equal(emitted.filter((name) => name === 'llm turn').length, 0);
+});
+
+test('a failed run still reports the turns that did happen', async () => {
+  const failure = new Error('stream closed mid-run');
+  failure.usage = { inputTokens: 30_000, outputTokens: 100 };
+
+  await assert.rejects(
+    langfuse.traceAgentRun(
+      {
+        name: 'agent-runtime:deepagent',
+        describe: () => ({ generations: [{ name: 'llm #1', usageDetails: { input: 12_000 } }, { name: 'llm #2', usageDetails: { input: 30_000 } }] }),
+      },
+      async () => { throw failure; }
+    ),
+    /stream closed mid-run/
+  );
+
+  const emitted = spans();
+  const root = byName(emitted, 'agent-runtime:deepagent');
+  assert.equal(root.attributes['langfuse.observation.level'], 'ERROR');
+  assert.deepEqual(emitted.map((span) => span.name).sort(), ['agent-runtime:deepagent', 'llm #1', 'llm #2']);
+});
+

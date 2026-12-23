@@ -11,6 +11,7 @@
  */
 
 const { currentTraceparent } = require('./langfuse');
+const { buildRunContext, toWire } = require('./run-context');
 const { cleanTraceparent, traceparentFromEnv } = require('@software-factory/shared-core/traceparent');
 
 /**
@@ -36,6 +37,22 @@ function resolveTraceparent(options = {}) {
  */
 async function dispatchPlanning(options = {}) {
   const { runPlanningOnSubstrate } = require('./substrate-runner');
+  // Resolve the attribution dimensions HERE, while the caller's objects are still in
+  // hand, and put them on the wire. The actor re-enters the dispatcher from this
+  // request body alone — a run that crossed without them produced a trace with no
+  // user, no session and no org tag, which is the run nobody could find afterwards.
+  const runContext = buildRunContext({
+    attribution: options.attribution,
+    invokeConfig: options.invokeConfig,
+    ctx: options.ctx,
+    workflow: options.workflow,
+    runtime: options.runtime,
+    organizationId: options.organizationId || (options.ctx && options.ctx.organizationId),
+    projectId: options.projectId || (options.ctx && options.ctx.projectId),
+    projectName: options.projectName || (options.ctx && options.ctx.projectName),
+    conversationId: options.conversationId,
+    sessionId: options.sessionId,
+  });
   return runPlanningOnSubstrate({
     organizationId: options.organizationId || (options.ctx && options.ctx.organizationId),
     projectId: options.projectId || (options.ctx && options.ctx.projectId),
@@ -61,6 +78,7 @@ async function dispatchPlanning(options = {}) {
       runId: options.invokeConfig && options.invokeConfig.runId,
       organizationId: options.organizationId,
       traceparent: resolveTraceparent(options),
+      runContext: toWire(runContext),
     },
     transport: options.substrateTransport,
     applyManifest: options.applyManifest,
