@@ -10,6 +10,26 @@ export function aguiRunPath(origin: string, orgId: string, projectId: string): s
   return `${origin.replace(/\/+$/, '')}/api/agui/orgs/${orgId}/projects/${projectId}/agent`;
 }
 
+/**
+ * The Context Inspector read for one conversation.
+ *
+ * The thread goes in the query, not the path: it is a handle the client owns (`thread_*` for a fleet
+ * chat, a platform `conv_*` id for the workspace chat Phase E mounts), and a path segment would put
+ * an attacker-selected string in the route pattern. `URLSearchParams` here rather than in the caller
+ * so the parameter name has one spelling on both sides — the same reason `aguiRunPath` exists.
+ */
+export function contextPath(
+  origin: string,
+  orgId: string,
+  projectId: string,
+  threadId: string,
+  extra: Record<string, string | number> = {},
+): string {
+  const params = new URLSearchParams({ threadId: String(threadId) });
+  for (const [key, value] of Object.entries(extra)) params.set(key, String(value));
+  return `${origin.replace(/\/+$/, '')}/api/agui/orgs/${orgId}/projects/${projectId}/context?${params.toString()}`;
+}
+
 // Which model runs the turn is one choice with one name. RunAgentInput has no
 // message metadata field, so the AG-UI leg carries it in forwardedProps under the
 // key the A2A leg already used rather than inventing a second spelling.

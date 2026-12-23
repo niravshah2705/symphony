@@ -10,7 +10,7 @@
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
     "build": "tsc -p tsconfig.json && cp src/db/schema.sql dist/db/schema.sql",
-    "test": "node --test --import ./test/setup.ts test/"
+    "test": "node --test --import ./test/setup.ts \"test/*.test.ts\""
   },
   "dependencies": {
     "@ag-ui/client": "^1.0.5",

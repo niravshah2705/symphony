@@ -207,6 +207,14 @@ export const config = {
   langfuseHost: opt('LANGFUSE_HOST', 'http://langfuse-web.langfuse.svc.cluster.local:3000'),
   langfusePublicKey: opt('LANGFUSE_PUBLIC_KEY', 'pk-lf-fleet-local'),
   langfuseSecretKey: req('LANGFUSE_SECRET_KEY'),
+  // Langfuse partitions ingest by environment, so an unset value reads across every one a
+  // project has ever received and a dev run shows up in a tenant's panel. The writer's own
+  // default (`LANGFUSE_ENVIRONMENT` on the workload) is what this must be set to; empty means
+  // this deployment does not partition, which is the fleet-local single-stack case.
+  langfuseEnvironment: opt('LANGFUSE_ENVIRONMENT', ''),
+  // How far back a trace read looks. Context and Costs are both session-scoped windows, and a
+  // bound is what keeps one panel open from paging a whole ClickHouse table on shared stores.
+  langfuseLookbackDays: Number(opt('LANGFUSE_LOOKBACK_DAYS', '30')),
 
   // Observability.
   otlpEndpoint: opt('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://opentelemetry-collector.otel-system.svc.cluster.local:4318'),
@@ -269,6 +277,15 @@ export const config = {
   // TOKEN_EXPIRE and the turn aborts.
   qoderPatSecretKey: opt('QODER_PAT_SECRET_KEY', 'QODER_PAT'),
   qoderRefreshSecretKey: opt('QODER_REFRESH_SECRET_KEY', 'QODER_REFRESH_TOKEN'),
+  // The platform-wide PAT a tenant falls back to when its own Secret carries none, in the
+  // namespace the OpenRouter management key already uses (platformSecretNamespace). ONE home
+  // for it: the fallback is read at mint time and never copied into a tenant Secret, which
+  // only ever holds the derived `jt-...` — so revoking this Secret ends every fallback mint
+  // at once, while an org that seeded its own PAT keeps its spend on its own account. An
+  // absent Secret restores the earlier behavior exactly: a tenant with no PAT stays
+  // `skipped: no_pat` rather than failing the run.
+  qoderDefaultPatSecretName: opt('QODER_DEFAULT_PAT_SECRET_NAME', 'fleet-platform-qoder'),
+  qoderDefaultPatSecretKey: opt('QODER_DEFAULT_PAT_SECRET_KEY', 'QODER_PAT'),
   // Where the exchange lives, and the origins that carry a `Bearer jt-...`: the API
   // host (userinfo) plus the control host (region/endpoint election, metrics).
   qoderAuthBaseUrl: opt('QODER_AUTH_BASE_URL', 'https://openapi.qoder.sh'),

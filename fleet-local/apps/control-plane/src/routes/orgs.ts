@@ -15,7 +15,7 @@ import { isOffboarding, runOrgOffboarding } from '../offboarding/run.ts';
 import { assertOwner, canTransition, type OrgStatus } from '../lifecycle.ts';
 import { reconcile } from '../costs/reconcile.ts';
 import { defaultWindow } from '../costs/flexprice.ts';
-import { langfuse } from '../clients/langfuse.ts';
+import { recentWindow, traces as langfuseTraces } from '../clients/langfuse.ts';
 import { config } from '../config.ts';
 import { getJson, listJson, patchSecret } from '../clients/k8s.ts';
 import { consume as consumeShare } from '../clients/secretShare.ts';
@@ -386,9 +386,16 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/orgs/:orgId/traces', { preHandler: requireAuth }, async (request) => {
     const { orgId } = request.params as { orgId: string };
     const { user } = await orgContext(request, orgId);
-    const { sessionId } = request.query as { sessionId?: string };
-    const res = await langfuse.traces({ sessionId, userId: user.email });
-    return { traces: res.data ?? [] };
+    const { sessionId, days } = request.query as { sessionId?: string; days?: string };
+    const window = recentWindow(days ? Number(days) : config.langfuseLookbackDays);
+    const res = await langfuseTraces({
+      orgId,
+      ...(sessionId ? { sessionId } : {}),
+      userIds: [user.email, user.id],
+      fromStartTime: window.fromStartTime,
+      toStartTime: window.toStartTime,
+    });
+    return { traces: res.data };
   });
 
   // Owner-only credential status. Masked: {provider → source, wired}, never the
