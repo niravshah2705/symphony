@@ -7,10 +7,13 @@
 # Idempotent (tokens/certs kept on re-run), like 50-bff-spa.sh. Nothing plaintext
 # is written to a repo file or printed.
 #
-# Auth model: gateway runs AUTH_MODE=disabled (full admin, no Firebase Auth);
-# fixed dev tokens give every service its S2S access. Provider keys for the
-# egress proxy are seeded through the settings vault UI (env fallback is
-# forbidden by design — services/proxy/AGENTS.md).
+# Auth model: gateway runs AUTH_MODE=firebase — Google sign-in against the public
+# Firebase web config committed in deploy/symphony/deployments.yaml, mirroring
+# production. PLATFORM_AUTH=disabled restores the open no-login profile, which
+# cannot use /api/org/me (see the Google SSO block below). Fixed dev tokens give
+# every service its S2S access. Provider keys for the egress proxy are seeded
+# through the settings vault UI (env fallback is forbidden by design —
+# services/proxy/AGENTS.md).
 set -euo pipefail
 SD="$(cd "$(dirname "$0")" && pwd)"; cd "$SD/../.."
 FLEET_ROOT=$PWD
@@ -165,6 +168,29 @@ kubectl -n fleet-system set env deploy/fleet-bff \
   FLEET_AUTH_PROJECT_ID=adlc-9e72f \
   FLEET_ALLOWED_ORIGINS=https://platform.archagentix.com >/dev/null
 
+# --- Google SSO on the platform host ------------------------------------------
+# symphony-common keeps AUTH_MODE=disabled so a first run never depends on an
+# identity provider, but disabled is not a working login: the gateway synthesises
+# `user: null` (services/gateway/src/auth.js:133), so public/js/auth.js installs no
+# access-token provider, and services/org default-denies every /api/v1/* call lacking
+# a bearer (services/org/app/middleware/auth.py) — which is the /api/org/me 401.
+# Production sets firebase on the GATEWAY ONLY (deploy/gcp/terraform/locals.tf:113,
+# "only the gateway actually enforces app-auth") against the public web config already
+# in deployments.yaml:32-36; services/org and settings already carry
+# IDP_ENABLED/IDP_FIREBASE_PROJECT, and the SDK verifies over Google's public certs, so
+# no service-account key is needed here. PLATFORM_AUTH=disabled opts back out.
+# -c gateway because the sibling stream-token-broker container must not inherit it.
+# Set after the apply above on purpose: deployments.yaml never declares this key, so a
+# later apply cannot undo it (three-way merge leaves it in live state).
+PLATFORM_AUTH=${PLATFORM_AUTH:-firebase}
+if [ "$PLATFORM_AUTH" = "firebase" ]; then
+  kubectl -n "$NS" set env deploy/symphony-gateway -c gateway AUTH_MODE=firebase >/dev/null
+  echo "gateway AUTH_MODE=firebase — Google sign-in at https://platform.archagentix.com"
+else
+  kubectl -n "$NS" set env deploy/symphony-gateway -c gateway AUTH_MODE=disabled >/dev/null
+  echo "gateway AUTH_MODE=disabled — /api/org/me stays 401: no bearer is issued for services/org"
+fi
+
 PLATFORM_DEPS="symphony-firestore-emulator symphony-postgres symphony-gateway symphony-agent
   symphony-orchestrator symphony-provisioner symphony-org symphony-settings symphony-admin
   symphony-billing symphony-email symphony-identity symphony-clm-inference symphony-sites"
@@ -191,6 +217,28 @@ if [ -n "$LATE" ]; then
   exit 1
 fi
 
+# Read the config back through the pod's own loopback, captured before it is tested
+# (the grep -q/pipefail rule). node + fetch are guaranteed in this image; curl is not,
+# and a host-side curl would also depend on the Windows trust store.
+CFG="$(kubectl -n "$NS" exec deploy/symphony-gateway -c gateway -- node -e \
+  'fetch("http://127.0.0.1:8080/api/auth/config").then((r)=>r.text()).then((t)=>console.log(t)).catch(()=>console.log(""))' 2>/dev/null)" || true
+if [ "$PLATFORM_AUTH" = "firebase" ]; then
+  case "$CFG" in
+    *'"mode":"firebase"'*)
+      echo "/api/auth/config -> mode firebase (SPA renders the Google sign-in card)"
+      case "$CFG" in
+        *'"googleEnabled":true'*) : ;;
+        *) echo "WARN: googleEnabled is not true in /api/auth/config — the SPA hides the Google button" >&2 ;;
+      esac
+      ;;
+    *)
+      echo "AUTH_MODE=firebase was set but /api/auth/config reports: ${CFG:-<no response>}" >&2
+      echo "re-check with: kubectl -n $NS logs deploy/symphony-gateway -c gateway --tail=50" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 # --- operator follow-ups -------------------------------------------------------
 cat <<'GUIDE'
 
@@ -211,10 +259,23 @@ symphony namespace is up. Giving the agent egress real credentials, two ways:
        kubectl -n symphony rollout restart deploy/symphony-agent
 
 Verify:
-  curl -ks https://platform.archagentix.com/api/auth/config   # -> "mode":"disabled"
+  curl -ks https://platform.archagentix.com/api/auth/config   # -> "mode":"firebase","googleEnabled":true
   curl -ks https://platform.archagentix.com/ | head -c 200    # -> SPA html
   # after an agent run:
   kubectl -n symphony logs deploy/symphony-agent -c egress-proxy | tail -5
+
+Signing in with Google needs two settings in the Firebase console for project
+adlc-9e72f, neither of which lives in this repo:
+  - Authentication -> Sign-in method -> Google: enabled
+  - Authentication -> Settings -> Authorized domains: lists platform.archagentix.com
+    (production already serves that host, so it is normally already listed; the hosts
+    file entry only re-points the name at this cluster)
+The popup itself runs on real Firebase Hosting (adlc-9e72f.firebaseapp.com/__/auth/handler)
+and lands back on this origin, so nothing has to be routed locally.
+The first signed-in call returns 403 EULA_REQUIRED until the terms prompt is accepted —
+that is the gate (services/gateway/src/eula.js auto-accepts only in disabled mode), not a
+broken session. To go back to the open no-login profile:
+  PLATFORM_AUTH=disabled bash scripts/setup/s09b-platform.sh
 GUIDE
 
 echo "PLATFORM SERVICES OK — $NS deployed on $KIND_CLUSTER; sites served at https://platform.archagentix.com"
