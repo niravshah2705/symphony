@@ -113,7 +113,7 @@ function readVersionField(key) {
 
 function parseEnv(file) {
   const out = {};
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
     if (m) out[m[1]] = m[2];
   }
@@ -127,7 +127,60 @@ function parseEnv(file) {
 //     option here because this cluster was created outside this repo's tooling.
 // The import is idempotent by name, so a re-run on an image that is already in the
 // node costs one `images ls` instead of a multi-minute stream.
-function loadIntoCluster(image, cluster, hasKind) {
+// `docker save | docker exec -i ctr images import -` without a shell: Windows
+// has no `sh` on PATH outside Git Bash, and Node pipes stream the image through
+// without buffering it in memory.
+function pipeDockerSaveToCtr(image, node, timeoutMs = 1800000) {
+  return new Promise((resolve, reject) => {
+    const save = spawn('docker', ['save', image], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const imp = spawn('docker', ['exec', '-i', node, 'ctr', '--namespace=k8s.io', 'images', 'import', '-'], {
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    let saveErr = '';
+    let impErr = '';
+    let closed = 0;
+    const codes = {};
+    let done = false;
+    const timer = setTimeout(() => {
+      save.kill();
+      imp.kill();
+      finish(new Error(`ctr import timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    function finish(err) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (err) reject(err); else resolve();
+    }
+    const detail = () => `${saveErr}${impErr}`.trim().split(/\r?\n/).slice(-4).join(' | ');
+    const onClose = () => {
+      if (closed < 2) return;
+      if (codes.save === 0 && codes.imp === 0) finish();
+      else finish(new Error(`docker save -> ctr import failed (save=${codes.save}, import=${codes.imp}): ${detail()}`));
+    };
+    save.stderr.on('data', (d) => { saveErr += d.toString(); });
+    imp.stderr.on('data', (d) => { impErr += d.toString(); });
+    save.on('error', finish);
+    imp.on('error', finish);
+    save.stdout.on('error', () => {});
+    imp.stdin.on('error', () => {});
+    save.stdout.pipe(imp.stdin);
+    save.on('close', (code) => {
+      codes.save = code;
+      closed += 1;
+      if (code !== 0) imp.stdin.destroy();
+      onClose();
+    });
+    imp.on('close', (code) => {
+      codes.imp = code;
+      closed += 1;
+      if (code !== 0) save.kill();
+      onClose();
+    });
+  });
+}
+
+async function loadIntoCluster(image, cluster, hasKind) {
   step(`  load ${image} into kind`);
   const node = `${cluster}-control-plane`;
   if (hasKind) {
@@ -135,26 +188,30 @@ function loadIntoCluster(image, cluster, hasKind) {
     log(`  ${image} -> ${cluster}`);
     return;
   }
-  const nodes = run('docker', ['ps', '--filter', `name=${node}`, '--format', '{{.Names}}'], { read: true }).stdout.split('\n').filter(Boolean);
+  const nodes = run('docker', ['ps', '--filter', `name=${node}`, '--format', '{{.Names}}'], { read: true }).stdout.split(/\r?\n/).filter(Boolean);
   if (!nodes.includes(node)) die(`kind CLI is absent and the node container "${node}" is not running — cannot load ${image} into the cluster`);
   const present = run('docker', ['exec', node, 'ctr', '-n', 'k8s.io', 'images', 'ls', '-q'], { allowFail: true, read: true }).stdout;
   // containerd qualifies an unqualified docker ref the same way `kind load` does.
-  const names = present.split('\n');
+  const names = present.split(/\r?\n/);
   if (names.some((l) => l === `docker.io/library/${image}` || l === image)) {
     log(`  ${image} already in ${node} — skipping import`);
     return;
   }
-  // The pipe is a shell, but both values arrive as positional parameters, so
-  // nothing here is string-interpolated into the command text.
-  run('sh', ['-c', 'docker save "$0" | docker exec -i "$1" ctr --namespace=k8s.io images import -', image, node], {
-    timeout: 1800000,
-  });
+  if (DRY) {
+    log(`  [dry-run] docker save ${image} | docker exec -i ${node} ctr --namespace=k8s.io images import -`);
+  } else {
+    try {
+      await pipeDockerSaveToCtr(image, node);
+    } catch (e) {
+      die(e.message);
+    }
+  }
   log(`  ${image} -> ${node} (ctr import)`);
 }
 
 // ------------------------------------------------------------------ 1. preflight
 
-function preflight(env) {
+async function preflight(env) {
   step(`1/9 preflight${DRY ? ' (dry-run)' : ''}`);
 
   const ctx = run('kubectl', ['config', 'current-context'], { read: true }).stdout;
@@ -208,7 +265,7 @@ function preflight(env) {
 
   // The cluster cannot see the host's docker daemon; without this the pods sit in
   // ErrImageNeverPull (pullPolicy is Never, so there is no registry fallback).
-  loadIntoCluster(IMAGE, cluster, hasKind);
+  await loadIntoCluster(IMAGE, cluster, hasKind);
 
   for (const [key, want] of Object.entries(EXPECTED)) {
     if (env[key] !== want) die(`deploy/flexprice/.env ${key}="${env[key]}" but values-kind.yaml and extras/ hardcode "${want}"`);
@@ -649,7 +706,7 @@ async function verify(env) {
   for (const f of [ENV_FILE, VALUES]) if (!fs.existsSync(f)) die(`missing ${path.relative(REPO_ROOT, f)}`);
   const env = parseEnv(ENV_FILE);
 
-  const { chartSrc } = skip('preflight') ? { chartSrc: '' } : preflight(env);
+  const { chartSrc } = skip('preflight') ? { chartSrc: '' } : await preflight(env);
   if (!skip('secrets')) secrets(env);
   if (!skip('chart') && chartSrc) stageChart(chartSrc);
   else if (!skip('chart')) die('--from chart needs the preflight step to locate the checkout; run it from preflight');

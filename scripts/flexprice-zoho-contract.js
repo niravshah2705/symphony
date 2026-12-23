@@ -10,7 +10,7 @@ const ROOT = path.resolve(__dirname, '..');
 const VERSION_FILE = path.join(ROOT, 'deploy', 'flexprice', 'VERSION');
 const RESULTS_FILE = path.join(ROOT, 'docs', 'flexprice-spike', 'results.json');
 const CONTRACT_TEST = path.join(ROOT, 'scripts', 'flexprice-spike', 'fleet_zoho_contract_test.go');
-const CHECKOUT = path.resolve(process.env.FLEXPRICE_CHECKOUT || '/tmp/fp-research/flexprice');
+const CHECKOUT = path.resolve(process.env.FLEXPRICE_CHECKOUT || path.join(os.tmpdir(), 'fp-research', 'flexprice'));
 const TEST_NAME = 'TestFleetGrossGSTInvoiceContract';
 
 function fail(message) {

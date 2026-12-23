@@ -518,7 +518,10 @@ trail of why each line exists.
    replicas available (took 60.001s)` on each rerun while pods are actually
    still `Pulling`. Remedy: let the pulls finish once (pods converge on their
    own), then rerun — the step scripts are idempotent. Rollout waits in s05
-   raised to 600 s / helm `--timeout 10–15m`.
+   raised to 600 s / helm `--timeout 10–15m`. s06 automates that remedy in both trees:
+   the installer runs through an `install_substrate` function, and a failed attempt
+   trims `sts/postgres` (see item 33), waits up to 10 m for `deploy/ate-api-server`,
+   then retries once — so the step no longer aborts before the substrate chart install.
 7. **substrate parent chart install refused (import collisions):** `unable to
    continue with install: NetworkPolicy "default-deny-ingress" … exists and
    cannot be imported into the current release` — the ate-setup bootstrap
@@ -535,6 +538,14 @@ trail of why each line exists.
    — an adoption loop placed in s06 (first attempt) never executes because
    `set -e` aborts inside the installer. s06's overlay upgrade carries
    `--take-ownership` too for the same reason on odd re-runs.
+   Both `helm upgrade --install` of the **parent** chart need `--version "$VERSION"`
+   as well: an unpinned OCI ref resolves the newest chart (substrate:1.1.0 landed on a
+   cluster whose CRDs and images are 1.0.1), and 1.0.1 is also what
+   `deploy/substrate/values-kind.yaml` is written against. Same rule already noted for
+   `substrate-crds`. Tag conventions differ per artifact and are not interchangeable:
+   images are `v1.0.1` (`:1.0.1` is a 404), charts are `1.0.1` (`appVersion: v1.0.1`),
+   git tags are `refs/tags/v1.0.1` — so the installer takes the BARE number and adds the
+   prefix only where a consumer needs it.
 
 8. **kagent controller stuck `ContainerCreating` — FailedMount `secret
    "kagent-postgres-readwrite" not found` (+ `-owner`):** the kagent chart
@@ -858,6 +869,56 @@ trail of why each line exists.
     mechanism has been proven for those CLIs, so their BYO legs may keep reporting
     `session_id` missing until one exists (qoder additionally dials its vendor endpoint, so
     its attribution rides the job token, not the LiteLLM key).
+
+33. **Step 6 on a rerun left `postgres-0` Pending (`Insufficient memory`) and
+    `ate-api-server` at 1/2 (2026-12-23, Windows kind node).** Two facts collide: WSL2
+    gives Docker Desktop half the host RAM (16 GB host → a ~7.4 GiB node), and the whole
+    stack's memory REQUESTS land at ~7.4 Gi while `kubectl top node` reads ~69% actual.
+    So scheduling is blocked by reservations, not usage — which is also why step 7's
+    kagent pods first failed the same way. `ate-setup` is the aggravating factor: its
+    `setup_bundled_postgres` deletes and recreates `sts/postgres` (1Gi request, ~80Mi
+    idle) on every bootstrap, and the substrate chart renders no StatefulSet, so no
+    values key can hold the change. s06 (both trees) now owns it through
+    `trim_postgres_request`, called both after a failed attempt (before waiting for the
+    workloads — the un-trimmed 1Gi is what keeps postgres Pending and therefore keeps
+    `ate-api-server` from ever rolling out) and again on the success path, since every
+    bootstrap resets it. Only the request moves; the 2Gi limit still bounds the node.
+
+    Two refinements came out of running it a third time:
+    * **Patching the template does not reschedule the pod that is already stuck.** A
+      StatefulSet rolls the next pod only after the current one is Running *and* Ready, so
+      a `postgres-0` Pending under the old 1Gi request blocks its own replacement and
+      `rollout status` fails no matter how long it waits — the trim looked applied (the STS
+      read 256Mi) while the pod still carried 1Gi. `trim_postgres_request` now deletes a
+      Pending `postgres-0` after patching, and the recreated pod is Ready in ~20 s.
+    * **The 60 s waits are configurable, so cold pulls need no retry.** Every ate-setup
+      workload wait comes from `config.DefaultRolloutTimeout = 60s`, exposed as
+      `--rollout-timeout` (env `ATE_INSTALL_ROLLOUT_TIMEOUT`) on `deploy ate-system`; both
+      installers now pass `5m`. That covers the legitimate T-15.6 case — every substrate
+      image landing at once, including the ~400 MB agentgateway — which is a *time* problem,
+      not a capacity one.
+
+    Capacity is still not a time problem, so be honest about what a rerun costs: with
+    postgres trimmed, this node sat at 7060Mi of 7624Mi (93%, 564Mi free), while Langfuse
+    alone wants 768Mi x 2 — so step 5b failed with both pods stuck Pending. Fixed at the
+    source: `%USERPROFILE%\.wslconfig` `[wsl2] memory=12GB` (no such file existed before;
+    WSL2 defaults to half the 15.37GB host) plus a Docker Desktop restart took the node to
+    **11968Mi allocatable** with every volume and the kind config intact. Verify with
+    `docker info --format '{{.MemTotal}}'` and `kubectl describe node | grep memory`.
+    Expect a short burst of stale pod phases right after the restart — `Unknown` in
+    `ate-system`, `Error` on `kube-controller-manager`/`kube-scheduler` — that self-heals
+    within ~2 minutes as the kubelet re-reports. Do not chase it with deletes.
+
+    One hazard is worth repeating loudly: **a step-6 rerun silently reverts two step-7
+    hand patches**, because `ate-setup` re-applies both objects from its own static
+    manifests. `postgres-config`'s `pg_hba.conf` goes back to admitting only
+    `substrate_*_user`, so the kagent controller starts failing with
+    `FATAL: no pg_hba.conf entry for host "...", user "kagent_owner_user", database
+    "atepg" (SQLSTATE 28000)` — 192 CrashLoopBackOff restarts before anyone looked at the
+    ConfigMap timestamp — and `podcertificate-controller` loses the `--postgres-client`
+    minting allowlist. `s07-kagent.sh` re-asserts both on every run *by design*, so the
+    remedy after any `--from 6` is simply to re-run step 7; the roles themselves live in the
+    database and survive.
 
 ## T-16 P9 agent internet access — webfetch MCP (no built-in web tool in kagent 1.0)
 

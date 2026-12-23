@@ -26,6 +26,9 @@ ROOT=..
 kc create namespace otel-system --dry-run=client -o yaml | kc apply -f -
 kc -n otel-system apply -f "$ROOT/deploy/flexprice/kind/prometheus-configmap.yaml" \
                         -f "$ROOT/deploy/flexprice/kind/otel-collector-configmap.yaml"
+# The exported otel-system.json names serviceAccount: prometheus without shipping it, so
+# without this the Prometheus ReplicaSet sits at FailedCreate forever.
+kc -n otel-system apply -f deploy/observability/prometheus-rbac.yaml
 # OTEL_REPLICAS=0 installs the three workloads at zero replicas instead of removing the
 # manifests: this node's memory is the constraint (fleet-local/docs/TROUBLESHOOTING.md T-12),
 # and the collector/jaeger/prometheus trio is ~1 GiB of it. The override belongs here rather
@@ -96,8 +99,11 @@ if kc -n ate-system get secret kagent-rustfs-credentials >/dev/null 2>&1; then
   # with — which reads as "Langfuse has no traces from before the rotation".
   if kc -n langfuse get secret langfuse-stores >/dev/null 2>&1; then
     LF_SK=$(kc -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
-    LF_WANT=$(printf 'pk-lf-fleet-local:%s' "$LF_SK" | base64)
-    LF_HAVE=$(kc -n otel-system get secret langfuse-otlp-keys -o jsonpath='{.data.LANGFUSE_OTLP_BASIC}' 2>/dev/null | base64 -d)
+    LF_WANT=$(printf 'pk-lf-fleet-local:%s' "$LF_SK" | base64 | tr -d '\n')
+    # `|| true`: this Secret is absent on the first run, and with `set -o pipefail` the failed
+    # kubectl makes the whole substitution non-zero, which under `set -e` aborts the step with
+    # no output at all — the "not found" message is exactly what the 2>/dev/null hides.
+    LF_HAVE=$(kc -n otel-system get secret langfuse-otlp-keys -o jsonpath='{.data.LANGFUSE_OTLP_BASIC}' 2>/dev/null | base64 -d) || true
     if [ "$LF_HAVE" = "$LF_WANT" ]; then
       say "secret otel-system/langfuse-otlp-keys already matches langfuse-stores"
     else
@@ -115,21 +121,6 @@ if kc -n ate-system get secret kagent-rustfs-credentials >/dev/null 2>&1; then
   fi
 
   bash scripts/30-litellm.sh
-
-  # Langfuse ingest for Actor traces: the collector's otlphttp/langfuse exporter reads
-  # LANGFUSE_OTLP_BASIC (base64 of the project key pair) from its env. The pair stays out
-  # of the Collector ConfigMap because a ConfigMap is a plain `get`-able object, and the
-  # public key is the same one scripts/30-litellm.sh seeds. The `envFrom` ref is optional,
-  # so a cluster without Langfuse still boots the collector and only logs a 401 there.
-  if kc -n langfuse get secret langfuse-stores >/dev/null 2>&1; then
-    LFSK=$(kc -n langfuse get secret langfuse-stores -o jsonpath='{.data.langfuse-secret-key}' | base64 -d)
-    kc -n otel-system create secret generic langfuse-otlp-keys \
-      --from-literal=LANGFUSE_OTLP_BASIC="$(printf 'pk-lf-fleet-local:%s' "$LFSK" | base64 | tr -d '\n')" \
-      --dry-run=client -o yaml | kc apply -f -
-    kc -n otel-system rollout restart deploy/opentelemetry-collector
-    kc -n otel-system rollout status deploy/opentelemetry-collector --timeout=600s
-    say "STEP5 — collector now exports Actor traces to Langfuse (otel-system/langfuse-otlp-keys)"
-  fi
 else
   warn "substrate/RustFS + the langfuse stores (step 8's 00-prereqs) not in place yet — skipping Langfuse + the litellm langfuse half."
   warn "setup-env.sh re-runs this step as 5b after step 8; manually: bash fleet-local/scripts/setup/s05-observability.sh"
