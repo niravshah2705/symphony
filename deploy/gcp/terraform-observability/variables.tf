@@ -434,6 +434,37 @@ variable "langfuse_enabled" {
   default     = false
 }
 
+variable "langfuse_front_enabled" {
+  description = <<-EOT
+    Give the self-hosted install its own internal front: address + Service + firewall rule, in
+    front.tf, next to the collector's. Requires langfuse_enabled (a front for a release this root
+    did not create binds an address with no healthy backends, which reads as a network fault on
+    the consumer rather than a missing install) and stack_enabled (there is no cluster to point at
+    otherwise).
+
+    It is NOT folded into langfuse_enabled because installing a trace store is not a request to
+    publish it to the VPC: fleet-local self-hosts Langfuse with no front at all, and a GKE operator
+    may want the same posture with only in-cluster producers. Set it when ../terraform's
+    `langfuse_base_url` has to carry a literal address instead of a Service name — which is the
+    case the moment the orchestrator or billing is a writer or a reader, since a Cloud Run
+    container cannot resolve `langfuse-web.langfuse.svc.cluster.local` and the failure is silent
+    (langfuse_logger swallows the export, so health checks pass and no trace arrives).
+
+    Only the API/ingest port is fronted. The console stays a port-forward: no Ingress, no
+    Gateway, no HTTPRoute, no Certificate, and nothing in the `langfuse` namespace denies
+    in-cluster traffic today, which is why this front ships without a pod-level NetworkPolicy half
+    (front.tf's header states the reasoning).
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "langfuse_ilb_ip" {
+  description = "Existing internal address to front Langfuse with, instead of allocating `observability-langfuse-ilb`. Set it only when an address is already reserved that this root cannot own; the Service's annotation then has no name to point at, which front.tf records on the collector's identical branch."
+  type        = string
+  default     = ""
+}
+
 variable "langfuse_namespace" {
   description = "Namespace for the instance. Separate from `telemetry` on the same argument as `agentevals`: a consumer of the plane, not part of it."
   type        = string

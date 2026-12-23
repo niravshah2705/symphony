@@ -89,8 +89,10 @@ existing things:
   sub-chart `deploy: false` — it reuses `shared-stores/fleet-postgres`, the flexprice root's
   `flexprice-clickhouse` and `flexprice-redis`, and a GCS bucket it creates itself. The credentials reach
   it as the `langfuse-stores` Kubernetes Secret that CI mirrors (four containers this root owns, four it
-  copies by name from other roots), and the address is in-cluster only: `langfuse_url` /
-  `langfuse_public_base_url` are outputs an operator feeds to `var.langfuse_base_url`, not a front.
+  copies by name from other roots), and the address it publishes is the in-cluster one:
+  `langfuse_url` / `langfuse_public_base_url` are what a **cluster-internal** consumer dials. A Cloud
+  Run consumer needs the optional second front (`langfuse_front_enabled`, §5), because it cannot
+  resolve a Service name and swallows the failure rather than reporting it.
   §5 is the constraint list that release was written against.
 
 * **The agent runtime** writes spans: `configureLangfuse`
@@ -139,8 +141,8 @@ token before a plan, so an operator sets them the same way as the rest of the st
 * **one install, and only in the root that owns the trace plane**: `deploy/gcp/**` Terraform may
   declare a Langfuse release in `terraform-observability/langfuse.tf` and nowhere else — another
   root would mean two chart versions and two `langfuse-web` Services for one `var.langfuse_base_url`.
-  `langfuse-web` as a *dialed* address stays forbidden outside the owning root, and no front of any
-  kind is allowed for it.
+  `langfuse-web` as a *dialed* address stays forbidden outside the owning root, and the only front it
+  may have is the internal one that same root builds — see the `ClusterIP only` bullet below.
 * **no in-cluster guess**: `langfuse-web` appears nowhere in `deploy/gcp` *code*,
   `helm.tf` renders `LANGFUSE_HOST` from `var.langfuse_host` only, and the
   `helm_release.litellm` precondition is what turns "enabled with no host" into a plan error
@@ -196,6 +198,14 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   `Ingress`/`Gateway`/`HTTPRoute`/`Certificate` naming langfuse — the rule
   `litellm-infra.test.js:382-397` already enforces for the gateway, for the same reason: a second
   publicly reachable surface is a second billing/credential surface nobody is watching.
+  The chart's own Service stays `ClusterIP` for the same reason the collector's does, and the front
+  that `terraform-observability/front.tf` can add beside it is a *second object*: regional,
+  `address_type = "INTERNAL"`, `SHARED_LOADBALANCER_VIP`, on the subnet's Cloud Run egress range and
+  this pool's node tag, and never a global address or a target proxy. That is the half of the old
+  "not even an internal one" rule that was relaxed in December 2026, and `langfuse-cloud.test.js`
+  now pins the remainder positively instead of banning the category: one address, internal, and no
+  browser path in. The UI is still reached by `kubectl -n langfuse port-forward svc/langfuse-web
+  3000:3000` and `langfuse_console_url` stays at its loopback default.
 * **One home for the pair, unchanged.** A self-hosted instance consumes the same
   `langfuse-public-key` / `langfuse-secret-key` containers — as *mirrors*, keys of the
   `langfuse-stores` Secret, never containers this root creates and never a value in Terraform state.
@@ -238,12 +248,18 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   container. They are `create_before_destroy` and named by the content hash of their manifest, so changing
   the credentials or the namespace replaces a Job instead of skipping a no-op one: a Job whose spec changed
   but whose name did not never runs again, and the release silently migrates into nothing.
-* **A self-hosted install is reachable from the fleet control plane, and from nothing else on Cloud
-  Run.** `langfuse_url` is a ClusterIP address, so the consumers it can serve are the in-cluster ones:
-  `deploy/gcp/terraform-fleet` (the BFF's OTLP sink and Analytics reads) and the LiteLLM/observability
-  workloads. A Cloud Run workload has no path to a ClusterIP at all, which is why the hosted
-  `LANGFUSE_HOST` stays the default for the platform stack and for any agent that runs there. With the
-  Cloud Run fleet edge retired there is no longer a fleet half stranded on the hosted project: turning
-  the flag on plus `var.langfuse_host` in `terraform-fleet` moves the platform's traces and its
-  Analytics reads together, and anything still on Cloud Run keeps dialing hosted — which is the split
-  §5 warns about, and it is now a per-workload fact rather than an architectural one.
+* **A self-hosted install is reachable from the fleet control plane without any front, and from Cloud
+  Run only with one.** `langfuse_url` is a ClusterIP address, so the consumers it serves for free are
+  the in-cluster ones: `deploy/gcp/terraform-fleet` (the BFF's OTLP sink and Analytics reads, which is
+  what the Context Inspector panel reads through) and the LiteLLM/observability workloads. A Cloud Run
+  workload has no path to a ClusterIP at all, and the failure is quiet: `langfuse_logger` swallows an
+  export, so the service stays healthy and no trace arrives. That is now a *choice* rather than a wall:
+  `terraform-observability`'s `langfuse_front_enabled` produces `langfuse_front_base_url`, a VPC-internal
+  `http://<ilb>:3000`, and `../terraform`'s `langfuse_base_url` accepts it — with the pairing that
+  makes it honest, `pipeline.tf` refuses an `http://` origin on an orchestrator that has neither
+  `telemetry_vpc_egress_enabled` nor `substrate_vpc_egress_enabled`. The hosted `LANGFUSE_HOST` stays
+  the default until an operator sets all three, and `terraform-fleet` keeps the DNS name either way.
+  With the console still unexposed, the consequence for a reader is the point of the panel:
+  `docs/CONTEXT_INSPECTOR.md` — with no browser path to Langfuse, the Context Inspector is the only way
+  a human reads a run, which is why every "open in Langfuse" affordance degrades to a copyable trace id
+  rather than a dead anchor.

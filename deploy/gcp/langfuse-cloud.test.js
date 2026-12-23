@@ -101,17 +101,120 @@ test('GKE installs exactly one Langfuse, and only the trace plane\'s root may ow
   assert.ok(/langfuse_web_service\s*=\s*"langfuse-web"/.test(obsCode),
     'the owning root states the Service name as a local, so the output and the values file cannot disagree about it');
 
-  // No front, for either half of the fleet's Langfuse traffic: the same argument ../terraform-litellm
-  // records — a publicly reachable trace sink is a second credential surface in front of an app whose
-  // own login is NextAuth. The local install keeps ingress disabled too, so this is parity and not an
-  // accident of the cloud shape.
+  // The console half of the old "Langfuse gets no front of its own, not even an internal one"
+  // rule, and it still holds: no browser ever reaches this install, and the access path stays
+  // `kubectl port-forward`. The reachability half was relaxed in the same commit as
+  // terraform-observability/front.tf's Langfuse section, because a Cloud Run orchestrator cannot
+  // resolve a cluster Service name and the swallowed export failure made that a silent hole. What
+  // replaced the blanket ban is the next test, which allows exactly one INTERNAL address.
   assert.doesNotMatch(obsCode, /kind\s*=\s*"(Ingress|Gateway|HTTPRoute|Certificate)"[^]{0,600}langfuse/is,
     'nothing here may expose a Langfuse console; the access path is kubectl port-forward');
-  assert.doesNotMatch(obsCode, /resource\s+"google_compute_(address|target_tcp_proxy|global_address)\s+"[^"]*langfuse/i,
-    'Langfuse gets no front of its own, not even an internal one: the OTLP sink reaches it in-cluster');
   assert.match(localValues, /ingress:\s*\n\s*enabled: false/,
     'local stays unexposed too, or "same posture by construction" is a stale claim');
 });
+
+test('the Langfuse front is internal, on the collector\'s shape, and dark by default', () => {
+  // RELAXED 2026-12, and this test is the replacement rather than a loosened regex. The rule that
+  // died is "Langfuse gets no front of its own, not even an internal one": it assumed the OTLP sink
+  // reaches Langfuse in-cluster, which is true for kagent pods and LiteLLM and false for the
+  // orchestrator, a Cloud Run service that is both the exporter (packages/shared/src/agent/
+  // langfuse.js) and the reader behind the Context Inspector
+  // (services/orchestrator/src/routes/observability.js). A name it cannot resolve, plus a logger
+  // that swallows failures, is a healthy deployment writing nothing.
+  //
+  // The rule that survived is the one worth more: no path from a browser to this install. So these
+  // assertions are not "an internal address is allowed" — they are "ONLY an internal address, on
+  // the same two values the collector's front already gates itself with".
+  const frontTf = read('deploy', 'gcp', 'terraform-observability', 'front.tf');
+  const frontCode = codeOnly(frontTf);
+  const rootCode = codeOnly(obsTf);
+  const block = (open) => {
+    const found = new RegExp(open + '[\\s\\S]*?\\n}').exec(frontCode);
+    assert.ok(found, `front.tf has no ${open.split('"').join(' ')}`);
+    return found[0];
+  };
+
+  // (1) exactly two Langfuse-named Compute resources, and the address is a regional INTERNAL one.
+  const compute = [...frontCode.matchAll(/resource\s+"(google_compute_[a-z_]+)"\s+"([a-z0-9_]*langfuse[a-z0-9_]*)"/gi)]
+    .map((m) => `${m[1]}.${m[2]}`).sort();
+  assert.deepEqual(compute, ['google_compute_address.langfuse_ilb', 'google_compute_firewall.langfuse_api'],
+    `the Langfuse front is one address and one firewall rule; got ${compute.join(', ') || 'nothing'}`);
+  const address = block('resource "google_compute_address" "langfuse_ilb"');
+  assert.match(address, /address_type\s*=\s*"INTERNAL"/,
+    'an EXTERNAL address_type here is a public trace sink — the exact thing the console rule exists to stop');
+  assert.match(address, /purpose\s*=\s*"SHARED_LOADBALANCER_VIP"/,
+    'a plain internal address (purpose "") is refused by the GKE controller for an ILB Service');
+  assert.match(address, /name\s*=\s*"observability-langfuse-ilb"/,
+    'the reserved name is what an operator adopts back through langfuse_ilb_ip after a pool teardown');
+  // A global address or a target proxy is public by construction, in any root.
+  assert.doesNotMatch(codeOnly(allCloudTf()), /resource\s+"google_compute_(global_address|target_tcp_proxy|ssl_certificate)"\s+"[^"]*langfuse/i,
+    'no deploy/gcp root may give Langfuse a global or proxied front of any kind');
+
+  // (2) the Service: a LoadBalancer with the Internal annotation, in the install's namespace,
+  // selecting the WEB pods only, on the port the release actually listens on.
+  const svc = block('resource "kubernetes_service_v1" "langfuse_front"');
+  assert.match(svc, /type\s*=\s*"LoadBalancer"/, 'an ILB front is a LoadBalancer Service with the Internal annotation, not a ClusterIP one');
+  assert.match(svc, /"cloud\.google\.com\/load-balancer-type"\s*=\s*"Internal"/,
+    'without the annotation GKE provisions an EXTERNAL LB and the front is public whatever the address says');
+  assert.match(svc, /networking\.gke\.io\/load-balancer-ip-addresses"\s*=\s*google_compute_address\.langfuse_ilb\[0\]\.name/,
+    'the annotation takes the address NAME while loadBalancerIP takes the VALUE — an IP literal here is rejected at forwarding-rule create, so the front quietly keeps an ephemeral address');
+  assert.match(svc, /namespace\s*=\s*var\.langfuse_namespace/,
+    'the Service must live where the pods do; a front declared in `telemetry` selects nothing');
+  assert.match(svc, /selector\s*=\s*local\.langfuse_web_pod_selector/,
+    'one local for the pod labels, so the front and any future policy cannot drift from the chart');
+  assert.match(svc, /port\s*=\s*local\.langfuse_web_port/,
+    'the API port comes from the same local as langfuse_url, not a second literal 3000');
+  // The selector's `app.kubernetes.io/name` is the CHART name. Asserted against the literal because
+  // a front that selects no pod still binds its address and then refuses every connection.
+  const selector = /langfuse_web_pod_selector\s*=\s*\{[\s\S]*?\n\s*\}/.exec(rootCode);
+  assert.ok(selector, 'langfuse.tf must state the web pod labels as a local');
+  assert.match(selector[0], /"app\.kubernetes\.io\/name"\s*=\s*"langfuse"/,
+    'the chart labels its pods with the chart name, not the Service name — `langfuse-web` here selects no pod');
+  assert.match(selector[0], /"app"\s*=\s*"web"/,
+    'and `app=web` is the only axis separating web from worker; without it API traffic lands on a pod with no listener');
+
+  // (3) one value on each axis of the grant — the pair the collector front already reads, so the two
+  // fronts cannot disagree about who may dial this VPC.
+  const rule = block('resource "google_compute_firewall" "langfuse_api"');
+  assert.match(rule, /source_ranges\s*=\s*\[var\.cloud_run_egress_cidr\]/,
+    'the SAME cidr the collector rule allows: two variables is how a front ends up admitting a range nothing else expects');
+  assert.match(rule, /target_tags\s*=\s*\[local\.observability_node_tag\]/,
+    'one local for the pool tag, shared with node_pool.tf — GKE\'s auto tag changes hash on auto-repair and the rule quietly stops matching');
+  assert.match(rule, /ports\s*=\s*\[tostring\(local\.langfuse_web_port\)\]/,
+    'the rule allows the port the Service exposes, from the same local');
+  // And no pod-level half, deliberately — see front.tf's header. A policy naming namespaces this
+  // root does not own is the outage that appears the day network_policy_config is enabled.
+  assert.doesNotMatch(frontCode, /resource "kubernetes_manifest" "[^"]*langfuse/,
+    'no NetworkPolicy for the Langfuse front: its in-cluster dialers are not all owned by this root, so a partial policy would be the only thing restricting traffic that is unrestricted today');
+
+  // (4) dark on three flags, each with a reason to stay separate.
+  assert.match(rootCode, /langfuse_front_enabled\s*=\s*var\.stack_enabled && var\.langfuse_enabled && var\.langfuse_front_enabled/,
+    'the front needs the cluster, the release, and the operator saying so: one flag for all three would publish a trace store as a side effect of installing it');
+  const frontVar = /variable "langfuse_front_enabled" \{[\s\S]*?\n\}/.exec(read('deploy', 'gcp', 'terraform-observability', 'variables.tf'));
+  assert.ok(frontVar, 'langfuse_front_enabled must be declared');
+  assert.match(frontVar[0], /default\s*=\s*false/, 'and it must default off, like every other front in this repo');
+
+  // (5) what ../terraform may be given, and what it must still refuse.
+  const urlVar = /variable "langfuse_base_url" \{[\s\S]*?\n\}/.exec(rootVars);
+  assert.ok(urlVar, '../terraform must still declare langfuse_base_url');
+  assert.ok(urlVar[0].includes('regex("^https?://[^/?#@[:space:]]+$"'),
+    'the validation accepts an http origin now — the front address is one — and still rejects a path, query, fragment, credentials or space');
+  assert.ok(!/regex\("\^https:\/\//.test(urlVar[0]),
+    'the old https-only clause is gone rather than widened alongside, or the error message and the rule disagree');
+  const pipelineCode = codeOnly(read('deploy', 'gcp', 'terraform', 'pipeline.tf'));
+  assert.ok(pipelineCode.includes('regex("^http://", trimspace(var.langfuse_base_url))'),
+    'pipeline.tf pairs an http origin with an egress flag: http on a service with no vpc_access is the silently-dead sink this whole section exists to avoid');
+  assert.match(pipelineCode, /var\.telemetry_vpc_egress_enabled\n?\s*\|\|\s*var\.substrate_vpc_egress_enabled/,
+    'either egress flag routes the orchestrator onto the VPC, matching local.orchestrator_vpc_access');
+
+  // (6) the outputs are the only place an operator reads the address, and neither emits a value.
+  const outs = codeOnly(read('deploy', 'gcp', 'terraform-observability', 'outputs.tf'));
+  assert.match(outs, /output "langfuse_front_base_url" \{[\s\S]*?local\.langfuse_front_enabled \? "http:\//,
+    'the Cloud Run-facing literal is emitted only when the front exists, so a dark flag yields "" and the consumer root keeps its hosted default');
+  assert.match(outs, /output "langfuse_public_base_url" \{[\s\S]*?description = "The IN-CLUSTER web address/,
+    'the in-cluster DNS output stays, and stays labelled as in-cluster: it is what ../terraform-litellm dials and what ../terraform must not');
+});
+
 
 test('the stores Secret the workflow mirrors is the map secrets.tf declares', () => {
   // secrets.tf's comment claims CI mirrors exactly its set; this is that claim, checked against the
