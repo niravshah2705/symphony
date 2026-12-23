@@ -88,19 +88,31 @@ fi
 # egress sidecar (no PROXY_ORG_ID) resolves these via /internal/s2s/managed-secrets.
 MANAGED_KEYS=(GEMINI_API_KEY GITHUB_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY HUGGINGFACE_API_KEY LANGSMITH_API_KEY OPENROUTER_API_KEY LANGSMITH_GATEWAY_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY DIGILOCKER_CLIENT_ID DIGILOCKER_CLIENT_SECRET)
 ARGS=()
-if [ -f "$REPO_ROOT/.env" ]; then
+# Two .env locations: the repo root (what the guide at the end of this step names) and
+# fleet-local/.env, which is where 00-prereqs.sh already reads the operator's credentials from.
+# First match wins per key, because two --from-literal for one name makes kubectl fail with
+# "key appears more than once". Stripping whitespace and CR is not cosmetic: a CRLF-authored line
+# leaves a trailing \r inside $v, which travels in the Secret to the provider as part of the key
+# and comes back as an opaque 401.
+for envf in "$REPO_ROOT/.env" "$FLEET_ROOT/.env"; do
+  [ -f "$envf" ] || continue
   while IFS='=' read -r k v; do
+    v="$(printf %s "$v" | tr -d ' \t\r\n')"
     for m in "${MANAGED_KEYS[@]}"; do
-      [ "$k" = "$m" ] && [ -n "$v" ] && ARGS+=("--from-literal=$k=$v")
+      [ "$k" = "$m" ] || continue
+      [ -n "$v" ] || continue
+      have=0
+      for a in "${ARGS[@]:-}"; do case "$a" in "--from-literal=$k="*) have=1 ;; esac; done
+      [ "$have" = 1 ] || ARGS+=("--from-literal=$k=$v")
     done
-  done < <(grep -E "^[A-Z_]+=" "$REPO_ROOT/.env")
-fi
+  done < <(grep -E "^[A-Z_]+=" "$envf")
+done
 if [ "${#ARGS[@]}" -gt 0 ]; then
   kubectl -n "$NS" create secret generic symphony-managed-keys "${ARGS[@]}" \
     --dry-run=client -o yaml | kubectl apply -f -
   echo "secret symphony-managed-keys updated (${#ARGS[@]} keys from .env)"
 else
-  echo "no provider keys in $REPO_ROOT/.env — skipping symphony-managed-keys (agent egress will fail closed until keys are added)"
+  echo "no provider keys in $REPO_ROOT/.env or $FLEET_ROOT/.env — skipping symphony-managed-keys (agent egress will fail closed until keys are added)"
 fi
 
 # --- build + load images (kind has no registry; --name transfer as in 50-bff) --
@@ -160,15 +172,31 @@ kubectl -n fleet-system set env deploy/fleet-bff \
   FLEET_AUTH_PROJECT_ID=adlc-9e72f \
   FLEET_ALLOWED_ORIGINS=https://platform.archagentix.com >/dev/null
 
-for d in symphony-firestore-emulator symphony-postgres symphony-gateway symphony-agent \
-         symphony-orchestrator symphony-provisioner symphony-org symphony-settings \
-         symphony-admin symphony-billing symphony-email symphony-identity \
-         symphony-clm-inference symphony-sites; do
-  # Mutable :local tags: `apply` alone rolls nothing when the manifest bytes are
-  # unchanged but the image was rebuilt — restart so the new image serves.
-  kubectl -n "$NS" rollout restart "deploy/$d" >/dev/null
-  kubectl -n "$NS" rollout status "deploy/$d" --timeout=300s
+PLATFORM_DEPS="symphony-firestore-emulator symphony-postgres symphony-gateway symphony-agent
+  symphony-orchestrator symphony-provisioner symphony-org symphony-settings symphony-admin
+  symphony-billing symphony-email symphony-identity symphony-clm-inference symphony-sites"
+# Restart every deployment first, then wait for them. Mutable :local tags mean `apply` alone
+# rolls nothing when the manifest bytes are unchanged but the image was rebuilt, so the restart
+# is required — but restarting and waiting per deployment serialises 14 cold starts that share
+# one kind node. On a fresh install the firestore emulator is still booting its JVM and seeding
+# (and its first pod was just killed by the restart) when a 300 s wait expires, so the step died
+# mid-loop with everything else actually healthy. One 20-minute budget, shared across the waits,
+# and a lagging deployment accumulates instead of aborting: the guide below still prints and
+# every straggler is named together.
+for d in $PLATFORM_DEPS; do kubectl -n "$NS" rollout restart "deploy/$d" >/dev/null; done
+LATE=""
+DEADLINE=$(( $(date +%s) + 1200 ))
+for d in $PLATFORM_DEPS; do
+  left=$(( DEADLINE - $(date +%s) ))
+  if [ "$left" -lt 30 ]; then left=30; fi
+  kubectl -n "$NS" rollout status "deploy/$d" --timeout="${left}s" >/dev/null 2>&1 || LATE="$LATE $d"
 done
+if [ -n "$LATE" ]; then
+  echo "these platform deployments were still not ready inside the 20-minute budget:$LATE" >&2
+  kubectl -n "$NS" get pods --no-headers | awk '{print "  ", $1, $2, $3, $4}' >&2
+  echo "re-check with: kubectl -n $NS describe pod <name> ; kubectl -n $NS get events --sort-by=.lastTimestamp" >&2
+  exit 1
+fi
 
 # --- operator follow-ups -------------------------------------------------------
 cat <<'GUIDE'
