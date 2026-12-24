@@ -19,10 +19,17 @@
  * The reason a swap is dangerous rather than merely wrong is subtler than "cache tokens are
  * cheaper". `@langchain/anthropic` and `@langchain/openai` both FOLD the cache into
  * `input_tokens`, so `inputTokens` is already the whole prompt; `tokenCountsFromTokens`
- * then adds a separately priced `cacheReadTokens` on top of it. Every row of the current
- * card omits `cache_read_inr_per_mtok`, and an omitted key reads as `0` (credit-rates.js:112),
- * so today the delta is invisible — which is exactly why the change needs a shadow diff on
- * `costTokenCredits` rather than a code review (Context Inspector plan, step 8).
+ * then adds a separately priced `cacheReadTokens` on top of it. While every card row omitted
+ * `cache_read_inr_per_mtok` that overlap cost nothing, because an omitted key reads as `0`
+ * (credit-rates.js:112). It no longer does: `45483010` priced the cache components on the
+ * paid rows — `cache_read` on both families, `cache_write` on the claude rows — so a record
+ * carrying both a folded input and a cache split now bills the cached tokens twice, and the last test pins by how much — 1,755 → 2,491
+ * credits on this fixture. That is the shadow diff `costTokenCredits` was supposed to catch
+ * (Context Inspector plan, step 8), and it is the reason the fix belongs on the LEDGER side:
+ * keep `normalizeUsage` cache-blind, which is what the tests above hold in place. Never close
+ * the gap by deleting a rate from the card — the LiteLLM callback subtracts the cache
+ * components before pricing (`deploy/billing/credit-rates.yaml`), so those rows are correct
+ * for the path that fills them and only the folded path overpays.
  */
 
 const os = require('node:os');
@@ -185,18 +192,23 @@ test('not vacuous: the detailed usage would move the record, and a priced cache 
     inputTokens: 62_000, outputTokens: 1_050, cacheReadTokens: 32_000, cacheWriteTokens: 20_000,
     totalTokens: 63_050, reasoningOutputTokens: 190,
   }, 'so the guard above is about a field that really reaches the ledger');
-  assert.equal(record.costTokenCredits, 1755, 'today every card row omits a cache price, so the delta is invisible');
+  assert.equal(record.costTokenCredits, 2491,
+    'the card prices both cache components now, so a record whose folded input ALSO carries '
+    + 'the split bills the cached tokens twice — this is the delta step 8 shadow-diffs');
 
-  // The day someone adds `cache_read_inr_per_mtok`, the same record reprices — on top of an
-  // `inputTokens` that already contains those tokens. This is the number step 8 shadow-diffs.
+  // `withoutCache` is the world this file was written into: a row that omits both cache keys,
+  // where the overlap above reads as nothing. `priced` is a dearer read row than the card's
+  // (0.2x input against the card's 0.1x), so the three totals must sit in that order — each
+  // cache key moves money UP. The ordering is the point, not the specific rate.
   const priced = creditRates.tokenCreditsFromTokens(pickUsage(detailed), {
     input: '261', output: '1305', cacheRead: '52.2', cacheWrite: '326.25',
   });
   const withoutCache = creditRates.tokenCreditsFromTokens(pickUsage(detailed), {
     input: '261', output: '1305', cacheRead: '0', cacheWrite: '0',
   });
-  assert.ok(priced > withoutCache && priced > 1755,
-    `a cache row would raise this bill by ${priced - withoutCache} credits, not lower it: ${withoutCache} → ${priced}`);
+  assert.ok(priced > record.costTokenCredits && record.costTokenCredits > withoutCache,
+    `a cache row raises this bill, never lowers it: ${withoutCache} (no cache rates) `
+    + `-> ${record.costTokenCredits} (the card) -> ${priced} (0.2x read)`);
 });
 
 test('context categories and turns never enter the billing payload', () => {
