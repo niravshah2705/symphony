@@ -228,8 +228,14 @@ name, no catalog row, not in the onboarding record — is invisible to the Fleet
 that is intended for a demo. To make a sandbox/code-runner agent a *first-class* tenant agent you must
 go through the product path, not `kubectl apply`: (1) add a non-experimental `FLEET_MODELS` row
 (`deploy/bff/configmap.yaml`) with a unique `id` + valid `runtime`/`model`; (2) let the `kagent-tenant`
-chart render `agent-<id>-worker-<token8>` (the chart only wires webfetch/a2ui-tools/claude-mem MCP
-today — sandbox tools would need the `kagent-api` server added to `tenant-values.ts` `mcp`/`templates`);
+chart render `agent-<id>-worker-<token8>` (the chart registers `webfetch`, `a2ui-tools`,
+`markitdown-mcp`, plus `claude-mem`/`decision` when wired — each behind its own `pluginOn()` gate, so
+the first three arrive by default (claude-mem additionally needs `claudeMemUrl`, decision a
+`decisionHook` catalog row) and any of them can be declined per org. The first two are then *bound*
+on every template; `markitdown-mcp` is registered-but-unbound so a workflow opts in, and that second
+shape is exactly what a sandbox tool server would want. Either way it needs a constant in
+`packages/shared/src/index.ts`, a `PLUGIN_CATALOG` row for the gate, an entry in the `mcp[]` render
+list, and — only if agents should inherit it — one in `templates[].mcp`);
 (3) re-run the workflow+agent onboarding steps so the record is written; (4) still resolve the §7
 trusted-proxy tool-binding gap. That is a multi-tenant onboarding change, so it is scoped out here.
 

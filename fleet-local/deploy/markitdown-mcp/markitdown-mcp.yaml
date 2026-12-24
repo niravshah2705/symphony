@@ -1,0 +1,137 @@
+# markitdown-mcp: document -> Markdown for every harness, as one platform-shared
+# streamable-HTTP MCP server in ns kagent. Same shape as deploy/webfetch and
+# deploy/a2ui-tools: this Deployment/Service is the platform-owned half, and the tenant
+# chart renders one RemoteMCPServer CR per org at http://markitdown-mcp.kagent.svc…:8089/mcp
+# (packages/shared/src/index.ts MARKITDOWN_MCP, gated by pluginOn in tenant-values.ts).
+#
+# Registered by default, BOUND ON OPT-IN: nothing in templates[].mcp references it,
+# so an agent only sees convert_to_markdown when a workflow node sets
+# kagentSpec.tools[] = {kind:"mcp", server:"<prefix>mcp-markitdown-mcp"}.
+#
+# Built + kind-loaded by fleet-local/scripts/fixes/t38-markitdown.sh.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: markitdown-mcp
+  namespace: kagent
+  labels:
+    app: markitdown-mcp
+    app.kubernetes.io/part-of: kagent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: markitdown-mcp
+  template:
+    metadata:
+      labels:
+        app: markitdown-mcp
+    spec:
+      # The one addition over the other two MCP servers, and the reason it is here rather
+      # than there: this pod parses attacker-chosen bytes. It has no use for cluster
+      # credentials, so it must not hold any — a parser exploit cannot reach the API server,
+      # and there is no ServiceAccount token in the pod to read.
+      automountServiceAccountToken: false
+      # A conversion is minutes, not milliseconds. The 30s default would SIGKILL an in-flight
+      # PDF on every rollout; CONVERT_TIMEOUT_S (90s) is the ceiling underneath this.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: markitdown-mcp
+          image: fleet-markitdown-mcp:0.1.0
+          imagePullPolicy: Never
+          ports:
+            - name: mcp
+              containerPort: 8089
+          resources:
+            # magika's model plus pandas (via the xlsx/xls extras) is why this asks for
+            # ~4x what a2ui-tools does. Exceeding the limit is an OOMKill, which the
+            # readiness probe turns into "no endpoints" rather than a wrong answer.
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: 2000m
+              memory: 1Gi
+          # FastMCP exposes no health route, so the listener IS readiness (as in
+          # decision-mcp.yaml). No liveness probe on purpose: liveness would flap the pod
+          # during a legitimately long conversion.
+          readinessProbe:
+            tcpSocket: { port: mcp }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: markitdown-mcp
+  namespace: kagent
+  labels:
+    app: markitdown-mcp
+spec:
+  selector:
+    app: markitdown-mcp
+  ports:
+    - name: mcp
+      port: 8089
+      targetPort: mcp
+---
+# SSRF guard for a model-selected URL. server.py validates the host before connecting, but
+# that check is TOCTOU-vulnerable: a short-TTL record can answer public on the first lookup
+# and private on the one httpx makes. This policy is the layer that cannot be raced — the
+# data plane drops the connection regardless of what DNS said. (Same conclusion, already
+# argued once, at deploy/webfetch/Dockerfile:19-21.)
+#
+# Every in-cluster / private destination is excluded: pod net 10.244/16 and Service net
+# 10.96/8 both fall in 10.0.0.0/8, the node network sits in 100.64.0.0/10, link-local
+# metadata in 169.254.0.0/16, docker bridge in 172.16.0.0/12. So a prompt-injected
+# convert_to_markdown cannot pivot to LiteLLM, FlexPrice, Postgres, the substrate router or
+# the K8s API even if it finds a hostname that resolves there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: markitdown-mcp-egress-public-only
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app: markitdown-mcp
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+    # DNS: needed to resolve the requested hostname. The answer may be a private IP; the
+    # ipBlock exceptions above still drop that connection.
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Deliberately no ingress NetworkPolicy, and no EgressPolicy grant either. Neither webfetch
+# nor a2ui-tools restricts ingress; the pod is unauthenticated and in-cluster-only, which is
+# safe precisely because egress is locked, so an internal caller can ask it to convert
+# something but cannot use it as a pivot. The chart's egress[] list (which does reject an
+# unreferenced grant) governs the tenant LLM egress path, not a platform MCP server —
+# a2ui-tools is absent from it and t35-a2ui-tools.sh proves a live turn reaches it.

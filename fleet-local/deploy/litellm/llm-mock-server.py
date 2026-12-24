@@ -26,6 +26,32 @@ def chunk(cid, model, delta, finish, usage=None):
     return out
 
 
+def cache_summary(body):
+    """ARC-74 A: what the proxy actually put on the wire, for `mock-gpt`-shaped legs.
+
+    A deployment row carrying `cache_control_injection_points` is a claim about the OUTBOUND
+    payload, and every other way to check it is a proxy self-report: `/utils/transform_request`
+    builds its own Logging object with a hard-coded model, so the per-call cache-control hook
+    never installs and it answers "no markers" for a row that does mark. The only ground truth
+    is a real request and the usage object the provider returns — which needs provider credit.
+
+    So the mock reports the shape instead: message content as a string is UNMARKED (the hook
+    rewrites it into blocks), and a block carrying `cache_control` is a breakpoint the upstream
+    would honour. That makes "the row's points reach the wire" testable on a sandbox with no
+    key, no credit and no network egress.
+    """
+    marks, shapes = 0, []
+    for m in body.get("messages") or []:
+        content = m.get("content")
+        if isinstance(content, list):
+            n = sum(1 for b in content if isinstance(b, dict) and b.get("cache_control"))
+            marks += n
+            shapes.append("%s:blocks%d%s" % (m.get("role"), len(content), "+cache" if n else ""))
+        else:
+            shapes.append("%s:str" % m.get("role"))
+    return {"marked_blocks": marks, "messages": shapes}
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -50,6 +76,7 @@ class H(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": {"role": "assistant", "content": MOCK_TEXT}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
             "fleet_echo_headers": echo,
+            "fleet_echo_cache": cache_summary(body),
         }
         data = json.dumps(resp).encode()
         self.send_response(200)

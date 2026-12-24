@@ -266,6 +266,37 @@ class CreditsTest(unittest.TestCase):
         self.assertEqual(counts, {"inputTokens": 80000, "outputTokens": 20000,
                                   "cacheReadTokens": 20000, "cacheWriteTokens": 0})
 
+        # The money half, which is the reason the card has cache rows. `_token_counts` moves 20k
+        # tokens OUT of the priced input, so a card with no `cache_read_inr_per_mtok` would bill them
+        # at NOTHING: the tenant's bill would fall whenever caching worked, and the platform would
+        # absorb the provider's real cache-read cost. 80000x261 + 20000x1305 + 20000x26.1
+        # = 47.502 INR at 100 token credits per credit.
+        prices = credit_rates.price_for(credit_rates.rate_card(), model="claude-sonnet-5", provider="claude")
+        cached = credit_rates.token_credits_from_tokens(counts, prices)
+        self.assertEqual(cached, 4750)
+        # Cheaper than re-sending the prefix (5220, the figure money-flow.test.js pins) — which is the
+        # point of workstream A — and dearer than a free read (4698), which is the point of this row.
+        fresh = credit_rates.token_credits_from_tokens(
+            {"inputTokens": 100000, "outputTokens": 20000, "cacheReadTokens": 0, "cacheWriteTokens": 0},
+            prices,
+        )
+        self.assertEqual(fresh, 5220)
+        self.assertLess(cached, fresh)
+        self.assertGreater(cached, 4698)
+
+    def test_cache_writes_are_priced_above_the_input_rate(self):
+        # An Anthropic cache WRITE costs 1.25x the input, and a row that omitted it would sell a
+        # breakpoint for less than the token it wraps. This is the component that only exists once the
+        # served rows carry `cache_control_injection_points`, so it needs its own number.
+        prices = credit_rates.price_for(credit_rates.rate_card(), model="openrouter/anthropic/claude-sonnet-4",
+                                        provider="openrouter")
+        counts = {"inputTokens": 78000, "outputTokens": 20000,
+                  "cacheReadTokens": 20000, "cacheWriteTokens": 2000}
+        # 78000x261 + 20000x1305 + 20000x26.1 + 2000x326.25 = 47.6325 INR -> 4763 credits.
+        self.assertEqual(credit_rates.token_credits_from_tokens(counts, prices), 4763)
+        self.assertGreater(float(prices["cacheWrite"]), float(prices["input"]))
+        self.assertLess(float(prices["cacheRead"]), float(prices["input"]))
+
     def test_event_carries_every_token_component(self):
         props = fc._to_event(make_slp(metadata={
             "usage_object": {"prompt_tokens_details": {"cached_tokens": 20000,

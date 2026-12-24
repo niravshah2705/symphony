@@ -69,7 +69,29 @@ const VECTORS = [
   { label: 'codex provider row', model: 'unknown-model', provider: 'codex', counts: { inputTokens: 100000, outputTokens: 20000 }, want: 3915 },
   { label: 'unpriced everything falls to defaults', model: 'zzz', provider: 'zzz', counts: { inputTokens: 1234, outputTokens: 567 }, want: null },
   { label: 'zero usage is a real zero', model: 'claude-sonnet-5', provider: 'claude', counts: {}, want: 0 },
-  { label: 'cache reads at the card rate', model: 'claude-sonnet-5', provider: 'claude', counts: { inputTokens: 99000, cacheReadTokens: 1000, cacheWriteTokens: 500 }, want: null },
+  // Non-zero cache rates, pinned in BOTH languages: `cache_read_inr_per_mtok` and
+  // `cache_write_inr_per_mtok` exist because workstream A puts Anthropic breakpoints on the served
+  // rows, and an agent turn's usage arrives as four components — the fresh part of the prompt, the
+  // prefix read from cache, the prefix written to it, and the completion. A card that priced the
+  // cache legs at nothing would still agree with itself in two languages, so parity alone proves
+  // nothing here; the figures are what make the vector say something.
+  {
+    label: 'cache reads at the card rate',
+    model: 'claude-sonnet-5',
+    provider: 'claude',
+    counts: { inputTokens: 99000, cacheReadTokens: 1000, cacheWriteTokens: 500 },
+    // 99000×261 + 1000×26.1 + 500×326.25 = 26.028225 INR → 2603 token credits.
+    want: 2603,
+  },
+  {
+    label: 'a cached agent turn prices on all four components',
+    model: 'claude-sonnet-5',
+    provider: 'claude',
+    counts: { inputTokens: 40000, outputTokens: 3000, cacheReadTokens: 30000, cacheWriteTokens: 12000 },
+    // The read is 10% of the input rate and the write 125%, so a turn that re-sends a 42k-token
+    // prefix costs 19.053 INR instead of the 27.693 INR the same tokens cost uncached.
+    want: 1905,
+  },
   { label: 'free model priced at zero explicitly', model: 'free-model', provider: 'free', counts: { inputTokens: 500000, outputTokens: 500000 }, want: null },
 ];
 

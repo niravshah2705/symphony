@@ -124,6 +124,22 @@ other without renaming the database and re-issuing the grants. Recorded rather t
   target is an edit to that repository variable, not a consequence of installing this root — and
   never a hand `terraform apply` in that root, because the next untargeted merge then plans a
   delete of those Roles and fails its destroy gate (`docs/GCP_DEPLOY.md:547-550`).
+- **The platform MCP servers, `markitdown-mcp` included.** All four
+  (`fleet-local/deploy/{webfetch,a2ui-tools,decision-mcp,markitdown-mcp}`) are
+  `imagePullPolicy: Never` Deployments in ns `kagent` that exist only because `kind load
+  docker-image` streamed them into the node, and the tenant `mcp[]` URLs
+  (`packages/shared/src/index.ts` `WEBFETCH_MCP`/`A2UI_TOOLS_MCP`/`DECISION_MCP`/`MARKITDOWN_MCP`) are
+  same-cluster `*.kagent.svc.cluster.local` addresses. Porting one is three edits and a decision,
+  not a copy: build and push the image to a registry the cluster can pull, change the pull policy,
+  and re-derive its egress `ipBlock.except` list — kind's pod/Service/node ranges are
+  `10.0.0.0/8` + `100.64.0.0/10`, and a GKE pod CIDR outside those would leave the "public only"
+  policy *open* to the cluster's own pods.
+  `markitdown-mcp` carries one more, specific to it: it is an **unauthenticated service that fetches
+  a model-chosen URL**, which is safe on kind only because nothing can ingress there and its egress
+  is locked. On GKE, gap 2 below ("no NetworkPolicy in the `kagent` namespace") means any pod in the
+  cluster can drive it and the metadata endpoints are real GCE ones, so ship it only after the
+  namespace policy exists or the front's oauth2-proxy treatment covers it. `docs/GCP_DEPLOY.md` has
+  no MCP-server section today; adding one is the follow-up, not part of this root.
 - **Nothing here reaches Cloud Run.** Every Service is ClusterIP and this root creates no front,
   because an address in front of an unauthenticated controller is not a transport fix. fleet-local
   states the reason in the header of the policy that contains it
@@ -138,7 +154,7 @@ other without renaming the database and re-issuing the grants. Recorded rather t
 ## 4. Accepted gaps, under "internal only"
 
 The operator's instruction for this change was *no auth policy, we are using it internally only*.
-That covers the front and the NetworkPolicy. It does **not** cover two things, and they are recorded
+That covers the front and the NetworkPolicy. It does **not** cover three things, and they are recorded
 rather than closed:
 
 1. **Cluster-wide Secret read by the controller.** With `watch_namespaces = []` — the default, and
@@ -154,6 +170,15 @@ rather than closed:
 2. **No NetworkPolicy in the `kagent` namespace**, so the trust boundary is "any pod in the
    cluster", combined with `config.server.auth.mode = "insecure"` and
    `grpcReflection: false` (that one is set, and is the cheap half of the surface).
+3. **`markitdown-mcp`'s egress policy is not portable as written**, and the consequence of not
+   noticing is worse on GKE than on kind. The fleet-local manifest excludes
+   `169.254.0.0/16` because that is where AWS-style metadata lives; on GCE the same link-local
+   address serves the *node's* OAuth access token
+   (`…/computeMetadata/v1/instance/service-accounts/default/token`), which is scoped by the node
+   pool's scopes and not by any tenant. So copying the Deployment without its NetworkPolicy turns a
+   document converter into a token-theft primitive reachable from every pod in the cluster — see §3.
+   `deploy/gcp/terraform` creates no such policy today, and the in-pod DNS check in `server.py` is
+   not a substitute (a short-TTL record can be rebound between the two lookups).
 
 The upgrade path when real authentication is wanted is the chart's Kubernetes TokenReview opt-in
 (`config.server.auth.serviceAccount.authority: kubernetes`) **plus** `watch_namespaces` — not a

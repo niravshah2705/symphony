@@ -246,6 +246,53 @@ proxy_config:
   # already surfaces as a Retry — cap it at a single attempt.
   router_settings:
     num_retries: 1
+  # --- MCP servers behind the gateway (ARC-74 D) ----------------------------------------------
+  #
+  # Mirrors fleet-local/deploy/litellm/values-base.yaml byte for byte, including the addresses —
+  # and like `mock-gpt` and `laya-decision` below, four of these Services do not exist on this
+  # profile: webfetch / a2ui-tools / decision-mcp / markitdown-mcp are fleet-local Deployments in
+  # ns kagent (grep `deploy/gcp` for any of them and the answer is nothing). The entries stay
+  # because parity is the whole point of this file, and because they are inert two ways over: a
+  # key with no `object_permission.mcp_servers` grant never sees a server it could dial, and the
+  # failure mode of a grant that names an absent Service is a DNS error inside the proxy, not a
+  # paid upstream call. A cloud tenant that wants gateway MCP needs the server Deployments first.
+  #
+  # Read the local file's comment for the three things that are easy to get wrong here: the block
+  # ships dark, it is not a place for a credential, and `general_settings.supported_db_objects`
+  # must NOT be added — it is an allowlist, so naming only `mcp` would stop the proxy loading
+  # `models`, which is every per-tenant BYOK deployment written through /model/new.
+  #
+  # Server NAMES carry no `-`: MCP_TOOL_PREFIX_SEPARATOR defaults to `-` and the config loader
+  # rejects a name containing it, which is why the gateway says `a2ui`/`markitdown` where the
+  # RemoteMCPServer CRs say `a2ui-tools`/`markitdown-mcp`.
+  mcp_servers:
+    webfetch:
+      url: http://webfetch.kagent.svc.cluster.local:8087/mcp
+      transport: http
+      auth_type: none
+      # In-cluster only. Internal callers (private IPs — which is every caller this ClusterIP
+      # service can have) see all servers regardless of this flag; it exists to hide a server
+      # from a public caller, and here it also records that these addresses are not public.
+      available_on_public_internet: false
+      description: 'Web page fetch (public internet only)'
+    a2ui:
+      url: http://a2ui-tools.kagent.svc.cluster.local:8000/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'A2UI v1.0 interactive choice and confirmation surfaces'
+    decision:
+      url: http://decision-mcp.kagent.svc.cluster.local:8000/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'Laya decision model: answer one question and record the Q/A'
+    markitdown:
+      url: http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)'
   model_list:
     # The public slug `anthropic/claude-sonnet-4` was retired upstream and now 404s,
     # while LiteLLM still answers /model/info with the name listed here. The model_name
@@ -255,10 +302,39 @@ proxy_config:
       litellm_params:
         model: openrouter/anthropic/claude-sonnet-4.6
         api_key: os.environ/OPENROUTER_API_KEY
+        # ARC-74 A, byte-identical to fleet-local/deploy/litellm/values-base.yaml (a divergence
+        # here is the litellm-infra.test.js leaves comparison failing by key name, which is the
+        # point of it). The global `enable_anthropic_prompt_caching` cannot be the mechanism: its
+        # default points pass through `supports_anthropic_cache_control`, which is False for every
+        # `openrouter/...` leg on the pinned build, while an explicit list on the row is read by
+        # the cache-control hook with no provider gate and installed per call without a
+        # `callbacks:` entry. This is the paid leg, so it is the row the saving is on.
+        cache_control_injection_points:
+          - location: message
+            role: system
+            control:
+              type: ephemeral
+          - location: message
+            index: -1
+            control:
+              type: ephemeral
+    # The wildcard row covers every other openrouter slug the release dials, because the router
+    # copies the matched deployment's whole `litellm_params` dict into the call — the same reason
+    # the `api_key` on this row already reaches them. A slug that cannot cache has its marker
+    # stripped upstream, so this costs a dead field rather than a failure.
     - model_name: openrouter/*
       litellm_params:
         model: openrouter/*
         api_key: os.environ/OPENROUTER_API_KEY
+        cache_control_injection_points:
+          - location: message
+            role: system
+            control:
+              type: ephemeral
+          - location: message
+            index: -1
+            control:
+              type: ephemeral
     # KEPT, and it deliberately points at a Service this namespace does not have. The
     # local stack runs an llm-mock Deployment (s03) so the gate's canned reply can be
     # measured end to end; the cloud profile has no mock and no intent to install one.

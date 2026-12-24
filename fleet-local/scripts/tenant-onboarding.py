@@ -307,10 +307,19 @@ def cmd_curls(args: argparse.Namespace) -> None:
         note="byok: credentialPut() — falls back to /credentials/update on 400-exists")
     add("POST", f"{LITELLM_URL}/model/new", headers=lit,
         body={"model_name": f"{token}/openrouter/<author>/<model>",
-              "litellm_params": {"model": "openrouter/<author>/<model>", "litellm_credential_name": f"byok-{token}"}},
-        note="byok: newByokDeployment() — one row per model, NEVER a `*` in model_name (LiteLLM expands it wrong)")
+              "litellm_params": {"model": "openrouter/<author>/<model>", "litellm_credential_name": f"byok-{token}",
+                                 "cache_control_injection_points": [
+                                     {"location": "message", "role": "system", "control": {"type": "ephemeral"}},
+                                     {"location": "message", "index": -1, "control": {"type": "ephemeral"}}]}},
+        note="byok: newByokDeployment() — one row per model, NEVER a `*` in model_name (LiteLLM expands it wrong). "
+             "cache_control_injection_points rides ONLY on an anthropic-shaped upstream (isCacheableUpstream); a "
+             "nemotron/llama/mock row is sent without the key, byte-identical to before prompt caching. It is the "
+             "mechanism here, not litellm_settings.enable_anthropic_prompt_caching, which the provider gate refuses "
+             "for openrouter — verified by deploy/litellm/scripts/arc74-probe.py gates A1/A2/A4")
     add("GET", f"{LITELLM_URL}/model/info?page_size=500", headers=lit,
-        note="byok: byokDeployments() — filter model_name startswith f'{token}/openrouter/'")
+        note="byok: byokDeployments() — filter model_name startswith f'{token}/openrouter/', and read "
+             "litellm_params.cache_control_injection_points back: ensureOpenRouterCredential decides what to "
+             "re-mint from it, so a client that ignores the field makes the caching backfill a silent no-op")
     add("POST", f"{LITELLM_URL}/key/update", headers=lit,
         body={"key": "sk-<from-secret>", "models": ["<litellmModelList catalog>", f"{token}/openrouter/*"]},
         note="byok: updateKeyModels() — the org pattern grant is required; openrouter/* alone cannot match <token>/openrouter/...")
