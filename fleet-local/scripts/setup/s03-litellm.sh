@@ -120,13 +120,13 @@ else
   STORED_OR_CLEAN=$(printf %s "$STORED_OR" | tr -d ' \t\r\n')
   if [ -n "$STORED_OR" ] && [ "$STORED_OR" != "$STORED_OR_CLEAN" ]; then
     kc -n litellm patch secret litellm-fleet-secrets -p \
-      "{\"data\":{\"OPENROUTER_API_KEY\":\"$(printf %s "$STORED_OR_CLEAN" | base64)\"}}" >/dev/null
-    kc -n litellm rollout restart deploy/litellm >/dev/null
+      "{\"data\":{\"OPENROUTER_API_KEY\":\"$(printf %s "$STORED_OR_CLEAN" | base64 | tr -d '\n')\"}}" >/dev/null
+    kc -n litellm rollout restart deploy/litellm >/dev/null 2>&1 || say "litellm deploy not created yet — the new secret value lands at first install"
     say "secret litellm-fleet-secrets: OPENROUTER_API_KEY re-keyed without whitespace/control chars — litellm restarting"
   elif [ -z "$STORED_OR" ] && [ -n "${OPENROUTER_API_KEY:-}" ]; then
     kc -n litellm patch secret litellm-fleet-secrets -p \
-      "{\"data\":{\"OPENROUTER_API_KEY\":\"$(printf %s "$OPENROUTER_API_KEY" | base64)\"}}" >/dev/null
-    kc -n litellm rollout restart deploy/litellm >/dev/null
+      "{\"data\":{\"OPENROUTER_API_KEY\":\"$(printf %s "$OPENROUTER_API_KEY" | base64 | tr -d '\n')\"}}" >/dev/null
+    kc -n litellm rollout restart deploy/litellm >/dev/null 2>&1 || say "litellm deploy not created yet — the new secret value lands at first install"
     say "secret litellm-fleet-secrets: OPENROUTER_API_KEY filled (was empty) — litellm restarting"
   elif [ -n "${OPENROUTER_API_KEY:-}" ] && [ "$STORED_OR_CLEAN" != "$OPENROUTER_API_KEY" ]; then
     say "secret litellm-fleet-secrets exists — keeping existing OpenRouter key (delete it or patch to rotate)"
@@ -141,12 +141,17 @@ fi
 # the master key, re-minting this orphans every row it already sealed. It has to exist before
 # the first credential is written, which is why it lives in the baseline step and not in the
 # BYOK rewire. Never printed.
-if ! kc -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.LITELLM_SALT_KEY}' 2>/dev/null | grep -q .; then
+# Read the stored value into a variable BEFORE testing it. `kubectl ... | grep -q .` lets grep
+# exit on the first byte, so kubectl can fail writing /dev/stdout, and under `set -o pipefail`
+# that non-zero outranks the match — a salt key that IS stored reads as missing, and the
+# re-mint below orphans every credential row LiteLLM already sealed with the old one.
+SALT_B64="$(kc -n litellm get secret litellm-fleet-secrets -o jsonpath='{.data.LITELLM_SALT_KEY}' 2>/dev/null)" || true
+if [ -z "$SALT_B64" ]; then
   SALT="sk-salt-$(openssl rand -hex 32)"
   kc -n litellm patch secret litellm-fleet-secrets -p \
-    "{\"data\":{\"LITELLM_SALT_KEY\":\"$(printf %s "$SALT" | base64)\"}}" >/dev/null
+    "{\"data\":{\"LITELLM_SALT_KEY\":\"$(printf %s "$SALT" | base64 | tr -d '\n')\"}}" >/dev/null
   unset SALT
-  kc -n litellm rollout restart deploy/litellm >/dev/null
+  kc -n litellm rollout restart deploy/litellm >/dev/null 2>&1 || say "litellm deploy not created yet — the new secret value lands at first install"
   say "secret litellm-fleet-secrets: LITELLM_SALT_KEY generated (credential store encryption) — litellm restarting"
 fi
 
@@ -174,9 +179,11 @@ fi
 # The LiteLLM schema lives in its own database on flexprice's postgres — the
 # bitnami-era install had it pre-created; the fresh chart does not, and prisma
 # fails startup with P1003 without it.
-if ! kc -n flexprice exec sts/flexprice-postgres -- \
-     psql -U flexprice -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='litellm'" \
-     | grep -q 1; then
+# Same captured-read rule as the salt key above: a misread "absent" here runs CREATE DATABASE
+# against an existing database, and the step dies on its error instead of skipping.
+LITELLM_DB="$(kc -n flexprice exec sts/flexprice-postgres -- \
+               psql -U flexprice -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='litellm'" 2>/dev/null)" || true
+if [ "$LITELLM_DB" != "1" ]; then
   kc -n flexprice exec sts/flexprice-postgres -- \
     psql -U flexprice -d postgres -c 'CREATE DATABASE litellm OWNER flexprice'
   say "database litellm created on flexprice-postgres"

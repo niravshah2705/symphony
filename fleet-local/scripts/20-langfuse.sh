@@ -38,11 +38,18 @@ fi
 # (no --user flag — same 516 quirk documented in 00-prereqs.sh), and no ||
 # true: a failed CREATE/GRANT must break the run, not poison Langfuse later.
 CH_POD=$(kubectl -n flexprice get pods --no-headers | grep clickhouse | awk '{print $1}' | head -1)
-if kubectl -n "$NS" get secret langfuse-stores -o jsonpath='{.data.clickhouse-password}' 2>/dev/null | grep -q .; then
-  CHPW=$(kubectl -n "$NS" get secret langfuse-stores -o jsonpath='{.data.clickhouse-password}' | base64 -d)
+# Read the stored value into a variable BEFORE testing it. `kubectl ... | grep -q .` lets
+# grep exit on the first byte, so kubectl can fail writing /dev/stdout, and under
+# `set -o pipefail` that non-zero outranks the match — a password that IS stored would read
+# as missing and ROTATE the live ClickHouse credential out from under the running pods.
+# The patch also strips base64's trailing newline: embedding it in JSON makes the API
+# reject the request as an invalid patch rather than reporting malformed Secret data.
+CHPW_B64="$(kubectl -n "$NS" get secret langfuse-stores -o jsonpath='{.data.clickhouse-password}' 2>/dev/null | tr -d ' \n\r' || true)"
+if [ -n "$CHPW_B64" ]; then
+  CHPW=$(printf %s "$CHPW_B64" | base64 -d)
 else
   CHPW=$(openssl rand -hex 24)
-  kubectl -n "$NS" patch secret langfuse-stores -p "{\"data\":{\"clickhouse-password\":\"$(printf %s "$CHPW" | base64)\"}}" >/dev/null
+  kubectl -n "$NS" patch secret langfuse-stores -p "{\"data\":{\"clickhouse-password\":\"$(printf %s "$CHPW" | base64 | tr -d '\n')\"}}" >/dev/null
 fi
 kubectl -n flexprice exec "$CH_POD" -- clickhouse-client --query "CREATE USER IF NOT EXISTS langfuse IDENTIFIED WITH plaintext_password BY '$CHPW'" >/dev/null
 kubectl -n flexprice exec "$CH_POD" -- clickhouse-client --query "ALTER USER langfuse IDENTIFIED WITH plaintext_password BY '$CHPW'" >/dev/null

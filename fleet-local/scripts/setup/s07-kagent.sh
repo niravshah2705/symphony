@@ -31,8 +31,10 @@ SETUP_SQL="$SUBSTRATE_WORKTREE/pkg/postgressetup/setup.sql"
 # Guard on the ROLES, not the secrets: an exec without -i sends no stdin, so a
 # previous run could create the DSN secrets while psql silently committed
 # nothing (symptom much later: FATAL role "kagent_owner_user" does not exist).
-if ! kc -n ate-system exec postgres-0 -c postgres -- psql --no-psqlrc -U postgres \
-       -d atepg -Atc "select 1 from pg_roles where rolname='kagent_owner_user'" | grep -q 1; then
+# The read is captured rather than piped into `grep -q 1` — see the PC_ARGS note below.
+KAGENT_ROLE="$(kc -n ate-system exec postgres-0 -c postgres -- psql --no-psqlrc -U postgres \
+   -d atepg -Atc "select 1 from pg_roles where rolname='kagent_owner_user'" 2>/dev/null)" || true
+if [ "$KAGENT_ROLE" != "1" ]; then
   [ -f "$SETUP_SQL" ] || die "need substrate source at $SUBSTRATE_WORKTREE (step 6 creates the worktree) for kagent db bootstrap"
   kc -n kagent get ns kagent >/dev/null 2>&1 || kc create namespace kagent
   kc -n ate-system exec -i postgres-0 -c postgres -- \
@@ -67,13 +69,22 @@ fi
 # helm-owned, so a step-6 rerun reverts this allowlist — s07 re-asserts it on
 # every run (it runs after step 6 in the setup-env.sh order).
 PC_ARG="--postgres-client=kagent/kagent-controller=kagent_owner_user,kagent_readwrite_user"
-if ! kc -n podcertificate-controller-system get deploy podcertificate-controller \
-     -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -qF "$PC_ARG"; then
-  kc -n podcertificate-controller-system patch deploy podcertificate-controller --type=json \
-    -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"$PC_ARG\"}]" >/dev/null
-  kc -n podcertificate-controller-system rollout status deploy/podcertificate-controller --timeout=3m
-  say "signer allowlist extended: kagent-controller may mint kagent_*_user login certs"
-fi
+# Capture before testing. `kubectl ... | grep -qF` lets grep exit the instant it matches and
+# close the pipe, so kubectl dies writing /dev/stdout ("The pipe is being closed") — and
+# under `set -o pipefail` that non-zero exit outranks grep's success. An argument that IS
+# present therefore reads as absent, and every rerun appends a duplicate --postgres-client
+# and rolls the signer for nothing.
+PC_ARGS="$(kc -n podcertificate-controller-system get deploy podcertificate-controller \
+             -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)"
+case "$PC_ARGS" in
+  *"$PC_ARG"*) say "signer allowlist already carries the kagent client" ;;
+  *)
+    kc -n podcertificate-controller-system patch deploy podcertificate-controller --type=json \
+      -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"$PC_ARG\"}]" >/dev/null
+    kc -n podcertificate-controller-system rollout status deploy/podcertificate-controller --timeout=3m
+    say "signer allowlist extended: kagent-controller may mint kagent_*_user login certs"
+    ;;
+esac
 
 # Same revert-on-step-6-rerun problem for the DB host map: postgres-config's
 # pg_hba.conf (static manifest inside ate-setup) admits only
@@ -82,7 +93,12 @@ fi
 # tls-reloader sidecar hashes pg_hba.conf every 60s and SIGHUPs postgres on
 # change, so a ConfigMap patch takes effect without a restart.
 HBA_LINE="hostssl atepg kagent_owner_user,kagent_readwrite_user all cert"
-if ! kc -n ate-system get cm postgres-config -o jsonpath='{.data.pg_hba\.conf}' | grep -qF "$HBA_LINE"; then
+# Same pipefail trap as the signer check above: a line that IS present can read as absent
+# and burn the 75s reloader wait on every rerun.
+HBA_CONF="$(kc -n ate-system get cm postgres-config -o jsonpath='{.data.pg_hba\.conf}' 2>/dev/null || true)"
+case "$HBA_CONF" in
+  *"$HBA_LINE"*) : ;;
+  *)
   kc -n ate-system get cm postgres-config -o json | python3 -c '
 import json,sys
 cm=json.load(sys.stdin)
@@ -94,16 +110,20 @@ print(json.dumps(cm))' | kc replace -f - >/dev/null
   # dial; without this the first helm --wait attempt can lose to the race.
   sleep 75
   say "pg_hba.conf extended for kagent_*_user (postgres tls-reloader hot-reloads)"
-fi
+  ;;
+esac
 
 # A PodCertificateRequest denial is PERMANENT for that request object; the
 # stuck deployment also keeps its ProgressDeadlineExceeded condition after the
 # fix lands. Restart so the pods re-issue requests with a fresh progress clock.
 if kc -n kagent get deploy kagent-controller >/dev/null 2>&1; then
-  if kc -n kagent get deploy kagent-controller -o jsonpath='{.status.conditions}' | grep -q ProgressDeadlineExceeded; then
-    kc -n kagent rollout restart deploy/kagent-controller >/dev/null
-    say "cleared stuck ProgressDeadlineExceeded on kagent-controller (rollout restart)"
-  fi
+  PDE="$(kc -n kagent get deploy kagent-controller -o jsonpath='{.status.conditions}' 2>/dev/null)" || true
+  case "$PDE" in
+    *ProgressDeadlineExceeded*)
+      kc -n kagent rollout restart deploy/kagent-controller >/dev/null
+      say "cleared stuck ProgressDeadlineExceeded on kagent-controller (rollout restart)"
+      ;;
+  esac
 fi
 
 # Gate §1a for the kagent namespace itself: the ate-api-server NetworkPolicy
@@ -137,8 +157,12 @@ helm upgrade --install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent \
 kc -n kagent label remotemcpserver kagent-api kagent.dev/discovery=disabled --overwrite >/dev/null
 
 kc -n kagent rollout status deploy/kagent-controller --timeout=5m
-kc -n kagent get cm kagent-controller -o yaml | grep -q 'mode: trusted-proxy' \
-  && say "controller auth = trusted-proxy (userIdClaim: email)" \
-  || die "controller configmap does not show trusted-proxy — check values-base vs helm status"
+# Captured before testing: this is the step's last gate, and a `kubectl get -o yaml` big enough
+# to still be writing when grep quits can turn a green install into this die (see PC_ARGS).
+KCM="$(kc -n kagent get cm kagent-controller -o yaml 2>/dev/null)" || true
+case "$KCM" in
+  *'mode: trusted-proxy'*) say "controller auth = trusted-proxy (userIdClaim: email)" ;;
+  *) die "controller configmap does not show trusted-proxy — check values-base vs helm status" ;;
+esac
 helm status kagent --namespace kagent --kube-context "$CTX" >/dev/null \
   && say "STEP7 OK — kagent 1.0.0 deployed (helm status is authoritative, not exit codes)"

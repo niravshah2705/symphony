@@ -17,6 +17,10 @@ SD="$(cd "$(dirname "$0")" && pwd)"; cd "$SD/../.."
 source "$SD/_common.sh"
 
 command -v mkcert >/dev/null || die "mkcert missing: brew install mkcert && mkcert -install"
+# The guard below runs before 00-prereqs.sh, so it must see the same .env intake that
+# script does — otherwise credentials that live only in fleet-local/.env still abort the
+# step with "export GOOGLE_CLIENT_ID ..." even though they are present on disk.
+load_fleet_env
 if ! kc -n fleet-system get secret google-oauth >/dev/null 2>&1; then
   : "${GOOGLE_CLIENT_ID:?export GOOGLE_CLIENT_ID (GCP Web client id) before running}"
   : "${GOOGLE_CLIENT_SECRET:?export GOOGLE_CLIENT_SECRET (GCP Web client secret) before running}"

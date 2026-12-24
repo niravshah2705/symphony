@@ -11,6 +11,8 @@
 // Needs:  npx playwright install chromium   (once per machine)
 import { chromium } from 'playwright';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const UI = process.env.UI_ORIGIN || 'http://flexprice.local';
 const email = process.argv[2];
@@ -21,7 +23,9 @@ const fail = (msg, extra = '') => {
 };
 if (!email || !password) fail('usage: t30-ui-login-check.mjs <email> <password>');
 
-const shot = process.env.UI_CHECK_SHOT || '/tmp/t30-ui-login.png';
+// Git Bash /tmp is an MSYS alias that node.exe resolves to C:\tmp, so keep the
+// default in the real OS temp dir.
+const shot = process.env.UI_CHECK_SHOT || path.join(os.tmpdir(), 't30-ui-login.png');
 const browser = await chromium.launch();
 const page = await browser.newPage();
 const errors = [];

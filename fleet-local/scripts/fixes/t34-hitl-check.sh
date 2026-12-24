@@ -109,13 +109,27 @@ trap 'kill $PF 2>/dev/null || true' EXIT
 # pod (gate 5) silently kills the pipe: every later curl returns an empty body and a run that
 # did park reads as "it did not park". Restarting the forward is the only honest way to keep
 # going, and this function is the single place that waits for readiness.
+# Git Bash has no pkill; match the same kubectl processes through WMI instead.
+kill_stale_forwards() {
+  local pat="port-forward svc/fleet-bff $BFF_PORT:8080"
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "$pat" 2>/dev/null || true
+    return
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -NonInteractive -Command \
+      "Get-CimInstance Win32_Process -Filter \"Name='kubectl.exe'\" | Where-Object { \$_.CommandLine -like '*$pat*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" \
+      >/dev/null 2>&1 || true
+  fi
+}
+
 pf_restart() {
   local total=0 tick=0 attempt=0
   while :; do
     # Killing the shell's child is not enough: a second forward on the same local port exits
     # immediately, and its stderr goes nowhere, so the failure looks like an unhealthy BFF.
     kill "$PF" 2>/dev/null || true
-    pkill -f "port-forward svc/fleet-bff $BFF_PORT:8080" 2>/dev/null || true
+    kill_stale_forwards
     k -n fleet-system wait --for=condition=Ready pod -l app=fleet-bff --timeout=${READY_WAIT:-240}s >/dev/null 2>&1
     k -n fleet-system port-forward svc/fleet-bff "$BFF_PORT:8080" >/dev/null 2>&1 &
     PF=$!

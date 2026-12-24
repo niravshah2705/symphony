@@ -10,6 +10,13 @@
 # environment you export; everything else is fetched inline from in-cluster Secrets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source "$(cd "$(dirname "$0")" && pwd)/setup/_common.sh"
+
+# fleet-local/.env (gitignored) may hold the operator's OAuth client so this step runs
+# the same from a shell that never exported the variables — same convention as
+# setup/s03-litellm.sh. load_fleet_env also strips the CR/whitespace that a CRLF-authored
+# line would otherwise leak into the Secret, and never prints a value.
+load_fleet_env
 
 NS=fleet-system
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
@@ -29,7 +36,7 @@ if kubectl -n "$NS" get secret google-oauth >/dev/null 2>&1; then
   case "$CSLEN" in
     16|24|32) echo "secret google-oauth exists — keeping existing values" ;;
     *) kubectl -n "$NS" patch secret google-oauth -p \
-         "{\"data\":{\"cookie-secret\":\"$(openssl rand -hex 16 | base64)\"}}" >/dev/null
+         "{\"data\":{\"cookie-secret\":\"$(openssl rand -hex 16 | base64 | tr -d '\n')\"}}" >/dev/null
        echo "secret google-oauth: cookie-secret re-keyed to 32 chars (was $CSLEN; oauth2-proxy needs 16/24/32)" ;;
   esac
 else
