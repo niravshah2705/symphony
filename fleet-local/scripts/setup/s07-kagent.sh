@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Setup step 7 — kagent (helm) + the load-bearing :8083 NetworkPolicy.
-#   - kagent-crds 1.0.1, then kagent 1.0.0 with deploy/kagent/values-base.yaml:
+#   - kagent-crds 1.1.0, then kagent 1.1.0 with deploy/kagent/values-base.yaml:
 #     trusted-proxy auth (userIdClaim=email), substrate endpoints + client cert,
 #     kagent-default WorkerPool (gvisor ateworker image), UI forwarded-header
 #     allowlist. Fresh install already matches scripts/40-kagent-fix.sh's patch,
@@ -140,10 +140,10 @@ kc apply -f deploy/networkpolicy/postgres-kagent.yaml \
          -f deploy/networkpolicy/kagent-controller.yaml
 
 helm upgrade --install kagent-crds oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds \
-  --version 1.0.1 --namespace kagent --kube-context "$CTX" --wait
+  --version 1.1.0 --namespace kagent --kube-context "$CTX" --wait
 
 helm upgrade --install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent \
-  --version 1.0.0 --namespace kagent --kube-context "$CTX" \
+  --version 1.1.0 --namespace kagent --kube-context "$CTX" \
   -f deploy/kagent/values-base.yaml --wait --timeout 15m
 
 # The chart renders the kagent-api RemoteMCPServer (the controller's own
@@ -164,5 +164,22 @@ case "$KCM" in
   *'mode: trusted-proxy'*) say "controller auth = trusted-proxy (userIdClaim: email)" ;;
   *) die "controller configmap does not show trusted-proxy — check values-base vs helm status" ;;
 esac
+
+# Assert the reason this release is pinned to 1.1.0 rather than 1.0.x: SandboxTemplate gained
+# spec.workspace.repositories (upstream PR #3345). kagent-crds renders its CRDs as templates, so a
+# stale chart cache or a half-applied CRD upgrade leaves the field ABSENT — and every workspace
+# block is then pruned at apply, silently, because the schema is structural with no
+# x-kubernetes-preserve-unknown-fields. Fail here instead of at the sandbox demo.
+# The read is captured and the probe is an exact schema path, for the two reasons this file already
+# states elsewhere: a `kubectl | grep -q` pipeline can die writing to a grep that already exited
+# (PC_ARGS), and a bare `grep 'workspace:'` over the whole object matches descriptions, not schema.
+# A missing field yields empty output and exit 0, so `-n` is the test; do not add
+# --kube-context here, kc() already sets it and kubectl has no such flag.
+WS_SCHEMA="$(kc get crd sandboxtemplates.api.kagent.dev \
+  -o jsonpath='{.spec.versions[*].schema.openAPIV3Schema.properties.spec.properties.workspace}' 2>/dev/null)" || true
+[ -n "$WS_SCHEMA" ] \
+  && say "SandboxTemplate CRD has spec.workspace (git workspace sources available)" \
+  || die "installed sandboxtemplates CRD has no spec.workspace — kagent-crds is not 1.1.0 (check helm ls -n kagent, then re-run this step)"
+
 helm status kagent --namespace kagent --kube-context "$CTX" >/dev/null \
-  && say "STEP7 OK — kagent 1.0.0 deployed (helm status is authoritative, not exit codes)"
+  && say "STEP7 OK — kagent 1.1.0 deployed (helm status is authoritative, not exit codes)"

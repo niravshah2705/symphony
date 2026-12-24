@@ -6,22 +6,23 @@
 # Run that script; it reads the live org's qoder Harness to pick the image/pool/snapshot
 # so this file never carries a stale digest.
 #
-# WHAT THE CLUSTER ACTUALLY SUPPORTS (kind-flexprice-local, kagent controller 1.0.0)
-#   The installed SandboxTemplate CRD spec is {egressPolicyRefs, env, substrate, workload}
-#   ONLY. There is NO `spec.workspace.repositories`, so the tutorial's "bake the checkout
-#   into the template" path (Option 1) is not available on this CRD version — kubectl would
-#   silently prune that field and you would get an empty /data/workspace (the tutorial's own
-#   "never reaches Ready / repo missing" failure mode, in disguise). The tutorial is ahead of
-#   us, not wrong: git workspace sources arrive in kagent v1.1.0 (PR #3345), while fleet pins
-#   chart 1.0.0 / kagent-crds 1.0.1 (docs/KAGENT_SANDBOX_LOCAL.md §3). `credentialProvider`
-#   and `credentialRef` are absent from BOTH this CRD and EgressPolicy — the only credential
-#   shape here is EgressPolicy `destinations[].authentication.{header,prefix,secretKeyRef}`.
-#   This manifest reaches the SAME end state a different way: the sandbox image is the
-#   qoder-runtime (carries git), an EgressPolicy opens the git host, and the code-runner
-#   Agent runs `git clone ... /data/workspace` as its first sandbox step. Public repo needs
-#   no secret; for a private repo the script attaches an `Authorization: Basic` grant on
-#   the git-host destination — the actor egress injects the credential OUTSIDE the
-#   sandbox, so the token never enters the workload env or the frozen snapshot.
+# WHAT THE CLUSTER SUPPORTS (kind-flexprice-local, kagent controller 1.1.0)
+#   Fleet pins chart kagent 1.1.0 + kagent-crds 1.1.0 (scripts/setup/s07-kagent.sh), which is
+#   the release that added Git workspace sources (upstream PR #3345). So the tutorial's
+#   "bake the checkout into the template" path IS available:
+#   `spec.workspace.repositories[].{url,ref,credentialRef}` clones during PREPARATION and the
+#   commit is captured in the snapshot — the script renders that block when the installed CRD
+#   has spec.workspace (WORKSPACE=auto, override with WORKSPACE=1/0). On a pre-1.1.0 cluster
+#   the same block would be silently PRUNED, not rejected (structural schema, zero
+#   x-kubernetes-preserve-unknown-fields), leaving an empty /data/workspace — which is why the
+#   runtime-clone path below is kept as the fallback and the script picks between them out loud.
+#   Credential semantics worth knowing before editing: `credentialRef` wants the COMPLETE
+#   "Basic <b64>" header value and authorizes PREPARATION ONLY, while EgressPolicy
+#   `destinations[].authentication.secretKeyRef` wants the bare base64 plus a `prefix` and
+#   authorizes EVERY LATER runtime request. The script writes both keys into one Secret, so a
+#   later `git fetch`/`git push` still works — and an EgressPolicy stays mandatory either way.
+#   Either way the token never enters the workload env or the frozen snapshot: the actor egress
+#   injects it OUTSIDE the gVisor sandbox. Public repo needs no secret at all.
 #
 # Names are org-scoped with the __ORG_SHORT__ suffix to match onboarding's tenant-common
 # convention (harness-qoder-__ORG_SHORT__, model-qoder-__ORG_SHORT__, egress-qoder-__ORG_SHORT__).
@@ -90,9 +91,11 @@ spec:
   template:
     serviceAccountName: __SANDBOX_SA__
 ---
-# The sandbox the agent creates a run from. workload.image is the qoder-runtime (has git).
-# workerPoolRef + snapshotPolicy reference resources in THIS namespace; the snapshot root is
-# copied from the org's harness-qoder-__ORG_SHORT__, the pool is the digest-pinned one above.
+# The sandbox the agent creates a run from. workload.image is the qoder-runtime (has git —
+# required: a Git workspace source clones with the workload image's own git, and the compile
+# fails without it). workerPoolRef + snapshotPolicy reference resources in THIS namespace; the
+# snapshot root is copied from the org's harness-qoder-__ORG_SHORT__, the pool is the
+# digest-pinned one above.
 apiVersion: api.kagent.dev/v1alpha3
 kind: SandboxTemplate
 metadata:
@@ -108,6 +111,9 @@ spec:
       value: "__GIT_URL__"
     - name: GIT_REF
       value: "__GIT_REF__"
+  # Empty on the runtime-clone path (WORKSPACE=0 or a pre-1.1.0 CRD); otherwise the script
+  # injects workspace.repositories here so preparation bakes the checkout into /data/workspace.
+__WORKSPACE_BLOCK__
   substrate:
     workerPoolRef:
       name: __SANDBOX_POOL__
@@ -141,12 +147,7 @@ __AGENT_EXTRA_EGRESS__
         - Create ONE Sandbox per request from the SandboxTemplate named
           "repo-qoder-__ORG_SHORT__" in namespace "__NS__", with a fresh request_id
           and ttl_seconds set to 900. If a create call fails, retry it with the SAME request_id.
-        - The template starts with an EMPTY /data/workspace (this kagent version cannot bake a
-          checkout). Clone the repository yourself as the first step: start_sandbox_process with
-          ["git", "clone", "--depth", "1", "$GIT_URL", "/data/workspace"], then in /data/workspace
-          run ["git", "checkout", "$GIT_REF"] if a non-default ref is needed.
-          For a PRIVATE repo the git credential is injected by the sandbox egress policy:
-          clone the plain HTTPS URL above and never embed a token in it.
+__WORKSPACE_PROMPT__
         - Inspect the checkout with read_sandbox_file / read the tree with a
           ["ls","-la","/data/workspace"] process, then build/run the user's target
           (e.g. ["python3","main.py"], ["go","run","./..."], ["npm","test"]) via

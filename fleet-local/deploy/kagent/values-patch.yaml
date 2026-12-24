@@ -17,3 +17,8 @@ ui:
     - X-Auth-Request-Email
     - X-Auth-Request-User
     - X-Auth-Request-Preferred-Username
+# Deliberately NO config.sandboxes.guestImage here: the digest lives in ONE place
+# (values-base.yaml), because --reuse-values keeps whatever the release already has. A second
+# copy of the pin in this patch is how the two drift and a sandbox silently compiles against a
+# guest the controller release no longer matches. kagent-sandbox-local.sh re-asserts the live
+# ConfigMap value for releases installed before values-base carried it.

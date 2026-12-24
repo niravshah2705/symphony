@@ -27,8 +27,8 @@ could be green with the platform entirely absent, because each of those consumer
 
 | Area | fleet-local (kind) | GKE (`terraform-kagent`) | Same? |
 |---|---|---|---|
-| Chart | `kagent` **1.0.0** (s07:126) | `var.chart_version = "1.0.0"` | ✅ |
-| CRD chart | `kagent-crds` **1.0.1**, installed first with `--wait` (s07:123) | `helm_release.kagent_crds`, applied in phase 1b, waited to `Established` for all eight | ✅ |
+| Chart | `kagent` **1.1.0** (s07:126) | `var.chart_version = "1.1.0"` | ✅ |
+| CRD chart | `kagent-crds` **1.1.0**, installed first with `--wait` (s07:123) | `helm_release.kagent_crds`, applied in phase 1b, waited to `Established` for all eight | ✅ |
 | Namespace | created by `kubectl create namespace` (s07:37) | `kubernetes_namespace_v1.kagent`, `create_namespace = false` on both releases | shape differs, name same |
 | `ate.dev/api-access=true` | applied by s07:109-114 | set in `namespaces.tf` (the live `ate-api-server` policy on both clusters admits :443 on exactly this label) | ✅ |
 | Values | `deploy/kagent/values-base.yaml`, one file | `values/kagent/base.yaml` + a `yamlencode` overlay in `helm.tf` (the cluster-shaped half) | split, not duplicated |
@@ -36,6 +36,7 @@ could be green with the platform entirely absent, because each of those consumer
 | oauth2-proxy subchart | enabled, with `40-kagent-fix.sh` re-asserting headers | `oauth2-proxy.enabled: false` | ❌ recorded |
 | WorkerPool | `kagent-default`, gvisor | `kagent-default`, gvisor, `substrate-worker-pool` | ✅ name/class |
 | Worker image | `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0` | `ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0` | ❌ §3 |
+| Sandbox guest | `config.sandboxes.guestImage` digest-pinned in `deploy/kagent/values-base.yaml` — the chart ships it empty and compile rejects an empty or tag-pinned guest | unset in `values/kagent/base.yaml`, so the release renders `guestImage: ""` and **no SandboxTemplate can prepare on GKE** | ❌ recorded |
 | Database | substrate's bundled `postgres.ate-system.svc`, database `atepg`, schema `kagent` | `fleet-postgres.shared-stores.svc`, database `kagent` | ❌ §2 |
 | Login auth | podcert client certificates | passwords in the DSN | ❌ §2 |
 | NetworkPolicies | `kagent-controller.yaml` (admits kagent + fleet-system + ate-system/atenet-egress on 8083) and `postgres-kagent.yaml` | none — §4 | ❌ recorded |
@@ -43,6 +44,25 @@ could be green with the platform entirely absent, because each of those consumer
 
 The three "same" rows are what the two clusters agree on *by construction*, and the CI job's chart
 pin plus `kagent-infra.test.js` are what stop them from agreeing only on the day this was written.
+
+**What 1.1.0 bought, and which part of it is actually used** (the in-place upgrade itself, with its
+snapshot and rollback gates and the 2026-12-24 live result, is
+[`KAGENT_1_1_0_MIGRATION.md`](./KAGENT_1_1_0_MIGRATION.md)). Diffing
+the eight CRDs at `kagent-crds` 1.0.1 against 1.1.0 (the two charts, `helm pull` + schema walk — not
+the release notes) is additive except one removal: `ModelConfig.spec.azureOpenAI.azureAdToken` is
+**gone**, so a stored ModelConfig carrying it is rejected on its next write (nothing in this repo
+renders it). Of what 1.1.0 added, exactly one thing is in use: `SandboxTemplate.spec.workspace` is
+**live on the local cluster** (applied, prepared, and read back out of a resumed sandbox on
+2026-12-24 — [`KAGENT_SANDBOX_LOCAL.md`](./KAGENT_SANDBOX_LOCAL.md) §3, §7b). Deliberately unused, on
+both clusters: the same `GitWorkspaceSource` on `Agent.spec.workspace`, `EgressPolicy`
+`destinations[].rules[]` + `authentication.credentialProvider` (both need a provider registered with
+the egress gateway, which neither cluster has), `AgentTemplate.spec.tools[].subAgent.mode`
+(`AsTool` is Go-ADK-only, so it is unimplementable on the BYO runtime images this fleet builds),
+`Harness.spec.{resources,securityContext}` and `substrate.workerPoolRef.namespace`, and cross-group
+`group`/`kind` on reference fields. `RemoteMCPServer.spec` is untouched between the two — the only
+difference in that CRD is the ordering of `status.conditions.items.required` — which is why §4's
+discovery-label workaround and the CEL refusal of `spec.tls` on an `http://` url both carry over
+unchanged.
 
 ## 2. The database, and why the cloud does not use the local one
 
@@ -233,7 +253,7 @@ once by `APPLY.md §2`; nothing in HCL writes a value, and there is no
   `stores.tf` copies;
 - `substrate-worker-pool` carries `ate.dev/sandboxClass=gvisor:NoSchedule` and
   `substrate-system-node-pool` is untainted; `gvisor-default` is the only SandboxConfig;
-- the chart's value schema, read from `helm pull` of kagent 1.0.0 and kagent-crds 1.0.1: which keys
+- the chart's value schema, read from `helm pull` of kagent 1.1.0 and kagent-crds 1.1.0: which keys
   exist, that `nodeSelector` is set on controller/ui/tools but read by no template, that
   `substrateWorkerPool.create` without a `workerImage` is a template-time `fail`, that the
   tool-server CR has no label hook, and that `templates/rbac/reconciliation-role.yaml` grants

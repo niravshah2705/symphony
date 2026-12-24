@@ -31,10 +31,10 @@ resource "helm_release" "kagent_crds" {
 
   # No values: the CRD chart renders eight CustomResourceDefinition objects and reads
   # nothing configurable. `dependency_update = false` is honest here and in the release
-  # below because both subcharts are VENDORED — `helm pull` of kagent 1.0.0 yields
-  # charts/kagent-tools and charts/oauth2-proxy plus a Chart.lock digest — so the release
-  # needs no network dependency resolution, and a chart that ever stops shipping them
-  # turns that into an install error rather than a silent upstream fetch.
+  # below because both subcharts are VENDORED — `helm pull` of kagent 1.1.0 yields
+  # charts/kagent-tools (0.3.2) and charts/oauth2-proxy (10.7.4) plus a Chart.lock digest — so
+  # the release needs no network dependency resolution, and a chart that ever stops shipping
+  # them turns that into an install error rather than a silent upstream fetch.
   # `kagent-infra.test.js` pins the two subchart names against Chart.lock so this stays
   # true.
 

@@ -1,11 +1,16 @@
 """decision-mcp: the decision hook a kagent agent can actually bind.
 
-Why this exists as its own MCP server rather than a Laya feature. kagent 1.0.0's
-AgentTemplate has no hook/interceptor concept at all — `spec.tools[]` accepts exactly
+Why this exists as its own MCP server rather than a Laya feature. The pinned AgentTemplate CRD
+(kagent-crds 1.1.0) has no hook/interceptor concept at all — `spec.tools[]` accepts exactly
 `mcp` and `subAgent`. So the only way to make "every question goes through the decision
 model, and the Q/A is recorded" is a tool that does BOTH in one call: a `subAgent` binding
 hands the turn over and the parent never regains control, so persistence cannot live in
 the main agent's post-processing. This is the persistence point.
+
+1.1.0 added `subAgent.mode` and `AsTool` is the near-exception to that sentence — it returns
+each call's result to the parent, which would make post-call persistence possible. It is not a
+way out here: upstream implements the binding in its Go ADK path only and requires BYO images
+to implement it themselves, and the runtimes this fleet builds are BYO adapters.
 
 Serves streamable-HTTP MCP on :8000 at /mcp (the only transport all three harnesses speak),
 holds no model credential, and reaches Laya only through the adapter Service.

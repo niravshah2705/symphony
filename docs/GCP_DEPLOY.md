@@ -637,8 +637,8 @@ job the mode assumes it is doing.
 
 Everything above is the **Cloud Run** half: env names, RBAC, the A2A gate. It assumes a kagent
 controller already answers in the substrate cluster's `kagent` namespace. That plane is installed by
-[`deploy/gcp/terraform-kagent`](../deploy/gcp/terraform-kagent/README.md) — chart `kagent` 1.0.0 plus
-`kagent-crds` 1.0.1, database on `shared-stores/fleet-postgres`, reconciled by the path-filtered
+[`deploy/gcp/terraform-kagent`](../deploy/gcp/terraform-kagent/README.md) — chart `kagent` 1.1.0 plus
+`kagent-crds` 1.1.0, database on `shared-stores/fleet-postgres`, reconciled by the path-filtered
 `kagent_reconcile` job — and it is ordered **before** `kagent_enabled = true` anywhere:
 [`APPLY.md`](../deploy/gcp/terraform-kagent/APPLY.md) §1 is the chain. Before that root, the answer to
 "where does the controller come from on GKE" was nowhere: a plan of the whole cloud stack was green

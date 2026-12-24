@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# kagent 1.0.0 on GKE — the static half of the values.
+# kagent 1.1.0 on GKE — the static half of the values.
 #
 # Everything in this file is a decision about the RELEASE rather than about this
 # cluster. Anything derived from a variable — the substrate endpoints, the database

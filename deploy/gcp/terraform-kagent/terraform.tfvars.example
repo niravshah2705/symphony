@@ -51,9 +51,9 @@ worker_node_pool_name = "substrate-worker-pool"
 chart_repository = "oci://ghcr.io/kagent-dev/kagent/helm"
 
 chart_name         = "kagent"
-chart_version      = "1.0.0"
+chart_version      = "1.1.0"
 crds_chart_name    = "kagent-crds"
-crds_chart_version = "1.0.1"
+crds_chart_version = "1.1.0"
 
 # Empty pulls from ghcr.io directly. Set it only after mirroring controller, ui, the
 # sandbox guest image, this root's worker image and the built-in Harness images — the

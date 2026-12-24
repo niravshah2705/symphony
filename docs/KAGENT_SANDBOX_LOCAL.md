@@ -1,18 +1,25 @@
 # kagent Git-backed sandbox on the local kind cluster — apply, test, and the gates (two reach `Ready`, a third blocks the E2E)
 
-Reproduced on `kind-flexprice-local` on 2026-12-15: a `code-runner` Agent that, per request,
-is meant to create a kagent **Sandbox** from a digest-pinned gVisor pool, clone a private GitHub
-repo into `/data/workspace`, run commands, and tear the sandbox down — built on the org's existing
-qoder Harness (`qoder-runtime@sha256:b0ee1bc8…`) and qoder `ModelConfig`. Every object reaches
-`Ready` and the CR layer is fully resolved. **The E2E clone does not run on this cluster**: the 9
-sandbox tools never bind to the agent because the BYO qoder runtime never dials the controller's
-`/mcp` (§7, log-measured) — the agent runs model-only here. That gap is stated, not papered over.
+First reproduced on `kind-flexprice-local` on 2026-12-15 against kagent **1.0.0**: a `code-runner`
+Agent that, per request, creates a kagent **Sandbox** from a digest-pinned gVisor pool, gets a GitHub
+repo at `/data/workspace`, runs commands, and tears the sandbox down — built on the org's existing
+qoder Harness (the script reads that image digest off the live Harness, so it moves:
+`qoder-runtime@sha256:b0ee1bc8…` on 2026-12-15, `…@sha256:825ed43a…` on 2026-12-24) and qoder
+`ModelConfig`. The fleet now pins chart **1.1.0** + CRDs **1.1.0**, the release that added the baked Git
+workspace this demo uses by default (§3). Re-run against 1.1.0 on 2026-12-24: the CR layer and every
+object reached `Ready` — `SandboxTemplate Ready=True (Prepared)`, `Agent Ready=True (ActorTemplate golden
+snapshot is ready)`, `spec.workspace` survived the apply and produced a snapshot that already holds the
+checkout (§3, §7b) — but **the model-driven E2E still does not run**: `invoke_agent` returns
+`TASK_STATE_FAILED` / *Harness runtime execution failed*, so the agent never reaches a tool call. What
+that means changed, though: the blocker is now the harness actor coming up, not proof about tool binding,
+and the sandbox itself is fully usable through the controller's MCP API (§7b). Both halves are stated,
+not papered over.
 
 Everything is driven by two files:
 
 | File | Role |
 |---|---|
-| `fleet-local/scripts/kagent-sandbox-local.sh` | reads the live org's Harness/WorkerPool, stamps the template, applies, pins the controller guest image, waits for `Ready` |
+| `fleet-local/scripts/kagent-sandbox-local.sh` | reads the live org's Harness/WorkerPool, detects the workspace capability, stamps the template, applies, pins the controller guest image, waits for `Ready` |
 | `fleet-local/deploy/kagent-sandbox/sandbox-git.yaml` | the **template** (5 objects, `__TOKENS__`) — never `kubectl apply` it directly |
 
 The rendered manifest lands in `fleet-local/build/kagent-sandbox/sandbox-git.local.yaml`
@@ -20,9 +27,12 @@ The rendered manifest lands in `fleet-local/build/kagent-sandbox/sandbox-git.loc
 
 ## 1. Prerequisites and org-scoping
 
-- A kind cluster with the fleet-local stack up: kagent 1.0.0 controller + CRDs 1.0.1
-  (`sandboxtemplates.api.kagent.dev`, `egresspolicies.api.kagent.dev` present), Substrate
-  (`ate.dev/v1` `WorkerPool`), the org onboarding done.
+- A kind cluster with the fleet-local stack up: kagent 1.1.0 controller + CRDs 1.1.0
+  (`sandboxtemplates.api.kagent.dev` carrying `spec.workspace`, `egresspolicies.api.kagent.dev`
+  present), Substrate (`ate.dev/v1` `WorkerPool`), the org onboarding done. `setup/s07-kagent.sh`
+  installs those pins and asserts the `spec.workspace` field exists, so a stale chart cannot leave
+  this demo silently pruning the checkout. On a cluster that already runs 1.0.x, upgrade it in place
+  first: [`KAGENT_1_1_0_MIGRATION.md`](./KAGENT_1_1_0_MIGRATION.md).
 - The org's **qoder Harness** exists in the namespace and its `WorkerPool` is up. Default org is
   `1e4d68f4-4434-43f0-a970-4634fcde0723` → namespace `tenant-common`,
   `harness-qoder-1e4d68f4`, `model-qoder-1e4d68f4`, source pool `pool-common`,
@@ -51,53 +61,127 @@ DESTROY=1 bash fleet-local/scripts/kagent-sandbox-local.sh
 
 Knobs (env): `KUBE_CONTEXT`, `NAMESPACE`, `ORG_ID`, `HARNESS`, `MODEL_CONFIG`, `SANDBOX_IMAGE`,
 `WORKER_POOL`, `SANDBOX_POOL`, `SANDBOX_POOL_REPLICAS` (default 2), `GUEST_IMAGE`,
-`SANDBOX_GUEST_IMAGE`, `SNAPSHOT`, `GIT_URL`, `GIT_REF`, `GIT_TOKEN`.
+`SANDBOX_GUEST_IMAGE`, `SNAPSHOT`, `GIT_URL`, `GIT_REF`, `GIT_TOKEN`, and `WORKSPACE`
+(`auto` = bake when the CRD supports it, `1` = require the baked path and fail if unavailable,
+`0` = force the runtime clone).
 
-The apply brings up five objects, in dependency order:
+The apply brings up five objects, in dependency order (six for a private repo: the git `Secret` is
+applied first, before the template that references it):
 `RemoteMCPServer/kagent-api` (org-ns pointer to the controller MCP) → `EgressPolicy/egress-git-*`
 → `WorkerPool/pool-sandbox-*` (digest-pinned guest) → `SandboxTemplate/repo-qoder-*` →
 `Agent/code-runner-qoder-*`.
 
-## 3. Why runtime `git clone`, not `spec.workspace`
+## 3. The baked `spec.workspace` path, and the clone fallback that stays
 
-The kagent tutorial's "bake the checkout into the template" path uses
-`SandboxTemplate.spec.workspace.repositories`. **The installed CRD (kagent 1.0.0) has no
-`spec.workspace`** — its spec is `{egressPolicyRefs, env, substrate, workload}` only. `kubectl`
-silently prunes an unknown field, so that path yields an empty `/data/workspace` (the tutorial's
-own "never reaches Ready / repo missing" failure, in disguise). This manifest reaches the same
-end state the runtime-clone way: the sandbox image is qoder-runtime (it carries `git`), an
-`EgressPolicy` opens the git host, and the Agent's system prompt runs
-`git clone … /data/workspace` as its first sandbox step. The script warns on a CRD without
-`spec.workspace` so the substitution is explicit, not silent.
+kagent **v1.1.0** (released 2026-12-18, `feat: add Git workspace sources for agents and sandboxes`,
+PR #3345; v1.1.1 is current) added `SandboxTemplate.spec.workspace.repositories`. Fleet-local pins
+chart `kagent` **1.1.0** + `kagent-crds` **1.1.0** (`fleet-local/scripts/setup/s07-kagent.sh`,
+cross-pinned in `deploy/gcp/terraform-kagent` and claimed in
+[`KAGENT_LOCAL_TO_GKE.md`](./KAGENT_LOCAL_TO_GKE.md) §1), so the tutorial's "bake the checkout into
+the template" path is what this demo uses by default — **and that is now measured on a live cluster, not
+just offline**: after the 2026-12-24 upgrade the applied `SandboxTemplate` kept its `spec.workspace`
+block, the preparation process was handed `--workspace-source={"url":…}` / `--workspace=/data/workspace`,
+and a sandbox resumed from the resulting snapshot already contained the checkout (§7b, and
+[`KAGENT_1_1_0_MIGRATION.md`](./KAGENT_1_1_0_MIGRATION.md) §3). The script renders, between `env:` and
+`substrate:`:
 
-**Which kagent actually has it (re-measured 2026-12-24, `kind-flexprice-local`).** The tutorial is
-not wrong, it is *ahead*: Git workspace sources land upstream in **kagent v1.1.0** (released
-2026-12-18, `feat: add Git workspace sources for agents and sandboxes`, PR #3345; v1.1.1 is current),
-while this fleet pins chart `kagent` **1.0.0** + `kagent-crds` **1.0.1**
-(`fleet-local/scripts/setup/s07-kagent.sh`, cross-pinned in `deploy/gcp/terraform-kagent` and claimed
-in [`KAGENT_LOCAL_TO_GKE.md`](./KAGENT_LOCAL_TO_GKE.md) §1). The pruning is therefore silent, not
-loud: the CRD is a structural schema with **zero** `x-kubernetes-preserve-unknown-fields` entries, so
-`spec.workspace` is dropped at apply time and no webhook rejects it.
+```yaml
+spec:
+  workspace:
+    repositories:
+      - url: "https://github.com/octocat/Hello-World.git"
+        ref: "HEAD"
+        credentialRef: { name: git-token-<short>, key: authorization }  # private repos only
+```
 
-The same version gap kills the tutorial's credential story on both resources. A grep of the live
-`sandboxtemplates` CRD for `workspace|repositories|credentialProvider|credentialRef` returns nothing,
-and `egresspolicies` has no `credentialProvider` either — its only auth shape is
-`spec.destinations[].authentication = {header (required), prefix, secretKeyRef, actorJwt}`. So §4's
-`authentication.secretKeyRef` grant is not a simplification of the tutorial's
-`credentialProvider: {name, path}`; it is the **only** credential path this CRD compiles. Note the
-inverted semantics worth knowing when reading upstream: the tutorial's credential applies during
-template *preparation*, whereas ours applies on every *runtime* request — which is what makes a later
-`git fetch`/`push` work, and is why an `EgressPolicy` is mandatory here rather than merely recommended.
+Preparation clones that repository directly into `/data/workspace` **before** the golden snapshot is
+frozen, so the checkout is part of the snapshot the sandbox resumes from. The Agent's system prompt
+follows the same decision: on the baked path it is told the workspace is already there and to confirm
+it with `git -C /data/workspace rev-parse HEAD` instead of cloning again.
 
-## 4. Private repo credential = egress-injected, never in env
+**Why the runtime `git clone` path is still in the template.** One reason is a choice, the other is
+the reason it must not be deleted. `WORKSPACE=0` selects it deliberately — for a ref the CRD will not
+accept, a scheme other than plain HTTPS, or a repository that must be cloned *after* the snapshot.
+But it is also the only safe reading of a **pre-1.1.0** cluster, where the same block is not rejected
+but *removed*: the `sandboxtemplates` CRD is a structural schema with **zero**
+`x-kubernetes-preserve-unknown-fields` entries, so an unknown `spec.workspace` is pruned at apply,
+`kubectl` reports success, and the sandbox boots with an empty `/data/workspace` — the tutorial's
+"never reaches Ready / repo missing" failure in disguise. So the script asks the cluster, not a
+version string:
 
-For a private repo the script writes `Secret/git-token-<short>` holding
-`basic = base64("x-access-token:<TOKEN>")` and attaches an `authorization: Basic` grant sourced
-from that secret to the **primary** git-host destination in the `EgressPolicy`. The actor egress
-injects the header OUTSIDE the gVisor sandbox, so the token never enters the workload env or the
-frozen snapshot — this is the repo's standing egress-isolation invariant (`packages/shared` egress
-docs), applied to the demo. `github.com` also opens `api.github.com`, `codeload.github.com`,
-`objects.githubusercontent.com`; only the primary clone host carries the credential.
+```bash
+kubectl get crd sandboxtemplates.api.kagent.dev -o jsonpath=\
+'{.spec.versions[*].schema.openAPIV3Schema.properties.spec.properties.workspace}'   # empty == no baked workspace
+```
+
+The probe is a captured exact schema path, not `kubectl ... -o yaml | grep -q workspace:`: the script
+runs under `set -o pipefail`, so a grep exiting on its first match can kill kubectl mid-write and turn
+a present field into a silent "absent" (the trap `setup/s07-kagent.sh` documents for its own gates), and
+a whole-object grep would also match the word `workspace` inside field descriptions.
+
+`WORKSPACE=auto` (the default) bakes when the field exists and clones when it does, `WORKSPACE=1`
+demands the baked path and **dies** with the fix (bring `kagent-crds` to ≥ 1.1.0 via setup step 7)
+rather than silently downgrading, `WORKSPACE=0` forces the clone. Each branch prints which path it
+took. Both blocks render through the same two template tokens — `__WORKSPACE_BLOCK__` (empty in clone
+mode) and `__WORKSPACE_PROMPT__` — so a template edit cannot leave the manifest and the prompt
+disagreeing about whether the checkout exists.
+
+The CRD's own constraints are pre-checked in the script so a bad input names the field instead of
+surfacing a CEL error at apply: `repositories` takes **at most one** entry and each entry **requires**
+`url` + `ref`; `url` must match `^https://[^[:space:]@?#]+$` (no `user:token@`, no query) up to 2048
+chars; `ref` must match `^[A-Za-z0-9][A-Za-z0-9._/-]*$` up to 256 (a branch, tag, or full commit SHA —
+not `refs/pull/1/head`, which is a `WORKSPACE=0` case). And at most one of `credentialRef` /
+`credentialProvider` may be set. The second of those is the tutorial's shape and stays unused here on
+purpose: it names a provider **registered with the egress gateway**, which this cluster has none of —
+see §4.
+
+The same `GitWorkspaceSource` also landed on **`Agent.spec.workspace`** in 1.1.0, with the identical
+item schema; the difference is only whose workspace gets baked (the agent's own harness workspace vs
+the sandbox's `/data/workspace`). This demo declares it on the SandboxTemplate because the repository
+is what the sandbox runs, and leaves the Agent field unset — the two are independent sources, not one
+inherited from the other.
+
+## 4. Private repo credential = two paths, both outside the sandbox
+
+A private repository needs credentials **twice, at different times, in different formats** — and the
+reason both are worth reading carefully is that a mistake in either is not a validation error. The
+schema is structural with no `additionalProperties: false` and no `x-kubernetes-preserve-unknown-fields`,
+so a `credentialRef` that YAML attaches to the wrong level is *pruned*: the apply succeeds, nothing
+rejects the object, and the failure only shows up later as a preparation that could not authenticate.
+The script builds the block at the repository item's own indent for exactly that reason (the comment
+at `kagent-sandbox-local.sh` records it).
+
+| Secret key | Value stored | Read by | Authorizes |
+|---|---|---|---|
+| `authorization` | complete header value, `Basic <b64>` | `SandboxTemplate.spec.workspace.repositories[].credentialRef` | the preparation checkout, and nothing after it |
+| `basic` | bare base64 of `x-access-token:<TOKEN>` | `EgressPolicy.spec.destinations[].authentication.secretKeyRef` (+ `prefix: "Basic "`) | every runtime request — `git fetch`, `git push`, `api.github.com` |
+
+The script writes both keys into the one `Secret/git-token-<short>`: `credentialRef` demands the
+*complete* Authorization value, while egress `secretKeyRef` stores the bare base64 and prepends the
+prefix itself. Same token, two encodings, hence two keys.
+
+Both are substituted by the **actor egress outside the gVisor sandbox**, so the token never enters the
+workload env, the `GIT_URL` the agent runs, or the frozen snapshot — the repo's standing
+egress-isolation invariant (`CLAUDE.md` §3), applied to the demo. `github.com` also opens
+`api.github.com`, `codeload.github.com`, and `objects.githubusercontent.com`; only the primary clone
+host carries the credential.
+
+Consequences worth keeping in mind when editing:
+
+- An `EgressPolicy` is **mandatory on both paths**, not a leftover of the clone workaround —
+  `credentialRef` authorizes nothing after preparation, so a baked-workspace sandbox that later
+  `git fetch`es needs the egress grant. Conversely a `WORKSPACE=0` run needs only `basic`; the script
+  still writes `authorization`, which is harmless and keeps one `GIT_TOKEN=…` invocation valid under
+  either value.
+- On 1.1.0 the credential *source* is no longer k8s-only: `destinations[].authentication` gained
+  `credentialProvider {name, path}` (alongside the new `rules[]`, 1–16 placeholder-header injections
+  per destination) and so did the workspace repository item. Both need a provider registered with the
+  egress gateway, and kagent explicitly does not validate that the provider or credential exists — a
+  wrong name is a runtime auth failure, not an apply failure. This demo therefore stays on
+  `Secret`-sourced credentials, which are checkable with `kubectl`.
+- The `credentialRef` CEL rule is `has(self.name) && self.name != '' && self.key != '' &&
+  (!has(self.optional) || !self.optional)` — an `optional: true` reference is rejected, so a
+  credential-bearing workspace cannot quietly prepare without one.
 
 ## 5. The two non-obvious gates between "applied" and `Ready`
 
@@ -144,9 +228,15 @@ images must be pinned by sha256 digest)`.
 and (2) the controller's `config.sandboxes.guestImage`, which the chart installs **empty** (no
 packaged default). An empty or tag-pinned guest rejects every SandboxTemplate compile.
 
-**Fix:** the script (a) resolves the running worker image's digest into a dedicated
-`pool-sandbox-<short>` pool, and (b) patches `cm/kagent-controller` `controller.yaml`
-`sandboxes.guestImage` to the digest-pinned `ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:3548…`
+**Fix:** two places, and the split matters. A fresh install pins it declaratively:
+`fleet-local/deploy/kagent/values-base.yaml` sets
+`config.sandboxes.guestImage: ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:fd736fb7…` (the 1.1.0
+guest digest, matching the controller image chart 1.1.0 renders) so `setup/s07-kagent.sh` produces a
+controller that can compile a SandboxTemplate with no patch round. The digest lives in the install
+values rather than only in a runtime patch so a later `helm upgrade --reuse-values` cannot revert it.
+For a release installed before that — or a drifted ConfigMap — the script is the repair path: it
+(a) resolves the running worker image's digest into a dedicated `pool-sandbox-<short>` pool, and
+(b) patches `cm/kagent-controller` `controller.yaml` `sandboxes.guestImage` to the same digest
 (override with `SANDBOX_GUEST_IMAGE` if you mirror registries), restarting the controller only when
 the value actually changes. `GUEST_IMAGE=` overrides the pool worker digest directly.
 
@@ -159,12 +249,29 @@ only if that policy exists — a policy nothing references is a dead credential 
 
 ## 7. How to test — and the local tool-binding caveat
 
+> **Version caveat for everything measured below.** The `Ready` states, the CLI failures and the
+> tool-binding diagnosis in this section were measured against kagent controller **1.0.0** + `kagent`
+> CLI **1.0.0** on 2026-12-15. After the pins moved to 1.1.0 the section was re-run (2026-12-24) and
+> **only part of it could be re-measured**: `invoke_agent` for `code-runner-qoder-1e4d68f4` now returns
+> `TASK_STATE_FAILED` / *Harness runtime execution failed* (twice, deterministically) before any turn
+> runs, so the tool-enumeration evidence below — a model turn that listed its tools and was missing the
+> 9 `*_sandbox` ones — was **not** reproducible on 1.1.0 and stays a 1.0.0 measurement. What *is* newly
+> established on 1.1.0 is that the failure is upstream of MCP: the cluster's agent-side `ActorTemplate`s
+> were requeuing every 20s (`no worker has room for the actor`, and for a sibling `wakeup probe for
+> "kagent" never returned 200 within 30s`) right after a cold boot, so the harness actor never got to
+> the point where it could or could not dial `/mcp`. Do not upgrade-and-assume this gap moved: nothing
+> in the 1.1.0 CRD diff addresses trusted-proxy MCP discovery either. Meanwhile the **sandbox half is
+> fully drivable without the harness** — see §7b — which is how the baked workspace got proven.
+
 **Recommended path: the kagent UI** (it carries the caller creds into the agent session):
 
 ```bash
 kubectl --context kind-flexprice-local -n kagent port-forward svc/kagent-ui 18080:8080
 # open http://localhost:18080 → agent "code-runner-qoder-1e4d68f4" (ns tenant-common)
-# prompt: "clone $GIT_URL into /data/workspace, print the checked-out commit, run main.py if present"
+# baked workspace (WORKSPACE default): "print the checked-out commit in /data/workspace,
+#   show its git log, run main.py if present"
+# clone fallback (WORKSPACE=0):        "clone $GIT_URL into /data/workspace, print the
+#   checked-out commit, run main.py if present"
 ```
 
 **`kagent sandbox` CLI — the verbs exist, the auth does not (measured 2026-12-24).** A first glance at
@@ -281,6 +388,39 @@ list, and — only if agents should inherit it — one in `templates[].mcp`);
 (3) re-run the workflow+agent onboarding steps so the record is written; (4) still resolve the §7
 trusted-proxy tool-binding gap. That is a multi-tenant onboarding change, so it is scoped out here.
 
+### 7b. The sandbox tools DO bind — over the controller's own MCP endpoint
+
+§7's gap is about the **harness** binding sandbox tools into a model turn. It does not mean the sandbox
+is undrivable: the controller exposes all 27 tools to any MCP client that presents the forwarded JWT, and
+that path was proven end-to-end on kagent **1.1.0** on 2026-12-24 without a model call, so it is the
+route to use while §7 stands — and the route that verified `spec.workspace` (§3):
+
+```bash
+kubectl --context kind-flexprice-local -n kagent port-forward svc/kagent-controller 8083:8083 &
+JWT=<forged alg:none JWT, same as §7>
+# tools/list -> create_sandbox, start_sandbox_process, read_sandbox_outputs, read_sandbox_file,
+# write_sandbox_file, kill_sandbox_process, suspend/resume/get/list_sandbox(es), delete_sandbox
+curl -s -X POST http://localhost:8083/mcp -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' -H "authorization: Bearer $JWT" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_sandbox","arguments":{
+       "namespace":"tenant-common","template":"repo-qoder-1e4d68f4","request_id":"ws-proof-1","ttl_seconds":600}}}'
+#   -> state RUNTIME_STATE_READY, i.e. it resumed from the golden snapshot rather than booting
+```
+
+`create_sandbox` requires `namespace` + `template` + a **`request_id`** (an idempotency key the tool
+schema demands — a retried call with the same key returns the same sandbox); `start_sandbox_process`
+takes `command` as an **argv array** and says so in its schema: use `["sh","-c","…"]` when you need
+shell syntax, and outputs come back as `stdout_base64`/`stderr_base64` from `read_sandbox_outputs`.
+What this proved about the workspace: the new sandbox had `README` + `.git` in `/data/workspace`,
+`git rev-parse HEAD` = `7fd1a60b01f91b314f59955a4e4d4e80d8edf11d`, `remote -v` = the template URL, and
+file mtimes in the **preparation** minute — so the checkout came from the snapshot, not from a clone the
+sandbox performed. Full command sequence and the failure modes:
+[`KAGENT_1_1_0_MIGRATION.md`](./KAGENT_1_1_0_MIGRATION.md) §3b. One schema quirk worth knowing before you
+script against it: `list_sandboxes` accepts **no** `namespace` argument (`additionalProperties: false`, so
+passing one returns `unexpected additional properties ["namespace"]` and the tool result is an error, not a
+list) — it scopes by the caller's identity, and after `delete_sandbox` it correctly returns
+`{"sandboxes":[]}`.
+
 ## 8. Teardown
 
 ```bash
@@ -290,8 +430,12 @@ DESTROY=1 bash fleet-local/scripts/kagent-sandbox-local.sh   # deletes the agent
 
 ## 9. Security note for anyone running this
 
-The `GIT_TOKEN` you pass is written into `Secret/git-token-<short>` and injected by egress. Treat
-any token pasted into a shell history or chat as exposed — **rotate it** at
-github.com → Settings → Developer settings → Personal access tokens, then re-run the script with
-`GIT_TOKEN=<new>`. The rendered `build/…sandbox-git.local.yaml` references the secret by name and
-carries no token value.
+The `GIT_TOKEN` you pass is written into `Secret/git-token-<short>` (both keys, §4) and injected
+outside the sandbox. On the baked-workspace path there is one more reader than the clone path had:
+the controller's preparation step resolves `credentialRef` and uses that header for its own clone, so
+the Secret must exist **before** the SandboxTemplate compiles and it must stay in the namespace for as
+long as a new instance may be prepared from that template. It never lands in the snapshot — the
+checkout does, the header does not. Treat any token pasted into a shell history or chat as exposed —
+**rotate it** at github.com → Settings → Developer settings → Personal access tokens, then re-run the
+script with `GIT_TOKEN=<new>`. The rendered `build/…sandbox-git.local.yaml` references the secret by
+name and carries no token value.

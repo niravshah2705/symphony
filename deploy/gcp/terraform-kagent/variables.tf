@@ -143,13 +143,14 @@ variable "chart_name" {
 variable "chart_version" {
   description = <<-EOT
     Exact chart pin, never a range (the posture of every Helm release in this
-    fleet): 1.0.0 is what fleet-local's s07-kagent.sh:127 installs and what the
+    fleet): 1.1.0 is what fleet-local's s07-kagent.sh:126 installs and what the
     live kind release runs, so the two clusters stay on one chart. Upstream 1.0.x
-    changes the WorkerPool template's `sandboxClasses` shape, and a floating pin
-    would take that silently.
+    changed the WorkerPool template's `sandboxClasses` shape and 1.1.0 added
+    `SandboxTemplate.spec.workspace`, so a floating pin would take either change
+    silently.
   EOT
   type        = string
-  default     = "1.0.0"
+  default     = "1.1.0"
 
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.chart_version))
@@ -164,9 +165,9 @@ variable "crds_chart_name" {
 }
 
 variable "crds_chart_version" {
-  description = "Exact pin for the CRD chart. fleet-local pairs kagent-crds 1.0.1 with kagent 1.0.0; the two are versioned independently and a mismatch is a missing-CRD install failure at `atomic` rollback time."
+  description = "Exact pin for the CRD chart. fleet-local pairs kagent-crds 1.1.0 with kagent 1.1.0; the two are versioned independently and a mismatch is a missing-CRD install failure at `atomic` rollback time. 1.1.0 is where `SandboxTemplate.spec.workspace` and EgressPolicy `destinations[].rules` land; versus 1.0.1 the eight CRDs are additive except `ModelConfig.spec.azureOpenAI.azureAdToken`, which is removed (unused here, but a stored ModelConfig carrying it is rejected on its next write)."
   type        = string
-  default     = "1.0.1"
+  default     = "1.1.0"
 
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.crds_chart_version))

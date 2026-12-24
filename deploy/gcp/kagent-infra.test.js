@@ -150,11 +150,14 @@ test('the OCI reference is composed the way the helm provider reads it', () => {
 test('the chart pins are the versions fleet-local installs', () => {
   // s07-kagent.sh is the local oracle. Two literals for one chart is how a parity claim becomes
   // false without anything failing.
-  assert.equal(tfDefault('chart_version'), '1.0.0');
-  assert.equal(tfDefault('crds_chart_version'), '1.0.1');
-  assert.match(s07, /--version 1\.0\.1[^\n]*\n?[^\n]*/);
-  assert.match(s07, /helm[^\n]*kagent-crds[\s\S]{0,120}--version 1\.0\.1/);
-  assert.match(s07, /helm[^\n]*(upgrade|install)[\s\S]{0,160}helm\/kagent[\s\S]{0,120}--version 1\.0\.0/);
+  assert.equal(tfDefault('chart_version'), '1.1.0');
+  assert.equal(tfDefault('crds_chart_version'), '1.1.0');
+  assert.match(s07, /--version 1\.1\.0[^\n]*\n?[^\n]*/);
+  assert.match(s07, /helm[^\n]*kagent-crds[\s\S]{0,120}--version 1\.1\.0/);
+  // The two pins are now the SAME string, so the app-chart assertion needs the negative
+  // lookahead: `helm/kagent` alone also matches the `helm/kagent-crds` line above it, which
+  // would let this pass while the application chart drifted to any version.
+  assert.match(s07, /helm[^\n]*(upgrade|install)[\s\S]{0,160}helm\/kagent(?!-crds)[\s\S]{0,120}--version 1\.1\.0/);
   // And CI must not be able to shadow them with a repository variable: the pins are module-owned
   // so a plan cannot silently change a version (README, "The CI path").
   assert.doesNotMatch(job, /-var=chart_version/);

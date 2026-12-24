@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Apply the git-backed kagent Sandbox demo to the LOCAL kind cluster and drive the
-# code-runner agent that creates a sandbox, clones a repo into /data/workspace at
-# runtime, runs code, and tears it down.
+# code-runner agent that creates a sandbox, works the repository at /data/workspace,
+# runs code, and tears it down. With kagent-crds >= 1.1.0 the checkout is BAKED into the
+# template (spec.workspace.repositories, cloned during preparation); WORKSPACE=0 falls back
+# to the agent cloning it at runtime.
 #
 # It stamps fleet-local/deploy/kagent-sandbox/sandbox-git.yaml into
 # fleet-local/build/kagent-sandbox/sandbox-git.local.yaml with the LIVE org values
@@ -22,8 +24,10 @@
 #   ORG_ID=<uuid> SANDBOX_IMAGE=<ref> WORKER_POOL=<pool> bash fleet-local/scripts/kagent-sandbox-local.sh
 #
 # Knobs (env): KUBE_CONTEXT, NAMESPACE, ORG_ID, HARNESS, MODEL_CONFIG, SANDBOX_IMAGE,
-#              WORKER_POOL, SNAPSHOT, GIT_URL, GIT_REF, GIT_TOKEN, APPLY=0 (render only),
-#              DESTROY=1 (delete the sandbox objects and exit).
+#              WORKER_POOL, SANDBOX_POOL, SANDBOX_POOL_REPLICAS, GUEST_IMAGE,
+#              SANDBOX_GUEST_IMAGE, SNAPSHOT, GIT_URL, GIT_REF, GIT_TOKEN,
+#              WORKSPACE=auto|1|0 (bake the checkout via spec.workspace, or clone at runtime),
+#              APPLY=0 (render only), DESTROY=1 (delete the sandbox objects and exit).
 set -euo pipefail
 
 SD="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$SD/../.." && pwd)"
@@ -40,9 +44,14 @@ SANDBOX_POOL="${SANDBOX_POOL:-pool-sandbox-${SHORT}}"
 SANDBOX_POOL_REPLICAS="${SANDBOX_POOL_REPLICAS:-2}"
 # The controller's config.sandboxes.guestImage ships empty (the chart has no packaged
 # default), and SandboxTemplate compile rejects an empty OR tag-pinned guest. This is the
-# kagent 1.0.0 sandbox-guest digest, matching the controller release. Override if you mirror
-# registries.
-SANDBOX_GUEST_IMAGE="${SANDBOX_GUEST_IMAGE:-ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:354825706868fc4d39300fe7795f4fa04d1eb53c3c93fb5b65b5da76f8222db7}"
+# sandbox-guest 1.1.0 digest, matching controller:1.1.0 that chart 1.1.0 renders; s07 now
+# pins the same value in deploy/kagent/values-base.yaml so a fresh install needs no patch.
+# Override if you mirror registries.
+SANDBOX_GUEST_IMAGE="${SANDBOX_GUEST_IMAGE:-ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:fd736fb766ca9f3cd13084353743fb49050881e464fe3f80aa715fdab6a6a769}"
+# WORKSPACE=1 bakes the checkout into the template (spec.workspace.repositories, kagent
+# >= 1.1.0); WORKSPACE=0 uses the runtime `git clone` the Agent prompt drives. Auto-detect
+# from the installed CRD when unset, so the script still works against a 1.0.x cluster.
+WORKSPACE="${WORKSPACE:-auto}"
 GIT_URL="${GIT_URL:-https://github.com/octocat/Hello-World.git}"
 GIT_REF="${GIT_REF:-HEAD}"
 GIT_TOKEN="${GIT_TOKEN:-}"
@@ -62,12 +71,35 @@ kc get ns "$NS" >/dev/null 2>&1 || die "namespace '$NS' not found on context '$C
 for crd in sandboxtemplates.api.kagent.dev egresspolicies.api.kagent.dev; do
   kc get crd "$crd" >/dev/null 2>&1 || die "CRD $crd missing — kagent (setup step 7) not installed on $CTX"
 done
-if ! kc get crd sandboxtemplates.api.kagent.dev -o yaml | grep -q 'workspace:'; then
-  # Not a broken install: spec.workspace.repositories ships in kagent v1.1.0 (PR #3345, 2026-12-18)
-  # and this fleet pins chart 1.0.0 / kagent-crds 1.0.1. The CRD is a structural schema with no
-  # x-kubernetes-preserve-unknown-fields, so a workspace block is PRUNED at apply, not rejected --
-  # kubectl reports success and the sandbox boots with an empty /data/workspace.
-  warn "SandboxTemplate CRD has no spec.workspace (needs kagent >= 1.1.0, pinned 1.0.0): using the runtime-clone path. This is expected on this cluster."
+# --- does this CRD support a baked git workspace? ---------------------------------
+# spec.workspace.repositories landed upstream in kagent v1.1.0 (PR #3345, 2026-12-18) and
+# fleet-local pins chart 1.1.0 / kagent-crds 1.1.0 (scripts/setup/s07-kagent.sh). The schema
+# is structural with zero x-kubernetes-preserve-unknown-fields, so on an older CRD a
+# workspace block is PRUNED at apply, never rejected: kubectl reports success and the
+# sandbox boots with an empty /data/workspace. Detect it and choose the path out loud.
+# The read is captured and probed by exact schema path rather than `kubectl ... | grep -q`: this
+# script runs under `set -o pipefail`, so a grep that exits on its first match can kill kubectl
+# mid-write and make a PRESENT field read as absent — the same trap setup/s07-kagent.sh documents
+# (PC_ARGS). A missing field yields empty output and exit 0, so `-n` is the test.
+WS_SCHEMA="$(kc get crd sandboxtemplates.api.kagent.dev \
+  -o jsonpath='{.spec.versions[*].schema.openAPIV3Schema.properties.spec.properties.workspace}' 2>/dev/null)" || true
+if [ -n "$WS_SCHEMA" ]; then
+  CRD_HAS_WORKSPACE=1
+else
+  CRD_HAS_WORKSPACE=0
+fi
+case "$WORKSPACE" in
+  auto) if [ "$CRD_HAS_WORKSPACE" = 1 ]; then WORKSPACE_ON=1; else WORKSPACE_ON=0; fi ;;
+  1)    [ "$CRD_HAS_WORKSPACE" = 1 ] || die "WORKSPACE=1 but the installed sandboxtemplates CRD has no spec.workspace — upgrade kagent-crds to >= 1.1.0 (fleet-local setup step 7) or run with WORKSPACE=0"
+        WORKSPACE_ON=1 ;;
+  0)    WORKSPACE_ON=0 ;;
+  *)    die "WORKSPACE must be auto, 1 or 0 (got '$WORKSPACE')" ;;
+esac
+if [ "$WORKSPACE_ON" = 1 ]; then
+  say "workspace: baked into the SandboxTemplate (spec.workspace.repositories)"
+else
+  [ "$CRD_HAS_WORKSPACE" = 1 ] || warn "SandboxTemplate CRD has no spec.workspace (kagent < 1.1.0): using the runtime-clone path."
+  say "workspace: runtime \`git clone\` driven by the Agent (/data/workspace starts empty)"
 fi
 
 # --- resolve values from the org's existing qoder Harness -----------------------
@@ -174,6 +206,55 @@ if kc -n "$NS" get egresspolicy "egress-otel-${SHORT}" >/dev/null 2>&1; then
   AGENT_EXTRA_EGRESS="    - name: egress-otel-${SHORT}"
 fi
 
+# --- the baked-workspace block (kagent >= 1.1.0) ----------------------------------
+# Two credential paths, and a private repo needs BOTH because they act at different times:
+# spec.workspace.repositories[].credentialRef authorizes ONLY the preparation checkout, while
+# the EgressPolicy grant built above authorizes every later runtime request (fetch, push,
+# api.github.com). Note the shapes differ: credentialRef wants the COMPLETE Authorization
+# header value ("Basic <b64>"), whereas egress secretKeyRef stores the bare base64 and gets
+# `prefix: "Basic "` prepended. Hence one Secret with two keys.
+WORKSPACE_BLOCK=""
+WORKSPACE_PROMPT=""
+if [ "$WORKSPACE_ON" = 1 ]; then
+  # The CRD validates these two fields with patterns, so check them here where the message
+  # can say what to fix instead of quoting a CEL error.
+  printf '%s' "$GIT_URL" | grep -Eq '^https://[^[:space:]@?#]+$' \
+    || die "spec.workspace url must be https with no embedded credentials or query (got '$GIT_URL'); use WORKSPACE=0 for another scheme"
+  printf '%s' "$GIT_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' \
+    || die "spec.workspace ref must match ^[A-Za-z0-9][A-Za-z0-9._/-]*\$ (got '$GIT_REF'); use WORKSPACE=0 to clone an arbitrary ref at runtime"
+  CRED_BLOCK=""
+  if [ -n "$GIT_TOKEN" ]; then
+    # 8/10-space indent: these are keys of the repository ITEM (`- url:` starts at column 8),
+    # not of `workspace:` — at 6 the YAML still parses, but credentialRef lands beside
+    # `repositories` instead of inside it, and the structural schema prunes it with no error:
+    # the apply succeeds and preparation clones anonymously.
+    CRED_BLOCK="
+        credentialRef:
+          name: git-token-${SHORT}
+          key: authorization"
+  fi
+  WORKSPACE_BLOCK="  workspace:
+    repositories:
+      - url: \"${GIT_URL}\"
+        ref: \"${GIT_REF}\"${CRED_BLOCK}"
+  WORKSPACE_PROMPT="        - /data/workspace is ALREADY checked out: this SandboxTemplate declares a Git
+          workspace source, so preparation cloned ${GIT_URL} at ${GIT_REF} into
+          /data/workspace before the sandbox snapshot was frozen. Do NOT clone it again.
+          Confirm the checkout with start_sandbox_process (\"git\", \"-C\",
+          \"/data/workspace\", \"rev-parse\", \"HEAD\"), then work in /data/workspace.
+          For a PRIVATE repo the workspace credential covers preparation only — a later
+          \"git fetch\"/\"git push\" is authorized by the sandbox egress policy, and the
+          token never exists inside the sandbox."
+else
+  WORKSPACE_PROMPT="        - The template starts with an EMPTY /data/workspace (no workspace source is declared).
+          Clone the repository yourself as the first step: start_sandbox_process with
+          [\"git\", \"clone\", \"--depth\", \"1\", \"\$GIT_URL\", \"/data/workspace\"], then in /data/workspace
+          run [\"git\", \"checkout\", \"\$GIT_REF\"] if a non-default ref is needed.
+          For a PRIVATE repo the git credential is injected by the sandbox egress policy:
+          clone the plain HTTPS URL above and never embed a token in it."
+fi
+
+
 # --- render ---------------------------------------------------------------------
 mkdir -p "$BUILD_DIR"
 GIT_URL_E="$GIT_URL" GIT_REF_E="$GIT_REF" SANDBOX_IMAGE_E="$SANDBOX_IMAGE" \
@@ -182,6 +263,7 @@ HARNESS_E="$HARNESS" NS_E="$NS" SHORT_E="$SHORT" \
 SANDBOX_POOL_E="$SANDBOX_POOL" GUEST_IMAGE_E="$GUEST_IMAGE" SANDBOX_SA_E="$SANDBOX_SA" \
 SANDBOX_CLASS_E="$SANDBOX_CLASS" SANDBOX_CONFIG_E="$SANDBOX_CONFIG" SANDBOX_POOL_REPLICAS_E="$SANDBOX_POOL_REPLICAS" \
 EGRESS_DESTS_E="$EGRESS_DESTS" AGENT_EXTRA_EGRESS_E="$AGENT_EXTRA_EGRESS" \
+WORKSPACE_BLOCK_E="$WORKSPACE_BLOCK" WORKSPACE_PROMPT_E="$WORKSPACE_PROMPT" \
 python3 - "$TEMPLATE" "$RENDERED" <<'PY'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -204,6 +286,8 @@ sub = {
     "__GIT_REF__": os.environ["GIT_REF_E"],
     "__EGRESS_DESTS__": os.environ["EGRESS_DESTS_E"].rstrip("\n"),
     "__AGENT_EXTRA_EGRESS__": os.environ["AGENT_EXTRA_EGRESS_E"],
+    "__WORKSPACE_BLOCK__": os.environ["WORKSPACE_BLOCK_E"],
+    "__WORKSPACE_PROMPT__": os.environ["WORKSPACE_PROMPT_E"].rstrip("\n"),
 }
 for k, v in sub.items():
     text = text.replace(k, v)
@@ -220,8 +304,13 @@ fi
 if [ -n "$GIT_TOKEN" ]; then
   say "creating git credential secret (private repo; injected by egress, kept out of the workload env)"
   basic_b64="$(printf '%s' "x-access-token:${GIT_TOKEN}" | base64 | tr -d '\n')"
+  # Two keys, two consumers: `basic` is the bare base64 the EgressPolicy prefixes with
+  # "Basic " on every runtime request; `authorization` is the complete header value, which
+  # is what spec.workspace.repositories[].credentialRef demands at preparation time.
   kc -n "$NS" create secret generic "git-token-${SHORT}" \
-    --from-literal=basic="$basic_b64" --dry-run=client -o yaml | kc apply -f -
+    --from-literal=basic="$basic_b64" \
+    --from-literal=authorization="Basic ${basic_b64}" \
+    --dry-run=client -o yaml | kc apply -f -
   unset basic_b64
 fi
 
@@ -255,15 +344,22 @@ say "applying"
 kc apply -f "$RENDERED"
 
 # --- wait for SandboxTemplate Ready --------------------------------------------
+# 600s, not 180s, because the wait is for a golden-snapshot preparation and that is queue-bound: on a
+# cluster that has just cold-started every ActorTemplate re-prepares, so the template legitimately sits
+# at Ready=False (Preparing) for ~10 minutes (measured 2026-12-24 on kagent 1.1.0) before flipping. A
+# short default makes the script print "worker image lacks git / snapshot root unreachable" for a
+# preparation that was simply still running.
 TPL="repo-qoder-${SHORT}"
-say "waiting for SandboxTemplate $NS/$TPL to report Ready"
-if kc -n "$NS" wait --for=condition=Ready "sandboxtemplate/$TPL" --timeout=180s 2>/dev/null; then
+READY_TIMEOUT="${READY_TIMEOUT:-600}"
+say "waiting for SandboxTemplate $NS/$TPL to report Ready (up to ${READY_TIMEOUT}s)"
+if kc -n "$NS" wait --for=condition=Ready "sandboxtemplate/$TPL" --timeout="${READY_TIMEOUT}s" 2>/dev/null; then
   say "SandboxTemplate Ready"
 else
-  warn "not Ready within 180s — current conditions:"
+  warn "not Ready within ${READY_TIMEOUT}s — current conditions:"
   kc -n "$NS" get sandboxtemplate "$TPL" \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}: {.message}){"\n"}{end}' 2>&1 || true
   warn "common causes: worker image lacks git, snapshot root unreachable, pool not RESOLVED. Check: kc -n $NS get workerpool $WORKER_POOL -o wide"
+  warn "if the reason is still 'Preparing', the preparation is queued, not failed — re-read the conditions above rather than re-applying."
 fi
 
 # Show egress admission separately (Ready stays True even if a grant was rejected).
@@ -276,9 +372,14 @@ kc -n "$NS" get workerpool "$SANDBOX_POOL" 2>&1 || true
 kc -n "$NS" get sandboxtemplate "repo-qoder-${SHORT}" 2>&1 || true
 kc -n "$NS" get agent "code-runner-qoder-${SHORT}" 2>&1 || true
 
+if [ "$WORKSPACE_ON" = 1 ]; then
+  ws_hint="/data/workspace already holds $GIT_URL@$GIT_REF (preparation cloned it)"
+else
+  ws_hint="clone $GIT_URL into /data/workspace as the first sandbox step"
+fi
 cat <<EOF
 
-Next — drive the agent (it creates a sandbox, clones $GIT_URL, runs code, deletes the sandbox).
+Next — drive the agent: it creates a sandbox, $ws_hint, runs code, deletes the sandbox.
 Full procedure, the trusted-proxy JWT, and the known local tool-binding caveat are in
 docs/KAGENT_SANDBOX_LOCAL.md. Summary:
 

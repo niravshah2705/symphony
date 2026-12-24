@@ -184,7 +184,7 @@ CREATE INDEX IF NOT EXISTS sessions_approval_deadline_idx ON sessions (awaiting_
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS thread_id text;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_thread_idx ON sessions (project_id, thread_id) WHERE thread_id IS NOT NULL;
 -- agent_answers: the decision hook's audit trail. Written by the decision-mcp tool in the
--- SAME call that asks laya (fleet-local/deploy/decision-mcp/server.py), because kagent 1.0
+-- SAME call that asks laya (fleet-local/deploy/decision-mcp/server.py), because kagent 1.1.0
 -- subAgent bindings hand the turn over and the parent never regains control — so there is no
 -- post-processing step in the main agent that could persist the result afterwards.
 --

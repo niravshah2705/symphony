@@ -204,10 +204,12 @@ so they may be substituted onto this origin and nowhere else.
 {{- end }}
 {{- end }}
 {{/*
-Delegation. spec.tools[].subAgent is the only delegation kagent 1.0.0 offers, and its CRD
-requires name + description + templateRef.name — all three checked here rather than at apply
-time, because the API server's rejection of a subAgent binding does not name the parent that
-declared it. What the CRD CANNOT check is the shape of the graph: a template that delegates to
+Delegation. spec.tools[].subAgent is the only delegation the pinned CRD (kagent-crds 1.1.0)
+offers, and it requires name + description + templateRef.name — all three checked here rather
+than at apply time, because the API server's rejection of a subAgent binding does not name the
+parent that declared it. 1.1.0's new `subAgent.mode` is not exposed (see agenttemplate.yaml:
+Go-ADK-only implementation, BYO images must build the binding themselves). What the CRD CANNOT
+check is the shape of the graph: a template that delegates to
 itself (or around a ring) compiles into the parent's runtime as a tool that is the parent, so a
 model that calls it recurses until the turn budget dies. That is what the walk below is for.
 */}}
