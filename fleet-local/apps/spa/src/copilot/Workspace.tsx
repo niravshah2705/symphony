@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import type { Org } from '../types';
 import { isEmbedded } from '../embed/mode';
-import { useWorkspace } from './useWorkspace';
+import { useWorkspace, type WorkspacePin } from './useWorkspace';
 import { WorkspaceContext } from './workspaceContext';
 import { TopHeader } from './TopHeader';
 import { NavRail, type WorkspaceDestination } from './NavRail';
@@ -23,6 +23,9 @@ interface Props {
   destinations: WorkspaceDestination[];
   activeDestination: string;
   onSelectDestination: (id: string) => void;
+  /** A conversation the host already owns (src/copilot/ChatOnly.tsx). Absent means the
+   *  ordinary behaviour: restore this browser's last thread for the project. */
+  pinned?: WorkspacePin;
   /** The chat surface (FleetChat), which reads this shell's workspace state
    *  through WorkspaceContext instead of re-deriving projects and sessions. */
   children: ReactNode;
@@ -39,9 +42,10 @@ export function Workspace({
   destinations,
   activeDestination,
   onSelectDestination,
+  pinned,
   children,
 }: Props) {
-  const ws = useWorkspace(org, userId);
+  const ws = useWorkspace(org, userId, pinned);
   const [navOpen, setNavOpen] = useState(false);
 
   // Inside the platform shell the banner (brand, sign-in, theme toggle), the rail (whose
@@ -61,6 +65,8 @@ export function Workspace({
           activeThreadId={ws.threadId}
           onResume={ws.resume}
           onNewChat={ws.newChat}
+          contextOpen={ws.contextOpen}
+          onToggleContext={ws.toggleContext}
         />
         <div className="flex-1 min-w-0 min-h-0">
           <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>
@@ -106,6 +112,8 @@ export function Workspace({
             activeThreadId={ws.threadId}
             onResume={ws.resume}
             onNewChat={ws.newChat}
+            contextOpen={ws.contextOpen}
+            onToggleContext={ws.toggleContext}
           />
           <div className="flex-1 min-w-0 min-h-0">
             <WorkspaceContext.Provider value={ws}>{children}</WorkspaceContext.Provider>

@@ -2,8 +2,9 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
-// The embed bundle: one ES module exporting mountFleet, published at /fleet-embed/ and
-// imported by the platform's own Fleet view. The standalone SPA build (vite.config.ts)
+// The embed bundle: one ES module exporting mountFleet and mountFleetChat, published at
+// /fleet-embed/ and imported by the platform's own Fleet view and, for the conversation page, by
+// views/agent.js. The standalone SPA build (vite.config.ts)
 // is untouched — fleet-local/kind still serves that one from the BFF at the origin root.
 //
 // Library mode is what makes the entry a module instead of a page: it emits no

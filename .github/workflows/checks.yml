@@ -58,6 +58,13 @@ jobs:
       # error in the SPA reaches main and only surfaces as a failed deploy.
       - run: npm --prefix fleet-local run build -w @fleet-local/spa
       - run: npm --prefix fleet-local run build:embed -w @fleet-local/spa
+      # The three fleet-local suites (control plane 548, SPA 53, shared 48) run here, not only on a
+      # laptop. Nothing did before: the `node --test` glob above is rooted at this repo's own packages,
+      # and a nested workspace root is invisible to it, so a BFF or Context Inspector regression reached
+      # main and only surfaced as a failed deploy. The workspace scripts pass explicit `"test/*.test.ts"`
+      # globs rather than a bare directory for the same reason as the block above — and because the SPA
+      # script typechecks `src` and `test` first, a test file nobody runs cannot sit unused.
+      - run: npm --prefix fleet-local test
 
   e2e:
     name: Playwright E2E

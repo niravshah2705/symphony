@@ -20,7 +20,8 @@ function normalizeShell(source, cloudBuild = false) {
     .replaceAll('${GOOGLE_ANALYTICS_MEASUREMENT_ID}', '$GOOGLE_ANALYTICS_MEASUREMENT_ID')
     .replaceAll('${GATEWAY_URL}', '$GATEWAY_URL')
     .replaceAll('${FLEET_BFF_URL}', '$FLEET_BFF_URL')
-    .replaceAll('${FLEET_LANGFUSE_UI_URL}', '$FLEET_LANGFUSE_UI_URL');
+    .replaceAll('${FLEET_LANGFUSE_UI_URL}', '$FLEET_LANGFUSE_UI_URL')
+    .replaceAll('${FLEET_AGENT_CHAT}', '$FLEET_AGENT_CHAT');
 }
 
 function runtimeConfigLines(source, cloudBuild = false) {
@@ -52,6 +53,7 @@ test('manual, Firebase, and Cloud Build deploys generate identical runtime confi
     "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';",
     "window.__FLEET_BFF__='$FLEET_BFF_URL';",
     "window.__FLEET_LANGFUSE_UI__='$FLEET_LANGFUSE_UI_URL';",
+    "window.__FLEET_AGENT_CHAT__='$FLEET_AGENT_CHAT';",
     "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();",
   ];
 

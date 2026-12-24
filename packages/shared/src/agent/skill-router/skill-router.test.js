@@ -37,11 +37,19 @@ test('measureSkillContextSize & computeContextMetrics calculate context reductio
 
   const measure1 = measureSkillContextSize([skill1Dir], tmpDir);
   assert.equal(measure1.charCount, 400);
-  assert.equal(measure1.estimatedTokens, 100);
+  // 400 chars at the repo's estimator (CONTEXT_BUDGET.charsPerToken = 3), NOT a local `/4`:
+  // this number is shown next to every other tile on the Context Inspector, and a second
+  // char→token convention on one screen is two answers to one question.
+  assert.equal(measure1.estimatedTokens, 134);
+  assert.equal(
+    measure1.estimatedTokens,
+    require('../lmstudio-context').estimateTokensForLength(measure1.charCount),
+    'the estimator is shared, not re-spelled here'
+  );
 
   const measureAll = measureSkillContextSize([skill1Dir, skill2Dir], tmpDir);
   assert.equal(measureAll.charCount, 1000);
-  assert.equal(measureAll.estimatedTokens, 250);
+  assert.equal(measureAll.estimatedTokens, 334);
 
   // When routed down to just skill-one
   const metrics = computeContextMetrics([skill1Dir, skill2Dir], [skill1Dir], {
@@ -58,9 +66,9 @@ test('measureSkillContextSize & computeContextMetrics calculate context reductio
   assert.equal(metrics.usedContextSize, 400);
   assert.equal(metrics.savedContextSize, 600);
   assert.equal(metrics.contextReductionPercent, 60.0);
-  assert.equal(metrics.estimatedTokensTotal, 250);
-  assert.equal(metrics.estimatedTokensUsed, 100);
-  assert.equal(metrics.estimatedTokensSaved, 150);
+  assert.equal(metrics.estimatedTokensTotal, 334);
+  assert.equal(metrics.estimatedTokensUsed, 134);
+  assert.equal(metrics.estimatedTokensSaved, 200);
   assert.equal(metrics.routingLatencyMs, 18);
 });
 
@@ -266,9 +274,9 @@ test('routeSkillsForTurn shortlists skills and returns accurate context metrics'
   assert.equal(result.metrics.usedContextSize, 500);
   assert.equal(result.metrics.savedContextSize, 1500);
   assert.equal(result.metrics.contextReductionPercent, 75.0);
-  assert.equal(result.metrics.estimatedTokensTotal, 500);
-  assert.equal(result.metrics.estimatedTokensUsed, 125);
-  assert.equal(result.metrics.estimatedTokensSaved, 375);
+  assert.equal(result.metrics.estimatedTokensTotal, 667);
+  assert.equal(result.metrics.estimatedTokensUsed, 167);
+  assert.equal(result.metrics.estimatedTokensSaved, 500);
 });
 
 test('routeSkillsForTurn passes through candidates when disabled', async () => {

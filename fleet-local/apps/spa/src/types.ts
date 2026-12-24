@@ -154,6 +154,126 @@ export interface WorkspaceCapabilities {
   counts: { skills: number; plugins: number; mcpServers: number };
 }
 
+/**
+ * The Context Inspector payload, mirroring apps/control-plane/src/context/payload.ts.
+ *
+ * Every number here is `number | null` on purpose, and the null is the point: it means the harness
+ * never reported the figure, whereas 0 means the model spent nothing. A field typed as plain `number`
+ * would let the panel print a confident zero for a runtime we collect nothing from. `source` says
+ * how a token figure was obtained — measured by the provider, split out of the system message the
+ * run actually sent, estimated from the code that builds the prompt, or absent.
+ */
+export type ContextSource = 'provider' | 'segmented' | 'static' | 'absent';
+export type ContextTable = 'session' | 'setup';
+
+export interface ContextCategory {
+  id: string;
+  label: string;
+  table: ContextTable;
+  tokens: number | null;
+  share: number | null;
+  source: ContextSource;
+}
+
+export interface ContextTurn {
+  ordinal: number;
+  addedTokens: number | null;
+  totalTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheCreationTokens: number | null;
+  outputTokens: number | null;
+  reasoningTokens: number | null;
+}
+
+export interface ContextStatic {
+  toolCount: number | null;
+  mcpToolCount: number | null;
+  skillCount: number | null;
+  /** On disk, not injected: the injected slice is the `Skills` tile, and the gap is the point. */
+  skillOnDiskTokens: number | null;
+}
+
+export type ContextRunReason = 'collected' | 'not-instrumented' | 'unreadable' | 'derived-from-children';
+
+export interface ContextRun {
+  traceId: string;
+  rootId: string | null;
+  name: string | null;
+  startedAt: string | null;
+  harness: string | null;
+  runtime: string | null;
+  agent: string | null;
+  pattern: string | null;
+  projectId: string | null;
+  userId: string | null;
+  model: string | null;
+  hasReport: boolean;
+  reason: ContextRunReason;
+  version: number | null;
+  /** Every derived figure is derived: the panel says so rather than implying a tokenizer. */
+  estimated: boolean;
+  charsPerToken: number | null;
+  usedTokens: number | null;
+  contextWindow: number | null;
+  usagePct: number | null;
+  cacheHitRate: number | null;
+  categories: ContextCategory[];
+  turns: ContextTurn[];
+  truncated: boolean;
+  droppedLeadingTurns: number;
+  counts: Record<string, number>;
+  static: ContextStatic | null;
+  costUsd: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** The report block when there is one, else the shape of what exists — for `Raw` and the export. */
+  raw: unknown;
+}
+
+export interface ContextBar extends ContextTurn {
+  key: string;
+  runIndex: number;
+  traceId: string;
+}
+
+export type ContextPayloadReason = 'collected' | 'no-traces' | 'unattributed' | 'not-instrumented' | 'unreadable';
+
+export interface ContextReport {
+  sessionId: string;
+  available: boolean;
+  reason: ContextPayloadReason;
+  generatedAt: string;
+  window: { from: string | null; to: string | null };
+  ceilings: { maxRoots: number; maxBars: number; truncatedRuns: boolean };
+  /** The newest run — the header describes this one's window. */
+  current: ContextRun | null;
+  /** Oldest first, so a second turn appends a bar instead of re-sorting the chart. */
+  runs: ContextRun[];
+  bars: ContextBar[];
+  session: {
+    runs: number;
+    turns: number;
+    models: string[];
+    harnesses: string[];
+    firstAt: string | null;
+    lastAt: string | null;
+    usedTokens: number | null;
+    contextWindow: number | null;
+    usagePct: number | null;
+    cacheHitRate: number | null;
+    peakTotalTokens: number | null;
+    costUsd: number | null;
+  };
+  /** Which halves the BFF could read at all — the difference between an empty tile and a dashed one. */
+  collected: {
+    window: boolean;
+    cache: boolean;
+    categories: boolean;
+    turns: boolean;
+    cost: boolean;
+  };
+}
+
 /** Mirrors PendingInterrupt in apps/control-plane/src/agui/pending.ts: what this
  *  conversation is paused on, read from the task rather than from anything stored. */
 export interface PendingInterrupt {

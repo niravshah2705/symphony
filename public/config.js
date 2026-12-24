@@ -19,3 +19,9 @@ window.__GA_MEASUREMENT_ID__ = '';
 // before this feature. Pipelines OVERWRITE this file with that origin, e.g.:
 //   window.__FLEET_BFF__ = 'https://fleet.archagentix.com';
 window.__FLEET_BFF__ = '';
+// 'true' hands the Agent view's conversation pane (#/agent, #/agent/conv_…) to the fleet app, which
+// is where the Context Inspector lives (public/js/views/agent.js, fleet-local/apps/spa/src/embed.tsx).
+// Empty — the default — keeps this view's own omnibox transcript and composer: the two chats run
+// different agents, so the switch is a product decision per deployment, and it needs
+// window.__FLEET_BFF__ and a staged /fleet-embed/ bundle to do anything at all.
+window.__FLEET_AGENT_CHAT__ = '';

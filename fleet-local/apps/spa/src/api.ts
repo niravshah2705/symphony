@@ -1,4 +1,5 @@
 import type {
+  ContextReport,
   CreateOptions,
   HarnessSetupAnswer,
   LangfuseTrace,
@@ -237,6 +238,18 @@ export const api = {
   // project's agents. An unreachable cluster answers zeros, never an error.
   capabilities: (orgId: string, projectId: string) =>
     json<WorkspaceCapabilities>(`/api/agui/orgs/${orgId}/projects/${projectId}/capabilities`),
+  // The Context Inspector's payload for one conversation. The thread rides the query because it is
+  // a client-owned handle (`thread_*` here, a platform `conv_*` id in the mounted workspace chat),
+  // and the path mirrors contextPath() in packages/shared/src/agui.ts — the same reason
+  // FleetAgUiAgent mirrors aguiRunPath(): this bundle does not depend on that package.
+  // A 404 means the thread is not this project's; an empty panel is a 200 with `reason`.
+  contextReport: (orgId: string, projectId: string, threadId: string, opts: { days?: number; maxRoots?: number; maxBars?: number } = {}) => {
+    const params = new URLSearchParams({ threadId });
+    if (opts.days) params.set('days', String(opts.days));
+    if (opts.maxRoots) params.set('maxRoots', String(opts.maxRoots));
+    if (opts.maxBars) params.set('maxBars', String(opts.maxBars));
+    return json<ContextReport>(`/api/agui/orgs/${orgId}/projects/${projectId}/context?${params.toString()}`);
+  },
   // Owner-only secure credentials. The value is collected client-side-encrypted at
   // secrets.archagentix.com and posted here as {shareId, keyMaterial}; the server
   // decrypts, burns, and stores it. Status is masked to 'tenant' | 'platform' | 'none';

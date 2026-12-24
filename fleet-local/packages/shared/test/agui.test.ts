@@ -9,6 +9,7 @@ import {
   SOURCES_CUSTOM_EVENT,
   UI_CUSTOM_EVENT,
   aguiRunPath,
+  contextPath,
   uiSpecFor,
 } from '../src/index.ts';
 
@@ -58,4 +59,15 @@ test('the run path carries the project scope, like the A2A facade base', () => {
     'https://app.fleet.dev/api/agui/orgs/org-uuid/projects/proj-uuid/agent',
   );
   assert.equal(aguiRunPath('https://app.fleet.dev///', 'o', 'p'), 'https://app.fleet.dev/api/agui/orgs/o/projects/p/agent');
+});
+
+test('the context read scopes by path and carries the thread as a query', () => {
+  assert.equal(
+    contextPath('https://app.fleet.dev', 'org-uuid', 'proj-uuid', 'conv_b9e4302e'),
+    'https://app.fleet.dev/api/agui/orgs/org-uuid/projects/proj-uuid/context?threadId=conv_b9e4302e',
+  );
+  assert.equal(contextPath('https://app.fleet.dev///', 'o', 'p', 't', { days: 14, maxBars: 96 }), 'https://app.fleet.dev/api/agui/orgs/o/projects/p/context?threadId=t&days=14&maxBars=96');
+  // The handle is a client-owned string, so a separator in it stays data rather than becoming a
+  // second path segment the router would have to answer.
+  assert.equal(contextPath('https://app.fleet.dev', 'o', 'p', 'a/b?c=d').split('context?')[1], 'threadId=a%2Fb%3Fc%3Dd');
 });

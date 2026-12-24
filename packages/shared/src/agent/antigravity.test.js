@@ -34,6 +34,11 @@ test('resolveLlm builds a Gemini-key descriptor carrying the OpenAI-compatible e
   assert.equal(d.model, 'gemini-2.5-flash');
   assert.equal(d.baseUrl, CONFIG.ANTIGRAVITY.openaiBaseUrl);
   assert.equal(d.numTokens, 8192);
+  // The Inspector's denominator: antigravity has no per-turn usage at all, so a window is the
+  // one context number this harness CAN show. 32 768 mirrors the preset (`model-presets.js`).
+  assert.equal(d.contextWindow, 32_768);
+  const sized = await llm.resolveLlm({ ...SETTINGS, antigravityContextWindow: 108_288 }, 'thinking');
+  assert.equal(sized.contextWindow, 108_288, 'the operator setting beats the default');
 });
 
 test('resolveLlm applies the config-driven agent-id override and model default', async () => {

@@ -10,6 +10,7 @@ import { aguiRun } from '../agui/server.ts';
 import { pendingInterrupt } from '../agui/pending.ts';
 import { threadTranscript } from '../agui/history.ts';
 import { workspaceCapabilities } from '../agui/capabilities.ts';
+import { contextForThread } from '../context/read.ts';
 
 // The AG-UI run endpoint. One URL, because that is all the protocol's core
 // operation needs: a run is POSTed and answered as a stream of events.
@@ -129,6 +130,40 @@ export async function aguiRoutes(app: FastifyInstance): Promise<void> {
     handler: async (request) => {
       const { projectId } = request.params as { projectId: string };
       return workspaceCapabilities(projectId);
+    },
+  });
+
+  // The Context Inspector's payload for one conversation, read from the traces the harnesses and
+  // kagent/LiteLLM already write. Same member check as every other read here — no new authz path —
+  // and the thread is resolved against this BFF's own `sessions` rows, so a probe for another
+  // tenant's thread is a 404 out of this cluster's data rather than an empty result from a shared
+  // trace store. A thread that does exist with nothing traced is a 200 carrying `reason`: the panel
+  // has to tell "not collected" apart from zero, and a 404 would collapse that into a fetch error.
+  app.route({
+    method: 'GET',
+    url: `${SCOPE}/context`,
+    preHandler: async (request, reply) => {
+      await requireAuth(request, reply);
+      const { orgId } = request.params as { orgId: string };
+      await assertMember(orgId, request.fleetUser!.id);
+    },
+    handler: async (request) => {
+      const { orgId, projectId } = request.params as { orgId: string; projectId: string };
+      const query = request.query as { threadId?: string; sessionId?: string; days?: string; maxRoots?: string; maxBars?: string };
+      // `sessionId` is accepted as the caller's other name for the conversation: the platform host
+      // owns a `conv_*` id, the fleet SPA owns a thread handle, and both are what the harness wrote.
+      const threadId = String(query.threadId || query.sessionId || '').trim();
+      const context = await contextForThread({
+        orgId,
+        projectId,
+        threadId,
+        days: query.days,
+        maxRoots: query.maxRoots,
+        maxBars: query.maxBars,
+      });
+      // The payload bare, like the transcript and capabilities reads beside it: one object, one
+      // shape, and the panel's `reason` field is already the envelope's job.
+      return context;
     },
   });
 }

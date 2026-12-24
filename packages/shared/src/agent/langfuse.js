@@ -1,18 +1,25 @@
 'use strict';
 
 /**
- * Langfuse Cloud tracing for every agent harness.
+ * Langfuse tracing for every agent harness.
  *
- * One trace per dispatched agent run. The root observation carries the run name,
- * the truncated prompt and the public execution result; a single child `generation`
- * carries model, token usage and cost so Langfuse can do cost/usage analytics per
- * harness. The generation deliberately holds NO prompt or output copy — the root
- * already does, and duplicating a 20k prompt would double ingest cost. Per-stage
- * nested observations are a later seam (see docs plan, Stage A).
+ * One trace per dispatched agent run. The root observation carries the run name, the truncated
+ * prompt and the public execution result; a single child `generation` carries model, token
+ * usage and cost so Langfuse can do cost/usage analytics per harness. The generation
+ * deliberately holds NO prompt or output copy — the root already does, and duplicating a 20k
+ * prompt would double ingest cost.
  *
- * Bootstrapping is minimal on purpose: a BasicTracerProvider with only a
- * LangfuseSpanProcessor and an AsyncLocalStorage context manager. No
- * auto-instrumentation, so nothing except these observations is ever exported.
+ * Per-turn generations are that seam, and `describe` may now return a third field:
+ * `generations: [{ name, model, usageDetails, costDetails, metadata }]`, each emitted as its
+ * own generation child (`context-trace.js` builds them from the harness's per-call usage). The
+ * aggregate `llm` child is kept regardless, so a run whose harness reports no per-turn usage
+ * still has one usage row and a reader that wants only the total never has to sum N children.
+ * The list is bounded twice — by `CONTEXT_TELEMETRY.maxTurnSpans` in the writer and again here —
+ * because a 24-turn run producing 25 spans inside your own ClickHouse is a disk decision.
+ *
+ * Bootstrapping is minimal on purpose: a BasicTracerProvider with only a LangfuseSpanProcessor
+ * and an AsyncLocalStorage context manager. No auto-instrumentation, so nothing except these
+ * observations is ever exported.
  *
  * Credentials never live in an agent container. Under EGRESS_PROXY_URL the SDK is
  * pointed at the sidecar's /langfuse prefix with the sentinel pair, and the sidecar
@@ -214,7 +221,7 @@ function isUntraced() {
  * @param {string} [opts.sessionId]
  * @param {string} [opts.model]           model name for the generation child
  * @param {object} [opts.llm]             resolved LLM — a private provider skips tracing
- * @param {Function} [opts.describe]      (value) => { metadata, usageDetails, costDetails }
+ * @param {Function} [opts.describe]      (value) => { metadata, usageDetails, costDetails, generations }
  * @param {Function} [opts.onTraceId]     (traceId) => void, called before `execute`
  */
 async function traceAgentRun(opts = {}, execute) {
@@ -243,6 +250,36 @@ async function traceAgentRun(opts = {}, execute) {
         const generation = opts.model
           ? span.startObservation('llm', { model: bounded(opts.model, 200) }, { asType: 'generation' })
           : null;
+        // One generation per model call, when the caller's `describe` reports them (see
+        // context-trace.js). The aggregate `llm` child above stays in place either way: a run
+        // with no per-turn report still needs one usage row, and a reader that only wants the
+        // total should not have to sum N children to get it.
+        const emitTurnGenerations = (detail) => {
+          const cap = Math.max(1, Number(CONFIG.CONTEXT_TELEMETRY.maxTurnSpans) || 24);
+          // The tail, not the head — the same rule `turnSeries()` applies to the reported
+          // series, so a bounded trace never shows turn 1 while its root block shows turn 40.
+          const list = (Array.isArray(detail && detail.generations) ? detail.generations : []).slice(-cap);
+          for (const turn of list) {
+            // An entry that is not an object carries nothing worth a span, and opening one
+            // named after the fallback would put a fake turn in the waterfall.
+            if (!turn || typeof turn !== 'object') continue;
+            try {
+              const child = span.startObservation(
+                bounded(turn.name || 'llm turn', 200),
+                {
+                  ...(turn.model ? { model: bounded(turn.model, 200) } : {}),
+                  ...(turn.usageDetails ? { usageDetails: turn.usageDetails } : {}),
+                  ...(turn.costDetails ? { costDetails: turn.costDetails } : {}),
+                  ...(turn.metadata ? { metadata: turn.metadata } : {}),
+                },
+                { asType: 'generation' }
+              );
+              child.end(new Date());
+            } catch (_) {
+              /* a generation that will not open is a telemetry loss, never a run failure */
+            }
+          }
+        };
         const detailOf = (value) => {
           if (typeof opts.describe !== 'function') return {};
           try {
@@ -270,6 +307,7 @@ async function traceAgentRun(opts = {}, execute) {
             });
             generation.end(new Date());
           }
+          emitTurnGenerations(detail);
           return result;
         } catch (error) {
           const message = error && error.message ? bounded(error.message, 2_000) : 'Agent run failed.';
@@ -290,6 +328,9 @@ async function traceAgentRun(opts = {}, execute) {
             });
             generation.end(new Date());
           }
+          // A failed run can still have completed turns (an AgentRuntimeError carries the usage
+          // it accumulated), and the turns that did happen are the reason for the trace.
+          emitTurnGenerations(detail);
           throw error;
         }
       })

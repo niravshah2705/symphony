@@ -38,6 +38,9 @@ const capture = (promise) => promise.catch((e) => ({ error: e.message, status: e
   const out = {
     claudeFlagged: await capture(resolveLlm({ ...flagged, llmProvider: 'claude' })),
     codexFlagged: await capture(resolveLlm({ ...flagged, llmProvider: 'codex' })),
+    // The Context Inspector's denominator, on both halves of the claude branch: the store's
+    // seed when the org never set one, the operator's value when it did.
+    claudeWindow: await capture(resolveLlm({ ...flagged, llmProvider: 'claude', claudeContextWindow: 1_000_000 })),
   };
   if (process.env.TEST_RESOLVE_UNFLAGGED === 'true') {
     out.claudeUnflagged = await capture(resolveLlm({ ...base, llmProvider: 'claude' }));
@@ -147,4 +150,11 @@ test('wire id and anthropic-beta header stay untouched for non-gateway descripto
   assert.deepEqual(out.headers.flagged, {});
   assert.equal(typeof out.headers.direct['anthropic-beta'], 'string');
   assert.ok(out.headers.direct['anthropic-beta'].length > 0);
+});
+
+test('a claude descriptor carries the context window the Inspector divides by', () => {
+  const out = resolveWith({ LLM_GATEWAY_ENABLED: 'true', TEST_GW_KEY: 'lsv2_workspace' });
+
+  assert.equal(out.claudeFlagged.contextWindow, 200_000, 'the store seed, so a header percentage has a denominator');
+  assert.equal(out.claudeWindow.contextWindow, 1_000_000, 'settings.claudeContextWindow wins when an operator set it');
 });

@@ -9,13 +9,18 @@
 
 const registry = require('./registry');
 const langfuse = require('../langfuse');
-const { buildRunContext, mergeRunContext, runContextMetadata, runContextTags } = require('../run-context');
+const { buildRunContext, mergeRunContext, runContextMetadata, runContextTags, contextTelemetryEnabled } = require('../run-context');
+const { contextTraceFields } = require('../context-trace');
+const { measureStaticContext } = require('../context-attribution');
+const { usageDetailsOf } = require('../context-keys');
+const { CONFIG } = require('../../config');
 const {
   AgentRuntimeError,
   normalizeWorkflowPattern,
   applyWorkflowPattern,
   publicExecution,
   applyRubricMiddleware,
+  cleanSystemPrompt,
   traceMetadata,
   meterRun,
   wrapExecutionError,
@@ -182,6 +187,37 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
     ];
     let traceId = null;
     const traceRun = options.traceRun || langfuse.traceAgentRun;
+    // The Context Inspector's writer, and it is gated three ways before it costs anything: the
+    // CONTEXT_TELEMETRY flag and org allowlist (`run-context.js`), the harness having per-turn
+    // numbers at all (`context-trace.js`), and `maxTurnSpans` on the way out. `framework.js`
+    // measured the real tool schemas for the deepagent path; an SDK path gets the half that is
+    // still ours to measure — its system prompt and skill list.
+    const contextOptions = contextTelemetryEnabled(runContext)
+      ? {
+        enabled: true,
+        staticContext: staticContextFor(options),
+        contextWindow: (options.llm && options.llm.contextWindow) || null,
+        model: modelName,
+        maxTurnSpans: CONFIG.CONTEXT_TELEMETRY.maxTurnSpans,
+      }
+      : null;
+    const describe = contextOptions
+      ? (value) => {
+        const detail = traceDetail(value);
+        try {
+          const context = contextTraceFields(value, contextOptions);
+          if (!context.metadata) return detail;
+          return {
+            ...detail,
+            metadata: { ...(detail.metadata || {}), ...context.metadata },
+            generations: context.generations,
+          };
+        } catch (_) {
+          // A report that will not build is a lost panel, not a failed run.
+          return detail;
+        }
+      }
+      : traceDetail;
     const result = await traceRun(
       {
         name: String(invokeConfig.runName || `agent-runtime:${runtime}`).slice(0, 200),
@@ -196,7 +232,7 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
         sessionId: runContext.sessionId || null,
         model: modelName,
         llm: options.llm,
-        describe: traceDetail,
+        describe,
         onTraceId: (id) => {
           traceId = id;
         },
@@ -206,6 +242,29 @@ function createRuntimeDispatcher(runtimeRegistry = registry) {
     if (traceId && result && typeof result === 'object') result.traceId = traceId;
     return result;
   };
+}
+
+/**
+ * What the prompt costs before the run says otherwise.
+ *
+ * `framework.js` hands this down for the deepagent path, where the real LangChain tools exist to
+ * serialize. For an SDK harness the tool list belongs to the SDK (dispatch cannot see it, and
+ * `context-trace.js` measures the one the SDK reports on its init message), so what is left is
+ * the half that is genuinely ours: the workflow's system prompt, through the same cleaner
+ * `claude.js` passes to the SDK, and the skill paths the router selected.
+ */
+function staticContextFor(options) {
+  if (options.staticContext) return options.staticContext;
+  try {
+    return measureStaticContext({
+      systemPrompt: cleanSystemPrompt(options.systemPrompt, options.ctx) || options.systemPrompt,
+      skillPaths: options.skillPaths || options.skills || null,
+      rootDir: options.rootDir,
+      ctx: options.ctx,
+    });
+  } catch (_) {
+    return null;
+  }
 }
 
 /**
@@ -220,31 +279,12 @@ function traceDetail(value) {
   return {
     ...(!failed ? { output: publicExecution(value) } : {}),
     metadata: traceMetadata(value),
-    ...(usage ? { usageDetails: usageDetails(usage) } : {}),
+    ...(usage ? { usageDetails: usageDetailsOf(usage) } : {}),
     ...(() => {
       const cost = value && value.costUsd;
       return Number.isFinite(cost) && cost >= 0 ? { costDetails: { total: cost } } : {};
     })(),
   };
-}
-
-function usageDetails(usage) {
-  const map = [
-    ['input', 'inputTokens'],
-    ['output', 'outputTokens'],
-    ['total', 'totalTokens'],
-    ['cache_read_input_tokens', 'cachedInputTokens'],
-    ['cache_creation_input_tokens', 'cacheCreationInputTokens'],
-    ['reasoning', 'reasoningOutputTokens'],
-  ];
-  const details = {};
-  for (const [key, field] of map) {
-    // normalizeUsage reports a dimension as a finite number or null — null must
-    // stay absent, or Langfuse books unreported dimensions as zero usage.
-    const value = usage[field];
-    if (Number.isFinite(value)) details[key] = value;
-  }
-  return details;
 }
 
 const executeAgentRuntime = createRuntimeDispatcher(registry);

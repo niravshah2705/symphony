@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { ModelOption, Session } from '../types';
 import { isEmbedded } from '../embed/mode';
 import { pauseHint } from '../pauseHint';
-import { btnQuiet, btnSecondary, field, num, panel, th } from './ui/controls';
+import { btnPressed, btnQuiet, btnSecondary, field, num, panel, th } from './ui/controls';
 
 interface Props {
   projectName: string;
@@ -15,11 +15,14 @@ interface Props {
   activeThreadId: string;
   onResume: (session: Session) => void;
   onNewChat: () => void;
+  /** The Context Inspector rail, which lives beside the transcript rather than in this bar. */
+  contextOpen: boolean;
+  onToggleContext: () => void;
 }
 
 // The context bar: which project, which agent, which conversations. It is
 // chrome, one step off the canvas, and it carries no filled control.
-export function SubHeader({ projectName, models, model, onModel, modelLocked, sessions, activeThreadId, onResume, onNewChat }: Props) {
+export function SubHeader({ projectName, models, model, onModel, modelLocked, sessions, activeThreadId, onResume, onNewChat, contextOpen, onToggleContext }: Props) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   // Sticky against the app's own 56px banner when it stands alone; inside the platform
   // there is no banner above it, so it sticks to the top of the content column.
@@ -57,6 +60,17 @@ export function SubHeader({ projectName, models, model, onModel, modelLocked, se
         <button type="button" onClick={onNewChat} title="Start a new conversation" className={btnSecondary}>
           <span className="material-symbols-outlined text-body-md" aria-hidden="true">add_comment</span>
           New chat
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleContext}
+          aria-expanded={contextOpen}
+          title="Show what this conversation put into the model, read from its traces"
+          className={`${btnQuiet} ${contextOpen ? btnPressed : ''}`}
+        >
+          <span className="material-symbols-outlined text-body-md" aria-hidden="true">data_usage</span>
+          Context
         </button>
 
         <button
