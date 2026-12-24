@@ -301,10 +301,43 @@ gh variable set OBSERVABILITY_STACK_ENABLED --body true
 gh workflow run deploy.yml -f observability_reconcile=true
 ```
 
-**2. The stores' owners before the release.** `terraform-litellm` and `terraform-flexprice` must already
-be applied: this release dials `shared-stores/fleet-postgres` and the flexprice namespace's
-ClickHouse/Redis and mirrors their password containers rather than owning them. Then turn the install on
-and let CI do the parts that are not automated by hand:
+**2. The stores' owners, and the pair, before the release boots.** `terraform-litellm` and
+`terraform-flexprice` must already be applied: this release dials `shared-stores/fleet-postgres` and the
+flexprice namespace's ClickHouse/Redis and mirrors their password containers rather than owning them.
+Then mint the project pair **first**, because that ordering is not cosmetic.
+`deploy/gcp/terraform-observability/values/langfuse/base.yaml:73-82` feeds
+`LANGFUSE_INIT_PROJECT_PUBLIC_KEY` / `LANGFUSE_INIT_PROJECT_SECRET_KEY` from the `langfuse-public-key` /
+`langfuse-secret-key` keys of the mirrored Secret, and Langfuse's headless init creates on startup only
+what is absent:
+
+* A first boot while the two containers still hold the *hosted* project's pair creates the self-hosted
+  project with those same key strings — one pair valid on two instances, which is the split trace record
+  this whole section exists to prevent, with every probe green and nothing to grep.
+* A pair minted after the first boot is not a rotation. Init only creates, so the project keeps the key
+  it was built with; rotating one later is a console operation this sequence has no step for.
+
+```bash
+rekey() {                                  # $1 = secret name; $2 = the prefix Langfuse requires
+  local S="$1" OLD
+  OLD=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2)
+  [ "$(printf '%s\n' "$OLD" | wc -l | tr -d ' ')" = 1 ] \
+    || { echo "$S has more than one enabled version; disable the extras first — the mirror reads latest" >&2; return 1; }
+  printf '%s%s' "$2" "$(openssl rand -hex 16)" | gcloud secrets versions add "$S" --data-file=- --project "$PROJECT"
+  gcloud secrets versions disable "$OLD" --secret="$S" --project "$PROJECT"
+  echo "$S: $OLD disabled, $(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2) live. Values not printed."
+}
+rekey langfuse-public-key  pk-lf-
+rekey langfuse-secret-key  sk-lf-
+```
+
+The generated half never reaches an argv or a scrollback: `openssl` writes to stdin through `printf`, and
+`--data-file=-` reads from there. `pk-lf-` / `sk-lf-` are the prefixes the product requires, not a house
+style, and the value must carry no trailing newline — hence `printf`, not `echo`. **Disable, never delete**:
+the disabled version is step 9's rollback, and a deleted one is a hosted project you cannot reopen. If
+`versions add` reports the secret does not exist, the root stack has never seeded it — both ids are in
+`deploy/gcp/terraform/variables.tf:1068`'s `extra_secret_ids` default, so merge-to-main creates them.
+
+Now turn the install on and let CI do the rest:
 
 ```bash
 gh variable set OBSERVABILITY_LANGFUSE_ENABLED --body true
@@ -321,46 +354,31 @@ already-written payloads unreadable while every probe still passed, and then mir
 gcloud secrets versions access latest --secret=langfuse-admin-password --project "$PROJECT"
 ```
 
-**3. The project and its key pair, created by hand.** There is no CLI path for this in-repo — the
-console has no browser route (§5), so it is a port-forward on the plane's own node:
+**3. Nothing left to create by hand.** That apply is the step that used to need a browser, and it does
+not: the same headless block provisions the org and the project from `var.langfuse_init_org_id` /
+`var.langfuse_init_project_id` (both `fleet`) and installs the pair minted in step 2, which is the
+mechanism fleet-local has always used for the same reason (§1's `Headless init` row). The console is for *looking*:
 
 ```bash
 kubectl -n langfuse port-forward svc/langfuse-web 3000:3000
 ```
 
-Log in as `OBSERVABILITY_LANGFUSE_ADMIN_EMAIL` with the password step 2 just read back, create the
-org/project, generate the pair. Then re-key the two containers as a **new version, with the old one
-disabled rather than deleted** — `versions add` leaves both enabled, so the sequence has to say which one
-is live:
+Sign in as `OBSERVABILITY_LANGFUSE_ADMIN_EMAIL` with the password read back above. One upstream caveat
+worth knowing before that login is mistaken for a broken install: headless init has been reported to give
+the created user org `OWNER` but only project `VIEWER`, with `LANGFUSE_DEFAULT_PROJECT_ROLE=OWNER` as the
+workaround. That report is against v4 and this install is pinned to `3.224.1` (§1), so read it as
+"expect a role gap, verify the role" rather than as a step.
 
-```bash
-rekey() {                                  # $1 = secret name; the new value arrives on stdin
-  local S="$1" OLD NEW
-  OLD=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2)
-  gcloud secrets versions add "$S" --data-file=- --project "$PROJECT" >/dev/null
-  NEW=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2 | grep -vx "$OLD")
-  gcloud secrets versions disable "$OLD" --secret="$S" --project "$PROJECT"
-  echo "$S: enabled version $NEW (was $OLD). Values not printed."
-}
-rekey langfuse-public-key  <<< "$NEW_PUBLIC_KEY"
-rekey langfuse-secret-key  <<< "$NEW_SECRET_KEY"
-```
-
-A new version is added enabled, so both versions are live until the `disable` line runs; **disable, never
-delete** — the disabled version is step 9's rollback, and a deleted one is a project you cannot reopen.
-If `NEW` prints more than one number the container already had several enabled versions, which is itself
-the bug: step 4 reads `latest`, and two enabled versions make that a race. Disable the extras.
-
-No project id needs to move: `LANGFUSE_PROJECT_ID` stays empty, so Analytics resolves the project from
-the pair it was handed (`packages/shared/src/agent/analytics.js:451` — `GET /api/public/projects`).
+No project id needs to move either: `LANGFUSE_PROJECT_ID` stays empty, so Analytics resolves the project
+from the pair it was handed (`packages/shared/src/agent/analytics.js:451` — `GET /api/public/projects`).
 That is what makes step 4 sufficient instead of a fifth edit.
-
 **4. Redeploy everything that reads the pair, before any address moves.** The pair is *copied* at apply
 time — into `litellm-langfuse-keys` and `langfuse-stores` by the mirror steps, and into
-`terraform-fleet`'s `-var=langfuse_public_key` — so a re-key that no job followed leaves each consumer
-holding a key that names a project on the other instance. Either it still dials hosted (harmless, simply
-not cut over) or it dials in-cluster and is refused: the agent-side export disappears silently, the
-orchestrator's reads surface as an error in the panel.
+`terraform-fleet`'s `-var=langfuse_public_key`. Step 2 moved the container; what each consumer holds is a
+copy taken at its own last apply, so a re-key that no job followed leaves each of them with a key that
+names a project on the other instance. Either it still dials hosted (harmless, simply not cut over) or it
+dials in-cluster and is refused: the agent-side export disappears silently, the orchestrator's reads
+surface as an error in the panel.
 
 ```bash
 gh workflow run deploy.yml -f deploy_all=true -f observability_reconcile=true
@@ -422,11 +440,13 @@ turn in the Context Inspector shows a non-zero `Context used` with its treemap c
 on a healthy deployment *is* the swallowed failure — go back through (5a) before suspecting the panel.
 The egress decision records name the refusal without ever carrying a header, the sentinel or a key.
 
-Two things a parked fleet makes unverifiable, said plainly so a red step is not read as a broken
-release: the `port-forward` in step 3 and the `kubectl` checks in step 7 need a running node in the
-namespace they target, and on this cluster the substrate pools are parked — a tainted, zero-node pool
-leaves `kube-system` DaemonSets unscheduled, so `exec`/`port-forward` there fails for a reason that has
-nothing to do with Langfuse. Bring the pool up for the check, or read the node over SSH.
+What a parked fleet makes unverifiable, said plainly so a red step is not read as a broken release: the
+`kubectl` checks in step 7 and the optional `port-forward` in step 3 need a running node in the namespace
+they target, and on this cluster the substrate pools are parked — a tainted, zero-node pool leaves
+`kube-system` DaemonSets unscheduled, so `exec`/`port-forward` there fails for a reason that has nothing
+to do with Langfuse. Bring the pool up for the check, or read the node over SSH. Steps 1–4 do not need
+either: with the pair minted in step 2, the cutover is three `gh variable set` calls and two workflow runs,
+which is why the ordering above puts the credential before the release rather than after it.
 
 **8. Retention last, because it is the only step that deletes.** `langfuse_blob_max_age_days` (default
 90, `terraform-observability/variables.tf:556`) is a GCS lifecycle backstop for the case the record
@@ -435,11 +455,12 @@ events Langfuse writes land in the ClickHouse the **flexprice release owns**: 5 
 1 GB server-side memory ceiling
 (`deploy/gcp/terraform-flexprice/values/base.yaml:260,268`, image `24.9-alpine` at `:265`). Filling that
 volume is not a Langfuse outage; it takes the shared database down for FlexPrice, LiteLLM and the fleet
-control plane with it. So set the project's own retention in the console before the first busy week, and
-treat growing `standalone.persistence.size` as a change in the root that owns the store — a zonal PVC
-resize is one-way. `trace_retention` / `loki_retention` in the same root are the plane's windows and do
-not govern Langfuse's stores. And the reflex "just upgrade Langfuse" is a ClickHouse upgrade first: v4
-needs ≥ 25.12, which the shared server is not (§5).
+control plane with it. So set the project's own retention in the console before the first busy week —
+step 3 removed the console from the *provisioning* path, and this is the one write in the sequence that
+still has no route around it — and treat growing `standalone.persistence.size` as a change in the root
+that owns the store; a zonal PVC resize is one-way. `trace_retention` / `loki_retention` in the same root
+are the plane's windows and do not govern Langfuse's stores. And the reflex "just upgrade Langfuse" is a
+ClickHouse upgrade first: v4 needs ≥ 25.12, which the shared server is not (§5).
 
 **9. Rollback is one variable and two key versions.**
 
@@ -456,19 +477,21 @@ done
 gh workflow run deploy.yml -f deploy_all=true
 ```
 
-(`tail -1` assumes step 3 left exactly one disabled version, which it does; a container with an older
-disabled history needs the number read off that list rather than derived.)
+(`tail -1` assumes step 2 left exactly one disabled version, which its guard is there to ensure; a
+container with an older disabled history needs the number read off that list rather than derived.)
 
 `OBSERVABILITY_LANGFUSE_ENABLED` can stay true. The release keeps its data (bucket
 `force_destroy = false`), the in-cluster address keeps working for the consumers that were always
 in-cluster, and LiteLLM's host can go back to the vendor independently of all of it — which is the
 point of the three-address step: a rollback is a reroute, not a teardown.
 
-**What is pinned, so this section cannot rot quietly.** `deploy/gcp/langfuse-cloud.test.js` holds four
+**What is pinned, so this section cannot rot quietly.** `deploy/gcp/langfuse-cloud.test.js` holds five
 agreements that prose cannot keep by itself: `deploy/gcp/deploy.sh`'s origin gate and
 `deploy/gcp/terraform/variables.tf`'s validation accept exactly the same set (they disagreed in the field —
 the script refused the `http://` front origin the Terraform was widened to accept, which produces a
 documented path that fails while the plan beside it succeeds); every repository variable named in steps
 1–5 exists as an input in `.github/workflows/deploy.yml`, so the runbook cannot advertise a dial nobody
 wired; every `terraform output -raw` line here names an output `terraform-observability` actually
-declares; and `docs/GCP_DEPLOY.md` defers to this section for the address rule instead of restating it.
+declares; step 2's promise that the install provisions the key pair is the `LANGFUSE_INIT_PROJECT_*`
+wiring in `values/langfuse/base.yaml`, and the mint precedes the enable in the file's own order; and
+`docs/GCP_DEPLOY.md` defers to this section for the address rule instead of restating it.

@@ -538,7 +538,7 @@ test('the hosted → self-hosted cutover runbook matches the code it points at',
   assert.ok(step(4) < section.indexOf('gh variable set LANGFUSE_BASE_URL'),
     'no address moves before the pair is redeployed: a consumer holding a hosted key against an in-cluster URL is a 401 nobody prints');
   assert.ok(step(2) < step(3) && step(3) < step(4),
-    'the install comes before the project it must contain, and the re-key before the redeploy that carries it');
+    'the pair and the install flags are one step, the headless result is the next, and the consumer redeploy follows them');
   assert.ok(step(8) > step(7), 'retention is last, because it is the only step that deletes');
 
   // (7) the pair is re-keyed as versions, never by destroying one, and never read into a terminal.
@@ -548,4 +548,31 @@ test('the hosted → self-hosted cutover runbook matches the code it points at',
   assert.doesNotMatch(section, /versions delete/, 'deleting a version has no rollback and no second chance');
   assert.doesNotMatch(section, /versions access latest --secret=langfuse-(public|secret)-key/,
     'the pair is never printed; only langfuse-admin-password is read back, and only because it has no other path to the console');
+
+  // (8) the pair is minted BEFORE the release boots, and the install is what puts it in the project.
+  // Headless init creates on startup only what is absent, so this ordering is not housekeeping: boot with
+  // the hosted pair still live in the containers and the self-hosted project is created with the SAME key
+  // strings — one pair valid on two instances, which is the split trace record with every probe green.
+  // Mint after the first boot instead and nothing rotates: the project keeps the key it was built with.
+  const lfValues = read('deploy', 'gcp', 'terraform-observability', 'values', 'langfuse', 'base.yaml');
+  for (const [env, key] of [['LANGFUSE_INIT_PROJECT_PUBLIC_KEY', 'langfuse-public-key'],
+    ['LANGFUSE_INIT_PROJECT_SECRET_KEY', 'langfuse-secret-key']]) {
+    assert.match(lfValues, new RegExp(`- name: ${env}\\s*\\n\\s*valueFrom:\\s*\\n\\s*secretKeyRef:\\s*\\n\\s*name: @@SECRET_NAME@@\\s*\\n\\s*key: ${key}\\b`),
+      `§7 step 3 promises the install provisions ${key} from the mirrored Secret; base.yaml must still wire ${env} that way`);
+  }
+  const mint = section.indexOf('rekey langfuse-secret-key');
+  const enable = section.indexOf('gh variable set OBSERVABILITY_LANGFUSE_ENABLED');
+  assert.ok(mint > 0 && enable > 0 && mint < enable,
+    '§7 must mint the pair before it turns the install on: a first boot copies whatever pair is live into the new project, and no later step can rotate it');
+  assert.ok(section.indexOf('versions disable "$OLD"') < enable,
+    'the hosted half is disabled before the apply too, so the mirror has exactly one enabled version to read');
+  // The product requires the prefixes; a generated key without one is an install whose ingest is refused
+  // for a reason no probe reports.
+  assert.match(section, /rekey langfuse-public-key\s+pk-lf-/, 'the public half is minted with the pk-lf- prefix');
+  assert.match(section, /rekey langfuse-secret-key\s+sk-lf-/, 'and the secret half with sk-lf-');
+  assert.match(section, /printf '%s%s' "\$2" "\$\(openssl rand -hex 16\)" \| gcloud secrets versions add "\$S" --data-file=-/,
+    'the generated value goes shell -> stdin -> Secret Manager: never an argv, never the terminal, and no trailing newline');
+  assert.doesNotMatch(section, /--data-file=(?!-)/, 'a file argument would leave a plaintext key on disk');
+  assert.doesNotMatch(section, /created by hand|There is no CLI path/,
+    'the install provisions the org, project and pair itself; a runbook that routes an operator through a console they may not be able to reach is the step that fails on a parked pool');
 });
