@@ -287,9 +287,12 @@ defaulting to the vendor are the two quiet behaviours this sequence walks around
 * The plane's node is a permanent line item. The pool is `count = var.stack_enabled ? 1 : 0`, statically
   sized at `node_min_count` = 1 `e2-standard-4` with a 100 GiB boot disk
   (`deploy/gcp/terraform-observability/node_pool.tf`), and it is deliberately absent from
-  `.github/workflows/substrate-cluster-power.yml`'s park list — a parked pool under a zonal PVC is a
-  store that lost its disk, which `deploy/gcp/observability-infra.test.js` pins. Self-hosting the
-  instance adds storage on that machine, not another machine (§5's reuse rule).
+  `.github/workflows/substrate-cluster-power.yml`'s park list — a stopped pool under a zonal PVC is a
+  corrupted TSDB, not a paused workload, which is what `deploy/gcp/observability-infra.test.js` pins.
+  What the instance itself costs is two web/worker pods on that node (`node_pool.tf:13` calls it "another
+  always-on node next to `flexprice-pool`"), one GCS bucket, and nothing else: the trace data lands in the
+  Postgres/ClickHouse/Redis that already run on their own pools (§5's reuse rule), so it buys no third
+  machine for the stores.
 
 **1. Plane first, and check how it is sized.**
 
@@ -354,8 +357,8 @@ already-written payloads unreadable while every probe still passed, and then mir
 gcloud secrets versions access latest --secret=langfuse-admin-password --project "$PROJECT"
 ```
 
-**3. Nothing left to create by hand.** That apply is the step that used to need a browser, and it does
-not: the same headless block provisions the org and the project from `var.langfuse_init_org_id` /
+**3. Nothing left to do in a console.** That apply is the step that used to need a browser, and it
+does not: the same headless block provisions the org and the project from `var.langfuse_init_org_id` /
 `var.langfuse_init_project_id` (both `fleet`) and installs the pair minted in step 2, which is the
 mechanism fleet-local has always used for the same reason (§1's `Headless init` row). The console is for *looking*:
 

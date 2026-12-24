@@ -573,6 +573,6 @@ test('the hosted → self-hosted cutover runbook matches the code it points at',
   assert.match(section, /printf '%s%s' "\$2" "\$\(openssl rand -hex 16\)" \| gcloud secrets versions add "\$S" --data-file=-/,
     'the generated value goes shell -> stdin -> Secret Manager: never an argv, never the terminal, and no trailing newline');
   assert.doesNotMatch(section, /--data-file=(?!-)/, 'a file argument would leave a plaintext key on disk');
-  assert.doesNotMatch(section, /created by hand|There is no CLI path/,
+  assert.doesNotMatch(section, /creat(?:e|ed) by hand|There is no CLI path/,
     'the install provisions the org, project and pair itself; a runbook that routes an operator through a console they may not be able to reach is the step that fails on a parked pool');
 });
