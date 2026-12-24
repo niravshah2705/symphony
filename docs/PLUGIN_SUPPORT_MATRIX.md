@@ -44,6 +44,7 @@ typed.
 | plugin | [stitch-build](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
 | plugin | [stitch-design](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
 | plugin | [stitch-utilities](https://github.com/google-labs-code/stitch-skills) | 1.0.0 | 1.0.0 | 1.0.0 | | | |
+| plugin | [claude-red-web](https://github.com/SnailSploit/Claude-Red) | 0.3.0 | 0.3.0 | 0.3.0 | | | |
 | skill | [security-audit](https://github.com/cloudflare/security-audit-skill) | c1c8a8c14710 | c1c8a8c14710 | c1c8a8c14710 | | | |
 
 (Columns `deepagent`, `antigravity`, `pi`, `omp` are in the CSV and are blank for
@@ -95,9 +96,30 @@ so the rule is an assertion rather than a comment.
 are primarily MCP servers; their value splits
 across the row: skills on `codex`/`claude` (where the bundle's `plugin.json`
 `mcp.json` is not read) and the MCP server only on `kagent`, which is why they
-have a `kagent` cell and a `<pack>-kagent.yaml` manifest the other packs lack.
+have a `kagent` cell as well as the `codex`/`claude` ones.
 `agent-crset.js` refuses to render `mcp: true` on a non-`kagent` engine, so the
 limitation cannot be encoded accidentally.
+The converse is not a limit and is now explicitly not an invariant: `claude-red-web`
+carries no `mcp.json` and still holds a `kagent` cell, because a skill bundle mounts
+on `kagent` the same way it mounts on the native engines and `kagent` is the runtime
+this product deploys — a pack with no `kagent` cell generates no `<pack>-kagent.yaml`,
+so it would publish bytes no shipped agent can attach. The reviewed list of
+mcp-less `kagent` cells is asserted in
+`plugin-support.csv.test.js`, so adding one stays a decision.
+
+## One upstream directory level, so one category per pack
+
+`compose-bundle.sh` treats the *immediate* subdirectories of `PLUGIN_SKILLS_SRC` as the
+skills, so an upstream that nests them two deep — `SnailSploit/Claude-Red` ships
+`Skills/<category>/<skill>/SKILL.md` — can only be packaged **one category at a time**:
+`PLUGIN_SKILLS_SRC=Skills/web` yields the 16 web skills, while `PLUGIN_SKILLS_SRC=Skills`
+would offer 23 category directories, none of which has a `SKILL.md`, and the composer dies
+on it. A nested source path itself is fine and already in production (`stitch-*` use
+`plugins/<pack>/skills`, `claude-mem` uses `plugin/skills`); reaching across several
+categories in one bundle would mean editing the composer, which is `SHARED_RECIPE` in
+`select-published-rows.py` and so republishes every plugin row. Splitting into one pack per
+category is the cheap path and follows the `stitch-build` / `stitch-design` /
+`stitch-utilities` precedent of several rows over one repository at one commit.
 
 ## Two tracks, because a single-skill upstream is not a plugin
 

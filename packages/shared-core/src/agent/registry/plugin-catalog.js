@@ -52,10 +52,12 @@ const KAGENT_ENGINES = Object.freeze(['kagent', 'codex', 'claude', 'byo']);
 /**
  * Where `verify-plugin-images.sh` reads the upstream version at the pin, as a
  * path relative to the repository root. Only ECC ships a VERSION file, so the
- * extractor keys on the basename: VERSION is raw text, `package.json` and
- * `plugin.json` are `.version`, `pyproject.toml` is `^version = "…"`.
+ * extractor keys on the basename: VERSION is raw text, any `*.json` manifest is
+ * `.version`, `pyproject.toml` is `^version = "…"`. `claude-skills.json` is listed
+ * because SnailSploit/Claude-Red states its version nowhere else — it ships no
+ * plugin manifest and no tags, only that catalogue file.
  */
-const VERSION_SOURCES = Object.freeze(['VERSION', 'package.json', 'pyproject.toml', 'plugin.json']);
+const VERSION_SOURCES = Object.freeze(['VERSION', 'package.json', 'pyproject.toml', 'plugin.json', 'claude-skills.json']);
 
 /**
  * built    — published image, digest stamped into a committed manifest.

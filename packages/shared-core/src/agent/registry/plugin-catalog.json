@@ -1525,6 +1525,104 @@
           ]
         }
       }
+    },
+    {
+      "id": "claude-red-web",
+      "label": "Claude Red Web",
+      "upstream": {
+        "repository": "SnailSploit/Claude-Red",
+        "url": "https://github.com/SnailSploit/Claude-Red.git",
+        "release": "0.3.0",
+        "releasedAt": "2026-11-17",
+        "commit": "6196ba7464662de34e8744d359f175d1a7bca530",
+        "license": "MIT",
+        "versionSource": "claude-skills.json"
+      },
+      "bundle": {
+        "version": "0.3.0",
+        "image": "ghcr.io/niravshah2705/symphony/claude-red-web-plugin",
+        "dockerfile": "deploy/kagent/claude-red-web/Dockerfile.claude-red-web-plugin",
+        "compose": "deploy/kagent/ecc-plugin/compose-bundle.sh",
+        "manifests": {
+          "kagent": "deploy/kagent/claude-red-web/claude-red-web-kagent.yaml",
+          "codex": "deploy/kagent/claude-red-web/claude-red-web-codex.yaml",
+          "claude": "deploy/kagent/claude-red-web/claude-red-web-claude.yaml"
+        },
+        "skillsDir": "./skills/",
+        "mcp": false,
+        "digest": null
+      },
+      "versions": [
+        { "version": "0.3.0", "releasedAt": "2026-11-17", "commit": "6196ba7464662de34e8744d359f175d1a7bca530" }
+      ],
+      "icon": {
+        "file": "public/icons/plugins/claude-red-web.svg",
+        "href": "/icons/plugins/claude-red-web.svg"
+      },
+      "skills": [
+        { "name": "offensive-business-logic", "enabled": true },
+        { "name": "offensive-deserialization", "enabled": true },
+        { "name": "offensive-file-upload", "enabled": true },
+        { "name": "offensive-graphql", "enabled": true },
+        { "name": "offensive-idor", "enabled": true },
+        { "name": "offensive-open-redirect", "enabled": true },
+        { "name": "offensive-parameter-pollution", "enabled": true },
+        { "name": "offensive-race-condition", "enabled": true },
+        { "name": "offensive-rce", "enabled": true },
+        { "name": "offensive-request-smuggling", "enabled": true },
+        { "name": "offensive-sqli", "enabled": true },
+        { "name": "offensive-ssrf", "enabled": true },
+        { "name": "offensive-ssti", "enabled": true },
+        { "name": "offensive-waf-bypass", "enabled": true },
+        { "name": "offensive-xss", "enabled": true },
+        { "name": "offensive-xxe", "enabled": true }
+      ],
+      "requirements": {
+        "packages": ["git"],
+        "dockerfile": [
+          "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*"
+        ],
+        "writablePaths": [],
+        "appliedTo": "go/harness/codex-sdk/Dockerfile",
+        "appliesTo": "harness runtime image, never the plugin image (the plugin image is FROM scratch)"
+      },
+      "promptAppend": "Treat claude-red-web as methodology for a target the operator has explicitly authorised you to test. Invoke one of these sixteen skills only when the request names that authorised target: a repository you are reading, reviewing, or building is not authorisation, and neither is a staging hostname. Where the answer is a code defect, report the flaw and its remediation rather than producing a working exploit chain. The skills describe external tooling — sqlmap, nuclei, ffuf, httpx — which the runtime image does not carry, so name the tool a step needs instead of improvising an equivalent, and never send requests to a third party outside the scope you were given.",
+      "harnesses": {
+        "kagent": {
+          "status": "declared",
+          "engine": "kagent",
+          "version": "0.3.0",
+          "cliKey": "kagent",
+          "mcp": false,
+          "limitations": [
+            "Upstream ships no releases, no tags, and no plugin manifest: 0.3.0 is the version claude-skills.json states at the pinned commit, so re-pinning is the only upgrade path.",
+            "Only Skills/web is bundled. The upstream repository's other 22 categories — wireless, exploit development, infrastructure, post-exploitation, social engineering — are deliberately not published here, because deploy/kagent/claude-red-web/bundle.env points PLUGIN_SKILLS_SRC at one category directory.",
+            "The skills assume an interactive tester with an authorised scope, which no engine models: what keeps an agent inside scope is the operator's binding and the target it is handed, not anything in the bundle."
+          ]
+        },
+        "codex": {
+          "status": "declared",
+          "engine": "codex",
+          "version": "0.3.0",
+          "cliKey": "codex",
+          "mcp": false,
+          "limitations": [
+            "The skills name external tooling (sqlmap, nuclei, ffuf, httpx) that the harness runtime image does not install, so on codex a step resolves to methodology and a command to run elsewhere, not to execution in the sandbox.",
+            "Upstream ships no releases or tags, so 0.3.0 is the version claude-skills.json states at the pin rather than a published artifact."
+          ]
+        },
+        "claude": {
+          "status": "declared",
+          "engine": "claude",
+          "version": "0.3.0",
+          "cliKey": "claude",
+          "mcp": false,
+          "limitations": [
+            "The skills name external tooling (sqlmap, nuclei, ffuf, httpx) that the harness runtime image does not install, so on claude a step resolves to methodology and a command to run elsewhere, not to execution in the sandbox.",
+            "Upstream ships no releases or tags, so 0.3.0 is the version claude-skills.json states at the pin rather than a published artifact."
+          ]
+        }
+      }
     }
   ]
 }

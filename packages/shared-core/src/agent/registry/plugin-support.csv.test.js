@@ -141,8 +141,22 @@ test('the MCP-only-on-kagent split is visible in the matrix rather than buried i
   const kagentCells = matrix.rows
     .filter((r) => r.kind === 'plugin' && r.kagent)
     .map((r) => r.id).sort();
-  assert.deepEqual(kagentCells, mcpPacks,
-    'today the only packs with a kagent engine row are the mcp-carrying ones; if a plain skill pack gains a kagent cell, widen this assertion and say why');
+  // The direction that must never loosen: kagent is the only engine that reads a
+  // bundle's mcp.json, so an mcp-carrying pack without a kagent cell publishes a
+  // server binding nothing consumes.
+  for (const id of mcpPacks) {
+    assert.ok(kagentCells.includes(id),
+      `${id}: bundle.mcp is true but the matrix has no kagent cell, so no engine binds the server`);
+  }
+  // The direction that did move, once: a markdown-only pack can hold a kagent cell
+  // with no mcp.json, because skills mount on kagent exactly as they mount on codex
+  // and claude, and kagent is the runtime the product deploys — omitting the cell
+  // would generate no claude-red-web-kagent.yaml and leave a published bundle no
+  // shipped agent can reach. Kept as an explicit list rather than a subset
+  // assertion, so the next mcp-less kagent pack is still a decision.
+  const kagentWithoutMcp = kagentCells.filter((id) => !mcpPacks.includes(id));
+  assert.deepEqual(kagentWithoutMcp, ['claude-red-web'],
+    'mcp-less packs with a kagent cell are a reviewed list: add to it and say why that bundle mounts without an mcp.json');
   for (const id of mcpPacks) {
     const record = findPlugin(id);
     assert.equal(record.harnesses.kagent.mcp, true, `${id}: the kagent row must bind the server`);

@@ -243,11 +243,11 @@ test('the ecc record agrees with the harness-rootfs sources.json', () => {
   assert.match(eccSourceAgreement(versionDrift, ECC_SOURCE).join('\n'), /versionRange/);
 });
 
-test('the catalog covers all sixteen packs tracked in the matrix', () => {
+test('the catalog covers all seventeen packs tracked in the matrix', () => {
   assert.deepEqual(CATALOG.plugins.map((p) => p.id).sort(), [
-    'a2ui-ui-kit', 'agent-skills', 'archify', 'claude-mem', 'claude-seo', 'code-review-graph', 'ecc', 'egm',
-    'ffmpeg-skill', 'graphify', 'hallmark', 'spec-kit', 'stitch-build', 'stitch-design', 'stitch-utilities',
-    'superpowers',
+    'a2ui-ui-kit', 'agent-skills', 'archify', 'claude-mem', 'claude-red-web', 'claude-seo',
+    'code-review-graph', 'ecc', 'egm', 'ffmpeg-skill', 'graphify', 'hallmark', 'spec-kit',
+    'stitch-build', 'stitch-design', 'stitch-utilities', 'superpowers',
   ]);
 });
 
