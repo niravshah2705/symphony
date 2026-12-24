@@ -70,6 +70,25 @@ end state the runtime-clone way: the sandbox image is qoder-runtime (it carries 
 `git clone … /data/workspace` as its first sandbox step. The script warns on a CRD without
 `spec.workspace` so the substitution is explicit, not silent.
 
+**Which kagent actually has it (re-measured 2026-12-24, `kind-flexprice-local`).** The tutorial is
+not wrong, it is *ahead*: Git workspace sources land upstream in **kagent v1.1.0** (released
+2026-12-18, `feat: add Git workspace sources for agents and sandboxes`, PR #3345; v1.1.1 is current),
+while this fleet pins chart `kagent` **1.0.0** + `kagent-crds` **1.0.1**
+(`fleet-local/scripts/setup/s07-kagent.sh`, cross-pinned in `deploy/gcp/terraform-kagent` and claimed
+in [`KAGENT_LOCAL_TO_GKE.md`](./KAGENT_LOCAL_TO_GKE.md) §1). The pruning is therefore silent, not
+loud: the CRD is a structural schema with **zero** `x-kubernetes-preserve-unknown-fields` entries, so
+`spec.workspace` is dropped at apply time and no webhook rejects it.
+
+The same version gap kills the tutorial's credential story on both resources. A grep of the live
+`sandboxtemplates` CRD for `workspace|repositories|credentialProvider|credentialRef` returns nothing,
+and `egresspolicies` has no `credentialProvider` either — its only auth shape is
+`spec.destinations[].authentication = {header (required), prefix, secretKeyRef, actorJwt}`. So §4's
+`authentication.secretKeyRef` grant is not a simplification of the tutorial's
+`credentialProvider: {name, path}`; it is the **only** credential path this CRD compiles. Note the
+inverted semantics worth knowing when reading upstream: the tutorial's credential applies during
+template *preparation*, whereas ours applies on every *runtime* request — which is what makes a later
+`git fetch`/`push` work, and is why an `EgressPolicy` is mandatory here rather than merely recommended.
+
 ## 4. Private repo credential = egress-injected, never in env
 
 For a private repo the script writes `Secret/git-token-<short>` holding
@@ -147,6 +166,29 @@ kubectl --context kind-flexprice-local -n kagent port-forward svc/kagent-ui 1808
 # open http://localhost:18080 → agent "code-runner-qoder-1e4d68f4" (ns tenant-common)
 # prompt: "clone $GIT_URL into /data/workspace, print the checked-out commit, run main.py if present"
 ```
+
+**`kagent sandbox` CLI — the verbs exist, the auth does not (measured 2026-12-24).** A first glance at
+the installed binary (`/usr/local/bin/kagent`, `{"kagent_version":"1.0.0","git_commit":"a08cde7"}`) makes
+this look like the obvious test route: `kagent sandbox templates`, `create TEMPLATE --request-id ID --ttl`,
+and `exec ID -- COMMAND [ARG...]` (whose `--cwd` already defaults to `/data/workspace`) are all present.
+Against this controller every one of them fails at the transport's first hop:
+
+```bash
+kubectl --context kind-flexprice-local -n kagent port-forward svc/kagent-controller 8083:8083 &
+kagent sandbox templates -n tenant-common --api-url http://localhost:8083
+# Error: rpc error: code = Unauthenticated desc = invalid credentials
+kagent agent list -n tenant-common --api-url http://localhost:8083    # same
+# controller log: "/kagent.api.v1.SandboxTemplateService/ListSandboxTemplates" grpc_code=Unauthenticated
+```
+
+It is not a sandbox-only quirk (`agent list` fails identically) and not an identity-selection problem
+(`--user-id` changes nothing). `trusted-proxy` demands a Bearer JWT carrying the `email` claim, and the
+CLI has no way to be given one: `kagent config view --component cli` exposes only
+`connection.{apiUrl,gatewayUrl,namespace,userId,timeout}` — no token, key-file, or credential path, and
+no `KAGENT_*` environment override exists in the binary. So the CLI cannot drive a trusted-proxy
+controller at all. The UI path above works because kagent-ui's nginx fronts oauth2-proxy and supplies the
+identity header; the raw-MCP curl below works only because it hand-forges the JWT. Do not spend time on
+the CLI until either the chart gains a `server.auth.mode` it can satisfy or it grows a token flag.
 
 **CLI over MCP** — this controller runs `server.auth.mode=trusted-proxy`, so raw `curl` to
 `/mcp` needs a forwarded JWT carrying the `email` claim (`alg:none` is accepted over loopback —
