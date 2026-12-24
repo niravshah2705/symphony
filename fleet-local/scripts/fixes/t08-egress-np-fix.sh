@@ -11,17 +11,12 @@ set -euo pipefail
 CTX="${CTX:-kind-flexprice-local}"
 
 has_entry() {
+  # jq (not python): the setup toolchain guarantees jq on Windows and Linux.
   kubectl --context "$CTX" -n kagent get networkpolicy kagent-controller-ingress \
-    -o json | python3 -c '
-import json,sys
-np=json.load(sys.stdin)
-for ing in np["spec"].get("ingress",[]):
-    for f in ing.get("from",[]):
-        ns=f.get("namespaceSelector",{}).get("matchLabels",{}).get("kubernetes.io/metadata.name")
-        pod=f.get("podSelector",{}).get("matchLabels",{})
-        if ns=="ate-system" and pod.get("app")=="atenet-egress":
-            sys.exit(0)
-sys.exit(1)'
+    -o json | jq -e '[.spec.ingress[]?.from[]?
+      | select(.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "ate-system"
+               and .podSelector.matchLabels.app == "atenet-egress")] | length > 0' \
+    >/dev/null 2>&1
 }
 
 if has_entry; then

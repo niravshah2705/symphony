@@ -13,6 +13,10 @@ assert.equal(TOKEN_KEY, 'QODER_API_KEY');
 assert.equal(PAT_KEY, 'QODER_PAT');
 assert.equal(REFRESH_KEY, 'QODER_REFRESH_TOKEN');
 
+// The provenance record credentials/qoderTokens.ts leaves beside every minted job token:
+// which PAT bought it, so an operator can list the orgs spending on the platform account.
+const SOURCE = 'fleet.local/qoder-pat-source';
+
 const ref: QoderTenantRef = { namespace: 'org-demo', secretName: 'litellm-demo-default', orgId: 'org-uuid' };
 const b64 = (s: string) => Buffer.from(s).toString('base64');
 const NOW = 1_700_000_000_000;
@@ -31,11 +35,18 @@ interface Harness {
   writes: { data: Record<string, string>; annotations: Record<string, string> }[];
   exchanges: string[];
   refreshes: string[];
+  platformReads: number;
 }
 
 function harness(
   secret: Partial<QoderSecretState>,
-  over: { status?: string; mint?: QoderTokenSet; refresh?: QoderTokenSet; refreshError?: Error } = {},
+  over: {
+    status?: string;
+    mint?: QoderTokenSet;
+    refresh?: QoderTokenSet;
+    refreshError?: Error;
+    platformPat?: string;
+  } = {},
 ): Harness {
   const full: QoderSecretState = { data: secret.data ?? {}, annotations: secret.annotations ?? {} };
   const h: Harness = {
@@ -43,6 +54,7 @@ function harness(
     writes: [],
     exchanges: [],
     refreshes: [],
+    platformReads: 0,
     deps: {
       listTenants: async () => [ref],
       readSecret: async () => full,
@@ -50,6 +62,12 @@ function harness(
         h.writes.push(patch);
         Object.assign(full.data, patch.data);
         Object.assign(full.annotations, patch.annotations);
+      },
+      // The cluster read is deliberately counted: a healthy tenant tick must not touch
+      // the platform Secret at all.
+      platformPat: async () => {
+        h.platformReads += 1;
+        return over.platformPat;
       },
       status: async () => over.status ?? 'active',
       exchange: async (pat) => {
@@ -81,6 +99,7 @@ test('a live job token well inside its lifetime is left alone', async () => {
   assert.equal(h.writes.length, 0);
   assert.equal(h.exchanges.length, 0);
   assert.equal(h.refreshes.length, 0);
+  assert.equal(h.platformReads, 0, 'a healthy tick resolves no credential of any kind');
 });
 
 // The #548 data-repair half: the settings-service trim only covers NEW writes, so a
@@ -112,6 +131,51 @@ test('a whitespace-only stored PAT is treated as absent, not minted from an empt
   const h = harness(secretWith({ [PAT_KEY]: b64(' \n') }));
   assert.deepEqual(await ensureQoderToken(ref, h.deps), { ...ref, action: 'skipped', reason: 'no_pat' });
   assert.equal(h.writes.length, 0, 'nothing to trim to: the blank value is left for the operator to reseed');
+});
+
+// The platform-wide default: a tenant with no PAT of its own still gets a live job token,
+// so a fresh org boots instead of failing its first turn waiting for a seed. The default
+// is exchanged, never copied — the tenant Secret ends up holding only what it held before
+// plus the derived jt/refresh.
+test('a tenant with no PAT of its own mints from the platform default', async () => {
+  const h = harness(secretWith({ [PAT_KEY]: '', [TOKEN_KEY]: b64('jt-expired') }, {
+    'fleet.local/qoder-token-expires-at': String(NOW_S - 10),
+  }), { platformPat: 'pt-platform' });
+  assert.equal((await ensureQoderToken(ref, h.deps)).action, 'exchanged');
+  assert.deepEqual(h.exchanges, ['pt-platform']);
+  assert.equal(h.writes.at(-1)!.data[PAT_KEY], undefined, 'the default PAT never lands in a tenant Secret');
+  assert.equal(h.writes.at(-1)!.annotations[SOURCE], 'platform');
+});
+
+test('a tenant with its own PAT outranks the platform default', async () => {
+  const h = harness(secretWith({ [TOKEN_KEY]: b64('jt-expired') }, {
+    'fleet.local/qoder-token-expires-at': String(NOW_S - 10),
+  }), { platformPat: 'pt-platform' });
+  assert.equal((await ensureQoderToken(ref, h.deps)).action, 'exchanged');
+  assert.deepEqual(h.exchanges, ['pt-secretvalue'], "the org's own account pays for its own spend");
+  assert.equal(h.platformReads, 0, 'the default is not even read when the tenant can pay');
+  assert.equal(h.writes.at(-1)!.annotations[SOURCE], 'tenant');
+});
+
+test('a blank tenant PAT falls through to the default, and stays blank in the Secret', async () => {
+  const h = harness(secretWith({ [PAT_KEY]: b64(' \n') }), { platformPat: 'pt-platform' });
+  assert.equal((await ensureQoderToken(ref, h.deps)).action, 'exchanged');
+  assert.deepEqual(h.exchanges, ['pt-platform']);
+  assert.equal(Buffer.from(h.secret.data[PAT_KEY], 'base64').toString(), ' \n');
+});
+
+// A refresh spends no PAT, so it must not rewrite who the last exchange drew from.
+test('a refresh keeps the provenance of the exchange that minted the token', async () => {
+  const h = harness(
+    secretWith({ [TOKEN_KEY]: b64('jt-existing'), [REFRESH_KEY]: b64('jrt-old') }, {
+      'fleet.local/qoder-token-expires-at': String(NOW_S + SKEW - 60),
+      [SOURCE]: 'platform',
+    }),
+    { platformPat: 'pt-platform' },
+  );
+  assert.equal((await ensureQoderToken(ref, h.deps)).action, 'refreshed');
+  assert.equal(h.platformReads, 0, 'a refreshable token needs no credential at all');
+  assert.equal(h.writes.at(-1)!.annotations[SOURCE], 'platform');
 });
 
 test('inside the rotation skew, the token is renewed', async () => {

@@ -1,0 +1,45 @@
+# Prometheus identity for the otel-system stack.
+#
+# deploy/observability/otel-system.json was exported from the reference cluster and
+# its Prometheus pod template says serviceAccountName: prometheus, but the ServiceAccount
+# itself was created by hand there and never captured — so a fresh `kubectl apply` of that
+# file produces a ReplicaSet stuck at FailedCreate ("error looking up service account
+# otel-system/prometheus"), and the deployment never becomes available.
+#
+# Grant is the smallest one prometheus-configmap.yaml actually needs: both scrape jobs are
+# `kubernetes_sd_configs: role: pod` (ate-system + otel-system), which is a list/watch on
+# pods and nothing else. Metrics are fetched from pod IPs directly, so no nodes/proxy or
+# secrets permission is required.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: otel-system
+  labels:
+    app: prometheus
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-scrape-targets
+  labels:
+    app: prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-scrape-targets
+  labels:
+    app: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-scrape-targets
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: otel-system

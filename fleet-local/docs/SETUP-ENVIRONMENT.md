@@ -35,6 +35,103 @@ in-cluster Secrets / `deploy/flexprice/.env`, never printed).
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` exported; `mkcert -install` done | 8 | GCP **Web** client from the Firebase project; redirect URIs `https://app.fleet.dev/oauth2/callback` + `https://kagent.fleet.dev/oauth2/callback` |
 | **Hosted GKE only:** `gcloud` authed + `FLEET_GCP_PROJECT` (+ `FLEET_GKE_CLUSTER`/`FLEET_GKE_LOCATION`) exported, `KUBE_CONTEXT` on the fleet GKE cluster | 10 | binds BFF→Firestore Workload Identity for the Credentials-tab BYOK consume; **not needed on kind** — the step self-detects and no-ops there. See [`AUTH-CONFIGURATION.md`](./AUTH-CONFIGURATION.md) §7 |
 
+### Windows (Git Bash + WSL2/Docker Desktop)
+
+There are **two independent setup trees** — nothing is branched inside a single
+script, so a Windows change can never alter the macOS/Linux path:
+
+| Tree | Orchestrator | Step scripts | Host helpers |
+| --- | --- | --- | --- |
+| macOS / Linux | `scripts/setup-env.sh` | `scripts/setup/sNN-*.sh` | `scripts/setup/_common.sh` (no Windows code) |
+| Windows | `scripts/windows/setup-env.sh` | `scripts/windows/setup/sNN-*.sh` | `scripts/windows/setup/_common.sh` (hosts file, `python`, `cygpath`, winget hints) |
+
+`scripts/windows/` additionally holds `00-prereqs.sh`, `kagent-sandbox-local.sh`,
+`install-substrate-local.sh` (Windows variants of the scripts the steps call) and
+the two PowerShell wrappers below. Only genuinely host-neutral tooling is shared:
+repo-root `scripts/flexprice-*.js`, and `scripts/{10-ingress-oauth,20-langfuse,
+30-litellm,40-kagent-fix,50-bff-spa,seed-flexprice,verify-e2e,kind-metrics-install}.sh`,
+which contain no OS-specific logic.
+
+1. **Elevated one-time host prerequisites** — enables WSL2 +
+   VirtualMachinePlatform, installs Docker Desktop + Git/Node/kubectl/helm/kind/
+   mkcert/jq/Go/Python via winget, writes the hostnames to
+   `C:\Windows\System32\drivers\etc\hosts`, and runs `mkcert -install`:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File fleet-local\scripts\windows\prereqs.ps1
+   ```
+
+   Reboot if it reports that Windows features were enabled, then start **Docker
+   Desktop** and wait for "Engine running". Docker must be in **Linux container
+   mode** (kind cannot run Windows containers). Ports 80/443 must be free on the
+   host (step 1 warns if another listener holds them). The script is idempotent;
+   re-run it if `mkcert`/hosts need to be applied after installing tools.
+
+2. **Full stack setup** — from PowerShell (or Git Bash), with
+   `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (step 8) and optionally
+   `OPENROUTER_API_KEY` (step 3) exported in the same shell:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File fleet-local\scripts\windows\setup-env.ps1
+   ```
+
+   The wrapper starts Docker Desktop if needed, runs `npm install`, generates
+   `deploy\flexprice\.env` once via `billing:flexprice:bootstrap` (then stops
+   that compose stack so port 18080 is free for the kind install), and runs
+   `scripts/windows/setup-env.sh` in Git Bash. Arguments are forwarded, so
+   `--list`, `--from N`, `--step N` and `--dry-run` work the same as on Unix:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File fleet-local\scripts\windows\setup-env.ps1 --from 6
+   ```
+
+   Git Bash only (no PowerShell):
+
+   ```bash
+   bash fleet-local/scripts/windows/setup-env.sh --list
+   ```
+
+Windows notes:
+
+- The Windows step tree is a copy with Windows-specific anchors; when a macOS/Linux
+  step changes, port the change to `scripts/windows/setup/` deliberately.
+- The resolver reads `C:\Windows\System32\drivers\etc\hosts`; Git Bash's
+  `/etc/hosts` is a separate sample file and is not used. If a setup script
+  warns it cannot edit the hosts file, run `prereqs.ps1` elevated.
+- `mkcert -install` must trust the local CA in the Windows certificate store;
+  run it from an elevated terminal once.
+- Keep the repo-root `.gitattributes` (`* text=auto eol=lf`, CRLF only for
+  `*.ps1`/`*.cmd`/`*.bat`). Git for Windows defaults to `core.autocrlf=true`, and
+  a CRLF checkout is not cosmetic here: `deploy/flexprice/compose.yaml` bind-mounts
+  `migrations/postgres/init-temporal-db.sh` into the postgres image, where a CRLF
+  shebang fails as exit 127, and the substrate installer pipes
+  `pkg/postgressetup/setup.sql` into `psql` while `ate-setup` `go:embed`s manifests.
+  `npm run billing:flexprice:bootstrap` detects CRLF on the mounted paths and rewrites
+  its own temp checkout (it warns rather than touching a user-owned checkout);
+  `scripts/windows/install-substrate-local.sh` clones with `core.autocrlf=false`.
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` are required by step 8 unless the
+  `fleet-system/google-oauth` Secret already exists in the cluster. They may instead
+  live in the gitignored `fleet-local/.env` (same file step 3 reads for
+  `OPENROUTER_API_KEY`), which the shared `load_fleet_env` helper in `setup/_common.sh`
+  reads and strips CR/LF from — step 8 calls it *before* its own credential guard, because
+  that guard runs before `00-prereqs.sh` and would otherwise abort on a shell that never
+  exported the variables even though the values are on disk. That is the practical handoff
+  when setup runs from a shell you do not control.
+- Memory is the binding constraint, not CPU. WSL2 gives Docker Desktop half the host
+  RAM by default, so a 16 GB laptop yields a ~7.4 GiB kind node, and this stack's
+  *requests* (substrate + flexprice + observability + kagent + litellm) are at that
+  level while `kubectl top node` shows ~69% actual use. Step 6 therefore trims the
+  bundled `ate-system/postgres` request from 1Gi to 256Mi (it idles near 80Mi; its 2Gi
+  limit is untouched), and the node still lands around 93% reserved — which is not enough
+  for steps 5b/9/9b (Langfuse alone wants 768Mi x 2). Raise the VM in
+  `%USERPROFILE%\.wslconfig` (`[wsl2] memory=12GB`) and restart Docker Desktop *before*
+  step 5b rather than after a pod goes Pending: allocatable went 7624Mi → 11968Mi with the
+  kind cluster, every PVC and the kubeconfig fully intact — **no cluster recreate needed**.
+  Expect ~2 minutes of stale `Unknown`/`Error` pod phases right after the restart; they
+  self-heal. Alternatively run fewer tenants on the shared pool (see Capacity guardrails).
+- To resume after a failure, pass `--from <step>` to `setup-env.ps1` (same
+  step numbers as the table below).
+
 ## The steps
 
 | # | Step | Tool | What it does |

@@ -148,7 +148,7 @@ REFERRAL=${ONBOARDING_REFERRAL:-ChatGPT / Perplexity / Gemini}
 LOGIN_JSON=$(curl -s --resolve api.flexprice.local:80:127.0.0.1 -X POST \
   http://api.flexprice.local/v1/auth/login -H 'Content-Type: application/json' \
   -d "{\"email\":\"admin@flexprice.dev\",\"password\":\"$UIPW\"}")
-DASH_JWT=$(printf '%s' "$LOGIN_JSON" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))')
+DASH_JWT=$(printf '%s' "$LOGIN_JSON" | jq -r '.token // ""')
 if [ -z "$DASH_JWT" ]; then
   echo "FAIL: no dashboard JWT (login body above) — cannot set tenant metadata"; exit 1
 fi

@@ -20,9 +20,13 @@ import type { StepExecutor } from '../machine.ts';
 // lifetimes: the operator seeds the org's long-lived personal access token under
 // config.qoderPatSecretKey (scripts/fixes/t32-qoder-harness.sh, with QODER_TOKEN),
 // and the control plane mints the derived 24h job token into config.qoderApiKeyEnv,
-// which is the key the qoder EgressPolicy substitutes. Onboarding holds no Qoder
-// credential of its own, so a fresh tenant's qoder agent boots and fails its first
-// turn until the PAT is seeded. Never write a LiteLLM value under either name: the
+// which is the key the qoder EgressPolicy substitutes. A tenant with no PAT of its own
+// is not stranded: credentials/qoderTokens.ts exchanges the platform-wide default
+// (config.qoderDefaultPatSecretName in config.platformSecretNamespace) into this Secret's
+// job-token key and records `fleet.local/qoder-pat-source: platform` beside it — the
+// default itself never lands here, so it keeps one home and one rotation path. Only when
+// neither PAT exists does the mint skip, and the qoder agent then boots and fails its
+// first turn until someone seeds one. Never write a LiteLLM value under either name: the
 // qoder agent does not dial LiteLLM.
 
 export interface HarnessKeysInput {
