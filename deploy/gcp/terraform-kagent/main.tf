@@ -92,7 +92,7 @@ locals {
   remote_mcp_resource = "${var.chart_name}-api"
 
   # The controller's in-cluster authority. NOT the substrate `dns:///` form: this is
-  # an HTTP host:port, and docs/GCP_DEPLOY.md:533 expects an https host in
+  # an HTTP host:port, and docs/GCP_DEPLOY.md:536 expects an https host in
   # KAGENT_API_URL — which is the open decision APPLY.md §7 records, since this root
   # creates no front (see `auth_mode`).
   controller_authority = "${local.controller_service}.${var.namespace}.svc.${var.cluster_dns_domain}:8083"

@@ -813,3 +813,77 @@ test('malformed tokens are rejected before any key lookup', async () => {
     assert.equal(check.reason, 'malformed_jwt');
   }
 });
+
+// The dispatch body is the only thing a substrate actor knows about the run that
+// created it, so what is NOT on it is exactly what the actor-side trace cannot say.
+test('dispatchActorPrompt puts the attribution spine on the body', async () => {
+  let body = null;
+  const fetchImpl = async (url, init) => {
+    body = JSON.parse(init.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ finalText: 'ok' }) };
+  };
+  await runner.dispatchActorPrompt({
+    ingressUrl: 'http://router.local',
+    atespace: 'tenant-a',
+    actorName: 'a1',
+    actorJwt: 'a.b.c',
+    prompt: 'plan',
+    organizationId: 'org:acme',
+    projectId: 'proj_1',
+    fetchImpl,
+    traceContext: {
+      runId: 'run-7',
+      organizationId: 'org:acme',
+      userId: 'user_9',
+      runContext: {
+        userId: 'user_9', orgId: 'org:acme', projectId: 'proj_1',
+        agent: 'planning', harness: 'DeepAgent', runtime: 'deepagent',
+        runId: 'run-7', sessionId: 'conv_5',
+      },
+    },
+  });
+
+  assert.equal(body.runContext.sessionId, 'conv_5', 'the conversation crosses the process boundary');
+  assert.equal(body.runContext.orgId, 'org:acme');
+  assert.equal(body.runContext.userId, 'user_9');
+  assert.equal(body.userId, 'user_9');
+  assert.equal(body.runId, 'run-7');
+});
+
+test('dispatchActorPrompt sends no attribution block when there is none', async () => {
+  let body = null;
+  const fetchImpl = async (url, init) => {
+    body = JSON.parse(init.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ finalText: 'ok' }) };
+  };
+  await runner.dispatchActorPrompt({
+    ingressUrl: 'http://router.local',
+    atespace: 'tenant-a',
+    actorName: 'a1',
+    actorJwt: 'a.b.c',
+    prompt: 'plan',
+    fetchImpl,
+  });
+
+  assert.equal(Object.hasOwn(body, 'runContext'), false, 'an empty context is not a payload');
+  assert.equal(Object.hasOwn(body, 'userId'), false);
+  // The existing keys are the actor image contract; a caller that has never sent them
+  // must keep getting a byte-shape an un-upgraded actor can still read.
+  assert.equal(body.prompt, 'plan');
+});
+
+test('dispatchActorPrompt bounds a userId a caller handed it long', async () => {
+  let body = null;
+  const fetchImpl = async (url, init) => {
+    body = JSON.parse(init.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ finalText: 'ok' }) };
+  };
+  await runner.dispatchActorPrompt({
+    ingressUrl: 'http://router.local',
+    atespace: 'tenant-a', actorName: 'a1', actorJwt: 'a.b.c', prompt: 'p',
+    fetchImpl,
+    traceContext: { userId: 'u'.repeat(5_000) },
+  });
+
+  assert.equal(body.userId.length, 200);
+});

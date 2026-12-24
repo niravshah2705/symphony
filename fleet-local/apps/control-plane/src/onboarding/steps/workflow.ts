@@ -69,7 +69,9 @@ export const workflowStep: StepExecutor = async (ctx) => {
 
   // Mint before the policy applies: an EgressPolicy whose Secret key still holds the
   // operator-seeded PAT substitutes a `pt-...` where Qoder expects a `jt-...`, which
-  // is the failure this whole path exists to avoid. A tenant with no PAT returns
+  // is the failure this whole path exists to avoid. A tenant with no PAT of its own
+  // exchanges the platform-wide default, so a fresh org's qoder agent has a live job
+  // token before the Agent CR resolves its secretRef; a tenant with neither returns
   // 'skipped' rather than throwing, so onboarding never blocks on a credential the
   // platform does not hold.
   await mintQoderToken({ namespace: naming.namespace, secretName, orgId: ctx.orgId });

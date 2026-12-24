@@ -9,7 +9,7 @@
 #     "Observability: this root forwards nothing").
 #   - ../terraform-observability/variables.tf:336-340 states it outright: "No root
 #     in this repository installs kagent", and reads `kagent-ui` as a guest.
-#   - docs/GCP_DEPLOY.md:453-533 wires six `KAGENT_*` inputs and says an unset
+#   - docs/GCP_DEPLOY.md:456-536 wires six `KAGENT_*` inputs and says an unset
 #     pair answers `503 kagent_not_configured` — "which is precisely why this
 #     needs writing down".
 # The consequence, live on 2026-12-09 against
@@ -48,7 +48,7 @@
 # (../terraform-substrate-gke) through a data source, so destroying kagent can
 # never take the substrate control plane with it. It also does not live INSIDE
 # ../terraform-substrate-gke: that root's `gke_reconcile` job fails the whole run
-# if its plan contains a delete (deploy.yml:1594-1607), so a `count` flip here
+# if its plan contains a delete (deploy.yml:1607-1620), so a `count` flip here
 # would block the reconcile that owns the pools the actors run on.
 #
 # Initialize with a remote state bucket (never local state — same rule as

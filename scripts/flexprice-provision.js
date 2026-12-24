@@ -129,7 +129,7 @@ function readEnvFile() {
 
 /** Write/replace one KEY=value line in the stack's .env without touching the rest. */
 function upsertEnvFile(updates) {
-  const lines = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, 'utf8').split('\n') : [];
+  const lines = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, 'utf8').split(/\r?\n/) : [];
   const remaining = { ...updates };
   const next = lines.map((line) => {
     const m = /^([A-Z0-9_]+)=/.exec(line.trim());

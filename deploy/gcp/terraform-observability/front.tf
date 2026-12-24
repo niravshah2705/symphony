@@ -12,7 +12,7 @@
 # series simply never appear, which reads as "the sweeper is not running" rather than a network
 # problem.
 #
-# Two services, deliberately, in one file:
+# Two services, deliberately, for the collector, in one file:
 #
 #   1. The reserved address. Only created when the operator has not supplied one
 #      (var.telemetry_ilb_ip), so an existing `observability-otlp-ilb` can be adopted without
@@ -33,6 +33,11 @@
 # reserved address. Kept as the raw deprecated field here for the same reason the substrate root
 # keeps it: on the newer backend-service path the field alone is ignored, and the annotation
 # alone races the ephemeral IP the controller grabbed first. Both, in these two shapes.
+#
+# The file carries a second front at the bottom — the same shape pointed at the self-hosted
+# Langfuse instead of the collector. It is here rather than in langfuse.tf because the address,
+# the firewall source range and the node tag it targets are this file's decisions, and
+# langfuse.tf's own header says it installs the release without fronting it.
 # ---------------------------------------------------------------------------
 
 locals {
@@ -310,3 +315,175 @@ resource "kubernetes_manifest" "collector_network_policy" {
   }
 }
 
+
+# ---------------------------------------------------------------------------
+# The Langfuse front: the same shape, aimed at the trace store instead of the collector.
+#
+# WHY IT EXISTS. langfuse.tf installs the release ClusterIP-only, so every consumer that lives inside
+# the cluster dials `langfuse-web.<langfuse_namespace>.svc.cluster.local:3000` — right for kagent
+# pods, LiteLLM and the fleet BFF (../terraform-fleet), wrong for billing and the orchestrator, which
+# run on Cloud Run (../terraform) and cannot resolve a cluster name at all. Those two are not
+# optional consumers of the same host: the orchestrator is the OTLP sink writer
+# (packages/shared/src/agent/langfuse.js) and one of the platform's two Analytics readers
+# (services/orchestrator/src/routes/observability.js → GET /api/public/v2/observations). Without a
+# front, repointing ../terraform's `langfuse_base_url` at the in-cluster address is a silently dead
+# sink — `langfuse_logger` swallows an export failure, so the service keeps passing its probes while
+# writing zero traces. docs/CONTEXT_INSPECTOR.md states the read half, and which of the two readers
+# the panel belongs to; this is the reach that makes the other one possible off-cluster.
+#
+# WHAT IT DOES NOT DO. It fronts the API/ingest port to the VPC and nothing else. No Ingress, no
+# Gateway, no HTTPRoute, no Certificate, and `langfuse_console_url` stays unset: the console
+# remains a `kubectl port-forward` (docs/LANGFUSE_LOCAL_TO_GKE.md §3), which is the half of the
+# old "Langfuse gets no front of its own, not even an internal one" rule that still holds — see
+# deploy/gcp/langfuse-cloud.test.js, rewritten with this section rather than routed around. The
+# part that relaxed is the reachability clause, and it could relax because what sits behind this
+# port authenticates: every route under /api/public wants the Basic key pair, whereas an OTLP
+# receiver accepts any span from anyone. That asymmetry is also why the collector's front is the
+# one that refuses to be open to the VPC at large.
+#
+# WHY ITS OWN ADDRESS RATHER THAN THE COLLECTOR'S. Two GKE ILB Services may share one reserved
+# internal address when their port sets are disjoint, and sharing would buy nothing: an internal
+# address is free, whereas a shared one couples two decisions that have no reason to move
+# together — the collector front gaining a third OTLP listener would collide with this Service at
+# apply time, and APPLY.md §5's verify step reads back "the bound address" of one named Service.
+# One front, one address, one output to read.
+#
+# NOT PAIRED WITH A NetworkPolicy, unlike the collector above, and that is the more careful choice
+# rather than the less. A policy has to enumerate what it admits, and langfuse-web's in-cluster
+# dialers are not all objects this root owns (LiteLLM's callback, the fleet's own services, an
+# operator's port-forward). Nothing in this namespace denies today, so a partial policy would be
+# the ONLY thing restricting in-cluster clients — an outage waiting for
+# terraform-substrate-gke/gke.tf to flip `network_policy_config` on, disguised as a hardening
+# step. The boundary is the firewall (source range + this pool's tag) plus the port's own
+# authentication. Recorded as an open gap in docs/OBSERVABILITY_LOCAL_TO_GKE.md §6.
+#
+# DARK ON THREE FLAGS, each one load-bearing separately: `stack_enabled` (no cluster, nothing to
+# front), `langfuse_enabled` (no release, so a front with no backends), `langfuse_front_enabled`
+# (the operator's choice). The last is deliberately NOT folded into `langfuse_enabled`, because
+# installing a trace store is not a request to publish it to the network — an operator may
+# self-host Langfuse purely for in-cluster producers, which is the shape fleet-local runs.
+# ---------------------------------------------------------------------------
+
+locals {
+  langfuse_front_enabled = var.stack_enabled && var.langfuse_enabled && var.langfuse_front_enabled
+  # Same single-local rule as the collector front: the address the Service pins, the address the
+  # outputs report and the address APPLY.md tells the operator to curl must be one value, because
+  # `var.langfuse_ilb_ip` lets an existing address be adopted without this root owning it.
+  langfuse_front_ip = local.langfuse_front_enabled ? (
+    var.langfuse_ilb_ip != "" ? var.langfuse_ilb_ip : google_compute_address.langfuse_ilb[0].address
+  ) : ""
+}
+
+resource "google_compute_address" "langfuse_ilb" {
+  count = local.langfuse_front_enabled && var.langfuse_ilb_ip == "" ? 1 : 0
+
+  name         = "observability-langfuse-ilb"
+  project      = var.project_id
+  region       = var.region
+  address_type = "INTERNAL"
+  purpose      = "SHARED_LOADBALANCER_VIP"
+  subnetwork   = var.vpc_subnet
+
+  labels = local.gcp_labels
+
+  lifecycle {
+    precondition {
+      condition     = !local.langfuse_front_enabled || var.langfuse_ilb_ip != "" || var.vpc_subnet != ""
+      error_message = "vpc_subnet is required when langfuse_front_enabled is set and langfuse_ilb_ip is empty: a regional internal address must be allocated inside the subnet the Service's backend is in."
+    }
+  }
+}
+
+resource "kubernetes_service_v1" "langfuse_front" {
+  count = local.langfuse_front_enabled ? 1 : 0
+
+  metadata {
+    name      = "langfuse-web-ilb"
+    namespace = var.langfuse_namespace
+
+    labels = merge(local.common_labels, { "fleet.dev/role" = "front" })
+
+    annotations = merge(
+      { "cloud.google.com/load-balancer-type" = "Internal" },
+      # The name/VALUE asymmetry recorded at the top of this file: the field wants the IP, the
+      # annotation wants the resource NAME, and only when this root owns the address.
+      var.langfuse_ilb_ip == "" ? {
+        "networking.gke.io/load-balancer-ip-addresses" = google_compute_address.langfuse_ilb[0].name
+      } : {},
+    )
+  }
+
+  spec {
+    type = "LoadBalancer"
+
+    # The web pods only — never the workers. A front that selects both would send API traffic to
+    # a pod with no HTTP listener bound on 3000 and report the failure as intermittent 503s.
+    selector = local.langfuse_web_pod_selector
+
+    # One port, and it is the console's port: Langfuse v3 serves the OTLP sink
+    # (/api/public/otel/v1/traces) and the Analytics reads (/api/public/v2/observations) on the
+    # same NextJS listener as the UI. Fronting that listener publishes the API, not the UI,
+    # because nothing here answers a browser — there is no DNS name, no TLS and no route to the
+    # login flow, which is what keeps the console half of the old invariant intact.
+    port {
+      name        = "langfuse-api"
+      port        = local.langfuse_web_port
+      target_port = local.langfuse_web_port
+      protocol    = "TCP"
+    }
+
+    # The chart's own ClusterIP service stays untouched, exactly as with the collector: this
+    # object exists only to be fronted, and in-cluster producers keep dialing the Service name.
+    internal_traffic_policy = "Cluster"
+  }
+
+  depends_on = [
+    helm_release.langfuse,
+    kubernetes_namespace_v1.langfuse,
+  ]
+
+  lifecycle {
+    precondition {
+      # A front for an install that does not exist is not a dark front, it is a LoadBalancer with
+      # no endpoints: the address binds, the health check fails, and the consumer's dial hangs
+      # until its own timeout — the worst possible shape for a path that swallows failures.
+      condition     = !local.langfuse_front_enabled || var.langfuse_enabled
+      error_message = "langfuse_front_enabled requires langfuse_enabled: this root cannot front a Langfuse it does not install, and an ILB with no healthy backends reads as a network problem rather than a missing release."
+    }
+
+    precondition {
+      # Same one-value rule as the collector front: the firewall below is the only thing keeping
+      # this address from being dialable by every VM in the network, including the substrate
+      # pools that run model-influenced code. An empty source range would make the rule permit
+      # nothing while the front looks up.
+      condition     = !local.langfuse_front_enabled || (var.vpc_network != "" && var.cloud_run_egress_cidr != "")
+      error_message = "vpc_network and cloud_run_egress_cidr are required when langfuse_front_enabled is true: the firewall needs the network to attach to and the egress source range to allow, and an empty source_ranges is a rule that permits NOTHING — a bound address nobody can dial, with no error anywhere in the plan."
+    }
+  }
+}
+
+# The pod-level half is deliberately absent (see the header). This rule is the whole grant, so it
+# reads the same two locals the collector's rule does: one source range, one node tag.
+resource "google_compute_firewall" "langfuse_api" {
+  # `&& var.cloud_run_egress_cidr != ""` is NOT in the count, for the reason recorded on the
+  # collector's rule: a resource skipped because its input is empty produces no error, and a
+  # precondition inside a count = 0 resource never evaluates. The guard below does the refusing.
+  count = local.langfuse_front_enabled ? 1 : 0
+
+  name    = "fleet-observability-langfuse-from-services"
+  project = var.project_id
+  network = var.vpc_network
+
+  direction = "INGRESS"
+  priority  = 1000
+
+  allow {
+    protocol = "tcp"
+    # The one port the Service exposes, from the same local — a rule that allows 3001 because the
+    # Service says 3000 is a front that refuses.
+    ports = [tostring(local.langfuse_web_port)]
+  }
+
+  source_ranges = [var.cloud_run_egress_cidr]
+  target_tags   = [local.observability_node_tag]
+}

@@ -301,3 +301,96 @@ test('ask assembles retrieved excerpts into the model prompt and returns a bound
   assert.match(invokedMessages[1][1], /Q3 revenue grew 12%/);
   assert.match(invokedMessages[1][1], /how did revenue do\?/);
 });
+
+// ---------------------------------------------------------------------------
+// The chat turn as a traced run (Context Inspector, Phase A).
+//
+// This route is the workspace chat's only hosted model call, and before the spine it
+// emitted no trace at all. What has to hold: with the gate open the run is attributable
+// by conversation, and with it closed — or Langfuse unconfigured — nothing about the
+// answer moves. Both directions are asserted, because "I added tracing" that silently
+// changed a response is a worse outcome than no tracing.
+// ---------------------------------------------------------------------------
+
+const langfuseModule = require('@software-factory/shared/agent/langfuse');
+const runContextModule = require('@software-factory/shared/agent/run-context');
+
+function tracedAsk(t, { gate, configured = true, question = 'how did revenue do?' }) {
+  const originals = {
+    configureLangfuse: langfuseModule.configureLangfuse,
+    traceAgentRun: langfuseModule.traceAgentRun,
+    contextTelemetryEnabled: runContextModule.contextTelemetryEnabled,
+  };
+  const traces = [];
+  langfuseModule.configureLangfuse = () => configured;
+  langfuseModule.traceAgentRun = async (cfg, run) => { traces.push(cfg); return run(); };
+  runContextModule.contextTelemetryEnabled = () => gate;
+  t.after(() => {
+    langfuseModule.configureLangfuse = originals.configureLangfuse;
+    langfuseModule.traceAgentRun = originals.traceAgentRun;
+    runContextModule.contextTelemetryEnabled = originals.contextTelemetryEnabled;
+  });
+
+  const router = freshRouter(t, {
+    service: {
+      searchAttachments: async () => [
+        { attachmentId: 'att_1', filename: 'revenue.pdf', text: 'Q3 revenue grew 12% year over year.' },
+      ],
+    },
+    llmOverrides: {
+      resolveLlm: async () => ({ provider: 'claude', model: 'claude-sonnet-4-6' }),
+      createChatModel: () => ({ invoke: async () => ({ content: 'Revenue grew 12%. [1]' }) }),
+    },
+  });
+  const handler = handlerFor(router, 'post', '/conversations/:id/attachments/ask');
+  const request = { ...selectedHeaders, params: { id: 'conv_1' }, body: { question } };
+  return { traces, result: call(handler, request) };
+}
+
+test('an enabled chat turn traces the conversation as its session', async (t) => {
+  const { traces, result } = tracedAsk(t, { gate: true });
+
+  assert.equal((await result).body.answer, 'Revenue grew 12%. [1]', 'the answer is unchanged by tracing');
+  assert.equal(traces.length, 1, 'one root trace per chat turn');
+  const cfg = traces[0];
+  assert.equal(cfg.sessionId, 'conv_1', 'the panel joins the trace to the transcript it is showing');
+  assert.equal(cfg.traceName, 'agent-chat');
+  assert.equal(cfg.userId, null, 'this path has no user source, so it says null rather than inventing one');
+  assert.deepEqual(
+    [cfg.metadata.org_id, cfg.metadata.project_id, cfg.metadata.session_id],
+    ['org-a', 'project-a', 'conv_1']
+  );
+  assert.ok(cfg.tags.includes('org:org-a'), 'the tenancy filter analytics.js queries is present');
+  assert.ok(cfg.tags.includes('project:project-a'));
+  assert.ok(cfg.tags.includes('session:conv_1'));
+  assert.match(cfg.name, /^agent-chat:/);
+  assert.equal(cfg.input, 'how did revenue do?');
+});
+
+test('a traced chat turn carries dimensions and counts, never the retrieved text', async (t) => {
+  const { traces, result } = tracedAsk(t, { gate: true, question: 'x'.repeat(30_000) });
+  await result;
+
+  const cfg = traces[0];
+  assert.equal(cfg.input.length, 20_000, 'the prompt is bounded the way a harness bounds it');
+  // Nothing credential-shaped and no attachment body: the excerpt count is a number.
+  assert.deepEqual(Object.keys(cfg.metadata).sort(), [
+    'agent_name', 'agent_runtime', 'citations', 'harness_name', 'org_id', 'project_id', 'run_id', 'session_id',
+  ]);
+  assert.equal(cfg.metadata.citations, 1);
+  assert.doesNotMatch(JSON.stringify(cfg), /revenue grew 12% year over year/, 'no retrieved content rides the trace');
+});
+
+test('a disabled gate leaves the chat turn exactly as it was: no trace, same answer', async (t) => {
+  const { traces, result } = tracedAsk(t, { gate: false });
+
+  assert.equal((await result).body.answer, 'Revenue grew 12%. [1]');
+  assert.equal(traces.length, 0, 'the default deployment writes no new spans');
+});
+
+test('an unconfigured Langfuse trace nothing and still answers', async (t) => {
+  const { traces, result } = tracedAsk(t, { gate: true, configured: false });
+
+  assert.equal((await result).body.answer, 'Revenue grew 12%. [1]', 'a dead sink must not fail the user');
+  assert.equal(traces.length, 0);
+});

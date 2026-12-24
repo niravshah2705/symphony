@@ -40,9 +40,21 @@ locals {
   langfuse_service_account = "langfuse"
   langfuse_web_service     = "langfuse-web"
   langfuse_web_port        = 3000
-  langfuse_fqdn            = "${local.langfuse_web_service}.${var.langfuse_namespace}.svc.cluster.local"
-  langfuse_url             = "http://${local.langfuse_fqdn}:${local.langfuse_web_port}"
-  langfuse_gsa_account_id  = "langfuse-sa"
+  # The web pods' own labels, which front.tf selects on. Read off a live install rather than
+  # derived from the chart's naming helpers, because two of the three are not what the Service is
+  # called: `app.kubernetes.io/name` is the CHART name (`langfuse`), not `langfuse-web`, and the
+  # axis that separates the web pods from the worker pods is the bare `app=web` label — a front
+  # written on `name = langfuse-web` selects no pod, gets no health-checking backends, and binds
+  # an address that refuses connections forever. `helm template` output for 2.2.0 and
+  # `kubectl -n langfuse get svc langfuse-web -o jsonpath='{.spec.selector}'` agree on all three.
+  langfuse_web_pod_selector = {
+    "app.kubernetes.io/name"     = "langfuse"
+    "app.kubernetes.io/instance" = "langfuse"
+    "app"                        = "web"
+  }
+  langfuse_fqdn           = "${local.langfuse_web_service}.${var.langfuse_namespace}.svc.cluster.local"
+  langfuse_url            = "http://${local.langfuse_fqdn}:${local.langfuse_web_port}"
+  langfuse_gsa_account_id = "langfuse-sa"
   # Guarded, because a `locals` block is evaluated whether or not the install exists: the flag's
   # own resource is `count = var.langfuse_enabled ? 1 : 0`, and with the flag off an unguarded
   # `[0]` anywhere in this block is `Invalid index: google_service_account.langfuse is empty tuple`

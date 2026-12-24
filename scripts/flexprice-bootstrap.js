@@ -15,6 +15,7 @@
 const { execFileSync, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -30,7 +31,7 @@ const TENANT_ID = '00000000-0000-0000-0000-000000000000';
 // X-Environment-ID, so a stack-level probe has to name one; this constant is
 // seeded, not chosen, which is what makes it safe to hardcode.
 const SEED_ENVIRONMENT_ID = '00000000-0000-0000-0000-000000000001';
-const DEFAULT_CHECKOUT = '/tmp/fp-research/flexprice';
+const DEFAULT_CHECKOUT = path.join(os.tmpdir(), 'fp-research', 'flexprice');
 
 const args = process.argv.slice(2);
 const DRY = args.includes('--dry-run');
@@ -71,6 +72,51 @@ function compose(argv, opts = {}) {
 
 // ---------------------------------------------------------------- 1. checkout
 
+// Git for Windows defaults to core.autocrlf=true, which checks this tree out with
+// CRLF. compose bind-mounts migrations/postgres/init-temporal-db.sh into the
+// postgres image (as 10__init-temporal-db.sh), and a CRLF shebang there fails as
+// "cannot execute: required file not found" (exit 127), so those files must be LF.
+const GIT_LF = ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false'];
+const OWNED_CHECKOUTS = [path.join(os.tmpdir(), 'fp-checkout'), DEFAULT_CHECKOUT];
+// The paths deploy/flexprice/compose.yaml bind-mounts out of the checkout. Go
+// sources tolerate CRLF in a build context; an initdb script does not.
+const MOUNTED_LF_PATHS = [
+  path.join('migrations', 'postgres', 'V0__init.sql'),
+  path.join('migrations', 'postgres', 'init-temporal-db.sh'),
+  path.join('migrations', 'postgres', 'V1__seed.sql'),
+];
+
+function crlfMountedFiles(dir) {
+  return MOUNTED_LF_PATHS.filter((rel) => {
+    const f = path.join(dir, rel);
+    return fs.existsSync(f) && fs.readFileSync(f).includes('\r\n');
+  });
+}
+
+function forceLfWorkingTree(dir, isOwnedCheckout) {
+  const bad = crlfMountedFiles(dir);
+  if (bad.length === 0) return;
+  if (!isOwnedCheckout) {
+    log(`  WARNING: ${bad.map((p) => path.basename(p)).join(', ')} in ${dir} is CRLF;`);
+    log('  postgres will exit 127 on first boot. Fix with:');
+    log('    git -C <checkout> config core.autocrlf false && git -C <checkout> rm -q --cached -r . && git -C <checkout> reset --hard');
+    return;
+  }
+  log(`  ${bad.length} bind-mounted file(s) are CRLF; rewriting the checkout as LF`);
+  run('git', ['-C', dir, 'config', 'core.autocrlf', 'false']);
+  run('git', ['-C', dir, 'config', 'core.safecrlf', 'false']);
+  // Setting autocrlf and force-checking-out is not enough: git trusts the index
+  // stat cache, sees the files as up to date, and rewrites nothing. Dropping the
+  // index first makes `reset --hard` re-materialise every path from HEAD, which
+  // is safe here because this checkout is ours (detached at the pinned commit).
+  run('git', ['-C', dir, 'rm', '-q', '--cached', '-r', '.']);
+  run('git', ['-C', dir, ...GIT_LF, 'reset', '--hard']);
+  const still = DRY ? [] : crlfMountedFiles(dir);
+  if (still.length) {
+    throw new Error(`checkout ${dir} is still CRLF after LF repair: ${still.join(', ')}`);
+  }
+}
+
 function ensureCheckout() {
   step(`1/6 FlexPrice checkout at ${PINNED_COMMIT.slice(0, 12)}`);
   const fromEnv = process.env.FLEXPRICE_CHECKOUT;
@@ -78,21 +124,22 @@ function ensureCheckout() {
   let dir = candidates.find((c) => fs.existsSync(path.join(c, 'Dockerfile')));
 
   if (!dir) {
-    dir = path.join('/tmp', 'fp-checkout');
+    dir = path.join(os.tmpdir(), 'fp-checkout');
     if (!fs.existsSync(path.join(dir, '.git'))) {
       log(`  cloning flexprice/flexprice -> ${dir} (one-time, ~130 MB)`);
-      run('git', ['clone', 'https://github.com/flexprice/flexprice.git', dir]);
+      run('git', [...GIT_LF, 'clone', 'https://github.com/flexprice/flexprice.git', dir]);
     }
   }
 
   const head = run('git', ['-C', dir, 'rev-parse', 'HEAD'], { always: !DRY }).stdout.trim();
   if (!DRY && head && head !== PINNED_COMMIT) {
     log(`  checkout is at ${head.slice(0, 12)}, pinned is ${PINNED_COMMIT.slice(0, 12)} — fetching and detaching`);
-    run('git', ['-C', dir, 'fetch', '--quiet', 'origin', PINNED_COMMIT]);
-    run('git', ['-C', dir, 'checkout', '--quiet', '--detach', PINNED_COMMIT]);
+    run('git', ['-C', dir, ...GIT_LF, 'fetch', '--quiet', 'origin', PINNED_COMMIT]);
+    run('git', ['-C', dir, ...GIT_LF, 'checkout', '--quiet', '--detach', PINNED_COMMIT]);
   } else if (DRY) {
     log(`  [dry-run] would verify ${dir} is at ${PINNED_COMMIT.slice(0, 12)}`);
   }
+  forceLfWorkingTree(dir, OWNED_CHECKOUTS.includes(path.resolve(dir)));
   const describe = run('git', ['-C', dir, 'describe', '--tags', '--always'], { allowFail: true }).stdout.trim();
   log(`  ${dir} @ ${describe || 'unknown'}`);
   // `git describe` says it for us: `v2.1.48` is the deployment-shaped answer,
@@ -160,7 +207,8 @@ function ensureEnv(checkout) {
   });
 
   const env = {
-    FLEXPRICE_CHECKOUT: checkout,
+    // Forward slashes keep the path usable from Git Bash too (same file on Windows).
+    FLEXPRICE_CHECKOUT: checkout.split(path.sep).join('/'),
     // `flexprice`, not `fleet`. migrations/postgres/init-temporal-db.sh runs
     // `GRANT ALL PRIVILEGES ON DATABASE temporal TO flexprice` with the role name
     // hardcoded, so the superuser has to be called that or the first boot dies

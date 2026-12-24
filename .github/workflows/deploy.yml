@@ -1123,6 +1123,19 @@ jobs:
             # does not admit. Set both this and SUBSTRATE_FRONT_INTERNAL=true (or
             # neither); one alone is a plan that applies green and then cannot dial.
             -var="substrate_vpc_egress_enabled=${{ vars.SUBSTRATE_VPC_EGRESS_ENABLED || 'false' }}"
+            # Where the traces go, for the writers and readers that run outside the cluster.
+            # Empty is the vendor default (https://cloud.langfuse.com), and this line existing at all
+            # is the point: with no CI path, an operator who set it by hand in tfvars had it silently
+            # reverted to the vendor on the next merge-to-main apply — half the fleet then traced to
+            # one project while the Context Inspector read the other. The name is LANGFUSE_BASE_URL
+            # because deploy/gcp/deploy.sh — the documented by-hand path for this same root — already
+            # calls this input that (docs/GCP_DEPLOY.md). It is NOT the fleet BFF's FLEET_LANGFUSE_HOST,
+            # which is a different consumer on an in-cluster name. A self-hosted value is
+            # `terraform output -raw langfuse_front_base_url` from terraform-observability — an http
+            # origin on the internal front, which is why one of the two egress flags above has to be
+            # true (pipeline.tf refuses the pair otherwise, because a Cloud Run container cannot resolve
+            # the in-cluster Service name and langfuse_logger swallows the failure).
+            -var="langfuse_base_url=${{ vars.LANGFUSE_BASE_URL }}"
             # Agent Substrate is the only execution pattern (#283 retired the Cloud
             # Run planner/coder harnesses), so these names are how a deployed agent
             # reaches a control plane at all. None of them had a CI path before:
@@ -2801,6 +2814,14 @@ jobs:
       # installs a console nobody can log into. So this variable, not the flag, is the last thing
       # enabling the install actually needs.
       LANGFUSE_ADMIN_EMAIL: ${{ vars.OBSERVABILITY_LANGFUSE_ADMIN_EMAIL }}
+      # Publishing that install to the VPC. Its own variable for the reason variables.tf states:
+      # installing a trace store is not a request to make it dialable, and fleet-local self-hosts
+      # with no front at all. It is inert unless OBSERVABILITY_LANGFUSE_ENABLED is true too
+      # (front.tf gates the resources on all three flags and refuses the pair otherwise).
+      LANGFUSE_FRONT_ENABLED: ${{ vars.OBSERVABILITY_LANGFUSE_FRONT_ENABLED }}
+      # An address already reserved, for the case the front outlived a pool teardown and the
+      # operator adopts it back instead of allocating a second one.
+      LANGFUSE_ILB_IP: ${{ vars.OBSERVABILITY_LANGFUSE_ILB_IP }}
       CLOUD_TRACE_ENABLED: ${{ vars.OBSERVABILITY_CLOUD_TRACE_ENABLED }}
       FRONT_ENABLED: ${{ vars.TELEMETRY_FRONT_ENABLED }}
       VPC_EGRESS_ENABLED: ${{ vars.TELEMETRY_VPC_EGRESS_ENABLED }}
@@ -2887,6 +2908,10 @@ jobs:
           # port-forward shape (http://localhost:3000) that matches a ClusterIP-only install.
           [ -n "${LANGFUSE_CONSOLE_URL:-}" ] && ARGS="$ARGS -var=langfuse_console_url=$LANGFUSE_CONSOLE_URL"
           [ -n "${LANGFUSE_ADMIN_EMAIL:-}" ] && ARGS="$ARGS -var=langfuse_admin_email=$LANGFUSE_ADMIN_EMAIL"
+          # Flag-not-input again: an empty repo variable must not arrive as `-var=langfuse_front_enabled=`
+          # (not valid HCL), so the line is skipped rather than defaulted, exactly as the two above it.
+          [ -n "${LANGFUSE_FRONT_ENABLED:-}" ] && ARGS="$ARGS -var=langfuse_front_enabled=$LANGFUSE_FRONT_ENABLED"
+          [ -n "${LANGFUSE_ILB_IP:-}" ]      && ARGS="$ARGS -var=langfuse_ilb_ip=$LANGFUSE_ILB_IP"
           [ -n "${CLOUD_TRACE_ENABLED:-}" ]  && ARGS="$ARGS -var=cloud_trace_enabled=$CLOUD_TRACE_ENABLED"
           [ -n "${FRONT_ENABLED:-}" ]        && ARGS="$ARGS -var=telemetry_front_enabled=$FRONT_ENABLED"
           [ -n "${VPC_EGRESS_ENABLED:-}" ]   && ARGS="$ARGS -var=telemetry_vpc_egress_enabled=$VPC_EGRESS_ENABLED"
@@ -3108,7 +3133,7 @@ jobs:
           {
             echo "## Terraform plan — telemetry plane (GKE)"
             echo ""
-            echo "Mode: **$MODE** · stack \`${STACK_ENABLED:-module default (false)}\` · judge \`${AGENTEVALS_ENABLED:-module default (false)}\` · front \`${FRONT_ENABLED:-module default (false)}\`"
+            echo "Mode: **$MODE** · stack \`${STACK_ENABLED:-module default (false)}\` · judge \`${AGENTEVALS_ENABLED:-module default (false)}\` · otel front \`${FRONT_ENABLED:-module default (false)}\` · langfuse \`${LANGFUSE_ENABLED:-module default (false)}\` (front \`${LANGFUSE_FRONT_ENABLED:-module default (false)}\`)"
             echo ""
             echo '```'
             terraform show -no-color obs.tfplan
@@ -3329,14 +3354,24 @@ jobs:
             echo "  the namespace, the release, the dashboard row and the alert group; its key is"
             echo "  the org's LiteLLM virtual key, never a copy of kagent's default-model-config."
             if [ "${LANGFUSE_ENABLED:-}" = "true" ]; then
-              echo "* **Langfuse has no front, and that is the design.** No Ingress, Gateway or"
-              echo "  HTTPRoute is rendered for it (docs/LANGFUSE_LOCAL_TO_GKE.md §5; a second auth"
+              echo "* **Langfuse has no browser path, and that is the design.** No Ingress, Gateway"
+              echo "  or HTTPRoute is rendered for it (docs/LANGFUSE_LOCAL_TO_GKE.md §5; a second auth"
               echo "  surface in front of NextAuth is not what this plane is for): open the UI with"
               echo "  \`kubectl -n ${LANGFUSE_NAMESPACE} port-forward svc/langfuse-web 3000:3000\`."
-              echo "  Feed CONSUMERS \`terraform output -raw langfuse_url\` — the proxy's /langfuse"
-              echo "  route and the litellm job's LITELLM_LANGFUSE_HOST are configured at THEIR apply"
-              echo "  time, so pointing an existing stack at this install is a litellm/root-stack edit,"
-              echo "  not something this job re-points."
+              echo "  Feed in-cluster consumers \`terraform output -raw langfuse_url\` — the litellm job's"
+              echo "  LITELLM_LANGFUSE_HOST and the fleet BFF's FLEET_LANGFUSE_HOST are configured at"
+              echo "  THEIR apply time, so pointing an existing stack at this install is not something"
+              echo "  this job re-points."
+              if [ "${LANGFUSE_FRONT_ENABLED:-}" = "true" ]; then
+                echo "* **The internal front is up, so Cloud Run has a second address to be given.**"
+                echo "  \`terraform output -raw langfuse_public_base_url\` resolves only in-cluster; the"
+                echo "  orchestrator (an OTLP writer and the Analytics reader) needs the front literal:"
+                echo "  \`gh variable set LANGFUSE_BASE_URL --body \"\$(terraform output -raw langfuse_front_base_url)\"\`"
+                echo "  alongside whichever \`TELEMETRY_VPC_EGRESS_ENABLED\` / \`SUBSTRATE_VPC_EGRESS_ENABLED\`"
+                echo "  this deployment already runs, or pipeline.tf refuses the plan — an http origin on"
+                echo "  a service with no \`vpc_access\` block is the silently-dead sink. The order the whole"
+                echo "  cutover goes in, including the key pair, is docs/LANGFUSE_LOCAL_TO_GKE.md §7."
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           terraform output -raw otel_collector_otlp_http_base_url | sed 's/^/collector (in-cluster)  = /'
@@ -4220,10 +4255,10 @@ jobs:
             echo "  the app's \`kagent-workflow-publisher\` Role. It binds per TENANT atespace"
             echo "  (\`local.tenants\`, plus \`var.kagent_publisher_namespaces\` — which this workflow"
             echo "  composes from SUBSTRATE_ATESPACE_BY_ORG and the repository variable"
-            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1540-1543). If the app publishes into"
+            echo "  KAGENT_PUBLISHER_NAMESPACES, deploy.yml:1553-1556). If the app publishes into"
             echo "  THIS namespace, add \`$KA_NAMESPACE\` to that REPOSITORY VARIABLE — never by a"
             echo "  hand apply in that root: the next untargeted merge then plans a delete of those"
-            echo "  Roles and fails its destroy gate (docs/GCP_DEPLOY.md:544-547)."
+            echo "  Roles and fails its destroy gate (docs/GCP_DEPLOY.md:547-550)."
             echo "  Until then every \`POST /api/workflows/agents/:id/publish\` answers Forbidden"
             echo "  with no 503 and no plan of THIS root showing anything (APPLY.md §1)."
             echo "* **Nothing is reachable from Cloud Run.** Every Service is ClusterIP and this"

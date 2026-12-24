@@ -3,8 +3,10 @@
 #   www.archagentix.com       ← marketing/
 #   secrets.archagentix.com   ← secrets/
 #   admin.archagentix.com     ← admin/
-# No oauth2-proxy in front: the gateway runs AUTH_MODE=disabled. TLS cert is
-# the mkcert-issued platform-tls (scripts/setup/s09b-platform.sh).
+# No oauth2-proxy in front: the SPA's Google session is a Firebase ID token that
+# the gateway verifies itself (AUTH_MODE=firebase, scripts/setup/s09b-platform.sh),
+# which is what production does — an edge proxy would mint a header nothing here
+# trusts. TLS cert is the mkcert-issued platform-tls.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

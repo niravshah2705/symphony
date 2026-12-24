@@ -514,19 +514,61 @@ path is still broken — a public key that does not match the mirrored secret ha
 ingestions, not an unhealthy pod. Read the collector's `langfuse` exporter errors for that, and the
 worker's logs for the migration that did not finish.
 
-**There is no front, by design.** `langfuse-cloud.test.js` refuses an `Ingress`, `Gateway`, `HTTPRoute`
-or `Certificate` naming langfuse anywhere in `deploy/gcp`, and `langfuse.tf` creates no address of its
-own. The console is reached by `kubectl port-forward`, the same posture as the local install. Consequences
-to accept before turning the flag on:
+**The console has no front, by design; the API may have an internal one.** `langfuse-cloud.test.js` still
+refuses an `Ingress`, `Gateway`, `HTTPRoute` or `Certificate` naming langfuse anywhere in `deploy/gcp`,
+and still refuses a `google_compute_global_address` or a `target_tcp_proxy` for it. What it no longer
+refuses is a **regional INTERNAL** address, because that one is not a path from a browser to the console:
+it is the only way a Cloud Run service can reach the API at all. The console remains a
+`kubectl port-forward`, exactly as the local install does.
 
-- only in-cluster workloads can use it. The fleet BFF is one (`deploy/gcp/terraform-fleet`), so it can
-  be pointed here; the Cloud Run services cannot dial a ClusterIP and keep the hosted `LANGFUSE_HOST`.
-- an in-cluster consumer needs `var.langfuse_base_url` in `../terraform` set from
-  `terraform output -raw langfuse_public_base_url`, and `var.langfuse_host` in `../terraform-litellm`
-  moves with it. Those two addresses are one decision; §5 of the parity doc says so, and a run that
-  repoints one is a deployment whose spans and analytics read different Langfuses.
+`var.langfuse_front_enabled` (with `var.langfuse_ilb_ip` to adopt an existing address) adds the second
+front in `front.tf`: `observability-langfuse-ilb` + `svc/langfuse-web-ilb` in the langfuse namespace +
+`fleet-observability-langfuse-from-services`, on the same `cloud_run_egress_cidr` and the same pool tag
+as §5's collector front. It needs both other flags — `stack_enabled` and `langfuse_enabled` — and it is
+not implied by either, because installing a trace store is not a request to publish it to the VPC.
+
+Decide per consumer, and do not mix the two addresses in one apply:
+
+| Consumer | Where it runs | What it sets | Why |
+|---|---|---|---|
+| fleet BFF (`../terraform-fleet`) | in-cluster Deployment | `LANGFUSE_HOST` = `langfuse_public_base_url` | it resolves the Service DNS itself; a front would be a longer path to the same pod |
+| LiteLLM (`../terraform-litellm`) | in-cluster Deployment | `var.langfuse_host` = `langfuse_public_base_url` | the same decision as above, one value; §5 of the parity doc calls the pair one decision |
+| orchestrator, billing (`../terraform`) | Cloud Run | `var.langfuse_base_url` = `langfuse_front_base_url` | a Cloud Run container cannot resolve a cluster Service name, and `langfuse_logger` swallows the failure |
+
+```bash
+# after applying with langfuse_front_enabled = true, in this order:
+terraform output -raw langfuse_front_ip          # what Terraform asked for
+BOUND="$(kubectl -n langfuse get svc langfuse-web-ilb -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+test "$BOUND" = "$(terraform output -raw langfuse_front_ip)" && echo "front bound" # §5's rule, read back
+# from a Cloud Run container in the VPC (a pod in the cluster proves nothing about the firewall):
+kubectl -n kagent run front-probe --rm -it --restart=Never --image=busybox:1.36 -- \
+  sh -c "nc -vz $BOUND 3000; wget -qO- http://$BOUND:3000/api/public/health"
+```
+
+`/api/public/health` answering through the front is the pass: the address bound, the firewall admitted,
+and the Service selected web pods rather than nothing. A connection that hangs instead of refusing is the
+address binding with no healthy backend — the shape a wrong pod selector produces, and why the selector
+is pinned by test to the labels on a live install.
+
 - with the hosted project still receiving some traffic, traces split across two stores. Nothing merges
   them: pick the consumers you repoint deliberately, and say which in the commit.
+- the front is not paired with a NetworkPolicy, unlike §5's collector front. Nothing in the `langfuse`
+  namespace denies traffic today, and langfuse-web's in-cluster dialers are not all objects this root
+  owns, so a partial policy would be the only thing restricting traffic that is currently unrestricted —
+  an outage that appears the day `../terraform-substrate-gke` enables `network_policy_config`. The
+  firewall (source range + pool tag) and the port's own Basic auth are the boundary. Recorded as a gap
+  in `docs/OBSERVABILITY_LOCAL_TO_GKE.md` §6.
+
+**This fleet's current state (2026-12-24).** `langfuse_enabled` is on: `helm -n langfuse list` shows
+release `langfuse`, chart 2.2.0, image `langfuse:3.224.1` — the pair §11 pins. `kubectl -n langfuse get
+pods` shows both web and worker **Pending** with `no nodes available to schedule pods`, because the
+observability pool is parked at zero and the pods select it by `nodeSelector` and tolerate its taint.
+So there is nothing to front yet, and the reachability work above is a sequence with a prerequisite:
+bring the pool up (§4), confirm the pods schedule, then turn on the front. Note that `helm list`'s
+APP VERSION column reads the chart's own `appVersion` (4.x for chart 2.2.0), not the image: the running
+image is the `langfuse_image_tag` above, and reading 4.x as "v4 is deployed against ClickHouse 24.9" is
+a five-minute detour that the `kubectl get pod -o jsonpath` line settles.
+
 
 **Teardown.** `../observability-cleanup.sh` treats the third namespace like the other two and writes
 `langfuse.json` into the manifest: the bucket's live name and size, whether the mirrored keys were

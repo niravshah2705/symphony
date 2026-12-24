@@ -45,14 +45,14 @@ only thing that makes the app's `kagent-workflow-publisher` Role exist. The Role
 **tenant atespace** — `local.tenants` from `var.tenant_bindings`, plus every name in
 `var.kagent_publisher_namespaces`, whose module default is `""`. `gke_reconcile` builds that list
 itself from the values of `SUBSTRATE_ATESPACE_BY_ORG` merged with the repository variable
-`KAGENT_PUBLISHER_NAMESPACES` (`.github/workflows/deploy.yml:1540-1543`, and
-`docs/GCP_DEPLOY.md:540-544`), so the namespace *this* root creates is not one of its targets
+`KAGENT_PUBLISHER_NAMESPACES` (`.github/workflows/deploy.yml:1553-1556`, and
+`docs/GCP_DEPLOY.md:543-547`), so the namespace *this* root creates is not one of its targets
 until it appears in that repository variable. Install kagent without turning that variable
 on and the platform is healthy while every `POST /api/workflows/agents/:id/publish` fails
 Forbidden — not 503, because the app's client is configured, and not visible in any plan of this
 root.
 
-`docs/GCP_DEPLOY.md:544-547` warns about the same pair from the other direction: turning
+`docs/GCP_DEPLOY.md:547-550` warns about the same pair from the other direction: turning
 that variable on before the namespace exists is a plan that deletes nothing but grants
 access to nothing, and hand-applying it makes the next `gke_reconcile` plan a delete of
 those Roles, which fails that job's destroy gate. Both halves are Terraform-owned now,
@@ -208,7 +208,7 @@ kubectl --context $CTX -n kagent exec deploy/kagent-controller -- \
 
 ## 7. Reaching it: the `KAGENT_API_URL` decision
 
-`docs/GCP_DEPLOY.md:453-533` expects an **https host** in `KAGENT_API_URL`, and this root
+`docs/GCP_DEPLOY.md:456-536` expects an **https host** in `KAGENT_API_URL`, and this root
 deliberately publishes no host: everything is ClusterIP, and the reasons are in
 README.md ("Exposure"). Three ways to close that gap, and what each one costs:
 
@@ -218,7 +218,7 @@ README.md ("Exposure"). Three ways to close that gap, and what each one costs:
 | **Run the caller in-cluster** | the component that talks to kagent joins the cluster (a deployment, or the existing substrate egress path), so it dials `kagent-controller.kagent.svc:8083` | no Cloud Run edge change, but it moves app code and is a bigger diff than an install. |
 | **Keep the actor path only** | the substrate's own egress reaches `:8083` for the bootstrap call (fleet-local's T-08 path), and the app's kagent workflows stay off | honest, and where this change leaves the fleet: `KAGENT_ENABLED` stays unset, so the capabilities endpoint answers `enabled: false` rather than pointing at a host nothing can dial. |
 
-Whichever is chosen, the pairing rule from `docs/GCP_DEPLOY.md:473-476` holds: the switch
+Whichever is chosen, the pairing rule from `docs/GCP_DEPLOY.md:476-479` holds: the switch
 and the address are one gate, so set `KAGENT_ENABLED` and `KAGENT_API_URL` together or not
 at all.
 
