@@ -2,12 +2,39 @@
 
 The panel that answers "why did this run need 61k tokens": fill against the window, the split by
 category, the per-turn series, and which of those figures the runtime never reported at all. It is
-one component in the fleet SPA (`fleet-local/apps/spa/src/copilot/context/`) and it appears in both
-chat hosts — Fleet → Chat today, and the platform workspace chat once the fleet chat is mounted there
-(Phase E).
+one component in the fleet SPA (`fleet-local/apps/spa/src/copilot/context/`), and it renders wherever
+that SPA renders — Fleet → Chat, and the platform workspace chat at `#/agent/conv_…` once an operator
+turns the mount on. There is no second panel on the platform side, and no second read of the numbers.
 
 It reads traces, not a second store. Langfuse is the only spine: the harnesses write, the fleet BFF
 reads, and nothing in this feature keeps its own copy of a usage row.
+
+## Where it renders
+
+Both hosts are the same bundle, so both get the same guarantees for free.
+
+| Host | Path | How the thread reaches the panel |
+| --- | --- | --- |
+| Fleet app | `#/fleet` → Chat | the SPA's own `useWorkspace` thread, persisted in `localStorage` |
+| Platform workspace chat | `#/agent/conv_…` | the URL's conversation handle, handed to `mountFleetChat` as the pin |
+
+The platform half is `window.__FLEET_AGENT_CHAT__` — published by the same `config.js` block as
+`__FLEET_BFF__` (`.github/workflows/deploy.yml`, `cloudbuild.yaml`, `deploy/gcp/deploy.sh`) and dark
+by default, because the two chats are different agents: the omnibox turn POSTs `/api/agent/message`
+and paints the intent rails from its `routeResult`, while the fleet chat runs the organisation's
+project agent through the control plane. Unsetting the variable is the rollback; nothing moves either
+way. Mounting also needs a published control plane, so a flag-on deployment with an empty
+`__FLEET_BFF__` stays exactly as it was rather than opening a pane of retry buttons.
+
+What the platform keeps: the thread rail, the toolbar, the pause notices, the workspace SSE feed and
+every rail in the details column — the Repository rail in particular is fed by the conversation record
+the view still loads. What it gives up: the transcript, the composer and its attachment row. Two
+consequences are stated in the pane rather than hidden: a conversation with platform history opens on
+the fleet journal only (`fleetChatHistoryNote`), and turns taken inside the mount are journalled
+fleet-side, so they do not appear in `/api/agent/conversations`.
+
+The thread handle is the same `conv_…` string on all three sides — the URL, the Langfuse `sessionId`,
+and the panel's thread filter — which is what makes the panel readable from either host.
 
 ## The chain
 
@@ -106,6 +133,8 @@ instead, and `deploy/gcp/langfuse-cloud.test.js` keeps the console dark.
 ```bash
 npm --prefix fleet-local run test -w @fleet-local/spa   # geometry, payload→words, export, source invariants
 npm --prefix fleet-local test                           # control plane (read + mapper + route) alongside
+node --test deploy/gcp/fleet-embed-hosting.test.js      # the host contract, both mounts, from source
+npx playwright test e2e/agent-fleet-chat.spec.js         # the mount in a browser: gate, pin, teardown, refusal
 node --test packages/shared/src/agent/usage-nested.test.js \
              packages/shared/src/agent/context-attribution.test.js \
              packages/shared/src/agent/run-context.test.js

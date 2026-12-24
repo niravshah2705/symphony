@@ -57,13 +57,33 @@ function writeThread(userId: string | null, orgId: string, projectId: string, th
 // (header, rail, sub-header, and later the CopilotKit chat surface) reads the same
 // facts instead of re-deriving them. The thread handle stays client-minted: on this
 // wire the browser names the conversation and the BFF keys its session row on it.
-export function useWorkspace(org: Org, userId: string | null) {
+//
+// `pinned` is the exception, and it exists because a host that already owns a
+// conversation — the platform's `#/agent/conv_…` — must not be shown a second one.
+// Without it this hook does exactly what it was written for (restore what this browser
+// last opened, else mint a fresh handle), which on that page means the conversation the
+// person clicked is never asked for. The failure is the one the comment above
+// THREAD_KEY_PREFIX describes, arriving from the other direction.
+export interface WorkspacePin {
+  /** The conversation to open. When set, localStorage is neither read nor written: an
+   *  adopted handle would overwrite the host's conversation id with a fresh one. "New chat"
+   *  still works — it mints a fleet handle that dies with this mount, because remembering it
+   *  would point the host's next visit at a conversation its own URL does not name. */
+  threadId?: string;
+  /** The project to open. Honoured only when the org's own list contains it, so a stale
+   *  host-side id degrades to the ready project instead of failing every read below it. */
+  projectId?: string;
+}
+
+export function useWorkspace(org: Org, userId: string | null, pinned: WorkspacePin = {}) {
+  const pinnedThread = (pinned.threadId ?? '').trim();
+  const pinnedProject = (pinned.projectId ?? '').trim();
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [model, setModel] = useState('');
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [threadId, setThreadId] = useState(newThreadId);
+  const [threadId, setThreadId] = useState(() => pinnedThread || newThreadId());
   const [threadDescription, setThreadDescription] = useState('');
   const [runBegun, setRunBegun] = useState(false);
   const adopted = useRef(new Set<string>());
@@ -82,11 +102,14 @@ export function useWorkspace(org: Org, userId: string | null) {
       .listProjects(org.id)
       .then(({ projects }) => {
         setProjects(projects);
-        const ready = projects.find((p) => p.agent_name);
+        // A pinned project wins over the ready one only when the org actually has it: the
+        // platform's project ids are its own namespace, so an unmatched pin is treated as no pin.
+        const wanted = pinnedProject ? projects.find((p) => p.id === pinnedProject) : undefined;
+        const ready = wanted ?? projects.find((p) => p.agent_name);
         setProjectId(ready?.id ?? projects[0]?.id ?? '');
       })
       .catch((err) => setError(String(err)));
-  }, [org.id]);
+  }, [org.id, pinnedProject]);
 
   const refreshSessions = useCallback(() => {
     if (!projectId) return;
@@ -120,6 +143,10 @@ export function useWorkspace(org: Org, userId: string | null) {
   // the first effect run (or an org whose fetch order shifts) still adopts before it ever writes.
   useEffect(() => {
     if (!projectId) return;
+    // Pinned: the host named this conversation, so this browser's memory of the last one is
+    // not just unhelpful, it is wrong — adopting it would answer a different thread than the
+    // page's URL, and writing it would leave the pinned handle unremembered for the next visit.
+    if (pinnedThread) return;
     const key = `${userId ?? 'anon'}:${org.id}:${projectId}`;
     if (!adopted.current.has(key)) {
       adopted.current.add(key);
@@ -131,7 +158,7 @@ export function useWorkspace(org: Org, userId: string | null) {
       }
     }
     writeThread(userId, org.id, projectId, { threadId, description: threadDescription });
-  }, [userId, org.id, projectId, threadId, threadDescription]);
+  }, [userId, org.id, projectId, threadId, threadDescription, pinnedThread]);
 
   function newChat() {
     setForkSeed(undefined);
@@ -189,7 +216,12 @@ export function useWorkspace(org: Org, userId: string | null) {
   // A conversation has begun either because a run started in this page or because a session row
   // carries its handle — the second witness is the one a reopened conversation has, and the one
   // the transcript read waits for.
-  const started = runBegun || Boolean(active);
+  //
+  // A pinned handle is the third witness, and the only one available on a host that keys its own
+  // conversations: the URL already says this thread exists, and waiting for a session row that a
+  // pre-swap conversation never gets is how the pane would show a composer with no history instead
+  // of saying "no journalled turns" (FleetChat's seed effect gates on `started`).
+  const started = runBegun || Boolean(active) || Boolean(pinnedThread);
   const ready = Boolean(project?.agent_name) && org.status === 'active';
 
   const readyState: WorkspaceReady = ready

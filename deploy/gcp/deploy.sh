@@ -379,11 +379,21 @@ FLEET_BFF_URL=""
 # stage public/fleet (only the Firebase deploy-spa job publishes /fleet/), so the value stays
 # empty here — the line is kept so every deploy path emits the same config.js.
 FLEET_LANGFUSE_UI_URL="${FLEET_LANGFUSE_UI_URL:-}"
+# Publishes window.__FLEET_AGENT_CHAT__, which hands the Agent view's conversation pane to the fleet
+# app (public/js/views/agent.js). Empty is off: the omnibox transcript and composer stay, because the
+# fleet chat runs the organisation's project agent and the omnibox runs the platform's own turn.
+# This path also never stages public/fleet-embed, so an on here would only ever show the fallback.
+FLEET_AGENT_CHAT="${FLEET_AGENT_CHAT:-}"
+if [ -n "$FLEET_AGENT_CHAT" ] && [ "$FLEET_AGENT_CHAT" != "true" ]; then
+  echo "FLEET_AGENT_CHAT must be empty or true; it is published as window.__FLEET_AGENT_CHAT__." >&2
+  exit 1
+fi
 printf '%s\n' \
   "window.__API_BASE__='$GATEWAY_URL';" \
   "window.__GA_MEASUREMENT_ID__='$GOOGLE_ANALYTICS_MEASUREMENT_ID';" \
   "window.__FLEET_BFF__='$FLEET_BFF_URL';" \
   "window.__FLEET_LANGFUSE_UI__='$FLEET_LANGFUSE_UI_URL';" \
+  "window.__FLEET_AGENT_CHAT__='$FLEET_AGENT_CHAT';" \
   "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();" \
   > "$REPO_ROOT/public/config.js"
 gsutil -m rsync -r -d "$REPO_ROOT/public" "gs://${SPA_BUCKET}"
