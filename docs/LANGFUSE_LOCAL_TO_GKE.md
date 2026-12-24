@@ -320,11 +320,12 @@ what is absent:
   it was built with; rotating one later is a console operation this sequence has no step for.
 
 ```bash
-rekey() {                                  # $1 = secret name; $2 = the prefix Langfuse requires
+rekey() {                                  # $1 = secret name; $2 = the key prefix Langfuse requires
   local S="$1" OLD
   OLD=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2)
-  [ "$(printf '%s\n' "$OLD" | wc -l | tr -d ' ')" = 1 ] \
-    || { echo "$S has more than one enabled version; disable the extras first — the mirror reads latest" >&2; return 1; }
+  if [ "$(printf '%s\n' "$OLD" | grep -c .)" != 1 ]; then
+    echo "$S needs exactly one enabled version before it moves; the mirror reads latest" >&2; return 1
+  fi
   printf '%s%s' "$2" "$(openssl rand -hex 16)" | gcloud secrets versions add "$S" --data-file=- --project "$PROJECT"
   gcloud secrets versions disable "$OLD" --secret="$S" --project "$PROJECT"
   echo "$S: $OLD disabled, $(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2) live. Values not printed."
@@ -333,9 +334,10 @@ rekey langfuse-public-key  pk-lf-
 rekey langfuse-secret-key  sk-lf-
 ```
 
-The generated half never reaches an argv or a scrollback: `openssl` writes to stdin through `printf`, and
-`--data-file=-` reads from there. `pk-lf-` / `sk-lf-` are the prefixes the product requires, not a house
-style, and the value must carry no trailing newline — hence `printf`, not `echo`. **Disable, never delete**:
+The generated half stays inside the shell: `$(openssl …)` is a substitution, `printf` is a builtin so no
+`exec` ever carries the value in an argv, and the pipe hands it to `--data-file=-`. `pk-lf-` / `sk-lf-` are
+the prefixes the product requires, not a house style, and the value must end with no newline — hence
+`printf '%s%s'`, never `echo`. **Disable, never delete**:
 the disabled version is step 9's rollback, and a deleted one is a hosted project you cannot reopen. If
 `versions add` reports the secret does not exist, the root stack has never seeded it — both ids are in
 `deploy/gcp/terraform/variables.tf:1068`'s `extra_secret_ids` default, so merge-to-main creates them.
@@ -360,7 +362,8 @@ gcloud secrets versions access latest --secret=langfuse-admin-password --project
 **3. Nothing left to do in a console.** That apply is the step that used to need a browser, and it
 does not: the same headless block provisions the org and the project from `var.langfuse_init_org_id` /
 `var.langfuse_init_project_id` (both `fleet`) and installs the pair minted in step 2, which is the
-mechanism fleet-local has always used for the same reason (§1's `Headless init` row). The console is for *looking*:
+mechanism fleet-local has always used for the same reason (§1's `Headless init` row). So the console is
+for *looking*, not for provisioning:
 
 ```bash
 kubectl -n langfuse port-forward svc/langfuse-web 3000:3000
@@ -375,6 +378,7 @@ workaround. That report is against v4 and this install is pinned to `3.224.1` (�
 No project id needs to move either: `LANGFUSE_PROJECT_ID` stays empty, so Analytics resolves the project
 from the pair it was handed (`packages/shared/src/agent/analytics.js:451` — `GET /api/public/projects`).
 That is what makes step 4 sufficient instead of a fifth edit.
+
 **4. Redeploy everything that reads the pair, before any address moves.** The pair is *copied* at apply
 time — into `litellm-langfuse-keys` and `langfuse-stores` by the mirror steps, and into
 `terraform-fleet`'s `-var=langfuse_public_key`. Step 2 moved the container; what each consumer holds is a
