@@ -1,7 +1,7 @@
 import { config } from '../../config.ts';
 import { litellm } from '../../clients/litellm.ts';
 import { applyManifest, getJson, patchSecret } from '../../clients/k8s.ts';
-import { byokKeyGrants, keyAlias, litellmSecretKey, litellmHarnessKey } from '../names.ts';
+import { byokKeyGrants, keyAlias, litellmMcpGrant, litellmSecretKey, litellmHarnessKey } from '../names.ts';
 import { tenantNaming } from '../../tenant-naming.ts';
 import { litellmKeyedRuntimes } from '@fleet-local/shared';
 import type { StepExecutor } from '../machine.ts';
@@ -33,6 +33,21 @@ export interface HarnessKeysInput {
   runtimes: readonly string[];
   budget: { max_budget: number; budget_duration: string };
   models: string[];
+  /**
+   * The gateway MCP grant per runtime (ARC-74 D), from names.ts
+   * `litellmMcpGrant(catalog, runtime, ctx.config?.pluginIds)` — narrowed by the plugin selection as well as
+   * by the rows, so a declined server is unreachable through the key and not only absent from the
+   * render. A runtime absent from the record — or a record absent entirely — mints exactly the key it
+   * minted before this field existed, which is what makes this mergeable before any tenant opts in.
+   *
+   * It is per RUNTIME because that is the granularity keys exist at, while the opt-in is per agent:
+   * two claude rows in one catalog share `key-claude`, so the grant is their union. That is not a
+   * wider capability than the agents have — the grant decides what the proxy will enumerate for that
+   * key, and an agent can only call tools of the servers its own AgentTemplate binds. Narrowing
+   * further would mean one key per agent, i.e. a new Secret-key family and every harness env that
+   * reads it.
+   */
+  mcpGrants?: Record<string, readonly string[]>;
   existingData?: Record<string, string>;
   secretExists: boolean;
 }
@@ -55,6 +70,7 @@ export async function ensureHarnessKeys(input: HarnessKeysInput): Promise<Harnes
     const keyName = litellmHarnessKey(runtime);
     secretKeys[runtime] = keyName;
     if (input.existingData?.[keyName]) continue;
+    const servers = input.mcpGrants?.[runtime] ?? [];
     const generated = await litellm.generateKey({
       key_alias: keyAlias(input.orgId, input.projectId, runtime),
       team_id: input.projectId,
@@ -62,6 +78,11 @@ export async function ensureHarnessKeys(input: HarnessKeysInput): Promise<Harnes
       max_budget: input.budget.max_budget,
       budget_duration: input.budget.budget_duration,
       metadata: { fleet_org: input.orgId, fleet_project: input.projectId, fleet_harness: runtime },
+      // Omitted entirely when the runtime has no opted-in row, so the mint body is byte-identical to
+      // the one this step sent before the gateway fronted MCP.
+      ...(servers.length > 0
+        ? { object_permission: { mcp_servers: [...servers], mcp_tool_search_enabled: true } }
+        : {}),
     });
     // A mint that returns no key, or a Secret whose data key later renders into a
     // secretRef, would break the agent at boot instead of at billing time — so both
@@ -122,6 +143,9 @@ export const keyStep: StepExecutor = async (ctx) => {
   // $TOKENKEY check, hand-written values). No fleet_harness metadata — it belongs to
   // no single runtime.
   if (!data[litellmSecretKey]) {
+    // No runtime to scope the MCP grant by, so this key gets the catalog's whole set — the same
+    // reasoning as its unscoped `fleet_harness`-less metadata above.
+    const servers = litellmMcpGrant(config.modelCatalog, undefined, ctx.config?.pluginIds);
     const generated = await litellm.generateKey({
       key_alias: keyAlias(ctx.orgId, projectId),
       team_id: projectId,
@@ -132,6 +156,7 @@ export const keyStep: StepExecutor = async (ctx) => {
       max_budget: config.defaultProjectBudgetCredits,
       budget_duration: config.budgetDuration,
       metadata: { fleet_org: ctx.orgId, fleet_project: projectId },
+      ...(servers.length > 0 ? { object_permission: { mcp_servers: [...servers], mcp_tool_search_enabled: true } } : {}),
     });
     data[litellmSecretKey] = Buffer.from(generated.key).toString('base64');
     // Create only when absent: applyManifest over an existing Secret drops every
@@ -161,6 +186,9 @@ export const keyStep: StepExecutor = async (ctx) => {
     // per-runtime key without `<orgToken>/openrouter/*` cannot reach the deployment holding the
     // org's key — onboarding would mint an agent that fails its first turn as a model error.
     models: byokKeyGrants(ctx.orgId, config.modelCatalog),
+    // Per-agent opt-in, projected onto the runtime each key belongs to (see HarnessKeysInput.mcpGrants
+    // for why the union is the honest granularity here).
+    mcpGrants: Object.fromEntries(runtimes.map((runtime) => [runtime, litellmMcpGrant(config.modelCatalog, runtime, ctx.config?.pluginIds)])),
     existingData: data,
     secretExists: true, // the branch above guarantees it
   });

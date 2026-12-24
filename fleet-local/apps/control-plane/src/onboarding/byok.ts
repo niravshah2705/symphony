@@ -33,7 +33,13 @@
 // clear every sibling row of the prefix, and the router reload takes tens of seconds — so
 // `unwireOpenRouter` re-lists instead of trusting a 400, and a re-run of any step here is free.
 import { config } from '../config.ts';
-import { litellm, type ByokDeployment } from '../clients/litellm.ts';
+import {
+  CACHE_CONTROL_INJECTION_POINTS,
+  cacheInjectionPointsSignature,
+  isCacheableUpstream,
+  litellm,
+  type ByokDeployment,
+} from '../clients/litellm.ts';
 import { openrouter, type KeyProvenance } from '../clients/openrouter.ts';
 import { secretValue } from '../clients/k8s.ts';
 import { helmGetValues, helmUpgradeInstall } from '../clients/k8s.ts';
@@ -169,6 +175,168 @@ export async function byokStatus(input: {
 }
 
 /**
+ * The one staleness test, shared by the write path and by what `--status` reports.
+ *
+ * This has to be ONE predicate: a status mode that counts rows on a looser rule than the reconcile
+ * replaces would tell an operator "nothing to do" about rows the next write pass deletes, and the
+ * whole value of a read-only mode is that its numbers predict the write.
+ *
+ * `model` is compared only when the proxy reports it: an absent field is not a disagreement, and
+ * treating it as one would delete and re-mint every row on each re-run — tens of seconds a pass.
+ *
+ * The breakpoints are compared unconditionally, and that asymmetry is deliberate. `model` is
+ * informational here, so refusing to infer from a missing field is the cheap safety; a missing
+ * `cache_control_injection_points` IS the state the caching workstream has to repair — every row
+ * minted before it landed lacks the field, so treating absence as agreement would make the backfill
+ * a permanent no-op that reports success. The cost of the opposite reading is bounded and one-time:
+ * if a future proxy stopped echoing the field, each org's anthropic-shaped rows would be re-minted
+ * once per pass, and t39's counts would show rows never converging rather than silently stale ones.
+ */
+function byokRowIsStale(input: { credential: string; want: ReadonlyMap<string, string> }, row: ByokDeployment): boolean {
+  const wanted = input.want.get(row.name);
+  return (
+    !input.want.has(row.name) ||
+    row.credential !== input.credential ||
+    (row.model !== undefined && wanted !== row.model) ||
+    cacheInjectionPointsSignature(isCacheableUpstream(wanted) ? CACHE_CONTROL_INJECTION_POINTS : null) !==
+      cacheInjectionPointsSignature(row.injectionPoints)
+  );
+}
+
+/**
+ * Make the deployment rows under `dir` match `models`, against the credential `credential`.
+ *
+ * Extracted from `ensureOpenRouterCredential` because prompt caching needs this half on its own:
+ * repairing a fleet's rows must NOT go near the credential, whose value this app cannot read back
+ * (the proxy masks it) and which `ensureOpenRouterCredential` would therefore re-mint — overwriting
+ * a tenant's own pasted key with a freshly minted workspace one. That is the whole reason this
+ * function takes a credential NAME and never a value.
+ *
+ * Reconciliation, not creation: rows that already match are left alone, so a re-run after a partial
+ * failure costs only the models actually missing. Rows naming another credential, a model no longer
+ * in the catalog, or a stale breakpoint list are deleted — and because a single `/model/delete` has
+ * been observed to clear the whole prefix family, the listing is taken again before anything is
+ * created rather than assumed.
+ */
+async function reconcileByokDeployments(input: {
+  orgId: string;
+  credential: string;
+  dir: string;
+  models: readonly string[];
+}): Promise<{ rows: string[]; replaced: string[]; created: string[] }> {
+  const want = new Map(input.models.map((model) => [byokModelName(input.orgId, model), model]));
+  const stale = (await litellm.byokDeployments(input.dir)).filter((row) => byokRowIsStale({ credential: input.credential, want }, row));
+  for (const row of stale) {
+    if (row.id === undefined) throw new Error(`deployment "${row.name}" carries no model_info.id, so it cannot be replaced`);
+    await litellm.deleteModel(row.id);
+  }
+  // Re-list rather than subtract: the delete above may have taken its siblings with it.
+  const held = new Set((await litellm.byokDeployments(input.dir)).map((row) => row.name));
+  const created: string[] = [];
+  for (const [name, model] of want) {
+    if (held.has(name)) continue;
+    await litellm.newByokDeployment(name, model, input.credential);
+    created.push(name);
+  }
+  return { rows: [...held, ...created].sort(), replaced: stale.map((r) => r.name), created };
+}
+
+/** The models a repair pass has to hold: the org's own catalog slice, exactly as wiring derives it.
+ *  A backfill script is handed `orgs.agent_ids` from the DB rather than a model list, because the
+ *  restriction is org data and a shell that re-spells the catalog would drift from it silently. */
+function byokModelsFor(orgCatalog: readonly ModelCatalogEntry[], agentIds: readonly string[]): string[] {
+  return byokPrefixedModels(selectCatalog(orgCatalog, agentIds));
+}
+
+/**
+ * Repair an already-wired org's deployment rows so they carry the cache breakpoints, touching no
+ * credential and no release.
+ *
+ * This is the migration for rows minted before prompt caching existed. It refuses an org that is not
+ * wired — creating rows for a credential this function must not write is exactly the half-step that
+ * would leave a tenant with deployments naming a credential that does not exist, which is a route
+ * every call fails on and nothing but a delete can repoint.
+ */
+export async function refreshByokPromptCache(input: {
+  orgId: string;
+  /** orgs.agent_ids — ignored when `models` is supplied. */
+  agentIds?: readonly string[];
+  models?: readonly string[];
+}): Promise<{ outcome: 'refreshed' | 'not-wired' | 'no-models'; detail: string; dir: string; rows: string[]; replaced: string[] }> {
+  const credential = byokCredentialName(input.orgId);
+  const dir = byokModelDir(input.orgId);
+  const models = input.models ?? byokModelsFor(config.modelCatalog, input.agentIds ?? []);
+  // An empty list is not "this org wants no rows" — it is the shape a missing catalog argument
+  // takes, and running it through the reconciler would retire every row the org has. Wiring derives
+  // its list from the org's own catalog; a repair pass refuses until it is handed one.
+  if (models.length === 0) {
+    return { outcome: 'no-models', detail: 'no catalog model dials a prefixed row for this org, so nothing was touched', dir, rows: [], replaced: [] };
+  }
+  const status = await byokStatus({ orgId: input.orgId });
+  if (!status.wired) return { outcome: 'not-wired', detail: status.detail, dir, rows: [], replaced: [] };
+  const out = await reconcileByokDeployments({ orgId: input.orgId, credential, dir, models });
+  return {
+    outcome: 'refreshed',
+    detail: out.replaced.length
+      ? `${out.replaced.length} row(s) re-minted with the breakpoints`
+      : 'every row already carries the breakpoints it should — nothing written',
+    dir,
+    rows: out.rows,
+    replaced: out.replaced,
+  };
+}
+
+/**
+ * What the reconciler would do, without doing it: counts taken through the same staleness predicate
+ * the write path uses, so a pass that reports `needs_repair: 0` genuinely has nothing to replace.
+ *
+ * `rows_with_breakpoints` and `cacheable_rows` are reported separately because they answer different
+ * questions. The first is the state of the store; the second is the state the feature CAN reach —
+ * a fleet of `:free` nemotron rows is correctly breakpoint-free and a backfill that changes nothing
+ * there is the right answer, not a failure. Only the difference between the two is work.
+ */
+export interface ByokCacheStatus {
+  dir: string;
+  wired: boolean;
+  rows: number;
+  rowsWithBreakpoints: number;
+  cacheableRows: number;
+  needsRepair: number;
+  detail: string;
+}
+
+export async function promptCacheStatus(input: { orgId: string; agentIds?: readonly string[]; models?: readonly string[] }): Promise<ByokCacheStatus> {
+  const dir = byokModelDir(input.orgId);
+  const credential = byokCredentialName(input.orgId);
+  const status = await byokStatus({ orgId: input.orgId });
+  const models = input.models ?? byokModelsFor(config.modelCatalog, input.agentIds ?? []);
+  const want = new Map(models.map((model) => [byokModelName(input.orgId, model), model]));
+  const rows = await litellm.byokDeployments(dir).catch(() => [] as ByokDeployment[]);
+  const withBreakpoints = rows.filter((row) => Array.isArray(row.injectionPoints) && row.injectionPoints.length > 0).length;
+  // The stored upstream is a fine fallback for a row this pass was not asked about: what matters is
+  // whether the model the row dials is one the provider caches, and the row already says that.
+  const cacheableRows = rows.filter((row) => isCacheableUpstream(want.get(row.name) ?? row.model)).length;
+  // Mirror the write path's refusal, or this number says "every row is wrong" about a pass that
+  // would do nothing at all. An empty list means the catalog was not supplied to this process.
+  const needsRepair = models.length === 0 ? 0 : rows.filter((row) => byokRowIsStale({ credential, want }, row)).length;
+  return {
+    dir,
+    wired: status.wired,
+    rows: rows.length,
+    rowsWithBreakpoints: withBreakpoints,
+    cacheableRows,
+    needsRepair,
+    detail: !status.wired
+      ? `not wired: ${status.detail}`
+      : models.length === 0
+        ? `no catalog model dials a prefixed row for this org, and no rows under "${dir}" can be judged without one`
+        : rows.length === 0
+          ? `no rows under "${dir}"`
+          : `${needsRepair} of ${rows.length} row(s) would be replaced`,
+  };
+}
+
+/**
  * Put the org's key in the proxy's credential store and make every prefixed name its release
  * dials resolve to it.
  *
@@ -176,11 +344,8 @@ export async function byokStatus(input: {
  * credential reference is a deployment every call fails on, and the proxy offers no way to
  * repoint a deployment's credential other than deleting and re-adding it.
  *
- * Reconciliation, not creation: rows this org already has and still wants are left alone, so a
- * re-run after a partial failure costs the models that are actually missing. Rows naming another
- * credential, or naming a model no longer in the catalog, are deleted — and because a single
- * `/model/delete` has been observed to clear the whole prefix family, the listing is taken again
- * before anything is created rather than assumed.
+ * The rows themselves are `reconcileByokDeployments` — the same half `refreshByokPromptCache` runs
+ * on its own when only the deployment shape has moved.
  *
  * `pastedKey` wins when supplied — the owner's own account pays and the platform never holds the
  * secret. Otherwise one workspace per org gets one scoped inference key, and the plaintext that
@@ -217,28 +382,8 @@ export async function ensureOpenRouterCredential(input: {
   await litellm.credentialPut(credential, value, info);
   value = '';
 
-  const want = new Map(input.models.map((model) => [byokModelName(input.orgId, model), model]));
-  // `model` is compared only when the proxy reports it: an absent field is not a disagreement, and
-  // treating it as one would delete and re-mint every row on each re-run — tens of seconds a pass.
-  const stale = (await litellm.byokDeployments(dir)).filter(
-    (row) =>
-      !want.has(row.name) ||
-      row.credential !== credential ||
-      (row.model !== undefined && want.get(row.name) !== row.model),
-  );
-  for (const row of stale) {
-    if (row.id === undefined) throw new Error(`deployment "${row.name}" carries no model_info.id, so it cannot be replaced`);
-    await litellm.deleteModel(row.id);
-  }
-  // Re-list rather than subtract: the delete above may have taken its siblings with it.
-  const held = new Set((await litellm.byokDeployments(dir)).map((row) => row.name));
-  const created: string[] = [];
-  for (const [name, model] of want) {
-    if (held.has(name)) continue;
-    await litellm.newByokDeployment(name, model, credential);
-    created.push(name);
-  }
-  return { credential, dir, source, rows: [...held, ...created].sort() };
+  const out = await reconcileByokDeployments({ orgId: input.orgId, credential, dir, models: input.models });
+  return { credential, dir, source, rows: out.rows };
 }
 
 /**

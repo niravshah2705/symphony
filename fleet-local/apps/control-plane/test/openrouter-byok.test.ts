@@ -14,6 +14,12 @@ import {
   type ModelCatalogEntry,
 } from '@fleet-local/shared';
 import { config } from '../src/config.ts';
+import {
+  CACHE_CONTROL_INJECTION_POINTS,
+  cacheInjectionPointsSignature,
+  isCacheableUpstream,
+  litellm,
+} from '../src/clients/litellm.ts';
 import { buildTenantValues, byokPrefixedModels, type ByoRuntimeSpec, type TenantValuesConfig } from '../src/onboarding/tenant-values.ts';
 import { resolveNaming } from '../src/onboarding/names.ts';
 import {
@@ -22,6 +28,8 @@ import {
   grantOpenRouterPrefix,
   hasManagementKey,
   mergeByokModels,
+  promptCacheStatus,
+  refreshByokPromptCache,
   unwireOpenRouter,
   wireOpenRouter,
   type ByokSettings,
@@ -78,9 +86,13 @@ const baseCfg = {
 // (must not be prefixed).
 const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
 const LLAMA = 'openrouter/meta-llama/llama-4/x';
+// The paid leg, and the reason prompt caching exists: `claude` is one of the five families
+// OpenRouter's transform keeps a message-level `cache_control` marker for, and nemotron/llama are not.
+const CLAUDE_OR = 'openrouter/anthropic/claude-sonnet-4.6';
 // The name an agent dials and the row it must resolve to: the token over the bare alias.
 const NEMOTRON_ROW = `${TOKEN}/${NEMOTRON}`;
 const LLAMA_ROW = `${TOKEN}/${LLAMA}`;
+const CLAUDE_ROW = `${TOKEN}/${CLAUDE_OR}`;
 const catalog: ModelCatalogEntry[] = [
   ...DEFAULT_MODEL_CATALOG,
   { ...QODER_CATALOG_ENTRY },
@@ -88,6 +100,7 @@ const catalog: ModelCatalogEntry[] = [
   { ...OPENCODE_CATALOG_ENTRY },
   { id: 'opencode-llama', label: 'Llama (OpenCode runtime)', model: LLAMA, runtime: 'opencode' },
   { id: 'plain-opencode', label: 'GPT-4o (OpenCode runtime)', model: 'gpt-4o', runtime: 'opencode' },
+  { id: 'claude-or', label: 'Claude Sonnet 4.6 (OpenRouter)', model: CLAUDE_OR },
 ];
 
 const naming = resolveNaming({ orgId: ORG, orgSlug: ORG, sharedNamespace: 'tenant-common' });
@@ -113,7 +126,9 @@ const installed = (): Record<string, unknown> =>
 
 interface World {
   credentials: Map<string, { info: Record<string, unknown>; value: string }>;
-  deployments: Map<string, { id: string; model: string; credential: string }>;
+  /** `injectionPoints` is absent exactly when the proxy has no such field on the row, which is the
+   *  state every pre-caching row is in and the state the reconciliation pass has to repair. */
+  deployments: Map<string, { id: string; model: string; credential: string; injectionPoints?: unknown }>;
   /** Models are stored but /model/info does not list them: the shape of a proxy that never
    *  reloaded its router, which is what `store_model_in_db` is there to prevent. */
   deploymentsInvisible?: boolean;
@@ -245,12 +260,20 @@ function route(world: World, call: Call): Reply {
       data: [...world.deployments.entries()].map(([model_name, d]) => ({
         model_name,
         model_info: { id: d.id },
-        litellm_params: { model: d.model, litellm_credential_name: d.credential },
+        litellm_params: {
+          model: d.model,
+          litellm_credential_name: d.credential,
+          // Absent, not null: the pre-caching rows this reconciliation has to notice look exactly like
+          // a field the proxy never returns, and the client must not read that as agreement.
+          ...(d.injectionPoints === undefined ? {} : { cache_control_injection_points: d.injectionPoints }),
+        },
       })),
     });
   }
   if (u.pathname === '/model/new' && call.method === 'POST') {
-    const params = body.litellm_params as { model?: string; litellm_credential_name?: string } | undefined;
+    const params = body.litellm_params as
+      | { model?: string; litellm_credential_name?: string; cache_control_injection_points?: unknown }
+      | undefined;
     const name = String(body.model_name);
     // The live 1.108.14 behaviour this client is written around: a `*` in `model_name` is EXPANDED
     // into one row per catalogued upstream model with the provider segment dropped, so the name the
@@ -266,10 +289,25 @@ function route(world: World, call: Call): Reply {
     // The order the code is required to keep: a row naming a credential the store does not have is
     // a route every call fails on, and nothing but a delete can repoint it.
     if (!world.credentials.has(params.litellm_credential_name)) return reply(400, { error: 'unknown credential' });
+    // Reproduces the one coercion arc74-probe.py gate A4 caught on the real 1.108.14: a JSON null
+    // inside a point comes back stored as the STRING "None". Writing `index: null` would therefore
+    // move that point out of the hook's `index is None` branch, so the client omits the key instead —
+    // and a regression to the null spelling fails here rather than shipping an inert breakpoint.
+    const raw = (body.litellm_params as { cache_control_injection_points?: unknown }).cache_control_injection_points;
+    const injectionPoints = Array.isArray(raw)
+      ? raw.map((point) =>
+          point && typeof point === 'object'
+            ? Object.fromEntries(
+                Object.entries(point as Record<string, unknown>).map(([k, v]) => [k, v === null ? 'None' : v]),
+              )
+            : point,
+        )
+      : undefined;
     world.deployments.set(name, {
       id: `dep-${world.nextId++}`,
       model: params.model,
       credential: params.litellm_credential_name,
+      ...(injectionPoints === undefined ? {} : { injectionPoints }),
     });
     return reply(200, { added: true });
   }
@@ -902,4 +940,244 @@ test('teardown of an org that was never wired removes nothing and reports nothin
   const out = await unwireOpenRouter(ORG);
   assert.deepEqual(out.removed, []);
   assert.deepEqual(out.notes, []);
+});
+
+// --- prompt caching on the deployment rows (workstream A) ---
+//
+// What these hold is the shape arc74-probe.py proved on the live 1.108.14 pod, not what the LiteLLM
+// docs describe: the tutorial's `enable_anthropic_prompt_caching` cannot fire on an
+// `openrouter/...` leg (gate A1 shows the provider gate refusing it), so the breakpoints have to be
+// written per deployment by THIS client, and a row that never got them is invisible to nobody — the
+// read-back and the staleness comparison are what turn "configured in YAML" into "configured for this
+// org's traffic".
+
+test('isCacheableUpstream mirrors OpenRouter’s five cache_control families', () => {
+  for (const model of [CLAUDE_OR, 'openrouter/z-ai/glm-5.3:free', 'openrouter/google/gemini-3-pro', 'anthropic/claude-sonnet-4.6', 'minimax-x']) {
+    assert.equal(isCacheableUpstream(model), true, model);
+  }
+  // The rows this fleet actually serves that must stay byte-identical to before the feature existed.
+  for (const model of [NEMOTRON, LLAMA, 'mock-gpt', 'laya-decision', 'gpt-4o', undefined, '']) {
+    assert.equal(isCacheableUpstream(model), false, String(model));
+  }
+});
+
+test('the breakpoints are the hook’s own defaults, with index omitted rather than nulled', () => {
+  assert.deepEqual(CACHE_CONTROL_INJECTION_POINTS, [
+    { location: 'message', role: 'system', control: { type: 'ephemeral' } },
+    { location: 'message', index: -1, control: { type: 'ephemeral' } },
+  ]);
+  // 'None' is what the proxy stores for a JSON null, and the hook partitions points on
+  // `index is None` — so the key's ABSENCE on the first point is load-bearing, not tidiness.
+  assert.equal('index' in CACHE_CONTROL_INJECTION_POINTS[0], false);
+  assert.equal(CACHE_CONTROL_INJECTION_POINTS[1].index, -1);
+});
+
+test('a cacheable upstream’s row carries the breakpoints and a non-cacheable one sends the old body', async (t) => {
+  const world = newWorld();
+  const calls = stubNetwork(t, world);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [CLAUDE_OR, NEMOTRON], pastedKey: PASTED });
+
+  const bodies = calls
+    .filter((c) => c.url.endsWith('/model/new'))
+    .map((c) => JSON.parse(c.body) as { model_name: string; litellm_params: Record<string, unknown> });
+  const claude = bodies.find((b) => b.model_name === CLAUDE_ROW);
+  const nemotron = bodies.find((b) => b.model_name === NEMOTRON_ROW);
+  assert.ok(claude && nemotron);
+  assert.deepEqual(claude.litellm_params.cache_control_injection_points, CACHE_CONTROL_INJECTION_POINTS);
+  // Not `[]`, not `undefined` — the KEY is absent, which is what makes an unrelated org's row
+  // byte-identical to the pre-feature request.
+  assert.equal('cache_control_injection_points' in nemotron.litellm_params, false);
+  assert.deepEqual(Object.keys(nemotron.litellm_params).sort(), ['litellm_credential_name', 'model']);
+});
+
+test('byokDeployments reads the breakpoints back, which is what makes staleness visible', async (t) => {
+  const world = newWorld();
+  stubNetwork(t, world);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [CLAUDE_OR], pastedKey: PASTED });
+  const rows = await litellm.byokDeployments(byokModelDir(ORG));
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].injectionPoints, CACHE_CONTROL_INJECTION_POINTS);
+  assert.equal(cacheInjectionPointsSignature(rows[0].injectionPoints), cacheInjectionPointsSignature(CACHE_CONTROL_INJECTION_POINTS));
+});
+
+// The backfill's whole mechanism, stated as a property: the first pass after this ships repairs the
+// rows that predate it, and the pass after that creates nothing. Without the read-back comparison
+// above, pass one would report success and change nothing — the failure mode the plan calls out.
+test('rows minted before prompt caching are re-created once, then the pass is idempotent', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([
+      [CLAUDE_ROW, { id: 'dep-old-1', model: CLAUDE_OR, credential: `byok-${TOKEN}` }],
+      [NEMOTRON_ROW, { id: 'dep-old-2', model: NEMOTRON, credential: `byok-${TOKEN}` }],
+    ]),
+  });
+  const calls = stubNetwork(t, world);
+
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [CLAUDE_OR, NEMOTRON], pastedKey: PASTED });
+  // Only the cacheable row is stale: the nemotron row already matches "no breakpoints", so a pass
+  // does not churn rows that need nothing.
+  const deletes = calls.filter((c) => c.url.endsWith('/model/delete'));
+  assert.equal(deletes.length, 1, 'exactly the pre-caching claude row is retired');
+  assert.deepEqual(deletes[0] && JSON.parse(deletes[0].body), { id: 'dep-old-1' });
+  assert.equal(world.deployments.get(NEMOTRON_ROW)?.id, 'dep-old-2', 'an uncacheable row is left alone');
+  assert.deepEqual(world.deployments.get(CLAUDE_ROW)?.injectionPoints, CACHE_CONTROL_INJECTION_POINTS);
+
+  const before = calls.length;
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [CLAUDE_OR, NEMOTRON], pastedKey: PASTED });
+  const second = calls.slice(before).filter((c) => /\/model\/(new|delete)/.test(c.url));
+  assert.deepEqual(second.map((c) => c.url), [], 'a converged org writes nothing on the next pass');
+});
+
+// A row whose stored points drifted (hand-edited, or written by an earlier spelling) is stale too:
+// agreement is decided by the canonical signature, not by the field merely existing.
+test('a row with the wrong breakpoints is repaired, and one with a null index is not good enough', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([
+      [
+        CLAUDE_ROW,
+        {
+          id: 'dep-null',
+          model: CLAUDE_OR,
+          credential: `byok-${TOKEN}`,
+          // Exactly what the proxy stores for `index: null` — present, plausible, and in the wrong
+          // branch of the hook.
+          injectionPoints: [
+            { location: 'message', role: 'system', index: 'None', control: { type: 'ephemeral' } },
+            { location: 'message', index: -1, control: { type: 'ephemeral' } },
+          ],
+        },
+      ],
+    ]),
+  });
+  const calls = stubNetwork(t, world);
+  await ensureOpenRouterCredential({ orgId: ORG, orgName: 'Demo', models: [CLAUDE_OR], pastedKey: PASTED });
+  assert.equal(calls.filter((c) => c.url.endsWith('/model/delete')).length, 1);
+  assert.deepEqual(world.deployments.get(CLAUDE_ROW)?.injectionPoints, CACHE_CONTROL_INJECTION_POINTS);
+  assert.equal((world.deployments.get(CLAUDE_ROW)?.injectionPoints as Record<string, unknown>[])
+    .some((p) => 'index' in p && p.index === 'None'), false);
+});
+
+// --- the backfill (scripts/fixes/t39-litellm-prompt-cache.sh) ---
+//
+// The script runs in the BFF pod against a fleet that is ALREADY wired, so its function must be able
+// to move a deployment row without moving a credential. That is not a convenience: this app cannot
+// read a stored key back (the proxy masks it), so the only way `ensureOpenRouterCredential` could run
+// at all is by re-minting — replacing a tenant's own pasted OpenRouter key with one the platform
+// created and the tenant never asked for. Everything below is that one property, or the two ways it
+// could still go wrong.
+
+// `byokStatus` probes the management Secret, which is a cluster read; faking an absent one keeps a
+// unit run off whatever context the developer has selected, and `mintable` is not what these tests
+// are about. Same reason `hasManagementKey` swallows the failure: the value never leaves that call.
+async function offline<T>(t: TestContext, run: () => Promise<T>): Promise<T> {
+  let out!: T;
+  await withFakeCluster(t, { resources: {} }, async () => {
+    out = await run();
+  });
+  return out;
+}
+
+test('the cache backfill repairs rows and never writes near the credential', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([
+      [CLAUDE_ROW, { id: 'dep-old-1', model: CLAUDE_OR, credential: `byok-${TOKEN}` }],
+      [NEMOTRON_ROW, { id: 'dep-old-2', model: NEMOTRON, credential: `byok-${TOKEN}` }],
+    ]),
+  });
+  const calls = stubNetwork(t, world);
+  const out = await offline(t, () => refreshByokPromptCache({ orgId: ORG, models: [CLAUDE_OR, NEMOTRON] }));
+
+  assert.equal(out.outcome, 'refreshed');
+  assert.deepEqual(out.replaced, [CLAUDE_ROW]);
+  assert.deepEqual(world.deployments.get(CLAUDE_ROW)?.injectionPoints, CACHE_CONTROL_INJECTION_POINTS);
+  assert.equal(world.deployments.get(NEMOTRON_ROW)?.id, 'dep-old-2');
+  // The point of the extraction: no credential WRITE (reads are how `wired` is confirmed) and not one
+  // call to the vendor.
+  assert.deepEqual(calls.filter((c) => c.url.includes('/credentials') && c.method !== 'GET').map((c) => `${c.method} ${c.url}`), []);
+  assert.deepEqual(calls.filter((c) => c.url.startsWith(config.openRouterApiBaseUrl)), []);
+  // The key the tenant pasted is still the one the rows resolve to.
+  assert.equal(world.credentials.get(`byok-${TOKEN}`)?.value, 'x');
+});
+
+// An org that is half-wired — rows naming a credential that is gone — must not gain more rows.
+// Creating deployments for a credential this path refuses to write is exactly the state where every
+// call on that name fails on authentication and nothing but a delete can repoint it.
+test('the backfill refuses an org whose credential is not there, and writes nothing', async (t) => {
+  const world = newWorld({
+    deployments: new Map([[CLAUDE_ROW, { id: 'dep-orphan', model: CLAUDE_OR, credential: `byok-${TOKEN}` }]]),
+  });
+  const calls = stubNetwork(t, world);
+  const out = await offline(t, () => refreshByokPromptCache({ orgId: ORG, models: [CLAUDE_OR] }));
+
+  assert.equal(out.outcome, 'not-wired');
+  assert.match(out.detail, /no credential|credential/i);
+  assert.deepEqual(calls.filter((c) => /\/model\/(new|delete)/.test(c.url)), []);
+  assert.equal(world.deployments.get(CLAUDE_ROW)?.id, 'dep-orphan');
+});
+
+// `models: []` is what a missing catalog argument looks like, and the reconciler reads an empty want
+// list as "every row the org has is unwanted". A repair pass must not be able to retire a fleet's
+// wiring on a caller's typo.
+test('an empty catalog is a refusal, not a request to delete every row the org has', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([[CLAUDE_ROW, { id: 'dep-live', model: CLAUDE_OR, credential: `byok-${TOKEN}` }]]),
+  });
+  const calls = stubNetwork(t, world);
+  const out = await offline(t, () => refreshByokPromptCache({ orgId: ORG, models: [] }));
+
+  assert.equal(out.outcome, 'no-models');
+  assert.deepEqual(calls.filter((c) => /\/model\/(new|delete)/.test(c.url)), []);
+  assert.deepEqual([...world.deployments.keys()], [CLAUDE_ROW]);
+});
+
+// --status has to predict the write, or it is decoration. One predicate serves both, so these numbers
+// are the ones a following pass acts on — including the case where a fleet's rows are all uncacheable
+// and "0 rows repaired" is the correct answer rather than a no-op that looks like a bug.
+test('--status counts through the predicate the write uses, and goes quiet after a pass', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([
+      [CLAUDE_ROW, { id: 'dep-old-1', model: CLAUDE_OR, credential: `byok-${TOKEN}` }],
+      [NEMOTRON_ROW, { id: 'dep-old-2', model: NEMOTRON, credential: `byok-${TOKEN}` }],
+    ]),
+  });
+  stubNetwork(t, world);
+  const models = [CLAUDE_OR, NEMOTRON];
+
+  const before = await offline(t, () => promptCacheStatus({ orgId: ORG, models }));
+  assert.equal(before.wired, true);
+  assert.equal(before.rows, 2);
+  assert.equal(before.rowsWithBreakpoints, 0);
+  assert.equal(before.cacheableRows, 1, 'only the claude row is a model OpenRouter caches');
+  assert.equal(before.needsRepair, 1);
+
+  await offline(t, () => refreshByokPromptCache({ orgId: ORG, models }));
+  const after = await offline(t, () => promptCacheStatus({ orgId: ORG, models }));
+  assert.deepEqual(
+    { rows: after.rows, with: after.rowsWithBreakpoints, cacheable: after.cacheableRows, repair: after.needsRepair },
+    { rows: 2, with: 1, cacheable: 1, repair: 0 },
+    'the counts converge on exactly the cacheable row, and the pass has nothing left to do',
+  );
+});
+
+// A free-tier fleet is the common case on kind, and it must read as "correctly empty" rather than as
+// a feature that failed to land: 0 rows with breakpoints, 0 needing repair.
+test('a catalog with nothing cacheable reports clean, not broken', async (t) => {
+  const world = newWorld({
+    credentials: new Map([[`byok-${TOKEN}`, { info: {}, value: 'x' }]]),
+    deployments: new Map([[NEMOTRON_ROW, { id: 'dep-free', model: NEMOTRON, credential: `byok-${TOKEN}` }]]),
+  });
+  const calls = stubNetwork(t, world);
+  const status = await offline(t, () => promptCacheStatus({ orgId: ORG, models: [NEMOTRON] }));
+  assert.deepEqual({ rows: status.rows, with: status.rowsWithBreakpoints, cacheable: status.cacheableRows, repair: status.needsRepair }, {
+    rows: 1, with: 0, cacheable: 0, repair: 0,
+  });
+
+  const out = await offline(t, () => refreshByokPromptCache({ orgId: ORG, models: [NEMOTRON] }));
+  assert.equal(out.outcome, 'refreshed');
+  assert.deepEqual(out.replaced, []);
+  assert.deepEqual(calls.filter((c) => /\/model\/(new|delete)/.test(c.url)), [], 'a clean org costs the proxy nothing');
 });

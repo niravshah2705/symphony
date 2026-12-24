@@ -21,11 +21,29 @@ proxy_config:
 # fleet-local/docs/TROUBLESHOOTING.md T-25.
 startupProbe:
   failureThreshold: 90
+# maxSurge 0, and only here: the kind node is a single 12 GiB machine sitting at 91% of its
+# memory REQUESTS (10980Mi allocated), and the proxy asks for 1Gi. The chart's default
+# RollingUpdate surges one pod before retiring the old one, so a config change that moves the
+# pod template — any proxy_config edit, since checksum/config hashes the rendered ConfigMap —
+# produces a pod stuck in Pending on `1 Insufficient memory` and a release that dies on
+# --wait's timeout. Measured at 1086Mi free against a 1024Mi request plus overhead.
+#
+# maxUnavailable 1 flips the order: the running pod is taken down, its 1Gi returns to the
+# node, the new one schedules. The cost is a cold-boot gap of roughly the T-25 import time
+# (a minute or two) in which the proxy answers nothing. On GKE that is the wrong trade — the
+# pool has several nodes and the fleet has one shared proxy — so this stays in the local-only
+# file and out of values-base.yaml, which terraform-litellm renders for the cloud release.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+    maxSurge: 0
 envVars:
   # A map, so Helm merges this over the release's existing envVars instead of
-  # replacing it — but the flags MUST be repeated here: step 3 runs
-  # `--reuse-values -f values-patch.yaml` and never re-reads values-base.yaml, so a
-  # flag declared only there never reaches a running release.
+  # replacing it — but the flags MUST be repeated here. This file is the one that
+  # wins every conflict it names (scripts/30-litellm.sh passes it AFTER
+  # values-base.yaml), and a release installed before a flag existed has nothing to
+  # merge against, so a flag declared only in the base can still never reach it.
   # And this map also lands in the litellm-migrations Job pod template, which Kubernetes
   # will not patch: scripts/30-litellm.sh deletes the finished job before upgrading, or the
   # release reports failure while the pods already carry these values (TROUBLESHOOTING T-26).

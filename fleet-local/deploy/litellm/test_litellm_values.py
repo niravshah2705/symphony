@@ -265,10 +265,18 @@ class TestModelList(unittest.TestCase):
         return self.rows(read(BASE))
 
     def test_the_list_lives_in_the_base_only(self):
-        # values-base.yaml is applied by scripts/setup/s03-litellm.sh as the FULL fresh-install
-        # set, and step 3's patch deliberately declares no list, so `--reuse-values` keeps the
-        # release's. Verified against the live release: helm get values litellm reports exactly
-        # base's names at revision 29, after 28 patch upgrades.
+        # values-base.yaml is the full set: scripts/setup/s03-litellm.sh applies it on a fresh
+        # install and scripts/30-litellm.sh applies it first and this patch second, so base owns
+        # the row set and the patch owns the additions. A model_list HERE would replace base's
+        # wholesale on every upgrade — which is how `laya-decision` sat in base for 15 days
+        # without ever reaching the running release.
+        #
+        # The claim this test used to carry ("verified against the live release: helm get values
+        # reports exactly base's names") was checked with the wrong side of the comparison: the
+        # release had 3 rows, base had 4, and both files parsed green because nothing compared
+        # a release to a file. Ask the cluster with
+        #   helm -n litellm get values litellm -o json | jq '.proxy_config.model_list[].model_name'
+        # rather than trusting this test to mean it.
         self.assertTrue(self.base_rows(), "no model_list parsed from values-base.yaml")
         self.assertIsNone(
             re.search(r"^\s+model_list:\s*$", read(PATCH), re.M),
@@ -320,6 +328,258 @@ class TestModelList(unittest.TestCase):
                 if "api_base" in params:
                     self.assertIn("api_key", params,
                                   f"{name} dials an api_base with no api_key")
+
+    # --- ARC-74 A: the prompt-caching pair on the rows that carry an anthropic-shaped leg ----
+    #
+    # The whole feature is one list under `litellm_params`, and it fails quietly in three ways
+    # this class cannot see: the documented global switch is provider-gated off for `openrouter/`
+    # so the YAML looks right while nothing injects; an `index: null` (rather than an absent
+    # `index`) relocates the system breakpoint into the indexed branch and marks nothing; and the
+    # control-plane's own BYOK writer carries a second copy of the pair that can drift from this
+    # one, which would leave the static rows and the runtime rows caching differently.
+    PAIR = [
+        {"location": "message", "role": "system", "control.type": "ephemeral"},
+        {"location": "message", "index": "-1", "control.type": "ephemeral"},
+    ]
+    CACHED_ROWS = ("claude-sonnet-4", "openrouter/*")
+
+    @staticmethod
+    def injection_points(text):
+        """{model_name: [flattened point, ...]} for every injection-points list in model_list.
+
+        Nested keys are flattened to `parent.child` (`control.type`) because that is the only
+        depth this block reaches, and the parser stays as shallow as `rows` above — PyYAML is
+        still not in this toolchain.
+        """
+        out, current, points, item_indent, pending = {}, None, None, None, None
+        for raw in text.splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            row = re.match(r"^\s+- model_name:\s*(\S+)\s*$", raw)
+            if row:
+                current, points, pending = row.group(1), None, None
+                continue
+            header = re.match(r"^\s+cache_control_injection_points:\s*$", raw)
+            if header:
+                points, item_indent, pending = [], indent + 2, None
+                if current:
+                    out[current] = points
+                continue
+            if points is None or current is None:
+                continue
+            if indent < item_indent:  # the list ended: a sibling param or the next row
+                points, pending = None, None
+                continue
+            if indent == item_indent and stripped.startswith("- "):
+                points.append({})
+                stripped, pending = stripped[2:].strip(), None
+            if not stripped or ":" not in stripped:
+                continue
+            key, _, value = stripped.partition(":")
+            key, value = key.strip(), value.strip()
+            if not points:
+                continue
+            if value:
+                points[-1][f"{pending}.{key}" if pending else key] = value
+                pending = None
+            else:
+                pending = key
+        return out
+
+    @staticmethod
+    def shape(points):
+        return [(p.get("role"), p.get("index"), p.get("control.type")) for p in points]
+
+    def test_the_anthropic_legs_carry_the_breakpoint_pair(self):
+        rows = self.injection_points(read(BASE))
+        for name in self.CACHED_ROWS:
+            with self.subTest(model=name):
+                self.assertEqual(
+                    self.shape(rows.get(name, [])), self.shape(self.PAIR),
+                    f"{name} must carry exactly the system-prefix + moving-tail pair (with the "
+                    "system point's `index` ABSENT, not null) or nothing caches on that leg")
+        # The two rows that must NOT carry it, pinned so the pair cannot creep onto a leg that
+        # has no provider to honour it: mock-gpt answers a canned reply and laya is a CPU encoder.
+        for name in ("mock-gpt", "laya-decision"):
+            with self.subTest(model=name):
+                self.assertNotIn(name, rows, f"{name} declares breakpoints no upstream will read")
+
+    def test_the_pair_matches_what_the_bff_writes_on_byok_rows(self):
+        """One author for the pair: the static rows and the runtime BYOK rows must match."""
+        path = os.path.normpath(
+            os.path.join(HERE, "..", "..", "apps", "control-plane", "src", "clients", "litellm.ts"))
+        source = read(path)
+        block = re.search(r"CACHE_CONTROL_INJECTION_POINTS[^=]*=\s*\[(.*?)\n\];", source, re.S)
+        self.assertIsNotNone(
+            block, "clients/litellm.ts no longer declares CACHE_CONTROL_INJECTION_POINTS, so the "
+                   "pair has two authors again — update this gate with it, do not delete it")
+        shaped = []
+        for obj in re.findall(r"\{\s*location.*?\}", block.group(1), re.S):
+            def grab(pattern, source=obj):
+                match = re.search(pattern, source)
+                return match.group(1) if match else None
+            shaped.append((grab(r"role:\s*'([^']+)'"), grab(r"index:\s*(-?\d+)"), grab(r"type:\s*'([^']+)'")))
+        self.assertEqual(
+            shaped, self.shape(self.PAIR),
+            "the BYOK pair in clients/litellm.ts diverged from the values pair, so a tenant's own "
+            "row and the fleet's static row would cache differently")
+
+
+class TestMcpServers(unittest.TestCase):
+    """`proxy_config.mcp_servers` is the gateway front for the fleet's in-cluster MCP servers.
+
+    A wrong entry here fails in one of two quiet ways: a name the loader refuses means the whole
+    config document fails to boot (the pod every model call crosses), and a URL that does not match
+    the Service the tenant chart dials directly means the gateway enumerates zero tools while
+    `tools/list` still answers, so the feature reads as "not working" rather than "misconfigured".
+    """
+
+    @staticmethod
+    def servers(path):
+        """{server_name: {field: value}} for the `mcp_servers:` map, comments stripped.
+
+        Shallow on purpose, like TestModelList.rows: two fixed indentation levels, no YAML library.
+        """
+        lines = read(path).splitlines()
+        start = next((i for i, ln in enumerate(lines) if re.match(r"^\s+mcp_servers:\s*$", ln)), None)
+        if start is None:
+            return {}
+        indent = re.match(r"^(\s*)mcp_servers:", lines[start]).group(1)
+        name = re.compile(re.escape(indent) + r"  ([\w-]+):\s*$")
+        field = re.compile(re.escape(indent) + r"    (\w+):\s*(.+?)\s*$")
+        out, current = {}, None
+        for line in lines[start + 1:]:
+            if line.strip() and not line.startswith(indent + " "):
+                break  # a sibling key of mcp_servers, or a dedent out of proxy_config
+            if line.strip().startswith("#") or not line.strip():
+                continue
+            if name.match(line):
+                current = name.match(line).group(1)
+                out[current] = {}
+            elif current is not None and field.match(line):
+                match = field.match(line)
+                out[current][match.group(1)] = match.group(2).strip("'\"")
+        return out
+
+    def base_servers(self):
+        return self.servers(BASE)
+
+    def test_the_block_is_declared(self):
+        self.assertTrue(self.base_servers(), "values-base.yaml declares no mcp_servers")
+
+    def test_a_server_name_carries_no_hyphen(self):
+        # MCP_TOOL_PREFIX_SEPARATOR defaults to "-", and _validate_config_server_names ->
+        # validate_mcp_server_name raises on a name containing it (litellm
+        # proxy/_experimental/mcp_server/mcp_server_manager.py:584). Raising there is not a warning
+        # about one server: it fails the config load of the pod every model call crosses.
+        for server in self.base_servers():
+            with self.subTest(server=server):
+                self.assertNotIn("-", server,
+                                 f"{server} would be rejected by validate_mcp_server_name and take "
+                                 "the proxy's config load with it")
+
+    def test_every_url_is_an_fqdn_this_namespace_can_dial(self):
+        # Same rule TestModelList applies to api_base, for the field that replaces it here.
+        for server, entry in self.base_servers().items():
+            with self.subTest(server=server):
+                url = entry.get("url", "")
+                self.assertTrue(url.startswith("http://"), f"{server} url is not an in-cluster http address: {url}")
+                host = re.sub(r"^https?://", "", url).split(":")[0].split("/")[0]
+                self.assertTrue(host.endswith(".svc.cluster.local"),
+                                f"{server} dials {host}: a short name resolves only inside ns litellm, "
+                                "and every MCP server here runs in ns kagent")
+                self.assertTrue(url.endswith("/mcp"),
+                                f"{server} url {url} is not the streamable-HTTP endpoint")
+
+    def test_the_addresses_are_the_ones_the_tenant_chart_dials_directly(self):
+        # The four shared constants are the single author of these URLs, and since PR #576 they live
+        # in packages/shared/src/index.ts beside PLUGIN_CATALOG rather than in tenant-values.ts, so
+        # the render and the Harness-tab dropdowns read one source of truth. Either way the rule
+        # stands: the same Service the RemoteMCPServer CR points at is the one the gateway front has
+        # to point at, and a drift here is invisible until a tool call through the gateway fails
+        # while the direct binding works.
+        # The join is `gatewayName` (the hyphen-free config key), not a name prefix: `a2ui` on the
+        # gateway is `a2ui-tools` on the CR, and markitdown's CR name and Service host differ too.
+        source = read(RUNTIMES)
+        constants = dict(
+            re.findall(r"export const (\w+_MCP)(?::\s*[\w.]+)?\s*=\s*\{(.*?)\}", source, re.S))
+        self.assertTrue(constants, "the *_MCP constants moved out of packages/shared/src/index.ts — update this guard")
+        fronted = {}
+        for const, block in constants.items():
+            gateway = re.search(r"\bgatewayName:\s*'([^']+)'", block)
+            url = re.search(r"\burl:\s*'([^']+)'", block)
+            direct = re.search(r"\bname:\s*'([^']+)'", block)
+            if gateway and url:
+                fronted[gateway.group(1)] = (direct.group(1) if direct else const, url.group(1))
+        servers = self.base_servers()
+        self.assertEqual(
+            sorted(fronted), sorted(servers),
+            f"the gateway's server set {sorted(servers)} is not the set the tenant render can "
+            f"front {sorted(fronted)} — an opt-in naming the missing one 403s at the proxy")
+        for server, entry in servers.items():
+            with self.subTest(server=server):
+                cr_name, direct = fronted[server]
+                self.assertEqual(entry.get("url"), direct,
+                                 f"{server}: the gateway dials {entry.get('url')} while the tenant "
+                                 f"CR {cr_name} dials {direct} — one Service, two addresses")
+
+    def test_the_catalog_allowlist_is_the_same_vocabulary(self):
+        # packages/shared/src/index.ts GATEWAY_MCP_SERVERS is what a catalog row's `mcpViaGateway`
+        # may name, so it and `mcp_servers:` are one list seen from two files. A name only the
+        # values file has would be unspellable by a catalog row; one only the constant has would be
+        # an opt-in that the proxy 404s.
+        source = read(RUNTIMES)
+        declared = re.search(r"GATEWAY_MCP_SERVERS\s*=\s*\[(.*?)\]", source, re.S)
+        self.assertIsNotNone(declared, "GATEWAY_MCP_SERVERS moved out of packages/shared/src/index.ts")
+        names = sorted(re.findall(r"'([^']+)'", declared.group(1)))
+        self.assertEqual(
+            names, sorted(self.base_servers()),
+            "the catalog's gateway-MCP allowlist and `mcp_servers:` are no longer the same names")
+
+    def test_the_rendered_server_carries_no_tls_block(self):
+        # RemoteMCPServer has a CEL rule that refuses `http://` together with spec.tls
+        # ("LiteLLM serves ClusterIP http://; kagent 1.0.0's CRD refuses spec.tls on an http://
+        # url"). Every front here is plaintext in-cluster, so a `tls:` rendered from values would
+        # reject the object at the API server — and that is a per-tenant onboarding failure, not
+        # a litellm one, because the CR is rendered by the tenant chart.
+        template = read(os.path.join(HERE, "..", "charts", "kagent-tenant", "templates", "remotemcpserver.yaml"))
+        self.assertNotIn("tls", template,
+                         "remotemcpserver.yaml now renders a tls block against http:// urls the CRD refuses")
+        self.assertIn('protocol: {{ $mcp.protocol | default "STREAMABLE_HTTP" }}', template,
+                      "the CRD default moved; the gateway front speaks streamable-HTTP only")
+
+    def test_no_entry_holds_a_credential(self):
+        # AGENTS.md §3 forbids a fifth place for a key, and this is a ConfigMap read by the pod
+        # every model call crosses. The servers registered here need no auth (auth_type: none); a
+        # credentialed server belongs in the proxy's own encrypted credential store, the same place
+        # per-tenant BYOK keys live — never in values.
+        secretish = ("authentication_token", "auth_value", "client_secret", "api_key", "env", "static_headers", "extra_headers")
+        for server, entry in self.base_servers().items():
+            with self.subTest(server=server):
+                for field in secretish:
+                    self.assertNotIn(field, entry, f"{server} declares {field} in a ConfigMap")
+                self.assertEqual(entry.get("auth_type"), "none",
+                                 f"{server} declares auth_type {entry.get('auth_type')}: only "
+                                 "credential-free in-cluster servers belong in values")
+                self.assertEqual(entry.get("transport"), "http",
+                                 f"{server} transport is {entry.get('transport')}: stdio would spawn a "
+                                 "process inside the proxy pod and needs LITELLM_ENABLE_MCP_STDIO")
+
+    def test_supported_db_objects_stays_unset(self):
+        # The trap this whole block almost walked into: supported_db_objects reads like an addition
+        # and is an allowlist. should_load_db_object (proxy_server.py) returns True for every type
+        # when the key is absent, and only for the listed ones once set — so
+        # `supported_db_objects: [mcp]`, the documented way to make MCP server records
+        # database-backed, would also stop the proxy loading `models`: every per-tenant BYOK
+        # deployment this fleet writes through /model/new, and the credentials they name.
+        for path in (BASE, PATCH):
+            with self.subTest(values=os.path.basename(path)):
+                self.assertNotIn(
+                    "supported_db_objects",
+                    "\n".join(ln for ln in read(path).splitlines() if not ln.strip().startswith("#")),
+                    "setting supported_db_objects restricts which DB objects load, including models")
 
 
 class TestHarnessVocabulary(unittest.TestCase):
@@ -460,6 +720,75 @@ class TestUpgradeGuard(unittest.TestCase):
                 self.assertIsNotNone(upgrade, f"{label} no longer runs helm upgrade — re-check this guard")
                 self.assertTrue(0 <= guard < upgrade.start(),
                                 f"{label} upgrades before clearing the stale job, so it hits T-26")
+
+    def test_no_cluster_write_inherits_the_ambient_context(self):
+        # Both scripts write to a cluster (ConfigMap apply, Secret create, helm upgrade) and
+        # both take a values file that belongs to THIS repo. Left on `current-context`, an
+        # operator who switched clusters earlier in the session applies fleet-local's config
+        # to production — which happened once; the upgrade died in a pre-upgrade hook only
+        # because that cluster's proxy pod is Pending, and a failure you did not design is not
+        # a guard.
+        #
+        # The rule is per-statement, not per-line (a `\` continuation carries the flag onto
+        # the next line) and per-invocation, not per-token: `echo "=== helm status ==="` is
+        # prose, and the pinned wrappers (kt/kc) contain no bare tool name at all. So this
+        # asks one question of each statement whose FIRST token is kubectl or helm.
+        inv = re.compile(r"^\s*(?:[A-Za-z_]\w*=\S*\s+)*(kubectl|helm)\b")
+        flag = {"kubectl": "--context", "helm": "--kube-context"}
+        for label, path in self.SCRIPTS.items():
+            statements = []
+            buf, start = "", 0
+            for i, line in enumerate(read(os.path.normpath(path)).split("\n"), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                if not buf:
+                    start = i
+                buf += line.rstrip("\\\n") + " "
+                if not line.rstrip().endswith("\\"):
+                    statements.append((start, buf.strip()))
+                    buf = ""
+            with self.subTest(script=label):
+                for lineno, stmt in statements:
+                    hit = inv.match(stmt)
+                    if hit:
+                        self.assertIn(
+                            flag[hit.group(1)], stmt,
+                            f"{label}:{lineno} runs {hit.group(1)} against whatever context the "
+                            f"shell happens to have: {stmt[:70]!r}")
+                # The write half is addressed through a wrapper that resolves a context first.
+                self.assertTrue(
+                    re.search(r"^(?:kt|kc)\(\)\s*\{\s*kubectl --context", read(os.path.normpath(path)), re.M)
+                    or "source \"$SD/_common.sh\"" in read(os.path.normpath(path)),
+                    f"{label} has no pinned kubectl wrapper — every call would use current-context")
+
+    def test_the_bridge_refuses_a_non_kind_context_without_saying_so(self):
+        # scripts/30-litellm.sh defaults to the sandbox, so a real cluster has to be named
+        # twice: once in KCTX, once in an explicit acknowledgement. Helm's own guard is the
+        # T-26 one; this is the "wrong cluster" one.
+        text = read(os.path.normpath(self.SCRIPTS["bridge"]))
+        self.assertIn("CTX=${KCTX:-${KUBE_CONTEXT:-kind-flexprice-local}}", text)
+        self.assertIn("FLEET_LITELLM_REMOTE_OK", text)
+
+    def test_the_bridge_reapplies_base_before_the_patch(self):
+        # A key added to values-base.yaml is invisible to an existing release unless step 3
+        # feeds base to helm: `--reuse-values` merges the named files OVER what the release
+        # already has, so anything no file mentions keeps its old value forever. That is the
+        # local half of the parity this repo exists to keep — terraform-litellm/helm.tf passes
+        # [base, overlay] and gets what an operator wrote, while the sandbox kept a stale
+        # proxy_config behind a green suite.
+        text = read(os.path.normpath(self.SCRIPTS["bridge"]))
+        upgrade = re.search(r"^\s*helm upgrade", text, re.M)
+        self.assertIsNotNone(upgrade, "bridge no longer runs helm upgrade — re-check this guard")
+        stmt = text[upgrade.start():].split("\n\n")[0]
+        base_at, patch_at = stmt.find("-f deploy/litellm/values-base.yaml"), stmt.find(
+            "-f deploy/litellm/values-patch.yaml")
+        self.assertGreater(base_at, -1,
+                           "step 3 stopped applying values-base.yaml, so proxy_config keys added "
+                           "there (model_list rows, mcp_servers) render on GKE and not locally")
+        self.assertGreater(patch_at, -1, "step 3 stopped applying values-patch.yaml")
+        self.assertLess(base_at, patch_at,
+                        "values-patch.yaml before values-base.yaml: base's partial lists would "
+                        "overwrite the patch's complete ones and drop the langfuse envFrom")
 
     def test_cold_boot_budget_is_not_180s(self):
         # T-25: the import is I/O bound and takes minutes on this node class; a 180s wait
