@@ -10,6 +10,7 @@
     "code-review-graph": ["quality", "security", "engineering"],
     "hallmark": ["quality", "testing"],
     "claude-mem": ["coding", "engineering", "research"],
-    "security-audit": ["security", "compliance"]
+    "security-audit": ["security", "compliance"],
+    "claude-red-web": ["security", "compliance"]
   }
 }
