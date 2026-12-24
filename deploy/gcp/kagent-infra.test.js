@@ -328,8 +328,37 @@ test('the namespace carries the label that admits the controller to the substrat
 
 test('the substrate endpoints are composed, never hardcoded to ate-system', () => {
   assert.equal(tfDefault('substrate_namespace'), 'ate-system');
-  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}/);
-  assert.match(mainTf, /\$\{var\.cluster_dns_domain\}/);
+  assert.match(mainTf, /substrate_api_endpoint = "dns:\/\/\/api\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_router_url   = "https:\/\/atenet-router\.\$\{var\.substrate_namespace\}\.svc:443"/);
+  assert.match(mainTf, /substrate_jwt_issuer   = "https:\/\/idp\.\$\{var\.substrate_namespace\}\.svc"/);
+  // Substrate's ate-api listener serves its `servicedns.podcert.ate.dev/identity` certificate
+  // for the SHORT `<svc>.<ns>.svc` name and for nothing else. Measured on adlc-9e72f
+  // (2026-12-24) through a port-forward of `svc/api`, reading the peer certificate per SNI:
+  // `api.ate-system.svc` answers with `SAN critical: DNS:api.ate-system.svc`, and
+  // `api.ate-system.svc.cluster.local` answers with no certificate at all. The router and the
+  // idp split the same way under `curl --cacert <projected trust-bundle.pem>` from a pod in
+  // the labelled namespace, and both names resolve to the same ClusterIP — so the suffix is a
+  // different identity, not a longer spelling, and the failure is expensive rather than loud:
+  // `substrate.Dial` (identical in 1.0.0 and 1.1.0, fatal at startup in both) never sees a
+  // Ready connection, the controller exits on `dial ate-api … context deadline exceeded`, and
+  // `helm_release.kagent`'s wait/atomic/timeout=1500 burns 25 minutes before rolling back.
+  // The live revisions hold the line: rev 1 and the rev-3 rollback render the short endpoints
+  // and run; rev 2 and rev 4 render the suffixed ones and both failed — rev 2 on the 1.0.0
+  // chart, so the failure tracks these three strings rather than the version bump.
+  const substrateEndpoints = mainTf
+    .split('\n')
+    .filter((l) => /^\s*substrate_(api_endpoint|router_url|jwt_issuer)\s*=/.test(l));
+  assert.equal(substrateEndpoints.length, 3, 'all three substrate endpoints stay composed in main.tf');
+  assert.ok(
+    substrateEndpoints.every((l) => !l.includes('cluster_dns_domain')),
+    'the substrate endpoints must not append the cluster DNS suffix: the served SANs are short',
+  );
+  // The suffix remains correct wherever this root owns the identity: its own controller/ui
+  // authorities, and the DSN host terraform-litellm exports as an FQDN (postgres_host test).
+  assert.match(
+    mainTf,
+    /controller_authority = "\$\{local\.controller_service\}\.\$\{var\.namespace\}\.svc\.\$\{var\.cluster_dns_domain\}/,
+  );
   assert.match(helmTf, /apiEndpoint    = local\.substrate_api_endpoint/);
   assert.match(helmTf, /routerUrl      = local\.substrate_router_url/);
   assert.match(helmTf, /actorJwtIssuer = local\.substrate_jwt_issuer/);
