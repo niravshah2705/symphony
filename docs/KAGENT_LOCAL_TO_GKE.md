@@ -10,7 +10,7 @@ the substrate cluster, and where the two are **not** the same and why.
 The starting condition was like LiteLLM's, and worse in one way. Every consumer already assumed a
 kagent plane: `deploy/gcp/terraform-substrate-gke/kagent_rbac.tf` provisions the publish RBAC,
 `deploy/gcp/terraform-observability/variables.tf:336-340` scrapes `kagent-ui` as a guest, and
-`docs/GCP_DEPLOY.md:453-533` wires six `KAGENT_*` inputs. On GKE there was nothing to point them
+`docs/GCP_DEPLOY.md:456-536` wires six `KAGENT_*` inputs. On GKE there was nothing to point them
 at: no namespace, no CRDs, no controller. Read against the right context
 (`--context gke_adlc-9e72f_asia-south1-a_substrate-multitenant`), `helm list` there answers with
 no kagent release and `kubectl get ns kagent` answers NotFound. A plan of the whole cloud stack
@@ -120,10 +120,10 @@ other without renaming the database and re-issuing the grants. Recorded rather t
   `kagent_namespace` variable — its Roles bind per tenant atespace, from `local.tenants` plus
   `var.kagent_publisher_namespaces` — which `gke_reconcile` composes from
   `SUBSTRATE_ATESPACE_BY_ORG` plus the repository variable `KAGENT_PUBLISHER_NAMESPACES`
-  (`deploy.yml:1540-1543`, `docs/GCP_DEPLOY.md:540-544`). Making the platform namespace a publish
+  (`deploy.yml:1553-1556`, `docs/GCP_DEPLOY.md:543-547`). Making the platform namespace a publish
   target is an edit to that repository variable, not a consequence of installing this root — and
   never a hand `terraform apply` in that root, because the next untargeted merge then plans a
-  delete of those Roles and fails its destroy gate (`docs/GCP_DEPLOY.md:544-547`).
+  delete of those Roles and fails its destroy gate (`docs/GCP_DEPLOY.md:547-550`).
 - **Nothing here reaches Cloud Run.** Every Service is ClusterIP and this root creates no front,
   because an address in front of an unauthenticated controller is not a transport fix. fleet-local
   states the reason in the header of the policy that contains it

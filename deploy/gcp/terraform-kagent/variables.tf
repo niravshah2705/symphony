@@ -38,7 +38,7 @@ variable "kagent_enabled" {
     byte-identical (the wording terraform-observability/variables.tf:36-39 uses
     for the same reason). Turning this on installs the kagent platform; it does
     NOT turn on the app's kagent backend: `KAGENT_ENABLED` is the Cloud Run
-    root's variable (docs/GCP_DEPLOY.md:453-533), and the `kagent` namespace this
+    root's variable (docs/GCP_DEPLOY.md:456-536), and the `kagent` namespace this
     root creates is the platform ../terraform-substrate-gke's `kagent_rbac.tf`
     publishes INTO: that root's Roles bind per tenant atespace, and the name of
     this namespace reaches them only through that root's `kagent_publisher_namespaces`
@@ -58,13 +58,13 @@ variable "namespace" {
     ../terraform-observability, whose collector scrapes `kagent-ui` here as a
     guest (its variables.tf:336-340), the app root's `var.kagent_namespace` ->
     `KAGENT_NAMESPACE` (deploy/gcp/terraform/kagent.tf:59, default per
-    docs/GCP_DEPLOY.md:466), and — only if the app publishes into it — one entry of
+    docs/GCP_DEPLOY.md:469), and — only if the app publishes into it — one entry of
     ../terraform-substrate-gke's `kagent_publisher_namespaces` — a list CI builds
     from the repository variable `KAGENT_PUBLISHER_NAMESPACES`
-    (.github/workflows/deploy.yml:1540-1543), not a value this root can export.
+    (.github/workflows/deploy.yml:1553-1556), not a value this root can export.
     deploy/gcp/kagent-infra.test.js pins the first three. A namespace the publish
     RBAC names that no root creates is the exact failure
-    docs/GCP_DEPLOY.md:544-547 warns about.
+    docs/GCP_DEPLOY.md:547-550 warns about.
   EOT
   type        = string
   default     = "kagent"

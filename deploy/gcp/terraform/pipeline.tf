@@ -117,6 +117,21 @@ resource "google_cloud_run_v2_service" "orchestrator" {
       condition     = !var.substrate_vpc_egress_enabled || (var.vpc_network != "" && var.vpc_subnet != "")
       error_message = "vpc_network and vpc_subnet are required when substrate_vpc_egress_enabled is true; the orchestrator dials the Substrate front's internal VIP, which is an ILB on that subnet, and an empty pair leaves the service with no route while reading as switched on."
     }
+    precondition {
+      # An `http://` Langfuse origin is, by the shape ../terraform-observability emits, a VPC
+      # internal front address (langfuse_front_base_url) — and this service can only dial one if it
+      # joined the VPC for either reason. Without a route, `services/orchestrator/src/routes/
+      # observability.js` fails its fetch and `packages/shared/src/agent/langfuse.js` swallows the
+      # export, so the deployment is healthy, the console is empty, and nothing in the plan said so.
+      # The hosted default is https, so this only ever fires on a deliberate self-hosted repoint.
+      condition = (
+        trimspace(var.langfuse_base_url) == ""
+        || !can(regex("^http://", trimspace(var.langfuse_base_url)))
+        || var.telemetry_vpc_egress_enabled
+        || var.substrate_vpc_egress_enabled
+      )
+      error_message = "an http:// langfuse_base_url is a VPC-internal address (terraform-observability's langfuse_front_base_url output), so it requires telemetry_vpc_egress_enabled or substrate_vpc_egress_enabled on the orchestrator: with no vpc_access the service cannot route to it, and because langfuse_logger swallows export failures the result is a healthy deployment writing zero traces rather than an error. Either attach one of the egress flags, or leave the input empty / on its https hosted origin."
+    }
   }
 
   template {

@@ -107,8 +107,21 @@ output "langfuse_namespace" {
 # because they are spelled differently: one is a base URL for the proxied /langfuse route, the
 # other the bare host the Basic-auth client dials.
 output "langfuse_public_base_url" {
-  description = "The value ../terraform's langfuse_base_url input should carry for a GKE-hosted install: the in-cluster web address, which is what the egress proxy's /langfuse route and Analytics' REST reads both point at. Empty when the install is dark (the consumer root then falls back to its own hosted default)."
+  description = "The IN-CLUSTER web address — correct for `var.langfuse_host` in ../terraform-litellm, which runs as a GKE Deployment and resolves it, and NOT dialable by a Cloud Run container, which is why ../terraform's langfuse_base_url wants `langfuse_front_base_url` instead. Empty when the install is dark (the consumer root then falls back to its own hosted default)."
   value       = var.langfuse_enabled ? local.langfuse_url : ""
+}
+
+# The front's two shapes, emitted separately for the same reason the collector's are: an operator
+# reads one to confirm what bound and pastes the other into tfvars, and a name that resolves to an
+# address nobody can dial is a sink that fails quietly.
+output "langfuse_front_ip" {
+  description = "The bound internal LB address of the Langfuse front, or \"\" while langfuse_front_enabled is off. Read the Service's own status back before trusting it — `kubectl -n <langfuse_namespace> get svc langfuse-web-ilb -o jsonpath='{.status.loadBalancer.ingress[0].ip}'` — because an address the Service never bound is APPLY.md's verify step, not this output."
+  value       = local.langfuse_front_ip
+}
+
+output "langfuse_front_base_url" {
+  description = "The literal for ../terraform's `langfuse_base_url` when the install is self-hosted and a Cloud Run service is a writer or a reader: the front address on the API port, path-free, no credentials. It carries the orchestrator's OTLP export (packages/shared/src/agent/langfuse.js) and its Analytics reads (services/orchestrator/src/routes/observability.js). The fleet BFF's reads run in-cluster and keep `langfuse_public_base_url` instead. Empty when any gating flag is off, in which case the consumer root keeps its hosted default."
+  value       = local.langfuse_front_enabled ? "http://${local.langfuse_front_ip}:${local.langfuse_web_port}" : ""
 }
 
 output "langfuse_gcs_bucket" {

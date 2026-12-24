@@ -1015,12 +1015,33 @@ variable "langfuse_environment" {
 
 variable "langfuse_base_url" {
   type        = string
-  description = "Optional Langfuse origin override for data residency or a self-hosted instance (e.g. https://us.cloud.langfuse.com). Empty keeps the https://cloud.langfuse.com default. Not a secret — the key pair never appears here."
+  description = <<-EOT
+    Optional Langfuse origin override for data residency or a self-hosted instance. Empty keeps the
+    https://cloud.langfuse.com default. Not a secret — the key pair never appears here.
+
+    Two accepted shapes, and which one is right depends on where the reader runs. A hosted or
+    TLS-fronted instance is an `https://` origin (e.g. https://us.cloud.langfuse.com). A
+    self-hosted one reached from Cloud Run is the INTERNAL front address that
+    `terraform-observability` emits as `langfuse_front_base_url`, i.e.
+    `http://<ilb-address>:3000` — an `http://` origin is legal only because nothing here can be
+    reached from outside the VPC, and it requires one of the two `*_vpc_egress_enabled` flags,
+    which pipeline.tf refuses otherwise. Do NOT put the release's in-cluster Service DNS name
+    here: it resolves only for workloads inside the cluster, so this root's consumers would export
+    into a name they cannot look up.
+
+    Either way the value is an origin: no path, query, fragment, or credentials. The code appends
+    the routes itself (packages/shared/src/agent/langfuse.js the OTLP path,
+    services/orchestrator/src/routes/observability.js the REST reads), so a path here is a 404.
+  EOT
   default     = ""
 
   validation {
-    condition     = trimspace(var.langfuse_base_url) == "" || can(regex("^https://[^/?#@[:space:]]+$", trimspace(var.langfuse_base_url)))
-    error_message = "langfuse_base_url must be empty or a path-free HTTPS origin without credentials, query, or fragment."
+    # The scheme widened from `^https://` to `^https?://` for the self-hosted front; every other
+    # clause is unchanged and still load-bearing. `@` stays excluded because a userinfo origin would
+    # carry the public key in a value this root ships to every service's env, and `[[:space:]]`
+    # because a trailing space copied out of tfvars is a DNS failure that reads as a wrong host.
+    condition     = trimspace(var.langfuse_base_url) == "" || can(regex("^https?://[^/?#@[:space:]]+$", trimspace(var.langfuse_base_url)))
+    error_message = "langfuse_base_url must be empty or a path-free http(s) origin without credentials, query, or fragment."
   }
 }
 

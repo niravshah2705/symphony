@@ -144,6 +144,16 @@ telemetry_ilb_ip = ""
 # those two running is a chart that installs cleanly and migrates forever.
 langfuse_enabled = false
 
+# The internal front for it — address + Service + firewall rule, in front.tf — so a Cloud Run service
+# can dial the API at all. Deliberately NOT implied by langfuse_enabled: installing a trace store is
+# not a request to publish it to the VPC, and fleet-local runs the same install with no front. Needs
+# vpc_network / vpc_subnet / cloud_run_egress_cidr above, then ../terraform's `langfuse_base_url` set
+# from `terraform output -raw langfuse_front_base_url` (pipeline.tf refuses an http origin on a
+# service with no vpc_access, because the failure there is zero traces and a healthy probe).
+langfuse_front_enabled = false
+# Existing address to reuse instead of allocating observability-langfuse-ilb.
+langfuse_ilb_ip = ""
+
 langfuse_namespace           = "langfuse"
 # Pinned as a PAIR, and langfuse.tf refuses the pair out of order: chart 2.x defaults to appVersion 4.x,
 # Langfuse v4 needs ClickHouse >= 25.12, and this fleet runs 24.9.
