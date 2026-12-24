@@ -308,6 +308,9 @@ steps:
         # job publishes /fleet/), so the fleet app's Langfuse link stays empty. Same config.js
         # shape as the other paths.
         FLEET_LANGFUSE_UI_URL=""
+        # Off, for the same reason: with no /fleet-embed/ bundle staged here, the Agent view's
+        # mount could only ever fail. __FLEET_BFF__ is empty too, which already refuses the mount.
+        FLEET_AGENT_CHAT=""
         if [[ -n "$${GOOGLE_ANALYTICS_MEASUREMENT_ID}" && ! "$${GOOGLE_ANALYTICS_MEASUREMENT_ID}" =~ ^G-[A-Z0-9]+$$ ]]; then
           echo "GOOGLE_ANALYTICS_MEASUREMENT_ID must be empty or a GA4 id such as G-XXXXXXXXXX." >&2
           exit 1
@@ -319,6 +322,7 @@ steps:
           "window.__GA_MEASUREMENT_ID__='$${GOOGLE_ANALYTICS_MEASUREMENT_ID}';" \
           "window.__FLEET_BFF__='$${FLEET_BFF_URL}';" \
           "window.__FLEET_LANGFUSE_UI__='$${FLEET_LANGFUSE_UI_URL}';" \
+          "window.__FLEET_AGENT_CHAT__='$${FLEET_AGENT_CHAT}';" \
           "(()=>{const link=document.createElement('link');link.rel='preconnect';link.href=window.__API_BASE__;link.crossOrigin='anonymous';document.head.appendChild(link);})();" \
           > public/config.js
         # Persist for the Terraform step so API_BASE_URL matches config.js exactly.

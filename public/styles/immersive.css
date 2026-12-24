@@ -190,6 +190,16 @@
 .omnibox-composer .suggestion-row { margin-bottom: 11px; }
 .omnibox-composer .suggestion-row button { border-radius: 99px; background: var(--panel); }
 .omnibox-composer .scenario-submit { min-height: 34px; padding-inline: 14px; border-radius: 8px; }
+/* The fleet chat mount (views/agent.js). The guest sizes itself on its parent — src/embed.tsx gives
+   .fleet-embed-root height:100% — so the slot must give it a flex column with a definite height,
+   exactly as .fleet-embed-mount does for the Fleet view (../styles.css). Without min-height:0 the
+   transcript grows the reader instead of scrolling inside it. */
+.fleet-chat-slot { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.fleet-chat-slot > .fleet-chat-mount { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.fleet-chat-note { padding: 9px 12px; border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; background: var(--accent-soft); color: var(--muted); font-size: 13px; line-height: 1.5; }
+.fleet-chat-note strong { color: var(--text); }
+.fleet-chat-note a { color: var(--accent); text-decoration: underline; }
+.fleet-chat-note.is-error { border-left-color: var(--red); background: var(--red-soft); }
 /* Chat layout: history scrolls above, composer sticks to the bottom of the reader. */
 .agent-omnibox-wrap > .conversation-stream { padding-top: 8px; padding-bottom: 22px; }
 .agent-omnibox-wrap > .omnibox-composer { position: sticky; bottom: 0; z-index: 2; margin: 0 auto; padding: 38px 0 20px; background: linear-gradient(to bottom, transparent, var(--panel) 38px); }

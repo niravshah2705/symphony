@@ -4,9 +4,9 @@ import { icon } from '../icons.js';
 import { t } from '../i18n.js';
 import { agentPauseCopy, agentPauseInfo, agentPauseNotice, hasAgentPauseContract } from '../agent-pause.js';
 import { state, setCurrentProject } from '../state.js';
-import { getAuthenticationState } from '../auth.js';
+import { getAuthenticationState, getFirebaseIdToken } from '../auth.js';
 import { isEulaBlocked } from '../eula-gate.mjs';
-import { activeWorkspaceProject, getWorkspaceContext } from '../workspace-context.js';
+import { activeWorkspaceOrganization, activeWorkspaceProject, getWorkspaceContext } from '../workspace-context.js';
 
 /**
  * Whether this session is limited to the public surface. Two ways in: no identity,
@@ -88,6 +88,7 @@ function stopGatePoll() {
  */
 export function invalidate() {
   renderGeneration += 1;
+  disposeChat();
   stopRefresh();
   latestAgentStatus = null;
   latestJobs = [];
@@ -110,6 +111,195 @@ export function invalidate() {
 
 function agentRouteActive() {
   return location.hash === '#/agent' || location.hash.startsWith('#/agent/');
+}
+
+// ------------------------------------------------------------- fleet chat mount
+//
+// `#/agent/conv_…` can hand its conversation pane to the fleet app instead of painting this view's
+// own omnibox transcript. The reason for a mount rather than a rewrite here: the transcript, the
+// composer, the interrupt cards, the A2UI surfaces and the Context Inspector already exist ONCE in
+// fleet-local/apps/spa, with the panel's guarantees asserted there (docs/CONTEXT_INSPECTOR.md). A
+// second implementation on this side would be a second thing to keep honest about null-versus-zero
+// tokens, and the whole point of the panel is that there is one read of those numbers.
+//
+// What stays the platform's: the thread rail, the toolbar, the pause notices, the workspace SSE feed
+// and every rail in the details column. Those read the tenant's runs and its pipeline, not the
+// transcript, and the Repository rail in particular is fed by the conversation record this view
+// still loads (bindPipelineRun).
+//
+// The switch is `window.__FLEET_AGENT_CHAT__`, published by the same config.js block as
+// __FLEET_BFF__ (.github/workflows/deploy.yml, cloudbuild.yaml, deploy/gcp/deploy.sh). It is dark by
+// default because the two chats are not the same agent: the omnibox turn POSTs /api/agent/message
+// and paints the intent rails from its routeResult, while the fleet chat runs the organisation's
+// project agent through the control plane and journals turns the platform does not own. Unsetting
+// the variable is the rollback; no data moves either way.
+
+const EMBED_ENTRY = '/fleet-embed/fleet-embed.js';
+
+let chatHandle = null;    // the fleet chat currently on screen, if any
+let chatGeneration = 0;   // bumped by every teardown and every mount, so a stale one bows out
+
+function configGlobal(name) {
+  const value = typeof window !== 'undefined' ? window[name] : '';
+  return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
+}
+
+/**
+ * Whether this mount should use the fleet chat.
+ *
+ * Two conditions, not one: the flag is the operator's decision, and an empty __FLEET_BFF__ means
+ * there is no control plane to mount against — the page would then be a pane of retry buttons.
+ */
+function fleetChatEnabled() {
+  const switched = String(typeof window !== 'undefined' ? window.__FLEET_AGENT_CHAT__ : '').trim().toLowerCase();
+  return switched === 'true' && configGlobal('__FLEET_BFF__') !== '';
+}
+
+/**
+ * A handle for a conversation this page is starting.
+ *
+ * Same shape the platform mints server-side (`conv_` + a uuid, routes/agent.js:61), which is the
+ * point: the value goes out as the fleet thread handle and comes back as the Langfuse `sessionId`,
+ * so a person can paste the URL's `#/agent/conv_…` into the panel's thread filter. The fleet side
+ * journals turns the platform record does not get, so a conversation begun in this mount is not
+ * listed by /api/conversations — that is the mount's cost, stated rather than papered over.
+ */
+function mintFleetThread() {
+  const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `conv_${String(raw).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)}`;
+}
+
+/** The tenant this view is showing, in the two forms a fleet org can be matched by. */
+function fleetOrgHint() {
+  const context = getWorkspaceContext();
+  const organization = activeWorkspaceOrganization(context);
+  return { id: context.organizationId || organization?.id || '', name: organization?.name || '' };
+}
+
+/** Release the mounted app. Synchronous: app.js calls it from freshView() before #view is swapped,
+ *  and a React root left behind keeps its streams and timers alive against a tenant that is gone. */
+function disposeChat() {
+  chatGeneration += 1;
+  const handle = chatHandle;
+  chatHandle = null;
+  handle?.unmount();
+}
+
+export function dispose() {
+  disposeChat();
+}
+
+/** The platform's own words for a pane the app could not take over. */
+function fleetChatFallback(slot, message, detail = '') {
+  slot.replaceChildren(
+    el('div', { class: 'fleet-chat-note is-error' }, [
+      el('strong', {}, message),
+      detail ? el('span', { class: 'muted' }, ` ${detail}`) : null,
+      el('p', {}, 'The workspace agent below is unaffected — this pane only lost the fleet conversation surface.'),
+    ]),
+  );
+}
+
+/**
+ * Say so when the conversation predates the mount.
+ *
+ * The fleet transcript read can only replay turns the fleet agent journalled, so a thread with
+ * platform history opens on an empty transcript. That is the truth, but a pane that is silently
+ * empty next to a rail that lists the conversation reads as a lost conversation, so it is named.
+ */
+function fleetChatHistoryNote(historyLength) {
+  if (!(historyLength > 0)) return null;
+  return el('p', { class: 'fleet-chat-note', 'data-fleet-chat-note': '' }, [
+    el('strong', {}, `${historyLength} earlier turn${historyLength === 1 ? '' : 's'} were recorded by the workspace agent.`),
+    ' The fleet agent replays only its own journal, so this transcript starts from here. The conversation record is untouched and stays in the list on the left.',
+    el('span', {}, ' '),
+    el('a', { href: '#/fleet' }, 'Open the fleet app'),
+    el('span', {}, ' for conversations started there.'),
+  ]);
+}
+
+/**
+ * Hand the conversation pane to the fleet app.
+ *
+ * `slot` is the element ensureAgentScaffold put in place of the transcript and the composer. Each
+ * await is followed by a generation check because the person may have clicked another thread (or
+ * left the route) while the bundle imported — the same rule views/fleet.js:24-37 exists for.
+ */
+async function mountFleetChat(slot, { threadId, historyLength, orgHint }) {
+  disposeChat();
+  const mine = chatGeneration;
+  const note = fleetChatHistoryNote(historyLength);
+  if (note) slot.append(note);
+  const mount = el('div', { class: 'fleet-chat-mount', 'aria-live': 'polite' });
+  slot.append(mount);
+  const bffBase = configGlobal('__FLEET_BFF__');
+  if (!bffBase) {
+    fleetChatFallback(slot, 'This deployment has no fleet control plane configured.');
+    return;
+  }
+
+  let module;
+  try {
+    module = await import(EMBED_ENTRY);
+  } catch (err) {
+    if (mine !== chatGeneration) return;
+    fleetChatFallback(slot, 'The fleet app could not be loaded.', (err && err.message) || String(err));
+    return;
+  }
+  if (mine !== chatGeneration) return;
+  if (typeof module?.mountFleetChat !== 'function') {
+    // A stale cached entry exports mountFleet only, and the failure would otherwise be a blank pane.
+    fleetChatFallback(slot, 'The fleet app is too old to mount a single conversation.');
+    return;
+  }
+  // Two things can retire this mount before it is ever on screen: the person moved to another thread
+  // while the bundle imported, and the app reporting that it has nothing to show — which replaces
+  // this slot's contents with the platform's own message. Either way the root has to be released, not
+  // merely dropped: one rendering into a detached node keeps its token provider, its theme observer
+  // and its stylesheet in <head> alive until the next teardown, and there may not be one.
+  let mounted = null;
+  let refused = false;
+  const release = () => {
+    const handle = mounted;
+    if (!handle) return;
+    mounted = null;
+    if (chatHandle === handle) chatHandle = null;
+    try {
+      handle.unmount();
+    } catch (_) {
+      /* already released */
+    }
+  };
+  try {
+    const handle = await module.mountFleetChat(mount, {
+      // Never rejects: a throwing token source aborts every request the app makes
+      // (header_resolution_failed) instead of letting the BFF answer 401 like any other call.
+      getToken: (force) => getFirebaseIdToken(force),
+      bffBase,
+      apiBase: configGlobal('__API_BASE__'),
+      langfuseUi: configGlobal('__FLEET_LANGFUSE_UI__'),
+      threadId,
+      // No project pin: see the caller. The mount resolves the fleet project itself.
+      orgHint,
+      onUnavailable: (reason, detail) => {
+        if (mine !== chatGeneration) return;
+        refused = true;
+        release();
+        fleetChatFallback(slot, 'This workspace has no fleet conversation to show.', detail);
+      },
+    });
+    mounted = handle;
+    if (mine !== chatGeneration || refused) {
+      release();
+      return;
+    }
+    chatHandle = handle;
+  } catch (err) {
+    if (mine !== chatGeneration) return;
+    fleetChatFallback(slot, 'The fleet conversation could not be mounted.', (err && err.message) || String(err));
+  }
 }
 
 window.addEventListener('hashchange', () => {
@@ -146,9 +336,12 @@ export async function renderAgent(view) {
 
   // The document contains this scaffold on the default route, so the composer can
   // paint before JavaScript, auth, or API data. Deep links use the same shape.
-  const scaffold = ensureAgentScaffold(view, generation);
-  const { pauseHost, stream, railBody } = scaffold;
   const session = getAuthenticationState();
+  // Public / EULA-blocked stays vanilla: hydratePublicAgent is a docs read surface with no fleet
+  // organisation, project or session behind it, so a mount would have nothing to pin.
+  const useFleetChat = session.enabled && !publicMode(session) && fleetChatEnabled();
+  const scaffold = ensureAgentScaffold(view, generation, { chat: useFleetChat });
+  const { pauseHost, stream, railBody } = scaffold;
   if (session.enabled && publicMode(session)) {
     activeConversationId = null;
     hydratePublicAgent(scaffold, { blocked: isEulaBlocked(session) });
@@ -281,18 +474,37 @@ export async function renderAgent(view) {
     conversation = active ? hydrateMessages(active.messages) : [];
     bindPipelineRun(active && active.pipelineRunId);
     replaceThreadRail(scaffold, summaries);
-
-    // Build the transcript off-DOM, then publish it in one mutation. This keeps
-    // large restored threads from repeatedly invalidating the reader layout.
-    const transcript = document.createDocumentFragment();
-    renderWelcome(transcript, status);
-    for (const entry of conversation) transcript.append(renderConversationEntry(entry, railBody));
-    stream.replaceChildren(transcript);
     scaffold.root.removeAttribute('data-i18n-skip');
-    scaffold.root.dataset.agentScaffold = 'hydrated';
-    setComposerReady(scaffold.root, true);
-    void refreshAttachmentChips(activeConversationId);
-    requestAnimationFrame(scrollConversationToEnd);
+    scaffold.root.dataset.agentScaffold = useFleetChat ? 'fleet-chat' : 'hydrated';
+
+    if (useFleetChat) {
+      // The mount owns the transcript: no welcome card and no replay of the platform's stored turns
+      // here, because the fleet app reads its own journal for the same handle. Fired, not awaited:
+      // the bundle import must not hold the SSE feed (and therefore the rails) open.
+      const pinned = activeConversationId || (CONVERSATION_ID.test(requestedWorkspaceId || '') ? requestedWorkspaceId : '');
+      const threadId = pinned || mintFleetThread();
+      if (!activeConversationId) {
+        try { window.history.replaceState(null, '', `#/agent/${threadId}`); } catch (_) { /* ignore */ }
+      }
+      void mountFleetChat(scaffold.chatSlot, {
+        threadId,
+        historyLength: conversation.length,
+        // The platform's project id is a different namespace from the fleet's, so it is NOT sent:
+        // useWorkspace would only honour a pin it found in the org's own list, and matching on luck
+        // is how a conversation ends up filed under the wrong project.
+        orgHint: fleetOrgHint(),
+      });
+    } else {
+      // Build the transcript off-DOM, then publish it in one mutation. This keeps
+      // large restored threads from repeatedly invalidating the reader layout.
+      const transcript = document.createDocumentFragment();
+      renderWelcome(transcript, status);
+      for (const entry of conversation) transcript.append(renderConversationEntry(entry, railBody));
+      stream.replaceChildren(transcript);
+      setComposerReady(scaffold.root, true);
+      void refreshAttachmentChips(activeConversationId);
+      requestAnimationFrame(scrollConversationToEnd);
+    }
 
     // Live updates over SSE replace the old 5s polling of /status + /jobs + /coder.
     // Initial state above is the one-shot seed; typed events keep it current.
@@ -501,7 +713,7 @@ function mountGuestDemoChoices(stream) {
 }
 
 /** Return the pre-rendered Agent shell, or create the same shell for a deep link. */
-function ensureAgentScaffold(view, generation) {
+function ensureAgentScaffold(view, generation, { chat = false } = {}) {
   let root = view.querySelector('[data-agent-scaffold]');
   const requiredSlots = [
     '[data-agent-threads]',
@@ -542,16 +754,28 @@ function ensureAgentScaffold(view, generation) {
   }
 
   const pauseHost = root.querySelector('.agent-pause-host');
-  const stream = root.querySelector('.conversation-stream');
+  let stream = root.querySelector('.conversation-stream');
   const railBody = root.querySelector('#agent-details-panel');
   let toolbar = root.querySelector('[data-agent-toolbar]');
   const composerSlot = root.querySelector('[data-agent-composer]');
   const tabsSlot = root.querySelector('[data-agent-rail-tabs]');
+  let chatSlot = null;
 
-  const composer = buildComposer(stream, railBody, generation);
-  composer.dataset.agentComposer = '';
-  composerSlot.replaceWith(composer);
-  setComposerReady(root, false);
+  // Chat mode hands the transcript and the composer over to the mount. Building this view's
+  // composer there would leave a textarea, its listeners and its attachment row under a pane
+  // nothing renders into, and setComposerReady would then be enabling controls no person can see.
+  if (chat) {
+    const wrap = root.querySelector('.conversation-wrap');
+    chatSlot = el('div', { class: 'fleet-chat-slot', dataset: { fleetChatSlot: '' } });
+    wrap.replaceChildren(pauseHost, chatSlot);
+    stream = null;
+  } else {
+    const composer = buildComposer(stream, railBody, generation);
+    composer.dataset.agentComposer = '';
+    composerSlot.replaceWith(composer);
+    setComposerReady(root, false);
+  }
+
   const tabs = buildRailTabs(railBody);
   tabs.dataset.agentRailTabs = '';
   tabsSlot.replaceWith(tabs);
@@ -560,7 +784,7 @@ function ensureAgentScaffold(view, generation) {
     toolbar = el('div', { class: 'reader-toolbar agent-toolbar agent-toolbar-loading', dataset: { agentToolbar: '' }, 'aria-hidden': 'true' });
     root.querySelector('.agent-reader').prepend(toolbar);
   }
-  return { root, pauseHost, stream, railBody, toolbar, threadRail: root.querySelector('[data-agent-threads]') };
+  return { root, pauseHost, stream, railBody, toolbar, chatSlot, threadRail: root.querySelector('[data-agent-threads]') };
 }
 
 function setComposerReady(root, ready) {

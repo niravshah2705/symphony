@@ -22,6 +22,11 @@
 //     cascade. The host must therefore hand it the token and the origins (it must not initialise a
 //     second Firebase app — app/duplicate-app — nor re-fetch /config.js), and must release the
 //     mounted root when the view is discarded.
+//   * The Agent view mounts ONE conversation off the same bundle, behind window.__FLEET_AGENT_CHAT__.
+//     It is dark by default because the two chats are different agents — the omnibox turn posts
+//     /api/agent/message and paints its rails from the routeResult, the fleet chat runs the org's
+//     project agent through the control plane. The rules below are what keeps that mount from
+//     becoming a second, unhosted, un-teared-down copy of the app.
 //
 // It reads the files and runs nothing, the same discipline as the other *-infra.test.js.
 
@@ -41,6 +46,9 @@ const embedTsx = read('fleet-local', 'apps', 'spa', 'src', 'embed.tsx');
 const fleetChat = read('fleet-local', 'apps', 'spa', 'src', 'copilot', 'chat', 'FleetChat.tsx');
 const themeToggle = read('fleet-local', 'apps', 'spa', 'src', 'copilot', 'ThemeToggle.tsx');
 const fleetView = read('public', 'js', 'views', 'fleet.js');
+const agentView = read('public', 'js', 'views', 'agent.js');
+const chatOnly = read('fleet-local', 'apps', 'spa', 'src', 'copilot', 'ChatOnly.tsx');
+const useWorkspace = read('fleet-local', 'apps', 'spa', 'src', 'copilot', 'useWorkspace.ts');
 const appJs = read('public', 'js', 'app.js');
 
 const app = firebase.hosting.find((site) => site.target === 'app');
@@ -206,4 +214,86 @@ test('the platform Fleet view hosts the app and releases it', () => {
     'freshView() is the one place every path discards #view, so it is where a mounted app is released');
   assert.match(appJs, /name === 'fleet' \? 'view view-fleet'/,
     'the mounted app paints the whole pane; syncShell would otherwise put the standard padding back');
+});
+
+// --------------------------------------------------------------------------- #/agent
+
+test('the conversation mount shares the Fleet mount’s plumbing instead of duplicating it', () => {
+  assert.match(embedTsx, /export async function mountFleetChat\(/);
+  assert.match(embedTsx, /function mountTree\(/);
+  assert.match(embedTsx, /mountTree\(container, options, <App \/>\)/);
+  assert.match(embedTsx, /<ChatOnly/);
+  // One shadow tree, one portal root, one theme observer for BOTH entries. These are the four rules
+  // the cascade depends on (styles out of the host, overlays inside the tree, the platform palette
+  // inherited), and a second copy of any of them is a mount that drifts the first time one is fixed.
+  for (const [spelling, what] of [
+    [/attachShadow\(\{ mode: 'open' \}\)/g, 'the shadow root'],
+    [/__FLEET_PORTAL_ROOT__ = /g, 'the portal container'],
+    [/new MutationObserver\(applyTheme\)/g, 'the theme observer'],
+    [/setEmbedded\(true\)/g, 'the embedded flag'],
+  ]) {
+    assert.equal((embedTsx.match(spelling) ?? []).length, 1, `${what} is built twice, so the two entries can disagree about it`);
+  }
+  // The stylesheet is still fetched from the entry's own location, and still by that stable name.
+  assert.match(embedTsx, /new URL\('\.\/fleet-embed\.css', import\.meta\.url\)/);
+});
+
+test('the Agent view gates the mount, pins the conversation id, and releases it', () => {
+  // Same bundle, same path: a second entry would be a second build, cache rule and CSP surface.
+  assert.match(agentView, /const EMBED_ENTRY = '\/fleet-embed\/fleet-embed\.js'/);
+  assert.match(agentView, /window\.__FLEET_AGENT_CHAT__/, 'the swap is an operator decision, not a cleanup');
+  assert.match(agentView, /configGlobal\('__FLEET_BFF__'\) !== ''/,
+    'mounting against no control plane turns the pane into a wall of retry buttons');
+  assert.match(agentView, /typeof module\?\.mountFleetChat !== 'function'/,
+    'a browser holding the previous bundle exports only mountFleet: say so instead of painting nothing');
+  assert.match(agentView, /export function dispose\(\)/, 'app.js discards #view through this, and a React root left running keeps its streams');
+  assert.match(agentView, /getToken: \(force\) => getFirebaseIdToken\(force\)/);
+  assert.match(agentView, /disposeChat\(\);/, 'both invalidate() and a fresh mount retire the previous root');
+  // A refusal replaces the pane, and a stale generation means a newer mount already owns it; both
+  // have to release the root rather than drop it, or it keeps rendering into a detached node.
+  assert.match(agentView, /refused = true;\n\s*release\(\);/);
+  assert.match(agentView, /if \(mine !== chatGeneration \|\| refused\) \{\n\s*release\(\);/);
+
+  // The thread handle passes through: the platform mints conv_[A-Za-z0-9_-]{1,64} and the BFF keys
+  // sessions.thread_id on the same shape, so the URL, the trace sessionId and the panel agree.
+  const mountCall = /await module\.mountFleetChat\(mount, \{[\s\S]*?\n    \}\)/.exec(agentView);
+  assert.ok(mountCall, 'the mount call is gone or reshaped');
+  assert.match(mountCall[0], /threadId,/);
+  assert.match(mountCall[0], /orgHint,/);
+  // The platform's project id is NOT sent. Fleet project ids come from listProjects for the
+  // resolved org, and matching two namespaces on luck is how a conversation gets filed under the
+  // wrong project — useWorkspace only honours a pin it can find in that list.
+  assert.doesNotMatch(mountCall[0], /projectId/, 'a platform project id must not reach the fleet mount');
+  // The hint handed down is the workspace's own organisation, in both forms a fleet org matches on.
+  assert.match(agentView, /orgHint: fleetOrgHint\(\)/);
+  assert.match(agentView, /function fleetOrgHint\(\) \{[\s\S]*?activeWorkspaceOrganization\(context\)/);
+  assert.match(agentView, /langfuseUi: configGlobal\('__FLEET_LANGFUSE_UI__'\)/,
+    'the panel must not depend on a browser-reachable console, which self-hosting leaves empty');
+
+  // Public and EULA-blocked stay vanilla: hydratePublicAgent is a docs read surface with no fleet
+  // org, project or session, so there is nothing for a mount to pin.
+  assert.match(agentView, /const useFleetChat = session\.enabled && !publicMode\(session\) && fleetChatEnabled\(\);/);
+  const scaffoldBody = /function ensureAgentScaffold[\s\S]*?\n  return \{ root, pauseHost/.exec(agentView);
+  assert.ok(scaffoldBody, 'ensureAgentScaffold no longer has the shape this test reads');
+  assert.match(scaffoldBody[0], /if \(chat\) \{[\s\S]*?wrap\.replaceChildren\(pauseHost, chatSlot\)/,
+    'the pause notices stay the platform’s; only the transcript and the composer move');
+  assert.match(scaffoldBody[0], /\} else \{[\s\S]*?buildComposer\(stream/,
+    'the vanilla composer is built only when nothing is mounted over it');
+  assert.match(agentView, /'data-fleet-chat-note'/,
+    'a pre-swap conversation with platform history is named, never left silently empty');
+});
+
+test('the conversation mount resolves its organisation instead of forwarding the host’s', () => {
+  assert.match(chatOnly, /api\.me\(\)/);
+  assert.match(chatOnly, /export function pickOrg\(/);
+  // Only an id this call returned goes any further.
+  assert.match(chatOnly, /orgs\.find\(\(o\) => o\.id === id \|\| o\.slug === id\)/);
+  // A multi-org account gets no silent first-org fallback: answering about a tenant the person did
+  // not ask about would put the transcript, the model list and the panel all in that other tenant.
+  assert.match(chatOnly, /orgs\.length === 1 && orgs\[0\]/);
+  assert.match(chatOnly, /onUnavailable\?\.\(phase\.reason, phase\.detail\)/);
+  // The pin reaches the state machine: no localStorage adopt/write for a host-named thread, and the
+  // transcript read is armed without waiting for a session row the pre-swap thread never gets.
+  assert.match(useWorkspace, /if \(pinnedThread\) return;/);
+  assert.match(useWorkspace, /const started = runBegun \|\| Boolean\(active\) \|\| Boolean\(pinnedThread\);/);
 });

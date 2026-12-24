@@ -90,6 +90,17 @@ shared library. npm workspaces: `packages/*` (shared libs, CLI) and `services/*`
 orchestrator, provisioner, org, settings, proxy). Product docs and setup live in
 [`README.md`](./README.md).
 
+The chat UI exists **once**. `fleet-local` is a second npm workspace whose SPA (`@fleet-local/spa`,
+React + Vite + the fleet BFF) owns the transcript, composer, A2UI surfaces and the
+[Context Inspector](./docs/CONTEXT_INSPECTOR.md); the platform page embeds it as
+`/fleet-embed/fleet-embed.js` (`vite.embed.config.ts` → `public/fleet-embed/`) and mounts it **into a
+shadow root** it supplies, with the host's Firebase token and origins passed in as options. Never
+re-implement a fleet surface in `public/js/views/*`: build it in the SPA and mount it. Two hosts today
+— the Fleet view, and (behind `window.__FLEET_AGENT_CHAT__`, dark by default) the `#/agent/conv_…`
+conversation pane. The rules that keep the two identical (one shadow tree, one portal container
+`__FLEET_PORTAL_ROOT__`, one theme observer, no `position: fixed`, no second Firebase app, teardown via
+the route's `dispose()`) are pinned by `deploy/gcp/fleet-embed-hosting.test.js`, not by prose.
+
 Telemetry has **two conveyances and one vocabulary**: fleet-local runs a three-Deployment
 `otel-system` stack (collector + Jaeger + a hand-written Prometheus); GKE runs
 `deploy/gcp/terraform-observability` (OTel collector, kube-prometheus-stack with Grafana as
