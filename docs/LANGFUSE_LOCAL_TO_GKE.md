@@ -263,3 +263,212 @@ instead of the HMAC pair §5 assumed, and two db-init Jobs (see §6).
   `docs/CONTEXT_INSPECTOR.md` — with no browser path to Langfuse, the Context Inspector is the only way
   a human reads a run, which is why every "open in Langfuse" affordance degrades to a copyable trace id
   rather than a dead anchor.
+
+## 7. Cutover: hosted → self-hosted, in order
+
+§5 is the constraint list and `terraform-observability/APPLY.md` §11 is the install; this section is
+only the **order**, because no precondition can enforce it. Every individual step is a legal plan, and
+running them out of order produces a fleet whose trace record is split in two with nothing reporting an
+error. Three consumers dial one base URL and each falls back on its own: the root stack keeps
+`https://cloud.langfuse.com` while `LANGFUSE_BASE_URL` is empty, `terraform-litellm` keeps whatever
+`LITELLM_LANGFUSE_HOST` says (it installs nothing, so a stale value there is a reachable host with the
+wrong project), and `terraform-fleet` resolves the ClusterIP name from
+`OBSERVABILITY_LANGFUSE_ENABLED` alone. `langfuse_logger` swallowing an export and `langfuseUpstream()`
+defaulting to the vendor are the two quiet behaviours this sequence walks around.
+
+**0. What a cutover does not do, decided before you start.**
+
+* Nothing is destroyed. The hosted project keeps its traces; its retention, users and alerts stay
+  vendor-managed (§6), and no command below touches them.
+* No history is merged. Day one in-cluster has no 30-day baseline, so the Context Inspector's `Added
+  over time` series, its cache-hit figure and any alert threshold derived from the hosted project mean
+  nothing until the new one has a week of turns. Write down the hosted project id first — after step 4
+  nothing in this repo points at it.
+* The plane's node is a permanent line item. The pool is `count = var.stack_enabled ? 1 : 0`, statically
+  sized at `node_min_count` = 1 `e2-standard-4` with a 100 GiB boot disk
+  (`deploy/gcp/terraform-observability/node_pool.tf`), and it is deliberately absent from
+  `.github/workflows/substrate-cluster-power.yml`'s park list — a parked pool under a zonal PVC is a
+  store that lost its disk, which `deploy/gcp/observability-infra.test.js` pins. Self-hosting the
+  instance adds storage on that machine, not another machine (§5's reuse rule).
+
+**1. Plane first, and check how it is sized.**
+
+```bash
+PROJECT=adlc-9e72f CLUSTER=substrate-multitenant ZONE=asia-south1-a
+gcloud container clusters describe "$CLUSTER" --location "$ZONE" \
+  --format='value(autoscaling.enabled)'    # True, or nothing — "nothing" is why node_autoscaling_enabled is false
+gh variable set OBSERVABILITY_STACK_ENABLED --body true
+gh workflow run deploy.yml -f observability_reconcile=true
+```
+
+**2. The stores' owners before the release.** `terraform-litellm` and `terraform-flexprice` must already
+be applied: this release dials `shared-stores/fleet-postgres` and the flexprice namespace's
+ClickHouse/Redis and mirrors their password containers rather than owning them. Then turn the install on
+and let CI do the parts that are not automated by hand:
+
+```bash
+gh variable set OBSERVABILITY_LANGFUSE_ENABLED --body true
+gh variable set OBSERVABILITY_LANGFUSE_ADMIN_EMAIL --body you@example.com   # LANGFUSE_INIT_USER_EMAIL; empty fails the plan
+gh workflow run deploy.yml -f observability_reconcile=true
+```
+
+That run mints the four containers nothing else owns — `langfuse-salt`, `langfuse-encryption-key`,
+`langfuse-nextauth-secret`, `langfuse-admin-password` — **absent-only**, because a re-mint would make
+already-written payloads unreadable while every probe still passed, and then mirrors the eight keys of
+`langfuse-stores`. Read the admin password back by name; never paste a value into a terminal log:
+
+```bash
+gcloud secrets versions access latest --secret=langfuse-admin-password --project "$PROJECT"
+```
+
+**3. The project and its key pair, created by hand.** There is no CLI path for this in-repo — the
+console has no browser route (§5), so it is a port-forward on the plane's own node:
+
+```bash
+kubectl -n langfuse port-forward svc/langfuse-web 3000:3000
+```
+
+Log in as `OBSERVABILITY_LANGFUSE_ADMIN_EMAIL` with the password step 2 just read back, create the
+org/project, generate the pair. Then re-key the two containers as a **new version, with the old one
+disabled rather than deleted** — `versions add` leaves both enabled, so the sequence has to say which one
+is live:
+
+```bash
+rekey() {                                  # $1 = secret name; the new value arrives on stdin
+  local S="$1" OLD NEW
+  OLD=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2)
+  gcloud secrets versions add "$S" --data-file=- --project "$PROJECT" >/dev/null
+  NEW=$(gcloud secrets versions list "$S" --filter='state=ENABLED' --format='value(name)' | cut -d/ -f2 | grep -vx "$OLD")
+  gcloud secrets versions disable "$OLD" --secret="$S" --project "$PROJECT"
+  echo "$S: enabled version $NEW (was $OLD). Values not printed."
+}
+rekey langfuse-public-key  <<< "$NEW_PUBLIC_KEY"
+rekey langfuse-secret-key  <<< "$NEW_SECRET_KEY"
+```
+
+A new version is added enabled, so both versions are live until the `disable` line runs; **disable, never
+delete** — the disabled version is step 9's rollback, and a deleted one is a project you cannot reopen.
+If `NEW` prints more than one number the container already had several enabled versions, which is itself
+the bug: step 4 reads `latest`, and two enabled versions make that a race. Disable the extras.
+
+No project id needs to move: `LANGFUSE_PROJECT_ID` stays empty, so Analytics resolves the project from
+the pair it was handed (`packages/shared/src/agent/analytics.js:451` — `GET /api/public/projects`).
+That is what makes step 4 sufficient instead of a fifth edit.
+
+**4. Redeploy everything that reads the pair, before any address moves.** The pair is *copied* at apply
+time — into `litellm-langfuse-keys` and `langfuse-stores` by the mirror steps, and into
+`terraform-fleet`'s `-var=langfuse_public_key` — so a re-key that no job followed leaves each consumer
+holding a key that names a project on the other instance. Either it still dials hosted (harmless, simply
+not cut over) or it dials in-cluster and is refused: the agent-side export disappears silently, the
+orchestrator's reads surface as an error in the panel.
+
+```bash
+gh workflow run deploy.yml -f deploy_all=true -f observability_reconcile=true
+```
+
+`deploy_all` converges the root stack, litellm, flexprice and the fleet BFF, and deliberately **not** the
+observability job — that root's flags default to false, so a forced run whose repository variables do not
+name them would plan the deletion of the plane it is meant to update. Add
+`observability_reconcile=true` only when a key of the mirrored `langfuse-stores` map is what moved.
+
+**5. Three addresses, one per consumer shape — and the shape depends on who dials.**
+
+```bash
+cd deploy/gcp/terraform-observability
+# (a) the root stack: Cloud Run, so it needs the FRONT, and the front needs its own inputs first.
+gh variable set OBSERVABILITY_VPC_NETWORK           --body <vpc-name>
+gh variable set OBSERVABILITY_CLOUD_RUN_EGRESS_CIDR --body <10.x/yy>
+gh variable set OBSERVABILITY_VPC_SUBNET            --body <subnet-name>   # unless pinning OBSERVABILITY_LANGFUSE_ILB_IP
+gh variable set OBSERVABILITY_LANGFUSE_FRONT_ENABLED --body true
+gh workflow run deploy.yml -f observability_reconcile=true
+gh variable set LANGFUSE_BASE_URL --body "$(terraform output -raw langfuse_front_base_url)"
+gh variable set SUBSTRATE_VPC_EGRESS_ENABLED --body true    # or TELEMETRY_VPC_EGRESS_ENABLED
+# (b) the LiteLLM proxy: a GKE Deployment, so the in-cluster name is correct and the front is a detour.
+gh variable set LITELLM_LANGFUSE_ENABLED --body true
+gh variable set LITELLM_LANGFUSE_HOST --body "$(terraform output -raw langfuse_public_base_url)"
+# (c) the fleet BFF: also in-cluster, and already covered by OBSERVABILITY_LANGFUSE_ENABLED.
+#     FLEET_LANGFUSE_HOST exists to override that, not to duplicate it.
+```
+
+Enable the front one apply *before* the address, so nothing dials an ILB that has no healthy backends.
+`front.tf` refuses the front without `vpc_network` + `cloud_run_egress_cidr` (an empty
+`source_ranges` is a rule that permits nothing, and a bound address nobody can route to looks like a
+network problem), and `deploy/gcp/terraform/pipeline.tf` refuses an `http://` origin on a service with
+neither egress flag. Whichever flag you pick, the origin must fall inside the connector's ranges —
+`VPC_EGRESS_MODE=PRIVATE_RANGES_ONLY` already covers an address in the subnet.
+
+**Never put the ClusterIP DNS name in `LANGFUSE_BASE_URL`.** It passes the validation, the plan is
+clean, and a Cloud Run container cannot resolve it — the sink then writes nothing forever. It is the
+right literal for `LITELLM_LANGFUSE_HOST` and the wrong one for the root stack, which is why
+`terraform-observability` emits the two addresses as two outputs.
+
+**6. `FLEET_LANGFUSE_UI_URL` goes empty, not to the new host.** There is no browser route to the
+install, and a link to a ClusterIP is a dead anchor in a panel a human is reading. `docs/CONTEXT_INSPECTOR.md`
+is the design consequence: with the flag empty every "open in Langfuse" affordance degrades to a
+copyable trace id.
+
+**7. Verify, cheapest check first — and note that the panel is the end-to-end test.**
+
+```bash
+kubectl -n langfuse get job,pod                                  # two db-init Jobs complete, web + worker Ready
+gcloud logging read 'resource.type="cloud_run_revision" AND jsonPayload.meta.decision="no_route"' \
+  --project "$PROJECT" --limit 20 \
+  --format='table(timestamp, jsonPayload.meta.prefix, jsonPayload.meta.upstreamHost, jsonPayload.meta.statusClass)'
+```
+
+Then: the LiteLLM job's in-pod probe prints `langfuse /api/public/health -> 200` (the only check that
+runs from the pod's own network namespace); one prompt produces a trace in the new project; and a fresh
+turn in the Context Inspector shows a non-zero `Context used` with its treemap categories. Zero context
+on a healthy deployment *is* the swallowed failure — go back through (5a) before suspecting the panel.
+The egress decision records name the refusal without ever carrying a header, the sentinel or a key.
+
+Two things a parked fleet makes unverifiable, said plainly so a red step is not read as a broken
+release: the `port-forward` in step 3 and the `kubectl` checks in step 7 need a running node in the
+namespace they target, and on this cluster the substrate pools are parked — a tainted, zero-node pool
+leaves `kube-system` DaemonSets unscheduled, so `exec`/`port-forward` there fails for a reason that has
+nothing to do with Langfuse. Bring the pool up for the check, or read the node over SSH.
+
+**8. Retention last, because it is the only step that deletes.** `langfuse_blob_max_age_days` (default
+90, `terraform-observability/variables.tf:556`) is a GCS lifecycle backstop for the case the record
+describes — deployment retired, bucket left behind. It is not the limit that will find you first. The
+events Langfuse writes land in the ClickHouse the **flexprice release owns**: 5 Gi of persistence and a
+1 GB server-side memory ceiling
+(`deploy/gcp/terraform-flexprice/values/base.yaml:260,268`, image `24.9-alpine` at `:265`). Filling that
+volume is not a Langfuse outage; it takes the shared database down for FlexPrice, LiteLLM and the fleet
+control plane with it. So set the project's own retention in the console before the first busy week, and
+treat growing `standalone.persistence.size` as a change in the root that owns the store — a zonal PVC
+resize is one-way. `trace_retention` / `loki_retention` in the same root are the plane's windows and do
+not govern Langfuse's stores. And the reflex "just upgrade Langfuse" is a ClickHouse upgrade first: v4
+needs ≥ 25.12, which the shared server is not (§5).
+
+**9. Rollback is one variable and two key versions.**
+
+```bash
+gh variable delete LANGFUSE_BASE_URL
+gh variable delete OBSERVABILITY_LANGFUSE_FRONT_ENABLED   # or leave it on; nothing dials it
+for S in langfuse-public-key langfuse-secret-key; do
+  OLD=$(gcloud secrets versions list "$S" --filter='state=DISABLED' --format='value(name)' | cut -d/ -f2 | tail -1)
+  NOW=$(gcloud secrets versions list "$S" --filter='state=ENABLED'  --format='value(name)' | cut -d/ -f2)
+  gcloud secrets versions enable  "$OLD" --secret="$S" --project "$PROJECT"
+  gcloud secrets versions disable "$NOW" --secret="$S" --project "$PROJECT"
+  echo "$S: back on version $OLD (was $NOW). Names only."
+done
+gh workflow run deploy.yml -f deploy_all=true
+```
+
+(`tail -1` assumes step 3 left exactly one disabled version, which it does; a container with an older
+disabled history needs the number read off that list rather than derived.)
+
+`OBSERVABILITY_LANGFUSE_ENABLED` can stay true. The release keeps its data (bucket
+`force_destroy = false`), the in-cluster address keeps working for the consumers that were always
+in-cluster, and LiteLLM's host can go back to the vendor independently of all of it — which is the
+point of the three-address step: a rollback is a reroute, not a teardown.
+
+**What is pinned, so this section cannot rot quietly.** `deploy/gcp/langfuse-cloud.test.js` holds four
+agreements that prose cannot keep by itself: `deploy/gcp/deploy.sh`'s origin gate and
+`deploy/gcp/terraform/variables.tf`'s validation accept exactly the same set (they disagreed in the field —
+the script refused the `http://` front origin the Terraform was widened to accept, which produces a
+documented path that fails while the plan beside it succeeds); every repository variable named in steps
+1–5 exists as an input in `.github/workflows/deploy.yml`, so the runbook cannot advertise a dial nobody
+wired; every `terraform output -raw` line here names an output `terraform-observability` actually
+declares; and `docs/GCP_DEPLOY.md` defers to this section for the address rule instead of restating it.

@@ -437,3 +437,115 @@ test('the clickhouse db-init wait is bounded and prints the server error', () =>
   assert.ok(/ch \\"SELECT 1\\" \|\| true/.test(script),
     'the final attempt must run un-suppressed so `Authentication failed` reaches the Job log instead of /dev/null');
 });
+
+// The cutover runbook is the one part of the self-hosted path no precondition can enforce: every
+// individual step is a legal plan, and doing them out of order splits the fleet's trace record in two
+// with nothing reporting an error. So the section is tested against the code it tells an operator to
+// run. A variable renamed in the workflow, an output dropped from the root, or a gate narrowed on one
+// side turns §7 into instructions that fail halfway through a live migration, which is worse than no
+// instructions — the operator has already re-keyed the pair by then.
+test('the hosted → self-hosted cutover runbook matches the code it points at', () => {
+  const at = parityDoc.indexOf('## 7. Cutover: hosted → self-hosted, in order');
+  assert.ok(at > 0, 'docs/LANGFUSE_LOCAL_TO_GKE.md must carry §7, the ordered cutover');
+  const section = parityDoc.slice(at);
+  assert.ok(section.length > 3000, `§7 is ${section.length} chars: too short to be a runbook`);
+
+  // (1) every repository variable §7 sets or deletes is one the workflow actually reads. The reverse
+  // would be a dial an operator turns and nothing consumes.
+  const set = [...new Set([...section.matchAll(/gh variable (?:set|delete) ([A-Z_]+)/g)].map((m) => m[1]))];
+  assert.ok(set.length >= 10, `§7 should name the plane, install, front and consumer variables; found ${set.length}`);
+  for (const name of set) {
+    assert.ok(workflow.includes(`vars.${name}`),
+      `§7 tells an operator to set ${name}, which .github/workflows/deploy.yml never reads`);
+  }
+  for (const must of ['OBSERVABILITY_STACK_ENABLED', 'OBSERVABILITY_LANGFUSE_ENABLED',
+    'OBSERVABILITY_LANGFUSE_FRONT_ENABLED', 'LANGFUSE_BASE_URL', 'LITELLM_LANGFUSE_HOST',
+    'SUBSTRATE_VPC_EGRESS_ENABLED']) {
+    assert.ok(set.includes(must), `§7 must set ${must}: the cutover is these dials and no others`);
+  }
+  // The BFF is the consumer that must NOT need a dial: it resolves the in-cluster address from
+  // OBSERVABILITY_LANGFUSE_ENABLED, and a runbook that sets FLEET_LANGFUSE_HOST anyway installs the
+  // override nobody will remove when the install moves again.
+  assert.match(section, /FLEET_LANGFUSE_HOST/, '§7 still has to name the override it refuses to set');
+  assert.ok(!set.includes('FLEET_LANGFUSE_HOST'),
+    'the fleet BFF keeps resolving the ClusterIP name itself; the runbook must not create a second source for it');
+
+  // (2) every address §7 pastes is an output the emitting root declares.
+  const obsOutputs = read('deploy', 'gcp', 'terraform-observability', 'outputs.tf');
+  const outputs = [...new Set([...section.matchAll(/terraform output -raw ([a-z_]+)/g)].map((m) => m[1]))];
+  assert.deepEqual(outputs.sort(), ['langfuse_front_base_url', 'langfuse_public_base_url'],
+    'the two dialer-dependent addresses are the whole point of step 5; a third name means the runbook invented one');
+  for (const name of outputs) {
+    assert.ok(obsOutputs.includes(`output "${name}" {`),
+      `§7 pastes ${name}, which terraform-observability/outputs.tf does not declare`);
+  }
+
+  // (3) the two origin gates accept and refuse the same set. They disagreed in the field: deploy.sh
+  // still refused the plain-https origin after variables.tf was widened for the front address, so the
+  // documented by-hand path rejected exactly what the module was changed to accept.
+  const tfGate = /can\(regex\("(\^\S+)", trimspace\(var\.langfuse_base_url\)\)\)/.exec(rootVars);
+  const shGate = /LANGFUSE_BASE_URL" =~ (\^\S+) \]\]/.exec(deploySh);
+  assert.ok(tfGate && shGate, 'both langfuse_base_url gates must exist; the plan and the script refuse the same set');
+  assert.equal(shGate[1], tfGate[1],
+    'deploy.sh and terraform/variables.tf must validate the origin with ONE pattern, or a value passes the plan and dies in the script');
+  // Go and bash honour a POSIX class inside a bracket expression; JavaScript reads [:space:] as the
+  // letter set, so translate before testing the semantics of the shared pattern.
+  const re = new RegExp(tfGate[1].replace(/\[:space:\]/g, '\\s'));
+  for (const ok of ['https://cloud.langfuse.com', 'https://us.cloud.langfuse.com', 'http://10.10.20.21:3000']) {
+    assert.ok(re.test(ok), `the widened gate must accept ${ok}`);
+  }
+  for (const bad of ['http://langfuse-web.langfuse.svc.cluster.local:3000/', 'https://host/path',
+    'http://pub:sec@host', 'ftp://host', 'https://host x', 'cloud.langfuse.com']) {
+    assert.ok(!re.test(bad), `the gate must still refuse ${bad}`);
+  }
+  // Empty is legal on both paths: it is the vendor default, not a missing value.
+  assert.match(rootVars, /trimspace\(var\.langfuse_base_url\) == "" \|\|/, 'an empty origin stays legal in Terraform');
+  assert.match(deploySh, /\[\[ -n "\$LANGFUSE_BASE_URL" &&/, 'and in the script');
+  assert.match(deploySh, /langfuse_front_base_url/,
+    'the message that refuses an origin must name the output that produces the self-hosted one');
+
+  // (4) CI can reach every input §7 turns, or the next merge-to-main apply silently reverts an
+  // operator's self-hosted fleet to the vendor — the bug that made half a fleet trace to one project.
+  assert.match(workflow, /-var="langfuse_base_url=\$\{\{ vars\.LANGFUSE_BASE_URL \}\}"/,
+    'the root stack must take langfuse_base_url from a repository variable');
+  assert.match(workflow, /LANGFUSE_FRONT_ENABLED: \$\{\{ vars\.OBSERVABILITY_LANGFUSE_FRONT_ENABLED \}\}/);
+  assert.match(workflow, /LANGFUSE_ILB_IP: \$\{\{ vars\.OBSERVABILITY_LANGFUSE_ILB_IP \}\}/);
+  // Guarded, not unconditional: an empty -var=bool is a plan error, and the module default is the
+  // thing that must survive an unset variable.
+  assert.match(workflow, /\[ -n "\$\{LANGFUSE_FRONT_ENABLED:-\}" \] && ARGS="\$ARGS -var=langfuse_front_enabled=\$LANGFUSE_FRONT_ENABLED"/);
+  assert.match(workflow, /\[ -n "\$\{LANGFUSE_ILB_IP:-\}" \]\s+&& ARGS="\$ARGS -var=langfuse_ilb_ip=\$LANGFUSE_ILB_IP"/);
+  // One line, both halves: an operator reads the Mode echo to decide whether to trust the plan, so a
+  // summary that prints the install flag and not the front flag is how a dark front goes unnoticed.
+  assert.match(workflow, /Mode: .*langfuse .*LANGFUSE_ENABLED.*front .*LANGFUSE_FRONT_ENABLED/,
+    'the Mode summary must print the front state too: an operator decides whether to trust the plan from that line');
+  assert.match(workflow, /terraform output -raw langfuse_front_base_url/,
+    'the job that installs the front must print the literal to paste into LANGFUSE_BASE_URL');
+  assert.match(workflow, /docs\/LANGFUSE_LOCAL_TO_GKE\.md §7/, 'and point at the runbook for the rest of the order');
+  assert.doesNotMatch(workflow, /Langfuse has no front, and that is the design/,
+    'the echo that asserted no front is stale now that front.tf can add one; a stale certainty in a deploy log is how an operator talks themselves out of the flag that works');
+
+  // (5) GCP_DEPLOY.md defers to §7 rather than restating an address rule it can get wrong (it did).
+  const gcpDeploy = read('docs', 'GCP_DEPLOY.md');
+  assert.match(gcpDeploy, /§7 is the order/, 'the operator doc must hand the order to §7');
+  assert.doesNotMatch(gcpDeploy, /repoints\s*\n?`langfuse_base_url` at the root's `langfuse_public_base_url`/,
+    'the in-cluster name is the wrong literal for the root stack; that sentence sent Cloud Run consumers a host they cannot resolve');
+  assert.match(gcpDeploy, /langfuse_front_base_url[^.]*LANGFUSE_BASE_URL|LANGFUSE_BASE_URL[^.]*langfuse_front_base_url/s,
+    'and it must name the two halves that belong together');
+
+  // (6) the order itself, as positions rather than as prose.
+  const step = (n) => section.indexOf(`**${n}.`);
+  for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) assert.ok(step(n) > 0, `§7 is missing step ${n}`);
+  assert.ok(step(4) < section.indexOf('gh variable set LANGFUSE_BASE_URL'),
+    'no address moves before the pair is redeployed: a consumer holding a hosted key against an in-cluster URL is a 401 nobody prints');
+  assert.ok(step(2) < step(3) && step(3) < step(4),
+    'the install comes before the project it must contain, and the re-key before the redeploy that carries it');
+  assert.ok(step(8) > step(7), 'retention is last, because it is the only step that deletes');
+
+  // (7) the pair is re-keyed as versions, never by destroying one, and never read into a terminal.
+  assert.match(section, /versions add "\$S"/, 'a new key is a new version');
+  assert.match(section, /versions disable "\$OLD"/, 'and the previous one is disabled');
+  assert.match(section, /versions enable /, 'rollback is the inverse, so it must be written down while the old version still exists');
+  assert.doesNotMatch(section, /versions delete/, 'deleting a version has no rollback and no second chance');
+  assert.doesNotMatch(section, /versions access latest --secret=langfuse-(public|secret)-key/,
+    'the pair is never printed; only langfuse-admin-password is read back, and only because it has no other path to the console');
+});

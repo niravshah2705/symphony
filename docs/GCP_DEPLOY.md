@@ -132,10 +132,13 @@ through the API). Since 2026-12 GKE CAN run its own Langfuse —
 `deploy/gcp/terraform-observability` installs it in the `langfuse` namespace on the
 observability pool, reusing the shared Postgres/ClickHouse/Redis and writing blobs to GCS —
 but it is off by default (`langfuse_enabled = false`), so the cloud path stays the hosted
-service through the sidecar's `/langfuse` route until an operator turns it on and repoints
-`langfuse_base_url` at the root's `langfuse_public_base_url` output. The in-cluster address
-reaches cluster workloads only; a Cloud Run consumer keeps the hosted value.
-[`LANGFUSE_LOCAL_TO_GKE.md`](./LANGFUSE_LOCAL_TO_GKE.md) is the parity record.
+service through the sidecar's `/langfuse` route until an operator turns it on. Which output to use
+then depends on the dialer: `langfuse_public_base_url` is the in-cluster name, for LiteLLM and the
+fleet BFF (`FLEET_LANGFUSE_HOST`), while a Cloud Run consumer needs the internal front address
+(`langfuse_front_base_url`, created by `OBSERVABILITY_LANGFUSE_FRONT_ENABLED=true`) in
+`LANGFUSE_BASE_URL` — the in-cluster name resolves to nothing out there and `langfuse_logger`
+swallows it, so the plan is green and the traces are absent.
+[`LANGFUSE_LOCAL_TO_GKE.md`](./LANGFUSE_LOCAL_TO_GKE.md) is the parity record; §7 is the order.
 `LANGSMITH_API_KEY` (legacy; the dormant `/langsmith` route only — nothing traces
 to LangSmith any more), `GOOGLE_ANALYTICS_MEASUREMENT_ID` (a public GA4 `G-...`
 web-stream id; empty = disabled), `SKIP_BUILD=1` (reuse pushed images), plus
