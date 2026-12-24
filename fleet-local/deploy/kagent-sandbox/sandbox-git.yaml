@@ -11,7 +11,11 @@
 #   ONLY. There is NO `spec.workspace.repositories`, so the tutorial's "bake the checkout
 #   into the template" path (Option 1) is not available on this CRD version — kubectl would
 #   silently prune that field and you would get an empty /data/workspace (the tutorial's own
-#   "never reaches Ready / repo missing" failure mode, in disguise).
+#   "never reaches Ready / repo missing" failure mode, in disguise). The tutorial is ahead of
+#   us, not wrong: git workspace sources arrive in kagent v1.1.0 (PR #3345), while fleet pins
+#   chart 1.0.0 / kagent-crds 1.0.1 (docs/KAGENT_SANDBOX_LOCAL.md §3). `credentialProvider`
+#   and `credentialRef` are absent from BOTH this CRD and EgressPolicy — the only credential
+#   shape here is EgressPolicy `destinations[].authentication.{header,prefix,secretKeyRef}`.
 #   This manifest reaches the SAME end state a different way: the sandbox image is the
 #   qoder-runtime (carries git), an EgressPolicy opens the git host, and the code-runner
 #   Agent runs `git clone ... /data/workspace` as its first sandbox step. Public repo needs
