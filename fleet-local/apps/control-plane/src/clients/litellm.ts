@@ -40,24 +40,106 @@ export interface TeamInfo {
   team_info?: { spend?: number; max_budget?: number; budget_duration?: string; model_spend?: Record<string, number> };
 }
 
+/**
+ * The MCP half of a team's or key's `object_permission` (ARC-74 D).
+ *
+ * Two fields, and both are load-bearing in opposite directions:
+ *  - `mcp_servers` is what makes a server reachable at all. Names, ids and aliases all resolve
+ *    (`_resolve_mcp_server_identifiers_to_ids` consults the DB rows and then the config registry),
+ *    but an entry that resolves to nothing is DROPPED with a log line, not rejected — so a
+ *    misspelled server is a key that quietly has no tools. Hence the name set living in
+ *    GATEWAY_MCP_SERVERS and being pinned against the values file by test_litellm_values.py.
+ *  - `mcp_tool_search_enabled` is what replaces the merged catalog with the four virtual tools
+ *    (probed live: tools/list through /mcp returns exactly
+ *    mcp_tool_search / mcp_tool_call / agent_search / skill_search with it on).
+ *
+ * A TEAM grant is a precondition for a KEY grant here, not a convenience: every tenant key is minted
+ * with `team_id`, and validate_key_mcp_servers_against_team answers a key naming a server its team
+ * does not allow with a 403 (a team with no MCP config allows only `allow_all_keys` servers, which
+ * these deliberately are not). So the order is team, then key — the same dependency that makes
+ * `ensureOpenRouterCredential` write the credential before the deployments that name it.
+ */
+export interface McpObjectPermission {
+  mcp_servers: readonly string[];
+  mcp_tool_search_enabled?: boolean;
+}
+
 // One row of the proxy's deployment store, as far as BYOK wiring reads it. `id` is what
 // /model/delete takes (a `model_name` in that body is a 422), and it is absent on a row the
 // store has not assigned one to — which is a row nothing can retire.
+//
+// `injectionPoints` is the read-back of the same field written below, and it is load-bearing rather
+// than informational: `ensureOpenRouterCredential` decides what to re-mint by diffing these rows
+// against what it wants, so a row this function does not report is a row the next pass will not
+// notice is missing its breakpoints. Confirmed present on 1.108.14 by arc74-probe.py gate A4.
 export interface ByokDeployment {
   name: string;
   id?: string;
   model?: string;
   credential?: string;
+  injectionPoints?: unknown;
+}
+
+/**
+ * Where the proxy inserts an Anthropic `cache_control` breakpoint on a deployment's requests.
+ *
+ * This is the mechanism that works on THIS fleet's paid leg, and the one the LiteLLM tutorial's
+ * `litellm_settings.enable_anthropic_prompt_caching` is not: that flag's default points come from
+ * `supports_anthropic_cache_control`, which returns early unless the provider is
+ * anthropic|bedrock|vertex_ai|azure_ai — and every BYOK route here is `openrouter/...`. An explicit
+ * list on the deployment is read by `AnthropicCacheControlHook.get_chat_completion_prompt` with no
+ * provider gate at all (probed in-process by arc74-probe.py gate A2: two markers with the list, zero
+ * without).
+ *
+ * The two points mirror the hook's own defaults (`_default_injection_points`, litellm
+ * integrations/anthropic_cache_control_hook.py:1034) because they mirror the shape of an agent turn:
+ * a stable system/tools prefix, then a tail that moves. `index` is deliberately OMITTED on the first
+ * point rather than sent as `null` — `/model/new` stringifies a JSON null into the literal `"None"`,
+ * and the hook partitions its points on `point.get("index") is None`, so the null spelling quietly
+ * relocates the system breakpoint into the indexed branch. Verified both ways against 1.108.14.
+ */
+export const CACHE_CONTROL_INJECTION_POINTS: readonly Record<string, unknown>[] = [
+  { location: 'message', role: 'system', control: { type: 'ephemeral' } },
+  { location: 'message', index: -1, control: { type: 'ephemeral' } },
+];
+
+// The upstream model families that keep a message-level breakpoint. Mirrors
+// `CacheControlSupportedModels` in litellm/llms/openrouter/chat/transformation.py — a substring test
+// on the lowercased name, which is exactly what that enum's membership check compiles to. OpenRouter's
+// transform RELOCATES a message-level marker into the last content block for these models and strips
+// it for the rest, so writing points on a non-listed upstream costs a dead field, not a failure —
+// but not writing them is what keeps a `mock-gpt` row byte-identical to before this existed.
+const CACHEABLE_UPSTREAM_MARKERS = ['claude', 'gemini', 'minimax', 'glm', 'z-ai'];
+
+export function isCacheableUpstream(model: string | undefined): boolean {
+  const lower = (model ?? '').toLowerCase();
+  return CACHEABLE_UPSTREAM_MARKERS.some((marker) => lower.includes(marker));
+}
+
+/** Canonical form for comparing a stored point list against the one this module writes. */
+export function cacheInjectionPointsSignature(value: unknown): string {
+  return JSON.stringify(value ?? null);
 }
 
 export const litellm = {
   teamInfo(teamId: string) {
     return infoOrUndefined<TeamInfo>(`/team/info?team_id=${encodeURIComponent(teamId)}`);
   },
-  newTeam(teamId: string, models: string[], budget: Budget) {
+  newTeam(teamId: string, models: string[], budget: Budget, mcpServers: readonly string[] = []) {
+    // No `object_permission` key at all when the fleet grants nothing. Sending `{mcp_servers: []}`
+    // would create an object-permission row for a team that has no MCP intent, which is a difference
+    // in the proxy's state for every tenant on the day this merges.
     return fetchJson<{ team_id: string }>(url('/team/new'), {
       headers: headers(),
-      body: { team_id: teamId, models, ...budget },
+      body: { team_id: teamId, models, ...budget, ...(mcpServers.length ? { object_permission: { mcp_servers: [...mcpServers] } } : {}) },
+    });
+  },
+  // The backfill half: a team that predates the grant cannot carry a key that names a server, so an
+  // existing tenant's MCP opt-in starts here. /team/update takes the object_permission as a patch.
+  updateTeamMcp(teamId: string, mcpServers: readonly string[]) {
+    return fetchJson(url('/team/update'), {
+      headers: headers(),
+      body: { team_id: teamId, object_permission: { mcp_servers: [...mcpServers] } },
     });
   },
   updateTeam(teamId: string, budget: Budget) {
@@ -72,6 +154,7 @@ export const litellm = {
     models: string[];
     tags?: string[];
     metadata?: Record<string, unknown>;
+    object_permission?: McpObjectPermission;
   } & Budget) {
     return fetchJson<{ key: string; token_id?: string; metadata?: Record<string, unknown> }>(url('/key/generate'), {
       headers: headers(),
@@ -142,10 +225,13 @@ export const litellm = {
   // page_size is deliberately large: a truncated listing reads as "this org has no rows", and the
   // caller's answer to that is to create them again, which strands a duplicate row per model.
   async byokDeployments(modelDir: string): Promise<ByokDeployment[]> {
-    const res = await fetchJson<{ data?: { model_name: string; model_info?: { id?: string }; litellm_params?: { model?: string; litellm_credential_name?: string } }[] }>(
-      url('/model/info?page_size=500'),
-      { headers: headers() },
-    );
+    const res = await fetchJson<{
+      data?: {
+        model_name: string;
+        model_info?: { id?: string };
+        litellm_params?: { model?: string; litellm_credential_name?: string; cache_control_injection_points?: unknown };
+      }[];
+    }>(url('/model/info?page_size=500'), { headers: headers() });
     return (res.data ?? [])
       .filter((d) => d.model_name.startsWith(modelDir))
       .map((d) => ({
@@ -153,17 +239,28 @@ export const litellm = {
         id: d.model_info?.id,
         model: d.litellm_params?.model,
         credential: d.litellm_params?.litellm_credential_name,
+        injectionPoints: d.litellm_params?.cache_control_injection_points,
       }));
   },
   // `upstreamModel` is the bare catalog alias (`openrouter/<author>/<model>`): LiteLLM dials the
   // vendor with the deployment's `litellm_params.model`, so the org token appears only in the
   // name the tenant resolves by and never reaches openrouter.ai.
+  //
+  // A row whose upstream cannot carry a breakpoint is sent the byte-identical body this function
+  // sent before prompt caching existed — that is what makes this safe to merge before the t39
+  // backfill has run, since a half-upgraded fleet mints exactly the rows it used to.
   newByokDeployment(modelName: string, upstreamModel: string, credentialName: string) {
     return fetchJson(url('/model/new'), {
       headers: headers(),
       body: {
         model_name: modelName,
-        litellm_params: { model: upstreamModel, litellm_credential_name: credentialName },
+        litellm_params: {
+          model: upstreamModel,
+          litellm_credential_name: credentialName,
+          ...(isCacheableUpstream(upstreamModel)
+            ? { cache_control_injection_points: CACHE_CONTROL_INJECTION_POINTS.map((point) => ({ ...point })) }
+            : {}),
+        },
       },
     });
   },
@@ -175,6 +272,25 @@ export const litellm = {
   // pattern. This is the one key change a BYOK wiring needs.
   updateKeyModels(key: string, models: string[]) {
     return fetchJson(url('/key/update'), { headers: headers(), body: { key, models } });
+  },
+  // The MCP grant on a key that already exists — the backfill half, since a live tenant's key was
+  // minted before the fleet fronted any MCP server. `/key/update` identifies the key by the raw
+  // token or the alias, and object_permission is a patch rather than a replacement of the row.
+  updateKeyMcp(key: string, permission: McpObjectPermission) {
+    return fetchJson(url('/key/update'), {
+      headers: headers(),
+      body: { key, object_permission: { mcp_servers: [...permission.mcp_servers], mcp_tool_search_enabled: permission.mcp_tool_search_enabled === true } },
+    });
+  },
+  // `key` here is the token hash /key/list returns, never the raw secret: it is what /key/info and
+  // /key/update both address by, and it is the only spelling that can be logged without leaking a
+  // credential. Returns null for a key with no object-permission row, which is every key in the
+  // fleet until an opt-in creates one.
+  async keyMcpPermission(token: string): Promise<{ mcp_servers?: string[]; mcp_tool_search_enabled?: boolean } | null> {
+    const res = await infoOrUndefined<{ info?: { object_permission?: { mcp_servers?: string[]; mcp_tool_search_enabled?: boolean } | null } }>(
+      `/key/info?key=${encodeURIComponent(token)}`,
+    );
+    return res?.info?.object_permission ?? null;
   },
   // --- teardown ---
   //

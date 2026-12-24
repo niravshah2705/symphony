@@ -2597,3 +2597,63 @@ the reason documents never leave the cluster is the **install list** in `Dockerf
 
 **Script:** `bash scripts/fixes/t38-markitdown.sh` (whole chain, `SKIP_TURN=1` to stop before the
 tenant round trip). Offline first: `python3 -m unittest discover -s fleet-local/deploy/markitdown-mcp`.
+
+## T-31 `scripts/30-litellm.sh` upgraded the LiteLLM release in the WRONG CLUSTER
+
+**What it looks like afterwards:** a production `helm -n litellm history` entry you did not mean
+to make, a `litellm-migrations` Job nobody created on purpose, and — most confusingly — a config
+that is **unchanged**. The last part is what makes this easy to write off as harmless, and it is
+also the part that hides how close it came.
+
+**Cause: the script had no context of its own.** `30-litellm.sh` resolved nothing: every `kubectl`
+went through a plain `kubectl`, and Helm does not read a kubectl `--context` flag because it has no
+such thing per-invocation — it uses the ambient `current-context` from `~/.kube/config`. So the
+script ran wherever the shell happened to be pointed at the moment it started. A run whose intent
+was "apply this to kind" applied fleet-local's `values-base.yaml` + `values-patch.yaml` to
+`gke_…_substrate-multitenant` instead.
+
+**Why it did not land, and why that is luck, not design.** `--wait` timed out and Helm rolled the
+revision back, because the production proxy pod was already `Pending` (a tainted pool with no
+schedulable node — see the parked-cluster caveat: `kubectl exec`/`port-forward` fail there for the
+same reason). Had that pod been healthy, the fleet-local values — including a
+`strategy.rollingUpdate.maxSurge: 0` tuned to one 12 GiB kind node — would have become the
+production rollout policy. **A failure you did not author is not a guard.**
+
+**What survived** (all of it worth checking, none of it visible from the exit code):
+
+```bash
+CTX=gke_<project>_<region>_<cluster>
+helm --kube-context "$CTX" -n litellm history litellm          # the revision you did not mean
+helm --kube-context "$CTX" -n litellm get values litellm -o json \
+  | python3 -c 'import json,sys; v=json.load(sys.stdin); print(sorted(v.get("proxy_config",{})))'
+kubectl --context "$CTX" -n litellm get cm litellm-config -o yaml | grep -cE 'mcp_servers|cache_control_injection_points'
+kubectl --context "$CTX" -n litellm get job -o wide            # a stray litellm-migrations
+kubectl --context "$CTX" -n litellm get deploy litellm -o jsonpath='{.spec.template.spec.envFrom}'
+```
+
+The `grep -c` reading **0** is the good outcome and the reason this is a T-entry rather than an
+incident: a `failed` Helm revision writes no ConfigMap, so the live proxy kept its own config. Check
+the two things a rollback does *not* undo — Jobs and Secrets, which are plain creates outside the
+release's ownership: an unreferenced `litellm-langfuse-keys` Secret (`envFrom` named only
+`litellm-fleet-secrets`, so nothing read it) and a `litellm-migrations` Job with a Pending pod.
+Deleting those two is the whole cleanup; `helm rollback` is not needed and would be the wrong tool,
+since there is nothing in the release to undo.
+
+**Fix — the script names its target, twice.** `CTX=${KCTX:-${KUBE_CONTEXT:-kind-flexprice-local}}`,
+so kind is the default and any other context is opt-in; a non-kind `CTX` refuses to run at all
+unless `FLEET_LITELLM_REMOTE_OK=1` says so in the same invocation; `kt()` wraps every `kubectl`;
+and **every** `helm` call carries `--kube-context "$CTX"` — including the read-back at the end,
+because an upgrade you cannot confirm is the same blind spot in a different place.
+`scripts/setup/s03-litellm.sh` had the identical gap on its fresh-install `helm upgrade --install`.
+
+`test_litellm_values.py::TestUpgradeGuard::test_no_cluster_write_inherits_the_ambient_context`
+walks every statement in both scripts whose first token is `kubectl` or `helm` — after joining
+`\`-continuations, so the flag cannot ride in from the next line — and fails if any lacks a context
+flag. It deliberately ignores prose (`echo "=== helm status ==="`) and accepts a pinned `kt`/`kc`
+wrapper as the answer for the kubectl half.
+
+**Related:** step 3 previously applied `values-patch.yaml` alone under `--reuse-values`, so a key
+added only to `values-base.yaml` could never reach an existing release. That is a second way this
+file's config can read green while the running proxy holds something else entirely — see
+`test_the_bridge_reapplies_base_before_the_patch` and the corrected comment on
+`test_the_list_lives_in_the_base_only`.

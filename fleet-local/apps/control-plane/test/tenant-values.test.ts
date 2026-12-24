@@ -5,6 +5,7 @@ import {
   BYO_RUNTIMES,
   byoDialsTenantLitellm,
   CLAUDE_HITL_CATALOG_ENTRY,
+  CLAUDE_MEM_MCP_NAME,
   DEFAULT_MODEL_CATALOG,
   DEEPAGENT_CATALOG_ENTRY,
   DEEPSEEK_CATALOG_ENTRY,
@@ -402,18 +403,106 @@ test('the other runtimes render exactly as before', () => {
   assert.deepEqual(v.commonLabels, { 'fleet.local/org-id': 'org-uuid', 'fleet.local/project-id': 'proj-uuid' });
 });
 
+// ARC-74 D: the gateway front, and the opt-in that is the ONLY way it appears.
+test('mcpViaGateway renders one front per opted runtime and rebinds only that row', () => {
+  // The front is absent until a row opts in, so a tenant that never asked renders the document it
+  // rendered before this feature existed.
+  const plain = input();
+  assert.equal(plain.mcp.some((s: { name: string }) => s.name.startsWith('gateway-')), false,
+    'a catalog with no mcpViaGateway must not render a gateway server');
+
+  const opted = [
+    ...catalog.map((m) => (m.runtime === 'deepagent' ? { ...m, mcpViaGateway: ['webfetch', 'a2ui'] } : m)),
+    { ...DEEPAGENT_CATALOG_ENTRY, runtime: 'deepagent' as const, mcpViaGateway: ['webfetch', 'a2ui'] },
+  ];
+  const v = input({ catalog: opted, cfg: cfg() });
+  const front = v.mcp.filter((s: { name: string }) => s.name.startsWith('gateway-'));
+  assert.deepEqual(front.map((s: { name: string }) => s.name), ['gateway-deepagent'],
+    'one front per opted runtime, named for the runtime whose virtual key authenticates it');
+  const [server] = front as { name: string; url: string; timeout: string; headersFrom: { name: string; valueFrom: { type: string; name: string; key: string } }[] }[];
+  assert.equal(server.url, 'http://litellm.litellm.svc.cluster.local:4000/mcp',
+    'the aggregate /mcp front, not a per-server path and not cfg.litellmUrl (which carries /v1)');
+  assert.equal(server.timeout, '120s', 'the front is only as fast as the slowest server behind it');
+  assert.deepEqual(server.headersFrom, [
+    { name: 'authorization', valueFrom: { type: 'Secret', name: v.litellm.apiKeySecret, key: 'key-deepagent' } },
+  ], 'the tenant Secret key onboarding already owns — no new home for a credential');
+
+  const byName = Object.fromEntries(v.templates.map((t: { name: string; mcp: unknown[] }) => [t.name, t.mcp]));
+  const optedRow = opted.find((m) => m.runtime === 'deepagent')!;
+  assert.deepEqual(
+    byName[`${optedRow.id}-coding`],
+    [{ name: 'gateway-deepagent' }],
+    'the opted row binds the front and nothing else: webfetch and a2ui-tools are behind it now, and ' +
+      'markitdown was never bound directly (registered for an explicit opt-in only)',
+  );
+  for (const [name, binding] of Object.entries(byName)) {
+    if (name === `${optedRow.id}-coding`) continue;
+    assert.deepEqual(binding, ['webfetch', 'a2ui-tools'], `${name} must keep its direct bindings`);
+  }
+
+  // A `durable` row that opts in carries its approval mark onto the front. Behind the front the
+  // model sees mcp_tool_call rather than per-server tool names, so the gate becomes coarser — it
+  // covers every gateway call instead of only webfetch. Coarser never looser, which is the only
+  // reason this is allowed to render at all; a row that LOST its approval would be silent.
+  const gated = input({
+    catalog: [{ id: 'claudish', label: 'Claude', model: 'claude-sonnet', runtime: 'claude', hitl: 'durable', mcpViaGateway: undefined } as ModelCatalogEntry],
+    cfg: cfg(),
+  });
+  assert.deepEqual((gated.templates as { mcp: unknown[] }[])[0].mcp[0], { name: 'webfetch', requireApproval: true },
+    'a durable row with no opt-in is unchanged: the direct approval is still the first binding');
+});
+
+// The plugin list outranks the catalog opt-in, and the front is the place that has to show it: a
+// declined server gets no RemoteMCPServer, so binding it through the gateway would re-open a tool the
+// org turned off — and for a BYO runtime the EgressPolicy authenticates the whole LiteLLM origin, so
+// nothing downstream would refuse the call anyway.
+test('a declined plugin removes that server from the gateway front', () => {
+  const opted = (mcpViaGateway: string[]) => [
+    ...catalog.map((m) => (m.runtime === 'deepagent' ? { ...m, mcpViaGateway } : m)),
+    { ...DEEPAGENT_CATALOG_ENTRY, runtime: 'deepagent' as const, mcpViaGateway },
+  ];
+  const fronts = (v: { mcp: { name: string }[] }) =>
+    v.mcp.filter((s) => s.name.startsWith('gateway-')).map((s) => s.name);
+
+  const none = input({ catalog: opted(['webfetch', 'a2ui']), cfg: cfg(), overrides: { pluginIds: [] } });
+  assert.deepEqual(fronts(none), [],
+    'a tenant that declined every plugin has nothing to front, so no server appears');
+
+  const partial = input({ catalog: opted(['webfetch', 'a2ui']), cfg: cfg(), overrides: { pluginIds: ['a2ui-tools'] } });
+  assert.deepEqual(fronts(partial), ['gateway-deepagent'],
+    'one registered server behind it is still worth a front');
+  const bindings = Object.fromEntries(
+    (partial.templates as { name: string; mcp: unknown[] }[]).map((t) => [t.name, t.mcp]),
+  );
+  const deepRow = opted(['webfetch', 'a2ui']).find((m) => m.runtime === 'deepagent')!;
+  assert.deepEqual(bindings[`${deepRow.id}-coding`], [{ name: 'gateway-deepagent' }],
+    'the row binds the front for the one server that survives; webfetch is neither registered nor bound');
+});
+
 // An unset CLAUDE_MEM_URL must leave every tenant release byte-identical, so the
 // memory server is absent from both the RemoteMCPServer list and every template's
 // binding. This is the disable-check the plan asks for on the render side.
 test('no claude-mem server or binding renders when the URL is empty', () => {
   const v = input({ cfg: cfg({ claudeMemUrl: '' }) });
-  assert.deepEqual(v.mcp, [
-    { name: 'webfetch', description: 'Web page fetch (public internet only)', url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp' },
-    { name: 'a2ui-tools', description: 'A2UI v1.0 interactive choice and confirmation surfaces', url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp' },
-    // Registered with no binding to go with it: the one entry this list carries that no
-    // template below references, which is what makes the converter opt-in rather than default.
-    { name: 'markitdown-mcp', description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)', url: 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp', timeout: '120s' },
-  ]);
+  // Names and addresses, not a whole-object deepEqual: this assertion has broken twice on a field
+  // that had nothing to do with claude-mem (a description tweak, then gatewayName). What the
+  // disable has to guarantee is that no memory server and no memory binding exist, and that the
+  // three shared ones are the ones a tenant without memory already rendered.
+  assert.deepEqual(
+    v.mcp.map((s: { name: string; url: string }) => [s.name, s.url]),
+    [
+      ['webfetch', 'http://webfetch.kagent.svc.cluster.local:8087/mcp'],
+      ['a2ui-tools', 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp'],
+      // Registered with no binding to go with it: markitdown is opt-in, so it is the one entry
+      // this list carries that no template below references.
+      ['markitdown-mcp', 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp'],
+    ],
+  );
+  assert.equal(
+    v.mcp.some((s: { name: string }) => s.name === CLAUDE_MEM_MCP_NAME),
+    false,
+    'a tenant with CLAUDE_MEM_URL unset must not gain a memory RemoteMCPServer',
+  );
   for (const t of v.templates) {
     assert.deepEqual(t.mcp, ['webfetch', 'a2ui-tools'], `template ${t.name} must not bind claude-mem`);
   }

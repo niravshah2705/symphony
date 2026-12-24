@@ -174,6 +174,15 @@ test('cloud base.yaml is the values twin of fleet-local, with a closed list of d
     // Persistent Disk (pd-standard) a proxy that needs 90 x 5s to become ready
     // is broken, and masking that is worse than the restart it would have caused.
     'startupProbe.failureThreshold': 'cloud keeps the chart default 30: 90 was a kind I/O answer',
+    // The rollout geometry is the same hazard in the other direction. kind is ONE 12 GiB node
+    // at 91% of its memory REQUESTS, and the proxy requests 1Gi, so the chart's default surge
+    // pod cannot be scheduled: `1 Insufficient memory`, Pending forever, and `--wait` times the
+    // release out. fleet-local therefore replaces-before-retiring (values-patch.yaml). On GKE
+    // that ordering is the wrong trade — several nodes and one shared proxy every tenant's call
+    // crosses — so the cloud leaves the chart default and takes the surge.
+    'strategy.type': 'cloud keeps the chart default: maxSurge 0 is a single-node kind answer',
+    'strategy.rollingUpdate.maxUnavailable': 'kind only: free the old pod 1Gi before the new one schedules',
+    'strategy.rollingUpdate.maxSurge': 'cloud surges; kind cannot afford a second proxy pod',
     // Redundant pins of the chart defaults (migrationJob.enabled true,
     // ttlSecondsAfterFinished 120) that fleet-local leaves implicit. Pinned here
     // because APPLY.md §4 depends on the TTL, and a default is not a contract.
