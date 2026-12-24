@@ -20,9 +20,13 @@
 # That scoped role must also grant get on secret/litellm-fleet-admin in namespace
 # litellm: the control plane mints each org's per-workspace OpenRouter inference key
 # with that management key and writes the result into LiteLLM's credential store, not
-# into a Secret. It is the one secret read outside an org's own namespace, and it is
+# into a Secret. Same for secret/fleet-platform-qoder (QODER_DEFAULT_PAT_SECRET_NAME) in
+# that namespace — the platform-wide Qoder PAT that credentials/qoderTokens.ts falls back
+# to for a tenant with no PAT of its own, which it reads to exchange a job token and
+# never copies into a tenant Secret. These are the two secrets read outside an org's own
+# namespace, and they are
 # deliberately NOT mounted on the proxy (deploy/litellm/values-base.yaml) — a role that
-# can read it must still not be able to hand it to a pod running model-generated code.
+# can read them must still not be able to hand them to a pod running model-generated code.
 # Nothing here grants the BFF read on the per-tenant credential VALUES themselves: those
 # live in the LiteLLM DB, encrypted, and are only reachable through the proxy's masked API.
 apiVersion: v1

@@ -248,6 +248,18 @@ data:
   QODER_API_KEY_ENV: QODER_API_KEY
   QODER_PAT_SECRET_KEY: QODER_PAT
   QODER_REFRESH_SECRET_KEY: QODER_REFRESH_TOKEN
+  # The platform-wide PAT a tenant falls back to when its own Secret has no QODER_PAT, so a
+  # new org's qoder agent gets a live job token at the workflow step instead of waiting for
+  # an operator to seed every namespace. Read by credentials/qoderTokens.ts from
+  # PLATFORM_SECRET_NAMESPACE (litellm) through the BFF's own k8s client — the value is
+  # NEVER a key of this ConfigMap and is never copied into a tenant Secret, which only
+  # holds the derived jt. An org that seeds its own PAT outranks the default, so its Qoder
+  # spend stays on its own account. Seed it out of band (kubectl create secret generic, from
+  # a file or stdin — not argv) and label the minted tenants with
+  # fleet.local/qoder-pat-source=platform. Delete the Secret, or set the name empty, to
+  # restore the strict per-tenant behavior: a tenant with no PAT then reports skipped/no_pat.
+  # QODER_DEFAULT_PAT_SECRET_NAME: fleet-platform-qoder
+  # QODER_DEFAULT_PAT_SECRET_KEY: QODER_PAT
   # Where POST /api/v1/jobToken/exchange lives: the BFF calls it outside the Actor,
   # because the PAT it wants travels in a JSON body and kagent substitutes headers.
   QODER_AUTH_BASE_URL: https://openapi.qoder.sh

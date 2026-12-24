@@ -2258,7 +2258,7 @@ kubectl -n <ns> get secret secrets-litellm-<token> -o json \
 
 **This is NOT the padding bug.** #548/#550 (d2d75f81) repaired a PAT with edge whitespace —
 also a 400 on exchange, also a 403 "Signature invalid" on use. Rule it out first by looking at
-the raw bytes; `qoderTokens.ts:77-82` self-heals a padded value on the next tick, so a padded
+the raw bytes; `qoderTokens.ts:90-95` self-heals a padded value on the next tick, so a padded
 PAT cannot keep failing for three days.
 
 ```bash
@@ -2266,7 +2266,7 @@ kubectl -n <ns> get secret secrets-litellm-<token> -o jsonpath='{.data.QODER_PAT
 ```
 
 **Fix (one tenant).** Seed a valid PAT, blank the derived token so the freshness gate at
-`qoderTokens.ts:96` cannot pass, and blank the old refresh token so the loop exchanges the new
+`qoderTokens.ts:112` cannot pass, and blank the old refresh token so the loop exchanges the new
 PAT instead of spending a tick on the revoked lineage
 (`fleet-local/data/qoder-tenant-fix-1e4d68f4-secret-patch.yaml` is a worked example; keep it in
 the gitignored `fleet-local/data/`):
@@ -2274,6 +2274,14 @@ the gitignored `fleet-local/data/`):
 ```bash
 kubectl -n <ns> patch secret secrets-litellm-<token> --type merge --patch-file <patch.yaml>
 ```
+
+To put that tenant on the platform account instead of seeding one of its own, patch the same
+three keys with `"QODER_PAT": ""`: an org PAT outranks the default, so the dead value keeps
+being tried while it is present, and removing it lets the mint read
+`secret/litellm/fleet-platform-qoder` (`QODER_DEFAULT_PAT_SECRET_NAME`) and record
+`fleet.local/qoder-pat-source: platform` on the Secret. List who rides the platform with
+`kubectl -n <ns> get secrets -l fleet.local/org-id -o json | jq -r '.items[]
+| "\(.metadata.name) \(.metadata.annotations["fleet.local/qoder-pat-source"] // "none")"'`.
 
 Then mint immediately rather than waiting for the tick, and prove the credential on the exact
 call a bad `jt-` fails (`/api/v1/userinfo` answers `TOKEN_EXPIRE` — see the note at
