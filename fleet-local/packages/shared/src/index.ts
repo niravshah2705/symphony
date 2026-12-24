@@ -122,6 +122,22 @@ export const HITL_CAPABLE_RUNTIMES: Record<HitlMode, readonly HarnessRuntime[]> 
   live: ['qoder'],
 };
 
+// The MCP servers the LiteLLM gateway fronts (ARC-74 D), by the name the proxy knows them under.
+//
+// These are NOT the RemoteMCPServer CR names: an MCP server name may not contain `-`, because
+// MCP_TOOL_PREFIX_SEPARATOR defaults to `-` and LiteLLM rejects a name holding it, so the gateway
+// says `a2ui` and `markitdown` where the CR says `a2ui-tools` and `markitdown-mcp`. The pairing
+// lives on the four constants below (each carries its `gatewayName` next to the render shape), and
+// fleet-local/deploy/litellm/test_litellm_values.py fails if the two sides ever disagree about the
+// set or about the address behind a name — a grant naming a server the values file does not declare
+// resolves to nothing, silently, with the tools/list call still answering.
+//
+// Only credential-free in-cluster servers may join this list. A credentialed one belongs in the
+// proxy's own encrypted credential store (the BYOK pattern in clients/litellm.ts), never in the
+// ConfigMap that every model call's pod can read — AGENTS.md §3, "never a fifth place for a key".
+export const GATEWAY_MCP_SERVERS = ['webfetch', 'a2ui', 'decision', 'markitdown'] as const;
+export type GatewayMcpServer = (typeof GATEWAY_MCP_SERVERS)[number];
+
 export interface ModelCatalogEntry {
   id: string;
   label: string;
@@ -171,6 +187,28 @@ export interface ModelCatalogEntry {
   // row that predates the hook) renders no delegation at all, so an unrelated tenant's
   // release stays byte-identical.
   decisionHook?: boolean;
+  // This row's agent reaches the listed MCP servers THROUGH THE GATEWAY instead of dialling each pod
+  // directly (ARC-74 D). One RemoteMCPServer is rendered per eligible runtime at
+  // `<litellm>/mcp`, and this row's template binds THAT server in place of the direct servers it
+  // covers — binding both would show the model every schema twice, which is the cost this is meant
+  // to remove, not an addition to it. The minted key carries `object_permission.mcp_servers` +
+  // `mcp_tool_search_enabled`, so tools/list answers with the four virtual tools
+  // (`mcp_tool_search`, `mcp_tool_call`, `agent_search`, `skill_search`) instead of the catalog.
+  //
+  // Two constraints the render cannot enforce on its own, checked here instead:
+  //
+  // 1. Only a runtime that already has an EgressPolicy destination on the LiteLLM origin may opt in
+  //    (`runtimeGrantsLiteLlmEgress`). The gateway front is an HTTP hop like the model call, so a
+  //    row whose runtime has no grant there would render a server that answers nothing — the same
+  //    dead-wiring trap the chart refuses for an egress entry no agent references.
+  // 2. The grant lives on the KEY, and the key is per RUNTIME, so every row of one runtime must
+  //    declare the same set. Two rows of the same runtime disagreeing would give both agents the
+  //    union, which means row A's agent could call a server row A never opted into.
+  //
+  // Absent (every row that predates this) grants nothing and renders nothing, so an unrelated
+  // tenant's release and key stay byte-identical. The names are gateway names — see
+  // GATEWAY_MCP_SERVERS — not the CR names.
+  mcpViaGateway?: readonly string[];
 }
 
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
@@ -221,6 +259,30 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     if (m.contextWindow !== undefined && (!Number.isInteger(m.contextWindow) || m.contextWindow <= 0)) {
       throw new Error(`FLEET_MODELS entry contextWindow must be a positive integer: ${JSON.stringify(m)}`);
     }
+    // A name the proxy does not have is not a typo that fails closed: the grant is accepted, the
+    // server answers nothing, and the agent loses the tool with no error anywhere. Same shape the
+    // values file's own keys are held to (no `-`) — that is what a non-member here would become.
+    if (m.mcpViaGateway !== undefined) {
+      if (!Array.isArray(m.mcpViaGateway) || m.mcpViaGateway.some((s) => typeof s !== 'string')) {
+        throw new Error(`FLEET_MODELS entry mcpViaGateway must be an array of server names: ${JSON.stringify(m)}`);
+      }
+      const unknown = m.mcpViaGateway.filter((s) => !GATEWAY_MCP_SERVERS.includes(s as GatewayMcpServer));
+      if (unknown.length > 0) {
+        throw new Error(
+          `FLEET_MODELS entry mcpViaGateway names ${unknown.join(', ')}, which the gateway does not front ` +
+            `(one of ${GATEWAY_MCP_SERVERS.join(', ')} — gateway names, not RemoteMCPServer CR names): ${JSON.stringify(m)}`,
+        );
+      }
+      // Checked here rather than at render time because the render cannot fail loudly: it would
+      // simply omit the binding, and the operator would read a healthy release with no MCP tools.
+      if (m.mcpViaGateway.length > 0 && !runtimeGrantsLiteLlmEgress(m.runtime ?? 'kagent')) {
+        throw new Error(
+          `FLEET_MODELS entry mcpViaGateway requires a runtime that already dials the tenant's LiteLLM ` +
+            `through an EgressPolicy grant; ${JSON.stringify(m.runtime ?? 'kagent')} has none, so the gateway ` +
+            `MCP server would be unreachable from this agent. Drop "mcpViaGateway" or move the row: ${JSON.stringify(m)}`,
+        );
+      }
+    }
     if (m.hitl !== undefined && !HITL_MODES.includes(m.hitl)) {
       throw new Error(`FLEET_MODELS entry hitl must be ${HITL_MODES.join('|')}: ${JSON.stringify(m)}`);
     }
@@ -236,6 +298,24 @@ export function parseModelCatalog(json: string | undefined): ModelCatalogEntry[]
     if (m.harness !== undefined && !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(m.harness)) {
       throw new Error(`FLEET_MODELS entry harness must be a lowercase dashed name: ${JSON.stringify(m)}`);
     }
+  }
+  // The MCP grant is a property of the virtual key, and the key is minted per RUNTIME
+  // (`key-<runtime>`), so two rows on one runtime necessarily share one server list. Refuse the
+  // disagreement at parse time: rendering the union silently would hand row A's agent a server
+  // only row B opted into, and the audit trail would show a grant nobody asked for.
+  const grantByRuntime = new Map<string, string>();
+  for (const m of out) {
+    if (!m.mcpViaGateway?.length) continue;
+    const runtime = m.runtime ?? 'kagent';
+    const key = [...m.mcpViaGateway].sort().join(',');
+    const prior = grantByRuntime.get(runtime);
+    if (prior !== undefined && prior !== key) {
+      throw new Error(
+        `FLEET_MODELS rows on runtime ${runtime} disagree about mcpViaGateway (${prior} vs ${key}). ` +
+          `One virtual key serves every row of a runtime, so the gateway grant must be identical across them.`,
+      );
+    }
+    grantByRuntime.set(runtime, key);
   }
   if (!out.some((m) => m.default)) out[0] = { ...out[0]!, default: true };
   return out;
@@ -333,6 +413,22 @@ export const BYO_RUNTIMES: readonly ByoRuntime[] = [
 // the renderer has to remember to extend.
 export function byoDialsTenantLitellm(runtime: ByoRuntime): boolean {
   return runtime !== 'qoder';
+}
+
+// Which runtimes can be given a gateway-MCP binding at all: the ones whose Agent already carries an
+// EgressPolicy destination on the LiteLLM origin with a Bearer the gateway substitutes
+// (`litellm-<runtime>` in onboarding/tenant-values.ts). A row on any other runtime would render an
+// MCP server its Actor cannot authenticate to, and an unreachable MCP server is not an error — it
+// is an empty tools/list that reads as "this agent has no tools".
+//
+// The predicate is ONE author with the egress list on purpose: adding a LiteLLM-dialing runtime to
+// BYO_RUNTIMES gets both the grant and the eligibility, and taking one away gets neither.
+export function runtimeGrantsLiteLlmEgress(runtime: string | undefined): boolean {
+  return (
+    runtime !== undefined &&
+    (BYO_RUNTIMES as readonly string[]).includes(runtime) &&
+    byoDialsTenantLitellm(runtime as ByoRuntime)
+  );
 }
 
 // The LiteLLM router's provider-prefix form for OpenRouter (deploy/litellm's
@@ -627,23 +723,74 @@ export interface OrgOnboardConfig {
 // render shape (moved out of tenant-values.ts verbatim — the values here ARE the
 // committed render contract); claude-mem carries no `mcp` shape because its URL
 // is operator-supplied (CLAUDE_MEM_URL) and its binding needs a Secret header.
-export const WEBFETCH_MCP = {
+// One shared streamable-HTTP MCP server, seen from both sides of ARC-74 D. `name`, `description`,
+// `url` and the optional `timeout` ARE the RemoteMCPServer render; `gatewayName` is the same
+// Service's identity under LiteLLM's `mcp_servers`. It is a declared field rather than a string
+// someone remembers, because a frontable server that omits it is a grant nobody can dial.
+export interface SharedMcpServer {
+  name: string;
+  gatewayName: GatewayMcpServer;
+  description: string;
+  url: string;
+  timeout?: string;
+}
+
+export const WEBFETCH_MCP: SharedMcpServer = {
   name: 'webfetch',
+  gatewayName: 'webfetch',
   description: 'Web page fetch (public internet only)',
   url: 'http://webfetch.kagent.svc.cluster.local:8087/mcp',
 };
 
-export const A2UI_TOOLS_MCP = {
+export const A2UI_TOOLS_MCP: SharedMcpServer = {
   name: 'a2ui-tools',
+  gatewayName: 'a2ui',
   description: 'A2UI v1.0 interactive choice and confirmation surfaces',
   url: 'http://a2ui-tools.kagent.svc.cluster.local:8000/mcp',
 };
 
-export const DECISION_MCP = {
+// markitdown-mcp (fleet-local/deploy/markitdown-mcp): document -> Markdown. Our own hardened
+// wrapper, not upstream's `markitdown-mcp` package — that one hands the URI to a
+// redirect-following fetch that validates no address, which on an unauthenticated shared pod
+// is an SSRF primitive (server.py's module docstring holds the detail).
+//
+// Two departures from the constants above. It carries a `timeout`, because the chart's 30s
+// default (deploy/charts/kagent-tenant/templates/remotemcpserver.yaml) is a web-fetch budget
+// and pdfminer plus magika on a 300-page PDF is not a web fetch — and `PluginEntry.mcp` has no
+// timeout field, which is why its PLUGIN_CATALOG row omits `mcp:` the way claude-mem's does
+// and the gate below reads this object's shape off the constant, not off the row.
+//
+// It is also the ONLY registered server that no `templates[].mcp` binds. A conversion drops a
+// whole public document into context, so a workflow opts a template in rather than every agent
+// inheriting the tool; declining the plugin drops the RemoteMCPServer as it does for the rest.
+//
+// The name equals the URL's first DNS label on purpose. go/harness/qoder/config/config.go
+// derives a BYO runtime's MCP server name from that label, and a mismatch is a silent failure.
+export const MARKITDOWN_MCP: SharedMcpServer = {
+  name: 'markitdown-mcp',
+  gatewayName: 'markitdown',
+  description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)',
+  url: 'http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp',
+  timeout: '120s',
+};
+
+export const DECISION_MCP: SharedMcpServer = {
   name: 'decision',
+  gatewayName: 'decision',
   description: 'Laya decision model: answer one question and record the Q/A',
   url: 'http://decision-mcp.kagent.svc.cluster.local:8000/mcp',
 };
+
+// The frontable set, in ONE list, so the render (tenant-values.ts `gatewayNameToCr`) and the key
+// grant (names.ts `litellmMcpGrant`) narrow against the same table instead of each keeping its own
+// copy of the gatewayName ↔ pluginId pairing. claude-mem is absent on purpose: it is
+// operator-URL-supplied and carries a Secret header, so it is not one of GATEWAY_MCP_SERVERS.
+export const SHARED_MCP_SERVERS: readonly SharedMcpServer[] = [
+  WEBFETCH_MCP,
+  A2UI_TOOLS_MCP,
+  MARKITDOWN_MCP,
+  DECISION_MCP,
+];
 
 export const CLAUDE_MEM_MCP_NAME = 'claude-mem';
 
@@ -688,6 +835,13 @@ export const PLUGIN_CATALOG: readonly PluginEntry[] = [
     label: 'Laya decision hook',
     note: 'The decision subagent for rows marked decisionHook: one tool call answers the judgement question and records the Q/A. No decisionHook row selected means the server renders nothing regardless.',
     mcp: DECISION_MCP,
+  },
+  {
+    // No `mcp:` field, so this row gates the server and nothing else — the render takes the
+    // shape from MARKITDOWN_MCP above, which also carries the timeout PluginEntry.mcp cannot.
+    id: MARKITDOWN_MCP.name,
+    label: 'Document conversion',
+    note: 'One convert_to_markdown tool for public http(s) documents (pdf/docx/pptx/xlsx/html/zip). Registered when on, but bound on opt-in only: no template inherits it, so a workflow node has to ask for it by name. Declining it removes the server agents can call to pull a whole document into context.',
   },
   {
     id: CLAUDE_MEM_MCP_NAME,

@@ -210,11 +210,16 @@ kc apply -f deploy/litellm/llm-mock.yaml
 # Both helm invocations below can collide with the completed litellm-migrations Job, whose
 # pod template is immutable and carries the same envVars — deploy/litellm/helm-guard.sh,
 # T-26. On a fresh cluster the job does not exist yet, so this is a no-op there.
+#
+# `--kube-context "$CTX"` on BOTH of them: the kubectl half of this script goes through `kc`,
+# so a helm call left on the ambient config is the one place a fresh install could land in
+# someone's real cluster. scripts/30-litellm.sh had exactly this gap and applied fleet-local
+# values to production substrate with it.
 source deploy/litellm/helm-guard.sh
 clear_stale_migration_job kc litellm
 
 helm upgrade --install litellm oci://ghcr.io/berriai/litellm-helm \
-  --version 1.109.1 --namespace litellm \
+  --version 1.109.1 --namespace litellm --kube-context "$CTX" \
   -f deploy/litellm/values-base.yaml --timeout 10m --wait
 
 # values-base is the FULL fresh-install values set, so this upgrade REPLACES the

@@ -49,7 +49,7 @@ EN="$(gh_var SUBSTRATE_ENABLED)"; { [ -n "$EN" ] && VARS="$VARS -var=\"substrate
 
 plan "cd deploy/gcp/terraform-substrate-gke"
 plan "terraform plan -refresh=true -input=false $VARS -out=gke.tfplan"
-plan "terraform show -json gke.tfplan | jq '[.resource_changes[]?|select(.change.actions|index(\"delete\"))]|length'   # any delete needs gke_allow_destroy — CI refuses (deploy.yml:1325)"
+plan "terraform show -json gke.tfplan | jq '[.resource_changes[]?|select(.change.actions|index(\"delete\"))]|length'   # any delete needs gke_allow_destroy — CI refuses (deploy.yml:1338)"
 plan "terraform apply -input=false -auto-approve gke.tfplan"
 
 say "after apply (APPLY.md §4): re-fetch credentials, SECOND PLAN MUST BE EMPTY"

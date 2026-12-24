@@ -33,7 +33,7 @@ process.env.FLEET_MODELS = JSON.stringify([
 process.env.QODER_RUNTIME_IMAGE = `ghcr.io/niravshah2705/symphony/qoder-runtime@sha256:${'b'.repeat(64)}`;
 
 const { renderTenantValues } = await import('../src/tools/render-tenant-values.ts');
-const { DECISION_MCP, DECISION_SUBAGENT_NAME, A2UI_TOOLS_MCP, WEBFETCH_MCP } = await import(
+const { DECISION_MCP, DECISION_SUBAGENT_NAME, A2UI_TOOLS_MCP, MARKITDOWN_MCP, WEBFETCH_MCP } = await import(
   '@fleet-local/shared'
 );
 const { litellmModelList } = await import('../src/onboarding/names.ts');
@@ -153,10 +153,13 @@ test('a tenant with no hook row renders none of it', () => {
   };
   assert.equal(values.mcp.some((m) => m.name === DECISION_MCP.name), false);
   assert.equal(values.templates.some((t) => t.subAgents), false);
-  // webfetch + a2ui-tools only — the platform MCP set before the hook existed.
+  // The always-on-without-a-plugin-override set. The comment this line used to carry
+  // ("webfetch + a2ui-tools only — the platform MCP set before the hook existed") is now
+  // false twice over: markitdown joins it, and membership in mcp[] no longer implies a
+  // template binding — markitdown is registered here and bound nowhere.
   assert.deepEqual(
     values.mcp.map((m) => m.name),
-    [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name],
+    [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name, MARKITDOWN_MCP.name],
   );
 });
 

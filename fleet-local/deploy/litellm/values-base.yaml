@@ -257,6 +257,67 @@ proxy_config:
   # latency the agent already surfaces as a Retry — cap it at a single attempt.
   router_settings:
     num_retries: 1
+  # --- MCP servers behind the gateway (ARC-74 D) ----------------------------------------------
+  #
+  # The four in-cluster streamable-HTTP MCP servers the tenant chart already binds through
+  # RemoteMCPServer CRDs, declared here so a tenant key can be pointed at the gateway front
+  # (`/mcp`, `/{name}/mcp`) instead of at each pod. What it buys is the tool catalog: with
+  # `object_permission.mcp_tool_search_enabled` on the key, `tools/list` through the gateway
+  # returns the virtual search/call tools rather than every schema of every bound server, so
+  # those bytes stop riding on every turn of every agent — and a smaller, stable tool list is
+  # also what keeps workstream A's cached prefix a prefix.
+  #
+  # THREE things this block is not, each of which is a silent failure if guessed:
+  #
+  # 1. NOT open to every key. A key with no `object_permission.mcp_servers` grant sees nothing
+  #    here, so declaring the servers changes no existing tenant's behaviour: this ships dark and
+  #    the per-agent opt-in (ModelCatalogEntry.mcpViaGateway -> the minted key) is the switch.
+  # 2. NOT a place for a credential. `env`, `authentication_token`, `client_secret` and friends
+  #    would put a third-party token in a ConfigMap readable from the pod every model call
+  #    crosses — the "no fifth place for a key" rule (AGENTS.md §3). Only servers that need NO
+  #    auth at all are listed; credentialed ones (github, linear) stay on their own path, and
+  #    stdio servers are out entirely because LITELLM_ENABLE_MCP_STDIO would spawn processes
+  #    inside the proxy pod.
+  # 3. NOT paired with `general_settings.supported_db_objects`. That key is an allowlist, not an
+  #    addition: `should_load_db_object` (proxy_server.py) returns True for everything when it is
+  #    UNSET, and only for the named types once set — so the obvious-looking
+  #    `supported_db_objects: [mcp]` would stop the proxy loading `models`, which is every
+  #    per-tenant BYOK deployment this fleet writes through /model/new. Unset is what makes DB
+  #    MCP registrations work, so nothing needs to be added.
+  #
+  # The keys are the MCP tool prefixes, and a key may not contain `-`: MCP_TOOL_PREFIX_SEPARATOR
+  # defaults to `-` (mcp_server/utils.py:63) and `_validate_config_server_names` rejects a name
+  # holding it, so `markitdown-mcp` and `a2ui-tools` are not spellable here. Hence the shorter
+  # gateway names below, which are deliberately NOT the RemoteMCPServer CR names — a caller that
+  # grants `markitdown-mcp` grants nothing.
+  mcp_servers:
+    webfetch:
+      url: http://webfetch.kagent.svc.cluster.local:8087/mcp
+      transport: http
+      auth_type: none
+      # In-cluster only. Internal callers (private IPs — which is every caller this ClusterIP
+      # service can have) see all servers regardless of this flag; it exists to hide a server
+      # from a public caller, and here it also records that these addresses are not public.
+      available_on_public_internet: false
+      description: 'Web page fetch (public internet only)'
+    a2ui:
+      url: http://a2ui-tools.kagent.svc.cluster.local:8000/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'A2UI v1.0 interactive choice and confirmation surfaces'
+    decision:
+      url: http://decision-mcp.kagent.svc.cluster.local:8000/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'Laya decision model: answer one question and record the Q/A'
+    markitdown:
+      url: http://markitdown-mcp.kagent.svc.cluster.local:8089/mcp
+      transport: http
+      auth_type: none
+      available_on_public_internet: false
+      description: 'Document to Markdown (public http(s) URLs only; refuses file:, data:, private hosts)'
   model_list:
     # The public slug `anthropic/claude-sonnet-4` was retired upstream and now 404's,
     # while LiteLLM still answers /model/info with the name listed here — so the
@@ -267,10 +328,49 @@ proxy_config:
       litellm_params:
         model: openrouter/anthropic/claude-sonnet-4.6
         api_key: os.environ/OPENROUTER_API_KEY
+        # ARC-74 A — the breakpoint pair this leg actually honours. The documented global switch
+        # (`litellm_settings.enable_anthropic_prompt_caching`) is NOT the mechanism here: its
+        # default points come through `supports_anthropic_cache_control`, which answers False for
+        # every `openrouter/...` leg because that gate only names anthropic|bedrock|vertex_ai|
+        # azure_ai (arc74-probe.py gate A1 read it on the installed 1.108.14). An explicit list on
+        # the deployment is read by `AnthropicCacheControlHook.get_chat_completion_prompt` with no
+        # provider gate at all (gate A2: two markers with the list, zero without), and the hook is
+        # installed per call from `non_default_params` — it needs no entry under `callbacks:`.
+        # The pair mirrors the hook's own defaults (system prefix, then the moving tail) and is the
+        # same shape control-plane/src/clients/litellm.ts writes on runtime BYOK rows; TestModelList
+        # pins the two against each other so they cannot drift. `index` is ABSENT on the first
+        # point, not null: the hook partitions points on `point.get("index") is None`, and a JSON
+        # null written through /model/new arrives as the string "None".
+        # Costs nothing where it does nothing: openrouter's transform strips the marker for models
+        # outside `CacheControlSupportedModels`, so a non-caching slug gets a dead field, not a 400.
+        cache_control_injection_points:
+          - location: message
+            role: system
+            control:
+              type: ephemeral
+          - location: message
+            index: -1
+            control:
+              type: ephemeral
+    # Same pair on the wildcard row, and it is not decoration: a request that matches a wildcard
+    # deployment is served BY that deployment, whose `litellm_params` dict the router copies whole
+    # and spreads into the call (`litellm_params = deployment["litellm_params"].copy()` in
+    # router.py, then `**litellm_params`) — which is the same reason `api_key` on this row already
+    # reaches every openrouter slug. So one row covers the whole catalog, including the
+    # anthropic/gemini/glm slugs the free-model test paths dial, without a row per model.
     - model_name: openrouter/*
       litellm_params:
         model: openrouter/*
         api_key: os.environ/OPENROUTER_API_KEY
+        cache_control_injection_points:
+          - location: message
+            role: system
+            control:
+              type: ephemeral
+          - location: message
+            index: -1
+            control:
+              type: ephemeral
     - model_name: mock-gpt
       litellm_params:
         model: openai/mock-gpt

@@ -9,14 +9,17 @@ import {
   BYO_RUNTIMES,
   byoDialsTenantLitellm,
   isLiteLlmOpenRouterAlias,
+  runtimeGrantsLiteLlmEgress,
   applyModelConfig,
   A2UI_SYSTEM_PROMPT,
   A2UI_TOOLS_MCP,
+  MARKITDOWN_MCP,
   CLAUDE_MEM_MCP_NAME,
   DECISION_MCP,
   DECISION_SUBAGENT_DESCRIPTION,
   DECISION_SUBAGENT_NAME,
   DEFAULT_CODING_SYSTEM_PROMPT,
+  SHARED_MCP_SERVERS,
   WEBFETCH_MCP,
   type ByoRuntime,
   type ModelCatalogEntry,
@@ -62,8 +65,24 @@ export const QODER_ASK_TOOLS_ENV = 'QODER_ASK_TOOLS';
 
 // The MCP server shapes (webfetch, a2ui-tools, decision, claude-mem) and the
 // decision subagent identity live in @fleet-local/shared's PLUGIN_CATALOG, so the
-// Harness-tab dropdowns and this render read one source of truth.
+// Harness-tab dropdowns and this render read one source of truth. Each of the four
+// frontable constants carries a second identity for ARC-74 D — `gatewayName`, the name
+// the same Service has under LiteLLM's `mcp_servers` — declared there next to the shape,
+// and both halves are pinned to the values file by
+// fleet-local/deploy/litellm/test_litellm_values.py, which reads this file for the address
+// and GATEWAY_MCP_SERVERS for the legal name set. A values entry nobody can grant, and a
+// grant nobody can dial, are both test failures rather than an empty tools/list.
 
+// ARC-74 D: the CR name of the gateway-fronted MCP server, per runtime. One object per runtime
+// rather than per server because the front that delivers the token saving is the AGGREGATE one —
+// `/mcp` on a key with `mcp_tool_search_enabled` answers tools/list with the four virtual tools,
+// while a per-server path (`/mcp/<name>`, which this build also serves) answers with that server's
+// real schemas and saves nothing. Per runtime, because the credential is `key-<runtime>`.
+export const gatewayMcpName = (runtime: string) => `gateway-${runtime}`;
+// 120s, not the chart's 30s: the front is only as fast as the slowest server behind it, and
+// markitdown's own binding already needs a document budget (MARKITDOWN_MCP.timeout). A 30s front
+// would make a large conversion look like a broken gateway.
+export const GATEWAY_MCP_TIMEOUT = '120s';
 
 // A note on the third half of this hook, recorded here because this file is where a reader looks
 // for the consumer: the `laya-decision` alias (names.ts LITELLM_LAYA_MODEL, deploy/litellm/
@@ -245,6 +264,7 @@ export function buildTenantValues(input: TenantValuesInput) {
   const pluginOn = (id: string) => !pluginSet || pluginSet.has(id);
   const webfetchOn = pluginOn(WEBFETCH_MCP.name);
   const a2uiToolsOn = pluginOn(A2UI_TOOLS_MCP.name);
+  const markitdownOn = pluginOn(MARKITDOWN_MCP.name);
   const memoryOn = pluginOn(CLAUDE_MEM_MCP_NAME);
   const npmOn = ov.egressProfile !== 'restricted';
   const secretName = naming.secret;
@@ -261,6 +281,15 @@ export function buildTenantValues(input: TenantValuesInput) {
     ),
     ov.modelConfigId,
   );
+  // The Laya decision hook is opt-in per catalog ROW (ModelCatalogEntry.decisionHook), so a
+  // tenant that never selected the row renders none of it: no RemoteMCPServer, no subagent
+  // template, no binding. Every row does get the binding when the hook is on, which is the
+  // honest reading of "a hook" — the alternative (one row only) is what the row's own flag is
+  // for, and `catalog` here is already the org's restricted view of it.
+  //
+  // Resolved here rather than beside decisionTemplate because the gateway-front block below has
+  // to know whether `decision` is a server this tenant registers at all.
+  const decisionOn = pluginOn(DECISION_MCP.name) && catalog.some((m) => m.decisionHook === true);
   const hasClaude = catalog.some((m) => boundHarness(m) === 'claude');
   const hasCodex = catalog.some((m) => boundHarness(m) === 'codex');
   // A row survives the image filter only when it is present, so this is the catalog's
@@ -303,6 +332,47 @@ export function buildTenantValues(input: TenantValuesInput) {
         headersFrom: [{ name: memoryGuardHeader, valueFrom: { type: 'Secret', name: secretName, key: memoryGuardSecretKey } }],
       }
     : undefined;
+  // --- gateway-fronted MCP (ARC-74 D) ------------------------------------------------
+  // Which direct CR name each gateway name stands for, so a row that opts into `webfetch`
+  // stops binding `webfetch` and binds the front instead. The table is derived from
+  // SHARED_MCP_SERVERS rather than restated: a fifth server added to GATEWAY_MCP_SERVERS without a
+  // constant there is a test failure in test_litellm_values.py, not a name nobody can resolve.
+  const gatewayNameToCr = new Map<string, string>(
+    SHARED_MCP_SERVERS.map((s) => [s.gatewayName, s.name]),
+  );
+  // The gateway names this tenant actually registers a server for. A catalog row may name one whose
+  // plugin the org declined, and the front would hand the agent that tool back through
+  // `mcp_tool_call` — a server the org turned off is not mine to re-open. The plugin gate is the
+  // enforcement point (a declined server gets no RemoteMCPServer, and `decision` additionally needs
+  // its hook row), so the covered set is narrowed to what renders and a row left with nothing
+  // covered binds no front at all. names.ts `litellmMcpGrant` applies the same narrowing to the key,
+  // because a BYO runtime can dial the litellm origin without any CR at all.
+  const registeredGatewayNames = new Set<string>(
+    SHARED_MCP_SERVERS
+      .filter((s) => pluginOn(s.name) && (s.name !== DECISION_MCP.name || decisionOn))
+      .map((s) => s.gatewayName),
+  );
+  // `mcpViaGateway` is typed `readonly string[]` because parseModelCatalog is what proves each name
+  // is a member of GATEWAY_MCP_SERVERS; here it is additionally narrowed to what this tenant
+  // registers, which is a runtime fact no static type can carry.
+  const frontedFor = (m: ModelCatalogEntry): string[] =>
+    runtimeGrantsLiteLlmEgress(m.runtime ?? 'kagent')
+      ? (m.mcpViaGateway ?? []).filter((g) => registeredGatewayNames.has(g))
+      : [];
+  // One front per runtime, because the header the gateway substitutes is that runtime's own
+  // virtual key (`key-<runtime>`) and the servers reachable through it are exactly what
+  // steps/key.ts put in the key's object_permission — so the render and the grant are the same
+  // set by construction, never two lists that have to be kept in step by hand.
+  const frontedRuntimes = [...new Set(catalog.filter((m) => frontedFor(m).length > 0).map((m) => m.runtime ?? 'kagent'))];
+  const gatewayMcp = frontedRuntimes.map((runtime) => ({
+    name: gatewayMcpName(runtime),
+    description: 'Fleet MCP servers through the LiteLLM gateway (tool search)',
+    url: `${litellmOrigin}/mcp`,
+    timeout: GATEWAY_MCP_TIMEOUT,
+    // The tenant's own virtual key, referenced by name/key from the Secret onboarding already
+    // owns — the claude-mem guard shape, so no new home for a credential (AGENTS.md §3).
+    headersFrom: [{ name: memoryGuardHeader, valueFrom: { type: 'Secret', name: secretName, key: litellmHarnessKey(runtime) } }],
+  }));
   // Capture is the runtime image's own conversation with the guard: its lifecycle hooks
   // post /api/sessions/init and /api/spool/ingest, so the actor is given the guard's
   // address (the same service the MCP binding dials) plus one credential the gateway can
@@ -317,12 +387,6 @@ export function buildTenantValues(input: TenantValuesInput) {
   // substitute a bearer on an origin no request reaches — a credential path with no caller is
   // surface, not capability. Add it back when a dsh turn is bridged to the lifecycle events.
   const memoryHooks = Boolean(memoryTarget) && hasQoder;
-  // The Laya decision hook is opt-in per catalog ROW (ModelCatalogEntry.decisionHook), so a
-  // tenant that never selected the row renders none of it: no RemoteMCPServer, no subagent
-  // template, no binding. Every row does get the binding when the hook is on, which is the
-  // honest reading of "a hook" — the alternative (one row only) is what the row's own flag is
-  // for, and `catalog` here is already the org's restricted view of it.
-  const decisionOn = pluginOn(DECISION_MCP.name) && catalog.some((m) => m.decisionHook === true);
   const decisionTemplate = {
     name: DECISION_SUBAGENT_NAME,
     // Deliberately no modelConfig: the subagent is compiled into its PARENT's runtime, and
@@ -580,6 +644,14 @@ export function buildTenantValues(input: TenantValuesInput) {
     mcp: [
       ...(webfetchOn ? [WEBFETCH_MCP] : []),
       ...(a2uiToolsOn ? [A2UI_TOOLS_MCP] : []),
+      // Gated like its neighbours, and the odd one out for a different reason: it is the only
+      // server here that no `templates[].mcp` below binds. Registration means a workflow CAN
+      // ask for the converter; the missing binding means no agent inherits a tool that drops
+      // a whole public document into context. Declining the plugin removes both halves.
+      ...(markitdownOn ? [MARKITDOWN_MCP] : []),
+      // One front per opted runtime, and nothing when no row opts in: a tenant with no
+      // `mcpViaGateway` row renders this list exactly as it did before ARC-74 D.
+      ...gatewayMcp,
       ...(memoryMcp ? [memoryMcp] : []),
       ...(decisionOn ? [DECISION_MCP] : []),
     ],
@@ -610,9 +682,25 @@ export function buildTenantValues(input: TenantValuesInput) {
         // contract, it does not act. The decision server is not: it reads a model and writes a row,
         // and the record in agent_answers is the audit trail. A row with no `hitl` sends bare
         // names, so its render is unchanged.
-        mcp: m.hitl === 'durable'
-          ? [...(webfetchOn ? [{ name: WEBFETCH_MCP.name, requireApproval: true }] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : []), ...(decisionOn ? [{ name: DECISION_MCP.name }] : [])]
-          : [...(webfetchOn ? [WEBFETCH_MCP.name] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : []), ...(decisionOn ? [DECISION_MCP.name] : [])],
+        //
+        // A row that opts into the gateway front (ARC-74 D) binds that ONE server in place of the
+        // direct ones it covers, and the approval mark moves with it. Behind the front the model
+        // sees `mcp_tool_call` rather than per-server tool names, so the claude adapter can only
+        // gate the gateway as a whole — coarser, never looser, but still a semantic change. That
+        // is why the front is a per-row catalog opt-in and not a default, and why binding BOTH
+        // would be wrong: the same schema twice is the cost this workstream exists to remove.
+        mcp: (() => {
+          const durable = m.hitl === 'durable';
+          const direct = durable
+            ? [...(webfetchOn ? [{ name: WEBFETCH_MCP.name, requireApproval: true }] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [{ name: CLAUDE_MEM_MCP_NAME }] : []), ...(decisionOn ? [{ name: DECISION_MCP.name }] : [])]
+            : [...(webfetchOn ? [WEBFETCH_MCP.name] : []), ...(a2uiToolsOn ? [A2UI_TOOLS_MCP.name] : []), ...(memoryMcp ? [CLAUDE_MEM_MCP_NAME] : []), ...(decisionOn ? [DECISION_MCP.name] : [])];
+          const covered = new Set(frontedFor(m).map((g) => gatewayNameToCr.get(g)));
+          if (!covered.size) return direct;
+          return [
+            { name: gatewayMcpName(m.runtime ?? 'kagent'), ...(durable ? { requireApproval: true } : {}) },
+            ...direct.filter((b) => !covered.has(typeof b === 'string' ? b : b.name)),
+          ];
+        })(),
         // The delegation, per row. A decisionHook row answers through the specialist; a row
         // without it renders no `subAgents` key at all, so its YAML is byte-identical to the
         // render that predates the hook. A row that asks for a2ui surfaces gets the prompt that

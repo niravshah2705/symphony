@@ -86,37 +86,68 @@ limits:
 # Those list prices are the ones we bought at when the table was written; the gateway's
 # own cost map has since moved (see the `reconcile` block above for the measured spread),
 # so a row here is an accurate record of OUR price and a stale record of OUR cost.
+#
+# CACHE RATES ARE A SEPARATE COMPONENT, NOT A DISCOUNT APPLIED LATER. The LiteLLM callback's
+# `_token_counts` (fleet-local/deploy/litellm/flexprice_callback.py) SUBTRACTS
+# `prompt_tokens_details.cached_tokens` and `cache_creation_input_tokens` from the priced input and
+# hands each component to the card on its own line. So a paid row with no `cache_*` key does not bill
+# cache tokens at the input rate — it bills them at NOTHING, and every cached token is revenue the
+# fallback path quietly gives away. That is why the claude and gpt families below carry both keys and
+# the free rows must not (see `freeRoutes` in credit-rates.test.js): `flexprice_callback._card_is_free`
+# calls a row explicitly free only when ALL FOUR rates are zero, so a non-zero cache rate on
+# `mock-gpt` would move its events out of `ZeroSpend` classification.
+#
+# Same basis rule as every other number in this file — provider list price × this card's FX:
+#   Anthropic  input $3, cache write $3.75 (1.25×), cache read $0.30 (0.1×)  → 326.25 / 26.1
+#   OpenAI     input $2.50, cached input $1.25 (50% off), no write charge on the automatic
+#              cache the gpt rows describe                    → 108.75, and NO cache_write key
+# An omitted key is `0` in both readers, which is the correct answer for a family that has no
+# explicit-write charge; it is not an oversight to be "fixed" later.
 models:
   claude-opus-4-8:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   claude-sonnet-5:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   claude-haiku-4-5-20251001:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   claude-fable-5:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   gpt-5.6-sol:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   gpt-5.6-terra:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   gpt-5.6-luna:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   gpt-5.5:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   gpt-5.4:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   gpt-5.4-mini:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
 
 # Names the fleet-local gateway actually serves. The platform rows above are orchestrator
 # model ids; a tenant's ModelConfig instead carries whatever name it asked LiteLLM for, and
@@ -132,12 +163,17 @@ models:
   claude-sonnet-4:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   openrouter/anthropic/claude-sonnet-4:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   openrouter/openai/gpt-4o-mini:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   openrouter/nvidia/nemotron-3-ultra-550b-a55b:free:
     input_inr_per_mtok: "0"
     output_inr_per_mtok: "0"
@@ -145,6 +181,14 @@ models:
     input_inr_per_mtok: "0"
     output_inr_per_mtok: "0"
   openai/mock-gpt:
+    input_inr_per_mtok: "0"
+    output_inr_per_mtok: "0"
+  # The Laya decision subagent (fleet-local/deploy/laya): an in-cluster CPU encoder, so a
+  # call genuinely costs us nothing upstream. It is a served name — it is in the gateway's
+  # `model_list` — so it needs its own row rather than falling through to `defaults`, which
+  # is the claude rate and would debit real credits for a free local call. Same reasoning as
+  # mock-gpt above.
+  laya-decision:
     input_inr_per_mtok: "0"
     output_inr_per_mtok: "0"
 
@@ -155,9 +199,12 @@ providers:
   claude:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
   codex:
     input_inr_per_mtok: "217.5"
     output_inr_per_mtok: "870"
+    cache_read_inr_per_mtok: "108.75"
   antigravity:
     input_inr_per_mtok: "108.75"
     output_inr_per_mtok: "435"
@@ -174,6 +221,8 @@ defaults:
   model:
     input_inr_per_mtok: "261"
     output_inr_per_mtok: "1305"
+    cache_write_inr_per_mtok: "326.25"
+    cache_read_inr_per_mtok: "26.1"
 
 # What a customer can buy. The rupee amount is the taxable subtotal Cashfree
 # collects GST on; `credits` is what lands in the wallet, prepaid plus bonus. The

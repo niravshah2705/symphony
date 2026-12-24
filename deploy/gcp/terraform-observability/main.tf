@@ -178,7 +178,7 @@ locals {
   # The kagent UI service the plane's panel links OUT to, and which the ingress in
   # agentevals.tf must therefore name. Read from the repository's own local stack rather than
   # from the blog: fleet-local/deploy/oauth2-proxy/kagent.yaml:35 proxies
-  # `kagent-ui.kagent.svc.cluster.local:8080`, and docs/GCP_DEPLOY.md:621 cites the
+  # `kagent-ui.kagent.svc.cluster.local:8080`, and docs/GCP_DEPLOY.md:629 cites the
   # sibling `kagent-controller.kagent.svc.cluster.local:8083`. No root in this repository
   # installs the kagent release (the operator comes from the installer;
   # ../terraform-substrate-gke grants only the publish RBAC), so this is a READ of that

@@ -1,4 +1,4 @@
-import { isLiteLlmOpenRouterAlias } from '@fleet-local/shared';
+import { isLiteLlmOpenRouterAlias, SHARED_MCP_SERVERS } from '@fleet-local/shared';
 
 // One place for every derived tenant name, so the onboarding steps, the offboarding
 // steps, the chat proxy and the fix scripts all agree. UUIDs are canonical.
@@ -249,6 +249,32 @@ export function litellmModelList(catalog: readonly { model: string; decisionHook
   ];
 }
 
+// The MCP servers a tenant key may reach through the gateway (ARC-74 D), derived from the catalog the
+// same way the model grant is: a row that declares no `mcpViaGateway` contributes nothing, so a fleet
+// with no opt-in mints exactly the teams and keys it minted before this existed.
+//
+// The union is over the WHOLE catalog when no runtime is given (that is the TEAM grant), and over
+// one runtime's rows when it is (that is the KEY grant, since a key belongs to one runtime). Both are
+// needed because a key may only name servers its team allows: validate_key_mcp_servers_against_team
+// answers a key that over-reaches its team with a 403, so the team carries the outer set and each key
+// the inner one.
+//
+// `pluginIds` is the org's plugin selection (absent = the deployment decides). It narrows the grant to
+// the servers the tenant actually registers, which is the same set tenant-values.ts fronts. Without it
+// the two would drift: a BYO runtime's EgressPolicy authenticates the whole LiteLLM origin, so an agent
+// whose org DECLINED the webfetch plugin could still POST /mcp and get webfetch back — the plugin
+// checkbox turning a tool off is the promise being broken, in the one direction that matters.
+export function litellmMcpGrant(
+  catalog: readonly { mcpViaGateway?: readonly string[]; runtime?: string }[],
+  runtime?: string,
+  pluginIds?: readonly string[],
+): string[] {
+  const rows = runtime === undefined ? catalog : catalog.filter((m) => (m.runtime ?? 'kagent') === runtime);
+  const off = new Set<string>(
+    pluginIds === undefined ? [] : SHARED_MCP_SERVERS.filter((s) => !pluginIds.includes(s.name)).map((s) => s.gatewayName),
+  );
+  return [...new Set(rows.flatMap((m) => m.mcpViaGateway ?? []))].filter((g) => !off.has(g)).sort();
+}
 // --- per-tenant OpenRouter credentials, named by the org's uuid ---
 //
 // The org TOKEN (8 hex of the immutable uuid) is what names all four objects, never the

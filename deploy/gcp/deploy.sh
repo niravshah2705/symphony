@@ -83,8 +83,20 @@ LANGFUSE_SERVICE_NAME="${LANGFUSE_SERVICE_NAME:-ai-fleet-agent}"
 LANGFUSE_PROJECT_ID="${LANGFUSE_PROJECT_ID:-}"
 INTERNAL_API_TOKEN="${INTERNAL_API_TOKEN:-}"
 
-if [[ -n "$LANGFUSE_BASE_URL" && ! "$LANGFUSE_BASE_URL" =~ ^https://[^/]+$ ]]; then
-  echo "ERROR: LANGFUSE_BASE_URL must be empty or a path-free HTTPS origin such as https://us.cloud.langfuse.com." >&2
+# https? and not merely https: a self-hosted instance is fronted on an INTERNAL load balancer
+# (terraform-observability's langfuse_front_base_url), which is an http origin by construction —
+# nothing about it is reachable from outside the VPC. The clause is terraform's own
+# (deploy/gcp/terraform/variables.tf `langfuse_base_url` validation, and
+# deploy/gcp/langfuse-cloud.test.js refuses the two drifting), because a gate here that is narrower
+# than the module's refuses the exact value the module was widened to accept: the self-hosted
+# address. `@` stays out so a userinfo origin cannot carry a key in a value this root ships to
+# every service's env, and `[[:space:]]` so a pasted trailing space is an error here rather than a
+# DNS failure at runtime. An http origin also has to be routable: this script passes no VPC
+# variables at all (they come from that root's terraform.tfvars), so pipeline.tf's own precondition
+# — an http:// langfuse_base_url needs telemetry_vpc_egress_enabled or substrate_vpc_egress_enabled —
+# is what stops a plan that would otherwise export into a network the service cannot reach.
+if [[ -n "$LANGFUSE_BASE_URL" && ! "$LANGFUSE_BASE_URL" =~ ^https?://[^/?#@[:space:]]+$ ]]; then
+  echo "ERROR: LANGFUSE_BASE_URL must be empty or a path-free http(s) origin: https://us.cloud.langfuse.com for the vendor, or the http://<internal-front-ip>:3000 that terraform-observability emits as langfuse_front_base_url for a self-hosted one." >&2
   exit 1
 fi
 if [[ ! "$LANGFUSE_SERVICE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then

@@ -212,9 +212,18 @@ outbound call.
   it in-process. GKE: fleet-local self-hosts v3 in kind;
   `deploy/gcp/terraform-observability/langfuse.tf` can self-host the same chart in `langfuse` ns
   (`langfuse_enabled` default false → hosted stays the default unless an operator repoints
-  `langfuse_base_url` at its `langfuse_public_base_url` output). Reused-store rules:
-  `docs/LANGFUSE_LOCAL_TO_GKE.md` §5. ClusterIP-only by construction (a Cloud Run consumer
-  cannot dial it → hosted stays the edge default). Two consumers share the base URL: the
+  `langfuse_base_url`). Reused-store rules: `docs/LANGFUSE_LOCAL_TO_GKE.md` §5. **Two
+  addresses, one install, and the choice is per consumer:** the chart's own ClusterIP
+  (`langfuse_public_base_url`) is dialable only in-cluster — the fleet BFF and LiteLLM — while
+  Cloud Run cannot reach it and needs the optional internal front (`langfuse_front_enabled`,
+  default false → nothing is created; `langfuse_front_base_url`) on its own reserved
+  INTERNAL `SHARED_LOADBALANCER_VIP` address, never the collector's. Setting
+  `langfuse_enabled` is not a request to publish the trace store to the VPC. An
+  `http://langfuse...` `langfuse_base_url` on the orchestrator is plaintext Basic auth across
+  the subnet, so `pipeline.tf` preconditions it against `telemetry_vpc_egress_enabled` /
+  `substrate_vpc_egress_enabled`; the **console never gets a front** — it stays a
+  `kubectl port-forward`, and `langfuse-cloud.test.js` still refuses any Ingress/Gateway/
+  HTTPRoute/Certificate naming langfuse. Two consumers share the base URL: the
   agent OTLP sink (`CONFIG.LANGFUSE.url`, proxied `/langfuse`, `Basic` built in-process)
   and Analytics REST (`Authorization: Basic`). One Secret Manager home
   (`langfuse-public-key` / `langfuse-secret-key`, seeded by `deploy/gcp/terraform`

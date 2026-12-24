@@ -63,7 +63,11 @@ for crd in sandboxtemplates.api.kagent.dev egresspolicies.api.kagent.dev; do
   kc get crd "$crd" >/dev/null 2>&1 || die "CRD $crd missing — kagent (setup step 7) not installed on $CTX"
 done
 if ! kc get crd sandboxtemplates.api.kagent.dev -o yaml | grep -q 'workspace:'; then
-  warn "SandboxTemplate CRD has no spec.workspace (kagent <1.x git-bake): using the runtime-clone path. This is expected on this cluster."
+  # Not a broken install: spec.workspace.repositories ships in kagent v1.1.0 (PR #3345, 2026-12-18)
+  # and this fleet pins chart 1.0.0 / kagent-crds 1.0.1. The CRD is a structural schema with no
+  # x-kubernetes-preserve-unknown-fields, so a workspace block is PRUNED at apply, not rejected --
+  # kubectl reports success and the sandbox boots with an empty /data/workspace.
+  warn "SandboxTemplate CRD has no spec.workspace (needs kagent >= 1.1.0, pinned 1.0.0): using the runtime-clone path. This is expected on this cluster."
 fi
 
 # --- resolve values from the org's existing qoder Harness -----------------------
