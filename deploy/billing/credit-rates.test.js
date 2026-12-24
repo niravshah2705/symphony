@@ -63,6 +63,7 @@ const freeRoutes = [
   'mock-gpt',
   'openai/mock-gpt',
   'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+  'laya-decision',
 ];
 
 test('the shipped card loads from the default path the loader computes', () => {
@@ -116,12 +117,56 @@ test('the no-cost routes are priced at zero on purpose', () => {
   // These are the names the local stack actually serves. If they were ever left to
   // `defaults`, every mock round-trip in development would debit real credits, and a
   // `:free` upstream route would bill at the claude rate for a call we pay nothing for.
-  for (const name of ['mock-gpt', 'openai/mock-gpt', 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free']) {
+  // Iterated from `freeRoutes`, never a second copy of it: the list above is the one
+  // place that states "we pay nothing for this", and a divergent literal here would
+  // assert a claim the allowlist does not make.
+  for (const name of freeRoutes) {
     const row = card.models[name];
     assert.ok(row, `${name} must have an explicit row, not fall through to defaults`);
     assert.equal(Number(row.input), 0, `${name} input rate`);
     assert.equal(Number(row.output), 0, `${name} output rate`);
+    // Four zeros, not two. `flexprice_callback._card_is_free` calls a row explicitly free only when
+    // every component is zero, so a cache rate added to a free route would reclassify its events out
+    // of `ZeroSpend` — and a free route that priced cache tokens at all is a bug in the wrong direction.
+    assert.equal(Number(row.cacheRead), 0, `${name} cache read rate`);
+    assert.equal(Number(row.cacheWrite), 0, `${name} cache write rate`);
   }
+});
+
+// Workstream A (prompt caching) makes the cache components real traffic: the served BYOK rows now
+// carry Anthropic breakpoints, so `prompt_tokens_details.cached_tokens` and
+// `cache_creation_input_tokens` start arriving in usage on legs that previously only had input and
+// output. The callback SUBTRACTS both from the priced input, which means a paid row with no cache
+// rate does not bill those tokens at the input rate — it bills them at nothing. That failure is
+// silent everywhere else: `verify-usage-gate.sh` sees a lower number and calls it a saving, the
+// reconciler sees credits against credits, and no test goes red. So the ratio is asserted here, off
+// the same list-price basis as the input rates above (claude $3/$15, gpt $2.50/$10 at this card's FX).
+test('a paid row prices its cache legs, or a cached token is free', () => {
+  const fx = Number(card.fx.usdToInr);
+  const usd = (value) => Number(value) / fx;
+
+  for (const name of servedModels.filter((m) => /claude/.test(m))) {
+    const row = card.models[name];
+    assert.equal(usd(row.cacheWrite), 3.75, `${name}: an Anthropic cache write is 1.25x the $3 input`);
+    assert.equal(usd(row.cacheRead), 0.3, `${name}: an Anthropic cache read is 0.1x the $3 input`);
+    assert.ok(Number(row.cacheRead) < Number(row.input), `${name}: a cache read must beat re-sending the prefix`);
+  }
+
+  // The OpenAI family caches automatically and charges nothing to write, so an absent
+  // `cache_write_inr_per_mtok` is the answer (the loader normalizes it to "0"), not a gap. The read
+  // is the $1.25 cached-input list price against the $2.50 the row already states.
+  for (const name of servedModels.filter((m) => /gpt-/.test(m))) {
+    const row = card.models[name];
+    assert.equal(usd(row.cacheRead), 1.25, `${name}: a cached OpenAI input is half the $2.50 list`);
+    assert.equal(Number(row.cacheWrite), 0, `${name}: the automatic cache has no write charge to price`);
+  }
+
+  // `defaults.model` is the claude row by construction ("mirror the most expensive priced family"),
+  // and it is the one an unpriced router alias lands in — so it must carry the cache legs too, or the
+  // fallback path gives away exactly the tokens workstream A created.
+  const fallback = card.defaults.model;
+  assert.equal(usd(fallback.cacheWrite), 3.75, 'defaults.model must not price a cache write at nothing');
+  assert.equal(usd(fallback.cacheRead), 0.3, 'defaults.model must not price a cache read at nothing');
 });
 
 test('the offered packages are the offers, with the credit split the invoice will state', () => {
