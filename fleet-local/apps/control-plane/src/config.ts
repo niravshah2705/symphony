@@ -92,7 +92,8 @@ const byoImages = Object.fromEntries(BYO_RUNTIMES.map((runtime) => [runtime, byo
 // controller writes `expected_claude_version` into the bootstrap descriptor and the runtime
 // exits at boot unless the Claude CLI inside the image equals it — a failure that looks
 // nothing like a version error from outside, because the actor never serves /readyz and the
-// Agent simply loops in ActorTemplateRetrying. kagent 1.0.0 pins 2.1.285 while
+// Agent simply loops in ActorTemplateRetrying. kagent 1.0.0 and 1.1.0 both pin 2.1.285
+// (`PinnedClaudeVersion` in kagent-dev/kagent's own harness config at each tag) while
 // go/harness/runtime-images.csv publishes 2.1.334, so a published digest only boots next to
 // the kagent release it was built against.
 const customClaudeImage = opt('CUSTOM_CLAUDE_IMAGE', '');

@@ -16,8 +16,8 @@ cloud does differently.
 | Object | Owner | Notes |
 |---|---|---|
 | `kubernetes_namespace_v1.kagent` (→ `Namespace/kagent`) | this root (`namespaces.tf`) | labeled `ate.dev/api-access=true`; `create_namespace = false` on both releases so a re-render cannot drop that label |
-| `helm_release.kagent_crds` = `kagent-crds` `1.0.1` | this root | eight `api.kagent.dev` CRDs, rendered as templates rather than a `crds/` payload |
-| `helm_release.kagent` = `kagent` `1.0.0` | this root | controller, UI, built-in tool server, the `kagent-default` WorkerPool |
+| `helm_release.kagent_crds` = `kagent-crds` `1.1.0` | this root | eight `api.kagent.dev` CRDs, rendered as templates rather than a `crds/` payload |
+| `helm_release.kagent` = `kagent` `1.1.0` | this root | controller, UI, built-in tool server, the `kagent-default` WorkerPool |
 | `kubectl_manifest.db_init_job` (→ `Job/kagent-db-init-<hash>`) and `kubectl_manifest.db_init_config` (→ its ConfigMap) | this root (`stores.tf`) | roles, database, schema grants on the shared store, then verifies both DSNs |
 | `google_secret_manager_secret.kagent` = `kagent-postgres-credentials` | this root (`secrets.tf`) | four keys, no version: the values are minted by an operator (APPLY.md §2) and never enter state |
 | `Secret/kagent-postgres-owner`, `Secret/kagent-postgres-readwrite`, `Secret/shared-postgres-credentials` | CI, from Secret Manager | values never enter state or HCL |

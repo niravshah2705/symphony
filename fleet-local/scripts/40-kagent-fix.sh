@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 NS=kagent
 
-helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.0 -n "$NS" \
+helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.1.0 -n "$NS" \
   --reuse-values -f deploy/kagent/values-patch.yaml --timeout 15m --wait
 
 kubectl -n "$NS" delete agent org-nirav-worker --ignore-not-found >/dev/null 2>&1 || true

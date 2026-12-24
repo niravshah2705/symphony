@@ -784,7 +784,7 @@ trail of why each line exists.
     `tokenPassthrough`**, so attribution rides on the tenant key. Reserved env (sets → every Agent
     `Compatible=False`, "conflicts with Codex's compiled configuration"): `CODEX_HOME`,
     `OPENAI_API_KEY`, `AWS_*` — the adapter compiles them from the ModelConfig + egress injection.
-    `workload.image` may be **omitted**: kagent 1.0.0 ships a digest-pinned codex-harness default
+    `workload.image` may be **omitted**: kagent 1.1.0 ships a digest-pinned codex-harness default
     (`kubectl -n kagent get cm kagent-controller -o yaml | grep codex` to read it; the Agent echoes
     the resolved image on `status.workloadImage`). Because both harness types share the OTEL trio and
     the wire evidence differs, the t28 probe now takes `EXPECT=<token> WIRE=<messages|responses>`:
@@ -920,10 +920,10 @@ trail of why each line exists.
     remedy after any `--from 6` is simply to re-run step 7; the roles themselves live in the
     database and survive.
 
-## T-16 P9 agent internet access — webfetch MCP (no built-in web tool in kagent 1.0)
+## T-16 P9 agent internet access — webfetch MCP (no built-in web tool in kagent 1.1)
 
 The chat run `https://www.archagentix.com/ summarise what's it says` failed on the
-openai/kagent agent: there is **no web tool at all** in the fleet — the kagent 1.0
+openai/kagent agent: there is **no web tool at all** in the fleet — the kagent 1.1
 chart ships no websearch component and the kagent-tools MCP only has k8s/cluster
 tools. Fix = one shared fetch MCP the agents call as a tool. `scripts/fixes/t29-agent-web-access.sh`
 builds/deploys/binds/probes the whole chain; the notes below are why each piece is shaped like it is.

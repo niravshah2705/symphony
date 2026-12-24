@@ -53,11 +53,16 @@ spec:
   {{- $tools = append $tools (dict "mcp" $binding) }}
   {{- end }}
   {{- range $s := $template.subAgents | default list }}
-  {{- /* spec.tools[].subAgent is the ONLY delegation kagent 1.0.0 has: the CRD's ToolBinding
-         accepts exactly `mcp` or `subAgent`, and there is no hook/interceptor field anywhere in
-         AgentTemplateSpec. Required by the CRD: name, description, templateRef.name — the last
-         resolved through the same objectName composition as every other reference, because a
-         literal "<name>" would point at an object that does not exist in a prefixed tenant. */}}
+  {{- /* spec.tools[].subAgent is the ONLY delegation the pinned CRD (kagent-crds 1.1.0) has: the
+         ToolBinding accepts exactly `mcp` or `subAgent`, and there is no hook/interceptor field
+         anywhere in AgentTemplateSpec. Required by the CRD: name, description, templateRef.name —
+         the last resolved through the same objectName composition as every other reference, because
+         a literal "<name>" would point at an object that does not exist in a prefixed tenant.
+         1.1.0 added one sub-field, `subAgent.mode` (Handoff | AsTool, default Handoff): AsTool
+         returns each call's result to the parent instead of handing the turn over. This chart does
+         not expose it — upstream implements the binding in its Go ADK path only and says BYO
+         images must implement it themselves, and the runtimes this fleet builds (go/harness/*)
+         are BYO adapters, so an AsTool binding would be an unimplemented tool, not a delegation. */}}
   {{- $tools = append $tools (dict "subAgent" (dict
         "name" $s.name
         "description" $s.description

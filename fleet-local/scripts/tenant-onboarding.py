@@ -55,8 +55,8 @@ BASE_CHARTS = [
     ("langfuse", "oci://ghcr.io/langfuse/langfuse-k8s/charts/langfuse", "2.2.0", "langfuse", "20-langfuse.sh"),
     ("substrate-crds", "oci://ghcr.io/kagent-dev/substrate/helm/substrate-crds", "1.0.1", "ate-system", "s06-substrate.sh"),
     ("substrate", "oci://ghcr.io/kagent-dev/substrate/helm/substrate", "1.0.1", "ate-system", "s06-substrate.sh"),
-    ("kagent-crds", "oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds", "1.0.1", "kagent", "s07-kagent.sh"),
-    ("kagent", "oci://ghcr.io/kagent-dev/kagent/helm/kagent", "1.0.0", "kagent", "s07-kagent.sh"),
+    ("kagent-crds", "oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds", "1.1.0", "kagent", "s07-kagent.sh"),
+    ("kagent", "oci://ghcr.io/kagent-dev/kagent/helm/kagent", "1.1.0", "kagent", "s07-kagent.sh"),
 ]
 
 # api.kagent.dev/v1alpha3 kinds rendered by deploy/charts/kagent-tenant + ate.dev WorkerPool.

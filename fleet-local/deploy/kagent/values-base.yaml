@@ -1,5 +1,5 @@
 # kagent baseline install (scripts/setup/s07-kagent.sh) — chart
-# oci://ghcr.io/kagent-dev/kagent/helm/kagent 1.0.0, rebuilt from the live
+# oci://ghcr.io/kagent-dev/kagent/helm/kagent 1.1.0, rebuilt from the live
 # release values. Contains NO real credential: the openAI key is a deliberate
 # placeholder so the provider block validates; every actual LLM call goes to
 # LiteLLM (per-tenant ModelConfig), never to api.openai.com.
@@ -18,6 +18,16 @@ config:
   substrate:
     apiEndpoint: dns:///api.ate-system.svc:443
     routerUrl: https://atenet-router.ate-system.svc:443
+  sandboxes:
+    # Digest-pinned, not a tag: SandboxTemplate compile REJECTS an empty or tag-pinned guest
+    # ("sandbox workload and guest images must be pinned by sha256 digest") and the chart ships
+    # this empty, so no sandbox can ever be prepared from a plain install. Pinning it HERE rather
+    # than only patching the ConfigMap matters because a later `helm upgrade` rewrites
+    # cm/kagent-controller and silently reverts a patched value back to "" — the kagent-sandbox
+    # script keeps its patch as the repair path for releases installed before this line.
+    # This is the sandbox-guest 1.1.0 index digest, matching the controller:1.1.0 the chart
+    # renders; move it with the chart pin, never on its own.
+    guestImage: ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:fd736fb766ca9f3cd13084353743fb49050881e464fe3f80aa715fdab6a6a769
 
 controller:
   substrateClientCertificate:

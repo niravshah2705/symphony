@@ -119,7 +119,7 @@ the chart resolves (`global.imageRegistry`, which is why there is no per-image k
 Verify a mirror before applying it, with the same content check `litellm_reconcile` runs:
 
 ```bash
-helm pull oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.0 --untar -d /tmp/ka
+helm pull oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.1.0 --untar -d /tmp/ka
 helm template /tmp/ka/kagent | grep -E 'image: ' | sort -u
 ```
 
@@ -184,7 +184,7 @@ half-configured, and both are listed at the end of a green run.
 ```bash
 CTX=gke_adlc-9e72f_asia-south1-a_substrate-multitenant
 kubectl --context $CTX get ns kagent -o jsonpath='{.metadata.labels.ate\.dev/api-access}{"\n"}'   # true
-helm --kube-context $CTX list -n kagent                                                            # kagent 1.0.0, kagent-crds 1.0.1
+helm --kube-context $CTX list -n kagent                                                            # kagent 1.1.0, kagent-crds 1.1.0
 kubectl --context $CTX -n kagent get deploy,pod -o wide
 kubectl --context $CTX -n kagent get workerpool kagent-default -o jsonpath='{.status}{"\n"}'        # RESOLVED true
 kubectl --context $CTX -n kagent get cm kagent-controller -o yaml | grep -A4 '"auth"'                # "mode":"insecure"

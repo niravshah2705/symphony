@@ -29,7 +29,7 @@
 #      been installed at all. The objection is about a root racing an installer
 #      that re-renders the same objects; here the installer for kagent IS this
 #      root. The one object that genuinely has a re-applying owner upstream — the
-#      chart's own `RemoteMCPServer kagent-api`, which needs a label the 1.0.0
+#      chart's own `RemoteMCPServer kagent-api`, which needs a label the 1.1.0
 #      template has no hook for — is deliberately left out of HCL and re-asserted
 #      by CI. APPLY.md §6 is that list.
 #   2. The database choice removes the second collision. fleet-local shares the
