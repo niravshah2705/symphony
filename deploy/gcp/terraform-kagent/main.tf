@@ -98,15 +98,52 @@ locals {
   controller_authority = "${local.controller_service}.${var.namespace}.svc.${var.cluster_dns_domain}:8083"
   ui_authority         = "${local.ui_service}.${var.namespace}.svc.${var.cluster_dns_domain}:8080"
 
-  # --- the substrate endpoints, from one namespace and one DNS suffix --------
+  # --- the substrate endpoints, from one namespace and the SHORT service form --
   #
   # Built here rather than written literally into values/kagent/base.yaml so the
-  # trust-domain row and the substrate-namespace row are each ONE edit. The `dns:///`
-  # scheme is the gRPC resolver prefix the controller's substrate client needs; the
-  # router and the issuer are plain https.
-  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc.${var.cluster_dns_domain}:443"
-  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc.${var.cluster_dns_domain}"
+  # substrate-namespace row stays ONE edit. The `dns:///` scheme is the gRPC resolver
+  # prefix the controller's substrate client needs; the router and the issuer are plain https.
+  #
+  # NO `cluster_dns_domain` on these three, deliberately: Substrate's ate-api listener
+  # serves its `servicedns.podcert.ate.dev/identity` certificate for the short
+  # `<svc>.<ns>.svc` name and for nothing else. Measured on adlc-9e72f (2026-12-24) through
+  # a port-forward of `svc/api`, reading the peer certificate per SNI:
+  #
+  #   SNI api.ate-system.svc               -> subject= (empty), SAN critical: DNS:api.ate-system.svc
+  #   SNI api.ate-system.svc.cluster.local -> no certificate at all
+  #
+  # So the suffix is not a longer spelling of the same target, it is a name the server has
+  # no certificate for. The same split holds for the router and the idp: from a pod in the
+  # labelled namespace, `curl --cacert <projected trust-bundle.pem>` verifies
+  # `atenet-router.ate-system.svc` (it reaches the server's own `certificate required` alert)
+  # and `idp.ate-system.svc` (HTTP 404), and returns `curl (60) no alternative certificate
+  # subject name matches` for each `.cluster.local` variant. Both names resolve to the same
+  # ClusterIP, so this is the handshake, never DNS.
+  #
+  # The short form is also the canonical substrate identity on four independent axes: the
+  # upstream chart's OWN defaults for both 1.0.0 and 1.1.0 are exactly these three strings
+  # (`helm pull` values.yaml `config.substrate`), fleet-local ships
+  # `dns:///api.ate-system.svc:443` (`fleet-local/deploy/kagent/values-base.yaml`),
+  # `api.ate-system.svc` is the JWT audience ConfigMap `ate-api-authentication` carries and
+  # `substrate-ingress-config.test.js` pins, and `terraform/variables.tf:1543` already
+  # defaults `substrate_actor_jwt_issuer` to `https://idp.ate-system.svc`.
+  #
+  # What a wrong name costs is why this is pinned rather than tidied. `substrate.Dial` is
+  # identical in 1.0.0 and 1.1.0 and fatal at startup in both (go/core/internal/substrate/
+  # client.go `Dial` -> `waitConnReady` with a 10s `DialTimeout`, called from
+  # go/core/pkg/app/app.go). gRPC verifies the peer against the target's host, the handshake
+  # never completes, the connection never goes Ready, and the controller exits with
+  # `substrate: dial ate-api "dns:///api.ate-system.svc.cluster.local:443": context deadline
+  # exceeded` after ~10s of failed krt syncs — logged verbatim on the live pod. Under
+  # `helm_release.kagent`'s `wait`/`atomic`/`timeout = 1500` that is a 25-minute apply that
+  # then rolls back. The releases prove the direction: rev 1 and the rev-3 rollback that
+  # restored it render the short endpoints and run (the 1.0.0 pod serves live ate-api RPCs
+  # 12 days on), while rev 2 and rev 4 render the suffixed ones and both failed at this
+  # step — rev 2 on the 1.0.0 chart, so the failure tracks the endpoint, not the version
+  # bump. APPLY.md §8.
+  substrate_api_endpoint = "dns:///api.${var.substrate_namespace}.svc:443"
+  substrate_router_url   = "https://atenet-router.${var.substrate_namespace}.svc:443"
+  substrate_jwt_issuer   = "https://idp.${var.substrate_namespace}.svc"
 
   # --- placement -----------------------------------------------------------
   #
