@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Onboarding preview (dev)</title>
+    <script>
+      // Same palette order as workspace-preview.html: ?theme= wins, then the stored choice,
+      // then dark — so a browser run of the harness tab looks like the product.
+      const wanted = new URLSearchParams(location.search).get('theme');
+      const dark = wanted ? wanted !== 'light' : localStorage.getItem('fleet-theme') !== 'light';
+      document.documentElement.classList.toggle('dark', dark);
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/dev/onboardingPreview.tsx"></script>
+  </body>
+</html>
