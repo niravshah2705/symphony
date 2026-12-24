@@ -344,6 +344,11 @@ async function runWorkflow({
       organizationId: ctx.organizationId,
       projectId: ctx.projectId,
       projectName: ctx.projectName,
+      // A workflow started from a chat is that conversation's run, not an orphan trace.
+      // Absent everywhere else, and agent/run-context.js then falls back to the run id
+      // the caller already annotated — so this only ever adds grouping.
+      conversationId: ctx.conversationId,
+      sessionId: ctx.sessionId,
       llm,
       rootDir,
       backendKind: effectiveWorkflow.backend,

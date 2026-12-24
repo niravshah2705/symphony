@@ -266,6 +266,17 @@ async function dispatchActorPrompt({
         stage,
         settings,
         runId: traceContext.runId,
+        // The attribution dimensions, already reduced to a flat string-only shape by
+        // agent/run-context.js `toWire()` (shared-core cannot import from shared, so
+        // the caller serializes and this module only forwards). A body that carries
+        // them lets the actor's own trace name the tenant and the session; a body that
+        // does not — an un-upgraded actor image — still runs, it just reports less.
+        ...(traceContext.runContext && typeof traceContext.runContext === 'object'
+          ? { runContext: traceContext.runContext }
+          : {}),
+        // The person, for the trace only. Metering stays here (see recordUsage below),
+        // so this is the same value this pod already holds and writes to the ledger.
+        ...(traceContext.userId ? { userId: String(traceContext.userId).slice(0, 200) } : {}),
       }),
       signal: controller.signal,
     });
@@ -506,7 +517,7 @@ async function runPlanningOnSubstrate({
       workflow,
       stage,
       settings,
-      traceContext: { ...traceContext, organizationId },
+      traceContext: { ...traceContext, organizationId, userId: userId || '' },
       fetchImpl,
     });
 
