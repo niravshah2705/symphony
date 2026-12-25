@@ -7,9 +7,14 @@
 //
 // It boots `authPlugin` + `orgRoutes` — the same scopes `src/server.ts` registers — rather than
 // server.ts itself, because that module also imports the CopilotKit mount, whose package is absent
-// from a clean install of this worktree. See SKILL.md "Gotchas".
+// from a clean install of this worktree. See SKILL.md "Gotchas". It then mounts `registerSpa` on an
+// empty root, which is what reproduces the deployed 404 body (SPA_ROOT set ⇒ unmatched /api routes
+// answer the control plane's own JSON, not Fastify's "Route … not found").
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
+import { mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const args = new Set(process.argv.slice(2));
 const PORT = Number(process.env.SMOKE_PORT ?? 8099);
@@ -82,6 +87,13 @@ server.setErrorHandler((err: any, _req: any, reply: any) => {
 await server.register(authPlugin);
 server.get('/healthz', async () => ({ ok: true }));
 await server.register(orgRoutes);
+// Mount the SPA half the way the deployed BFF does, because that is what makes an unmatched /api
+// route a 404 *body* rather than Fastify's default "Route … not found" error: SPA_ROOT set means
+// @fastify/static's wildcard plus registerSpa's setNotFoundHandler. The root only has to exist —
+// the driver asserts the handler's answer for an unknown api path, not any bundle.
+const { registerSpa } = await import('../../../src/http/spa.ts');
+const spaRoot = mkdtempSync(join(tmpdir(), 'fleet-smoke-root-'));
+await registerSpa(server, spaRoot);
 // TCP is not readiness: docker-proxy binds the published port before initdb finishes, and the
 // first real query then dies with "Connection terminated unexpectedly".
 async function waitForPg(ms = 60_000): Promise<boolean> {
@@ -205,6 +217,55 @@ const created = await api('/api/orgs', { method: 'POST', body: JSON.stringify({ 
 const orgId = ((JSON.parse(created.body) as { org?: { id?: string } }).org ?? {}).id ?? '';
 ok(created.status === 201 && !!orgId, `POST /api/orgs created an org (${created.status})`);
 
+// ---- the create contract the New-organisation form actually uses -----------------
+// The two `dedicatedPool: true` calls above are the retired caller shape, and they stay on purpose:
+// scripts/tenant-onboarding.py and any operator curl still post them, so the server must keep
+// serving them. What the browser sends now is a setup ANSWER with no pool question, and nothing else
+// in this repo proves that half crosses HTTP — the unit suites call deriveCatalogSelection directly.
+const opts = await api('/api/onboard/create-options');
+const optBody = JSON.parse(opts.body) as {
+  rows?: { id: string; model: string; runtime: string }[];
+  plugins?: { id: string }[];
+  systemPresets?: { id: string; text: string }[];
+  defaultPluginIds?: string[];
+};
+ok(
+  opts.status === 200 && !!optBody.rows?.length && !!optBody.plugins?.length && !!optBody.systemPresets?.length,
+  `create-options hands the form one row list + one plugin picker + the presets (${optBody.rows?.length ?? 0} rows, ${optBody.plugins?.length ?? 0} plugins)`,
+);
+ok(Array.isArray(optBody.defaultPluginIds), 'create-options states which plugin boxes start ticked');
+
+const row = (optBody.rows ?? [])[0] ?? { id: '', model: '', runtime: 'kagent' };
+const systemText = 'Plan before touching files, then say what was verified.';
+const harness = await api('/api/orgs', {
+  method: 'POST',
+  body: JSON.stringify({
+    name: `Harness Smoke ${Date.now()}`,
+    setup: { runtime: row.runtime, model: row.model, pluginIds: optBody.defaultPluginIds ?? [], systemMessage: systemText },
+  }),
+});
+const harnessBody = JSON.parse(harness.body) as { org?: { id?: string }; setupNotes?: string[] };
+const harnessId = harnessBody.org?.id ?? '';
+ok(harness.status === 201 && !!harnessId, `a setup answer creates an org (${harness.status} ${(harness.body ?? '').slice(0, 160)})`);
+const stored = await query('SELECT agent_ids, onboard_config FROM orgs WHERE id=$1', [harnessId]);
+const storedRow = stored.rows[0] ?? { agent_ids: [], onboard_config: {} };
+const storedIds: string[] = Array.isArray(storedRow.agent_ids) ? storedRow.agent_ids : [];
+const offeredIds = new Set((optBody.rows ?? []).map((r) => r.id));
+ok(
+  storedIds.length === 1 && offeredIds.has(storedIds[0]),
+  `the answer collapsed to exactly one catalog row (${storedIds.join(',') || 'none'})`,
+);
+const derivedRow = (optBody.rows ?? []).find((r) => r.id === storedIds[0]);
+ok(derivedRow !== undefined && derivedRow.runtime === row.runtime && derivedRow.model === row.model,
+  `the derived row is the asked runtime × model (${derivedRow ? `${derivedRow.runtime} × ${derivedRow.model}` : storedIds[0]})`);
+ok(storedRow.onboard_config?.systemMessage === systemText, 'the typed prompt persisted untouched');
+// The untouched plugin answer is an EXPLICIT short list, not the absent field: absent means "everything,
+// including a plugin added to the catalog later", which is not what an untouched form means.
+const pluginIds: unknown = storedRow.onboard_config?.pluginIds;
+ok(Array.isArray(pluginIds) && pluginIds.join(',') === (optBody.defaultPluginIds ?? []).join(','),
+  `the default boxes persisted as the list they show (${JSON.stringify(pluginIds)})`);
+ok(!('dedicatedPool' in (storedRow.onboard_config ?? {})), 'no pool answer leaks into the tenant config');
+
 const anon = await fetch(`${base}/api/orgs/${orgId}/onboard/events`);
 ok(anon.status === 401, `anonymous watcher request is refused (${anon.status})`);
 const foreign = await api(`/api/orgs/00000000-0000-4000-8000-000000000000/onboard/events`);
@@ -292,7 +353,12 @@ await new Promise((r) => bareHolder.once('exit', () => r(undefined)));
 // actually produced. Node has neither cookies nor a base URL, so both are injected here — in a
 // browser the cookie is automatic and the origin comes from the page (see apiBase in plan P4).
 const spaApi = new URL('../../../../spa/src/api.ts', import.meta.url).pathname;
-const { api: spa } = await import(spaApi);
+// `friendlyError` comes along because it is the reason the panel is readable: it has to be
+// exercised against a real response from this server, not only against a hand-written body.
+const { api: spa, friendlyError } = (await import(spaApi)) as {
+  api: { watchOnboard: (orgId: string, onEvent: (e: string, d: string) => void, signal?: AbortSignal) => Promise<void> };
+  friendlyError: (status: number, text: string, url: string) => string;
+};
 const realFetch = globalThis.fetch;
 globalThis.fetch = ((input: unknown, init: Record<string, unknown> = {}) =>
   realFetch(String(input).startsWith('/') ? `${base}${input}` : String(input), {
@@ -313,6 +379,30 @@ globalThis.fetch = realFetch;
 ok(observed.includes('workflow:running') && observed.includes('workflow:done'),
   `the SPA reader parses a step created mid-stream and its transition (${observed.join(' ')})`);
 ok(observed.some((o) => o.startsWith('done:')), 'the SPA reader sees the terminal frame the wizard acts on');
+
+// The panel this whole change exists for, over HTTP: a route the server does not have must reach
+// the operator as a sentence. Two halves, because the bug had two halves — a server that answers
+// `{"error":"not found"}` (the stale build the browser actually dialed) and a client that printed
+// those bytes verbatim.
+const staleRoute = await api('/api/onboard/no-such-route');
+ok(staleRoute.status === 404, `an unknown api route answers 404 (${staleRoute.status})`);
+const { FLEET_API_VERSION } = await import('@fleet-local/shared');
+const staleBody = JSON.parse(staleRoute.body) as { error?: string; message?: string; path?: string; method?: string; apiVersion?: number };
+ok(
+  staleBody.error === 'not found' && typeof staleBody.message === 'string' && staleBody.apiVersion === FLEET_API_VERSION,
+  `the live 404 names the version and the cause, not only the code (${String(staleBody.apiVersion)})`,
+);
+const serverWords = friendlyError(staleRoute.status, staleRoute.body, '/api/onboard/no-such-route');
+ok(!serverWords.startsWith('{') && /50-bff-spa\.sh|older than this page/.test(serverWords),
+  `a live 404 reads as words (${serverWords.slice(0, 110)})`);
+const oldServerWords = friendlyError(404, '{"error":"not found"}', '/api/onboard/create-options');
+ok(/older than this page/.test(oldServerWords) && !oldServerWords.includes('{'),
+  `the pre-fix body still explains the skew (${oldServerWords.slice(0, 110)})`);
+ok(/session expired/i.test(friendlyError(401, '{"error":"unauthenticated"}', '/api/orgs')),
+  'a 401 on an api path reads as a session, not a payload');
+const htmlWords = friendlyError(502, `<html><body>${'x'.repeat(400)}</body></html>`, '/api/orgs');
+ok(htmlWords.length <= 220 && !htmlWords.includes('</html>'),
+  `an HTML error page cannot fill the panel (${htmlWords.length} chars)`);
 
 // A browser that closes must not hurt the run.
 const abort = await sse(`/api/orgs/${orgId}/onboard/events`, { maxMs: 300 });

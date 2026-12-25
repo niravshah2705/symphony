@@ -60,14 +60,20 @@ export interface OnboardCatalog {
   saved: OrgOnboardConfig;
 }
 
-// --- create-time harness setup (runtime × model × features → derived row) ---
-
-export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+// --- create-time harness setup (one harness × plugins × prompt → derived row) ---
+//
+// Mirrors HarnessSetupAnswer in packages/shared: the server derives the catalog row, and
+// the answer carries the same fields the Harness tab writes, so what the form created is
+// what the tab would have saved. A2UI and the decision hook are pluginIds entries here,
+// not their own question; `hitl` stays separate because it is a runner promise rather
+// than a server the tenant can dial.
 
 export interface HarnessSetupAnswer {
   runtime: string;
   model: string;
-  features: HarnessFeature[];
+  pluginIds: string[];
+  hitl?: boolean;
+  systemMessage?: string;
 }
 
 /** One catalog row from GET /api/onboard/create-options. */
@@ -82,9 +88,15 @@ export interface CreateOptionRow {
   decisionHook: boolean;
 }
 
+/** The New-org form's data: the live catalog, and the same plugin and preset objects the
+ *  Harness tab's catalog returns, so the two forms cannot disagree about what an id means.
+ *  `defaultPluginIds` is which boxes start ticked — the server's answer, because a tick is
+ *  also a catalog-row requirement and only the derivation knows that. */
 export interface CreateOptions {
   rows: CreateOptionRow[];
-  features: { id: HarnessFeature; label: string; note: string }[];
+  plugins: { id: string; label: string; note: string }[];
+  systemPresets: { id: string; label: string; text: string }[];
+  defaultPluginIds?: string[];
 }
 
 export interface OrgRow {

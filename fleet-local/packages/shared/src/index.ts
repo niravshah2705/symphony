@@ -545,48 +545,49 @@ export function normalizeAgentSelection(
 }
 
 // ---------------------------------------------------------------------------
-// Create-time harness setup: ask runtime + model + features, DERIVE the row.
+// Create-time harness setup: ask runtime + model + plugins (+ hitl + system
+// prompt), DERIVE the row.
 //
 // The catalog deliberately carries several mappings per harness (qoder, qoder-a2ui,
 // qoder-a2ui-mcp and qoder-decision differ only in a row-level flag; one Nemotron model
-// spans four rows). A person creating a tenant knows which harness they want and how the
-// agent should behave — not which mapping row id encodes it — so the create form asks
-// {runtime, model, features} and this helper collapses that to one catalog row. The
-// answer lands in OrgOnboardConfig.agentIds, so the Harness tab stays the fine-tuning
-// surface afterwards, reading and writing the same field.
+// spans four rows). A person creating a tenant knows which harness they want and which
+// MCP servers the agent should be able to dial — not which mapping row id encodes it —
+// so the create form asks {runtime, model, pluginIds, hitl, systemMessage} and this
+// helper collapses that to one catalog row. The answer lands in the SAME
+// OrgOnboardConfig the Harness tab reads and writes (agentIds / pluginIds /
+// systemMessage), so what the form created is byte-identical to what the tab would have
+// saved, and the tab is the fine-tuning surface afterwards rather than a second opinion.
+//
+// A2UI and the decision hook are NOT their own questions any more. Both are
+// PLUGIN_CATALOG entries whose binding is the whole feature, so a checkbox per view of
+// one truth is what made the old form read as two lists of nearly the same items.
+// Selecting the plugin asks for the row; `hitl` stays a tick because it is a runner
+// promise, not a server the tenant can dial.
 
-export type HarnessFeature = 'a2ui' | 'decision' | 'memory' | 'hitl';
+/**
+ * The org/create contract version, reported by `/healthz` and echoed in the body of an
+ * unmatched `/api` route. A bundle from one plane and a control plane from the other used to
+ * answer with bare `{"error":"not found"}`; now the 404 names this number, so comparing the two
+ * (`curl -s …/healthz` against what the error said) is one lookup rather than a git bisect. The
+ * SPA does not need to hold a copy: a number in its own bundle would be a second thing to keep
+ * in sync, which is the bug. Bump by one whenever the create-options payload or the
+ * `POST /api/orgs` body changes shape.
+ */
+export const FLEET_API_VERSION = 2;
 
-// The create-form checkboxes. `memory` is the one feature that is NOT a row predicate:
-// every row can carry the claude-mem plugin binding, so it moves pluginIds instead.
-export const HARNESS_FEATURES: readonly { id: HarnessFeature; label: string; note: string }[] = [
-  {
-    id: 'a2ui',
-    label: 'A2UI surfaces',
-    note: 'Choices and confirmations render as interactive A2UI surfaces instead of plain text. Needs a row marked for it (qoder today).',
-  },
-  {
-    id: 'decision',
-    label: 'Laya decision hook',
-    note: 'Adds the decision-specialist subagent: one tool call answers a judgement question and records the Q/A.',
-  },
-  {
-    id: 'memory',
-    label: 'Session memory (claude-mem)',
-    note: 'Binds the claude-mem server, which only exists when the deployment carries CLAUDE_MEM_URL. Leave unticked to ship the tenant without it.',
-  },
-  {
-    id: 'hitl',
-    label: 'Ask before tool calls',
-    note: 'A row whose harness can pause a turn for human approval (claude durable; qoder live in the shared catalog). Unticked auto-approves everything.',
-  },
-];
+/** Row-level flags the create answer implies. Derived from pluginIds / hitl, never asked. */
+export type RowFeature = 'a2ui' | 'decision' | 'hitl';
 
 export interface HarnessSetupAnswer {
   runtime: HarnessRuntime;
   /** Exact ModelCatalogEntry.model string. */
   model: string;
-  features: HarnessFeature[];
+  /** PLUGIN_CATALOG ids to bind. a2ui-tools and decision also demand a row that carries them. */
+  pluginIds: string[];
+  /** Ask for a row whose harness can pause a turn for human approval. */
+  hitl?: boolean;
+  /** Literal system prompt for the coding templates. Absent = the platform default. */
+  systemMessage?: string;
 }
 
 export interface DerivedSelection {
@@ -596,7 +597,14 @@ export interface DerivedSelection {
   notes: string[];
 }
 
-const ROW_FEATURE_PREDICATE: Record<Exclude<HarnessFeature, 'memory'>, (m: ModelCatalogEntry) => boolean> = {
+// Which plugin turns a row-level requirement on. Read at call time rather than in a
+// module-level table, because the MCP constants are declared below with the rest of the
+// plugin catalog and a top-level `const` would be a TDZ reference at import time.
+function rowFeaturePluginId(feature: Exclude<RowFeature, 'hitl'>): string {
+  return feature === 'a2ui' ? A2UI_TOOLS_MCP.name : DECISION_MCP.name;
+}
+
+const ROW_FEATURE_PREDICATE: Record<RowFeature, (m: ModelCatalogEntry) => boolean> = {
   a2ui: (m) => m.surfaces === 'a2ui',
   decision: (m) => m.decisionHook === true,
   hitl: (m) => m.hitl !== undefined,
@@ -605,9 +613,9 @@ const ROW_FEATURE_PREDICATE: Record<Exclude<HarnessFeature, 'memory'>, (m: Model
 // Keep-order when a combination no row covers: a2ui changes the agent's behavioral
 // contract with the user, decision is an additive server, hitl is a runner promise the
 // deployment may simply not make. Requirements are therefore dropped from the tail.
-const ROW_FEATURES_BY_KEEP_PRIORITY: readonly Exclude<HarnessFeature, 'memory'>[] = ['a2ui', 'decision', 'hitl'];
+const ROW_FEATURES_BY_KEEP_PRIORITY: readonly RowFeature[] = ['a2ui', 'decision', 'hitl'];
 
-function unmetFeatureNote(runtime: HarnessRuntime, model: string, feature: Exclude<HarnessFeature, 'memory'>): string {
+function unmetFeatureNote(runtime: HarnessRuntime, model: string, feature: RowFeature): string {
   switch (feature) {
     case 'a2ui':
       return `no ${runtime} row for ${model} renders A2UI surfaces — the agent will narrate its choices in plain text; fine-tune on the Harness tab.`;
@@ -622,7 +630,7 @@ function unmetFeatureNote(runtime: HarnessRuntime, model: string, feature: Exclu
 // settled before experimental, fewer unrequested row flags before more, then the
 // shortest id — `-a2ui` before `-a2ui-mcp`, i.e. the A2A twin: the `-mcp` row is the
 // hand-applied transport variant, not the supported default (deploy/bff/configmap.yaml).
-function pickDerivedRow(rows: readonly ModelCatalogEntry[], wanted: readonly Exclude<HarnessFeature, 'memory'>[]): ModelCatalogEntry {
+function pickDerivedRow(rows: readonly ModelCatalogEntry[], wanted: readonly RowFeature[]): ModelCatalogEntry {
   const score = (m: ModelCatalogEntry): number =>
     (m.experimental === true ? 1000 : 0) + ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => ROW_FEATURE_PREDICATE[f](m) && !wanted.includes(f)).length;
   return [...rows].sort(
@@ -634,6 +642,26 @@ function pickDerivedRow(rows: readonly ModelCatalogEntry[], wanted: readonly Exc
   )[0]!;
 }
 
+// The answer's pluginIds in catalog order, deduped. Ordering matters because this list is
+// written into orgs.onboard_config and compared byte-for-byte by the render tests and by
+// the SPA's dirty check; a picker that preserves click order would report "unsaved changes"
+// on a freshly created org.
+function canonicalPluginIds(ids: readonly string[]): string[] {
+  const picked = new Set(ids);
+  return PLUGIN_CATALOG.filter((p) => picked.has(p.id)).map((p) => p.id);
+}
+
+// The plugin ticks a New-org form starts on, computed here so the picker's defaults and the
+// derivation cannot drift apart. Both row-requiring plugins are OFF and claude-mem is OFF:
+// a pre-tick would silently demand a catalog row the operator did not ask for (qoder-a2ui,
+// whose objects a hand-applied example may already own) or promise a server that only exists
+// on a deployment carrying CLAUDE_MEM_URL. A checkbox starts on what every harness can bind
+// without changing which row the tenant runs.
+export function defaultSetupPluginIds(): string[] {
+  const rowRequiring = new Set<string>([A2UI_TOOLS_MCP.name, DECISION_MCP.name, CLAUDE_MEM_MCP_NAME]);
+  return PLUGIN_CATALOG.filter((p) => !rowRequiring.has(p.id)).map((p) => p.id);
+}
+
 export function deriveCatalogSelection(
   catalog: readonly ModelCatalogEntry[],
   answer: HarnessSetupAnswer,
@@ -642,12 +670,16 @@ export function deriveCatalogSelection(
     throw new Error(`unknown runtime "${answer.runtime}" — the fleet offers ${HARNESS_RUNTIMES.join(', ')}`);
   }
   if (typeof answer.model !== 'string' || answer.model.trim() === '') throw new Error('setup.model is required');
-  if (!Array.isArray(answer.features)) throw new Error('setup.features must be a list');
-  const features: HarnessFeature[] = [];
-  for (const f of answer.features) {
-    if (!HARNESS_FEATURES.some((h) => h.id === f)) throw new Error(`unknown feature "${f}" — the fleet offers ${HARNESS_FEATURES.map((h) => h.id).join(', ')}`);
-    if (!features.includes(f)) features.push(f);
+  if (!Array.isArray(answer.pluginIds)) throw new Error('setup.pluginIds must be a list');
+  const known = PLUGIN_CATALOG.map((p) => p.id);
+  for (const id of answer.pluginIds) {
+    if (typeof id !== 'string' || !known.includes(id)) {
+      throw new Error(`unknown plugin "${id}" — the fleet offers ${known.join(', ')}`);
+    }
   }
+  const pluginIds = canonicalPluginIds(answer.pluginIds);
+  const asked = (f: RowFeature): boolean => (f === 'hitl' ? answer.hitl === true : pluginIds.includes(rowFeaturePluginId(f)));
+
   const model = answer.model.trim();
   const candidates = catalog.filter((m) => (m.runtime ?? 'kagent') === answer.runtime && m.model === model);
   if (candidates.length === 0) {
@@ -655,7 +687,7 @@ export function deriveCatalogSelection(
     throw new Error(`this cluster has no ${answer.runtime} row for model ${model} — it offers ${offered}`);
   }
 
-  const wanted = ROW_FEATURES_BY_KEEP_PRIORITY.filter((f) => features.includes(f));
+  const wanted = ROW_FEATURES_BY_KEEP_PRIORITY.filter(asked);
   const notes: string[] = [];
   let chosen: ModelCatalogEntry | undefined;
   for (let kept = wanted.length; ; kept--) {
@@ -663,7 +695,14 @@ export function deriveCatalogSelection(
     const covering = candidates.filter((m) => required.every((f) => ROW_FEATURE_PREDICATE[f](m)));
     if (covering.length > 0) {
       chosen = pickDerivedRow(covering, wanted);
-      for (const dropped of wanted.slice(kept)) notes.push(unmetFeatureNote(answer.runtime, model, dropped));
+      // Note what the row this tenant actually gets cannot do, not what the search prefix gave
+      // up. The two differ whenever a row satisfies a feature the shrinking loop had stopped
+      // requiring: `claude-hitl` is reached at kept=0 (no claude row renders A2UI), so the old
+      // `wanted.slice(kept)` also declared it unable to pause — about a row whose hitl is
+      // durable. That is the create dialog describing an Agent it did not build.
+      for (const unmet of wanted.filter((f) => !ROW_FEATURE_PREDICATE[f](chosen!))) {
+        notes.push(unmetFeatureNote(answer.runtime, model, unmet));
+      }
       break;
     }
   }
@@ -679,12 +718,26 @@ export function deriveCatalogSelection(
     }
   }
 
+  // A plugin tick that no row honors is still a plugin the tenant asked for: the binding
+  // survives, only the row-level promise was dropped (the note above says which).
+  //
+  // Everything on stores the field ABSENT, exactly like HarnessConfigForm.togglePlugin.
+  // `pluginIds: [all five]` and `undefined` render the same today, but the absent form is
+  // what keeps a plugin added to the catalog later reaching an org that asked for
+  // everything — and it is what makes "create with all plugins" and "save from the tab"
+  // the same document rather than two spellings of it.
   const config: OrgOnboardConfig = { agentIds: [chosen.id] };
-  // memory absent = an explicit pluginIds without claude-mem (the whole point of the
-  // checkbox); memory present = leave pluginIds unset so the deployment decides, which
-  // is honest on a cluster without CLAUDE_MEM_URL — a checkbox cannot conjure a server.
-  if (!features.includes('memory')) {
-    config.pluginIds = PLUGIN_CATALOG.map((p) => p.id).filter((id) => id !== CLAUDE_MEM_MCP_NAME);
+  if (pluginIds.length !== PLUGIN_CATALOG.length) config.pluginIds = pluginIds;
+  // Likewise the default preset is the renderer's own default: pinning its bytes into the
+  // org would outlive the wording. resolveOnboardConfig's rule (whitespace = absent) is
+  // applied here too, so an empty textarea cannot create a template with no instruction.
+  const systemMessage = typeof answer.systemMessage === 'string' ? answer.systemMessage : '';
+  if (systemMessage.trim() !== '' && systemMessage !== SYSTEM_MESSAGE_PRESETS[0]?.text) {
+    if (systemMessage.length > 4000) throw new Error('setup.systemMessage is too long (4000 character limit)');
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(systemMessage)) {
+      throw new Error('setup.systemMessage must not contain control characters');
+    }
+    config.systemMessage = systemMessage;
   }
   return { rowId: chosen.id, config, notes };
 }

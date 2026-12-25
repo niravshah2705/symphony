@@ -52,3 +52,28 @@ test('an unknown non-API GET still falls back to index.html', async () => {
   await app.close();
   rmSync(root, { recursive: true, force: true });
 });
+
+// The skew this body exists for: a fresh fleet-embed bundle dialing a fleet-bff image that predates
+// the route answers 404, and the panel used to print `{"error":"not found"}` with nothing to act on.
+// `error` stays the machine-readable code; `message` names the cause and the rebuild.
+test('an unknown /api route explains the version skew instead of only naming it', async () => {
+  const { app, root } = await spaApp();
+  for (const method of ['GET', 'POST'] as const) {
+    const res = await app.inject({ method, url: '/api/onboard/create-options' });
+    assert.equal(res.statusCode, 404, method);
+    const body = res.json() as { error: string; message: string; path: string; method: string; apiVersion: number };
+    assert.equal(body.error, 'not found', 'the code existing callers match must not change');
+    assert.match(body.message, /newer than the server/);
+    assert.match(body.message, /50-bff-spa\.sh/);
+    assert.equal(body.path, '/api/onboard/create-options');
+    assert.equal(body.method, method);
+    assert.equal(typeof body.apiVersion, 'number');
+  }
+  // A non-API 404 (a POST to a static path) keeps the bare body: nothing here explains a
+  // browser that posted to the wrong origin, and inventing a rebuild hint would mislead.
+  const staticPost = await app.inject({ method: 'POST', url: '/index.html' });
+  assert.equal(staticPost.statusCode, 404);
+  assert.deepEqual(staticPost.json(), { error: 'not found' });
+  await app.close();
+  rmSync(root, { recursive: true, force: true });
+});

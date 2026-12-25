@@ -145,7 +145,7 @@ Windows notes:
 | 7 | kagent | `setup/s07-kagent.sh` | **helm** kagent-crds 1.1.0 + kagent 1.1.0 with `deploy/kagent/values-base.yaml` (trusted-proxy auth + `userIdClaim: email`, substrate apiEndpoint/router + client cert, `substrateWorkerPool` gVisor image, digest-pinned `config.sandboxes.guestImage`, UI forwarded-header allowlist). It ends by asserting the installed `sandboxtemplates` CRD carries `spec.workspace` — the reason the pin is 1.1.0 (git workspace sources, upstream PR #3345) — and fails closed if it does not. Before the install it bootstraps the kagent database on the shared substrate postgres (setup.sql under `kagent_*` names + the two podcert DSN Secrets), re-asserts two things `ate-setup` owns outside helm (signer `--postgres-client` allowlist for the kagent SA, and the `kagent_*_user` pg_hba line — hot-reloaded by the postgres tls-reloader), applies `deploy/networkpolicy/postgres-kagent.yaml` (opens :5432 — the chart-owned postgres policy admits ate-api-server only), labels the ns `ate.dev/api-access=true` (substrate :443 gate), and labels the `kagent-api` RemoteMCPServer `kagent.dev/discovery=disabled` (trusted-proxy gives controller self-discovery no token). After: `deploy/networkpolicy/kagent-controller.yaml` — **load-bearing** and now including the T-08 entry (ate-system + app=atenet-egress on :8083, or every actor golden-build dies on the bootstrap call). Full defect trail: TROUBLESHOOTING T-15 items 8-15. |
 | 7b | shared tenant namespace | `setup/s07b-shared-tenant.sh` | **Runs before any org exists.** Applies `deploy/tenant-common/namespace.yaml` (`tenant-common`, labelled `ate.dev/api-access=true`, `kagent.io/tenancy=shared`, and deliberately **no** `fleet.local/org-id` — it belongs to no tenant) and `deploy/tenant-common/pool.yaml` (`sa-common` + `pool-common`, whose `workerImage` is read from the live kagent release's `substrateWorkerPool` so it tracks step 7 instead of drifting). Then asserts the substrate `namespacePolicies` list contains `tenant-common` and the pool is ready. Idempotent, and **shared-mode onboarding never creates or deletes anything here**: an org consumes this namespace or fails closed with a message naming this script. |
 | 8 | certificates | `setup/s08-certificates.sh` → `00-prereqs.sh` | `fleet-system/google-oauth` Secret, mkcert TLS Secret `fleet-local-tls` (app.fleet.dev + kagent.fleet.dev), `/etc/hosts`, `fleet_control` + `langfuse` postgres dbs, ClickHouse `langfuse` db, RustFS `langfuse` bucket. |
-| 9 | services | `setup/s09-services.sh` | `10-ingress-oauth.sh` (two oauth2-proxies, upstream mode `--set-authorization-header --set-xauthrequest`, TLS Ingresses, nginx snippet enable) → `40-kagent-fix.sh` (re-assert patch — no-op after s07 — + stale-Agent cleanup + NP) → `50-bff-spa.sh` (arm64 BFF image, kind load, inline Secret from in-cluster Secrets) → `seed-flexprice.sh` (meters/plan/backdated prices). Then **browser**: login at https://app.fleet.dev → create an org by **name** (plus the optional "Dedicated worker pool" checkbox — see [Tenant naming: three modes](#tenant-naming-three-modes) — and the **agent** checkboxes, all ticked by default: see [Per-org agent selection](#per-org-agent-selection)) → 9-step wizard (that is onboarding, not cluster setup). A shared-mode org in a cluster where step 7b never ran is refused at creation with a 409 naming `s07b-shared-tenant.sh`. |
+| 9 | services | `setup/s09-services.sh` | `10-ingress-oauth.sh` (two oauth2-proxies, upstream mode `--set-authorization-header --set-xauthrequest`, TLS Ingresses, nginx snippet enable) → `40-kagent-fix.sh` (re-assert patch — no-op after s07 — + stale-Agent cleanup + NP) → `50-bff-spa.sh` (arm64 BFF image, kind load, inline Secret from in-cluster Secrets) → `seed-flexprice.sh` (meters/plan/backdated prices). Then **browser**: login at https://app.fleet.dev → create an org by **name**, one **harness × model**, the **plugins/MCP** ticks and an optional system prompt (see [Per-org agent selection](#per-org-agent-selection)) — the form asks no pool question; `POST /api/orgs` derives it → 9-step wizard (that is onboarding, not cluster setup). On a cluster where step 7b never ran the derived answer is *dedicated*, and the creation says so in its notes rather than failing; an explicit `dedicatedPool: false` from a script is the case that gets the 409 naming `s07b-shared-tenant.sh`. |
 | 10 | GCP identity + auth docs | `setup/s10-gcp-identity.sh` | **Hosted GKE only** — binds the `fleet-system/fleet-bff` k8s SA to a dedicated GCP SA (`fleet-bff-firestore`) via Workload Identity so the BFF's Firestore Admin SDK (the Credentials-tab BYOK consumer) can read + burn `secret_shares` in the platform project, with a narrow `firestore.documents.get`+`.delete` custom role. No key file is mounted (GKE mints the token); it sets `fleet-bff-config.SECRETS_FIRESTORE_PROJECT` and restarts the BFF. On a **kind** context it detects the non-GKE `providerID` and no-ops (the encrypted consume path is inert; the tab's status read still works off k8s Secrets). Inputs via env: `FLEET_GCP_PROJECT` (+ `FLEET_CLUSTER_PROJECT` if the DB and cluster differ); run it after step 9. See [`AUTH-CONFIGURATION.md`](./AUTH-CONFIGURATION.md) §7. The step also carries the auth documentation: [`AUTH-CONFIGURATION.md`](./AUTH-CONFIGURATION.md) — every hop, header, claim and guard of the Google-OAuth → trusted-proxy → actor chain. |
 | 11 | e2e gate | `setup/s11-verify.sh` | `verify-e2e.sh` (12-point gate) + the headless wake recipe below. |
 
@@ -160,8 +160,8 @@ converging action depends on which half of the stack moved; measured on the
 | A LiteLLM callback (`deploy/litellm/*.py`, `../../deploy/billing/credit-rates.yaml`) | `scripts/30-litellm.sh --callbacks-only` | **~80 s** | Re-applies `litellm-callback` and bounces the proxy: no helm upgrade, so no `litellm-migrations` Job and one boot instead of two. |
 | The helm half (`deploy/litellm/values-*.yaml`) | `scripts/30-litellm.sh` | ~2 min | `--reuse-values -f values-patch.yaml`, one rollout. |
 | Step-3 config as a whole (fresh cluster, or `values-base.yaml`) | `scripts/setup/s03-litellm.sh` | **~4.5 min** | It upgrades twice on purpose: `values-base.yaml` (full set) then `values-patch.yaml --reuse-values`, because base otherwise drops the langfuse half — and each `--wait` pays a full proxy boot, plus the ~4 min `litellm-migrations` Job. That double boot is why the base run costs what it costs, not a stall. |
-| BFF code (`apps/`, `packages/`) | `scripts/50-bff-spa.sh` | ~4 min | `docker build` of `deploy/bff/Dockerfile` (≈883 MB image) + `kind load docker-image`, which streams the whole tarball into the node because the image is not present there. |
-| BFF config only (`deploy/bff/{configmap,secret}.yaml`) | `kubectl apply -f … && kubectl -n fleet-system rollout restart deploy/fleet-bff` | **~20 s** | No rebuild: the image is unchanged, only what it reads. |
+| BFF code (`apps/`, `packages/`) | `scripts/50-bff-spa.sh` | ~4 min | `docker build` of `deploy/bff/Dockerfile` (≈883 MB image) + `kind load docker-image`, which streams the whole tarball into the node because the image is not present there. **kind-only**: it targets `KCTX`/`KUBE_CONTEXT` (default `kind-flexprice-local`) and refuses any non-kind context, because it publishes the mutable `fleet-bff:local` tag — see TROUBLESHOOTING T-32. Do not pipe it to `tail`: the pipeline's exit status is `tail`'s, and the script's `set -e` then protects nothing. |
+| BFF config only (`deploy/bff/{configmap,secret}.yaml`) | `kubectl --context kind-flexprice-local apply -f … && kubectl --context kind-flexprice-local -n fleet-system rollout restart deploy/fleet-bff` | **~20 s** | No rebuild: the image is unchanged, only what it reads. The context is typed here rather than inherited, for the reason T-32 records. |
 
 **There is no image-registry fast path on this cluster.** `kind-registry` exists as a
 container on the `kind` network, but the node's containerd is not configured for it —
@@ -364,7 +364,7 @@ stay readable. Which names land in the cluster is **detected from the row** by
 drift — and every consumer (onboarding, offboarding, the chat/A2A facade, and
 `scripts/fixes/_naming.sh`) derives from that one module:
 
-| | legacy | shared (default) | dedicated (checkbox at creation) |
+| | legacy | shared (default) | dedicated (`orgs.dedicated_pool`) |
 |---|---|---|---|
 | namespace | `org-<slug>` | `tenant-common` | `tenant-<uuid>` |
 | WorkerPool | `org-<slug>` | `pool-common` | `pool-<uuid>` |
@@ -377,8 +377,12 @@ drift — and every consumer (onboarding, offboarding, the chat/A2A facade, and
 
 Detection order: `projects.agent_namespace` starting `org-`, or `slug !== id`, is legacy;
 otherwise `orgs.dedicated_pool` is dedicated; otherwise shared. So the three orgs already
-in a live cluster keep their names byte-for-byte with no backfill, and a new org picks its
-mode once, at creation.
+in a live cluster keep their names byte-for-byte with no backfill, and a new org gets its mode
+once, at creation — from the **server**, not the form. `POST /api/orgs` takes `dedicatedPool` only
+from an API caller that means it (`scripts/tenant-onboarding.py`); the New-organisation dialog asks
+for one harness, the servers it may dial and a system prompt, and the route falls back to dedicated
+when `sharedTenantStatus()` reports no `tenant-common`, appending that fact to `setupNotes` so the
+page states what it created rather than silently choosing for the operator.
 
 The `<uuid8>` token exists **only** in shared mode, and it is load-bearing: kagent
 resolves `spec.workerPoolRef` and `spec.harnessRef` by *name inside their own namespace*,
@@ -555,15 +559,18 @@ error rather than a silent skip. It seeds `QODER_PAT` from `QODER_TOKEN` and ask
 
 ## Per-org agent selection
 
-The create dialog lists the catalog as **checkboxes** (`apps/spa/src/agentChoices.ts`: `qoder`,
-`claude`, `claude-hitl`, `nemotron-codex`, `nemotron-claude`, `nemotron`, `deepagent`, `deepseek`,
-`opencode`, `gemini`, `mock`), all
-ticked, and the answer is stored once on the org row:
+The create dialog asks **one harness, one model, and the plugins/MCP servers that org should have**
+— no row list, no pool question — and the catalog row is *derived* from that answer by
+`deriveCatalogSelection` (`packages/shared/src/index.ts`), so nobody has to choose among a mapping
+row's twins (`qoder` vs `qoder-a2ui` vs `-mcp` vs `-decision`) at creation. The dropdowns are fed by
+`GET /api/onboard/create-options`, which renders `config.modelCatalog` — so there is no static list in
+the bundle to track `deploy/bff/configmap.yaml`. The answer is stored once on the org row:
 `orgs.agent_ids text[] NOT NULL DEFAULT '{}'`. **It is a restriction, not a snapshot** — `{}` means
-"the whole catalog", so an all-ticked create stores nothing and a model added to `FLEET_MODELS` later
-still reaches every existing org. That is also why zero boxes cannot be submitted: empty means
-unrestricted server-side, the opposite of the intent, so the SPA refuses it and onboarding always has
-at least one Agent to attach.
+"the whole catalog", so a caller that sends no selection stores nothing and a model added to
+`FLEET_MODELS` later still reaches that org. That is also why an empty explicit selection is
+unsubmittable: empty means unrestricted server-side, the opposite of the intent, so the SPA refuses
+it and onboarding always has at least one Agent to attach. A derived one-row create is the exception
+that proves the rule — it stores the single id rather than `{}`, because the operator did choose.
 
 One derived value carries the decision, and every consumer computes it from the row rather than
 reading `config.modelCatalog` — so no step can render an Agent another step waits on:
@@ -588,9 +595,13 @@ Deliberately **not** narrowed: the LiteLLM team and key allow-list (`key.ts`, `p
 full deployment catalog. A declined model is unreachable because no Agent exists for it, and granting
 one back later then needs no LiteLLM round-trip.
 
-The selection is **create-time only** (operator decision) — there is no edit UI, and `t26`/`t32` are how
-a live org changes. Two guards keep the fixed UI list honest: a create naming an id the cluster does not
-have is a `400` listing both the unknown ids and the valid ones, and
+The dialog picks once; the **Harness tab** is the edit surface afterwards (`HarnessConfigForm` →
+`PUT /api/orgs/:id/onboard-config`), and it writes the same `OrgOnboardConfig` the create answer
+derived — which is why re-onboarding an org reflects a later change instead of needing
+`t26`/`t32`. Two guards keep the two surfaces honest: a create that names an id the cluster does not
+have is a `400` listing both the unknown ids and the valid ones (the `400` is for callers that send
+`agents` — the scripts and an operator's curl — not for the dialog, which renders this deployment's
+own rows), and
 `apps/control-plane/test/catalog-scripts.test.ts` pins `scripts/fixes/_catalog.sh` (the bash mirror of
 `selectCatalog` + the ownership rules) against `selectCatalog` and `buildTenantValues` — because a sync
 that read `FLEET_MODELS` alone would re-provision exactly the agents the operator declined. Symptom-side

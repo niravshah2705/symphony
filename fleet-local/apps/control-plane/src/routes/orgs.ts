@@ -5,9 +5,9 @@ import { addMember, createOrg, findOrgById, orgNameTaken, setOrgOnboardConfig, s
 import {
   applyModelConfig,
   byokProvidersForRows,
+  defaultSetupPluginIds,
   deriveCatalogSelection,
   EGRESS_PROFILES,
-  HARNESS_FEATURES,
   HARNESS_RUNTIMES,
   MODEL_CONFIG_OPTIONS,
   normalizeAgentSelection,
@@ -178,8 +178,10 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // The New-org form's data, without an org: the deployment's live catalog collapsed into
-  // runtimes × models, plus the feature checkboxes the derivation understands. This is what
-  // retires the SPA's static AGENT_CHOICES list — one source for what a cluster can run.
+  // runtimes × models, plus the two catalogs the form's other controls read. The dialog renders
+  // these rows rather than carrying a fixed list of its own, so what a cluster can run has one
+  // source — and why `plugins`/`systemPresets` are the SAME objects GET /api/orgs/:id/onboard/catalog
+  // returns: the create form and the Harness tab cannot disagree about what an id means.
   app.get('/api/onboard/create-options', { preHandler: requireAuth }, async () => {
     return {
       rows: config.modelCatalog.map((m) => ({
@@ -192,17 +194,25 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         hitl: m.hitl ?? null,
         decisionHook: m.decisionHook === true,
       })),
-      features: HARNESS_FEATURES,
+      plugins: PLUGIN_CATALOG,
+      systemPresets: SYSTEM_MESSAGE_PRESETS,
+      // Which boxes are on before anyone touches them. The server decides, because the server
+      // is what turns a tick into a catalog-row requirement — see defaultSetupPluginIds.
+      defaultPluginIds: defaultSetupPluginIds(),
     };
   });
 
   app.post('/api/orgs', { preHandler: requireAuth }, async (request, reply) => {
-    const body = (request.body ?? {}) as { name?: string; dedicatedPool?: boolean; agents?: string[]; setup?: unknown };
+    const body = (request.body ?? {}) as {
+      name?: string;
+      dedicatedPool?: boolean;
+      agents?: string[];
+      setup?: unknown;
+    };
     if (!body.name?.trim()) return refused(reply, 400, 'name is required');
-    const dedicatedPool = body.dedicatedPool === true;
-    // `setup` is the simplified create ask — {runtime, model, features} — and the catalog
-    // row is DERIVED here, so nobody has to choose among the mapping-row twins (qoder vs
-    // qoder-a2ui vs -mcp vs -decision) at creation. It lands as an ordinary
+    // `setup` is the simplified create ask — {runtime, model, pluginIds, hitl, systemMessage}
+    // — and the catalog row is DERIVED here, so nobody has to choose among the mapping-row
+    // twins (qoder vs qoder-a2ui vs -mcp vs -decision) at creation. It lands as an ordinary
     // OrgOnboardConfig, which is exactly what makes the Harness tab the fine-tuning
     // surface afterwards: same field, richer form.
     let setupConfig: OrgOnboardConfig = {};
@@ -213,12 +223,14 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       if (!s || typeof s !== 'object' || !HARNESS_RUNTIMES.includes((s.runtime ?? '') as never)) {
         return refused(reply, 400, `setup.runtime must be one of ${HARNESS_RUNTIMES.join(', ')}`);
       }
-      if (!Array.isArray(s.features)) return refused(reply, 400, 'setup.features must be a list');
+      if (!Array.isArray(s.pluginIds)) return refused(reply, 400, 'setup.pluginIds must be a list');
       try {
         const derived = deriveCatalogSelection(config.modelCatalog, {
           runtime: s.runtime!,
           model: typeof s.model === 'string' ? s.model : '',
-          features: s.features as HarnessSetupAnswer['features'],
+          pluginIds: s.pluginIds as string[],
+          ...(typeof s.hitl === 'boolean' ? { hitl: s.hitl } : {}),
+          ...(typeof s.systemMessage === 'string' ? { systemMessage: s.systemMessage } : {}),
         });
         setupConfig = derived.config;
         setupNotes = derived.notes;
@@ -229,10 +241,12 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         return refused(reply, 400, err instanceof Error ? err.message : String(err));
       }
     }
-    // The create dialog's agent list is fixed in the SPA while the catalog is configured
+    // `agents` is the callers that predate `setup` — scripts/tenant-onboarding.py and an
+    // operator's curl — and the list they send is fixed text while the catalog is configured
     // per deployment (FLEET_MODELS plus a BYO row only when its image is set). Validating
     // here is what turns that drift into one loud 400 instead of an org silently missing
-    // the agent the operator ticked.
+    // the agent the caller asked for. The dialog cannot drift: it renders what
+    // GET /api/onboard/create-options reports from the same catalog.
     let agentIds: string[] = [];
     if (body.agents !== undefined) {
       if (!Array.isArray(body.agents)) return refused(reply, 400, 'agents must be a list of catalog ids');
@@ -255,20 +269,31 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     if (await orgNameTaken(body.name)) {
       return refused(reply, 409, `an organisation named "${body.name}" already exists`);
     }
-    // Fail before writing the row: a shared-mode org with no tenant-common would create
-    // an org that fails three steps into onboarding, leaving a row, a member and a
-    // Flexprice customer behind for a cluster that was never set up. Same probe the
-    // onboarding step and GET /api/me use, so a browser is never told to run a command that
-    // its own deployment does not use — the sentence names whoever provisions the tenant.
+    // The form stopped asking which pool the tenant runs on, so the answer is derived:
+    // dedicated only when a caller asks for it (the API, a script, an existing automation),
+    // shared otherwise. An explicit `dedicatedPool: false` that the cluster cannot serve is
+    // still refused — that caller asked for shared and deserves to hear why it did not get
+    // it. Unasked, a cluster with no tenant-common falls back to a dedicated pool and says
+    // so in `setupNotes`, which is the honest version of silently creating the other kind
+    // of tenant. The same probe the onboarding step and GET /api/me use.
+    let dedicatedPool = body.dedicatedPool === true;
     if (!dedicatedPool) {
       const tenant = await sharedTenantStatus();
-      if (!tenant.available) {
+      if (!tenant.available && body.dedicatedPool === false) {
         return refused(
           reply,
           409,
           `the shared tenant namespace "${config.sharedNamespace}" is not provisioned — missing: ` +
             `${tenant.missing.join(', ')}; it is cluster infrastructure, owned by ${tenant.owner} ` +
             '(or create the organisation with a dedicated worker pool)',
+        );
+      }
+      if (!tenant.available) {
+        dedicatedPool = true;
+        setupNotes.push(
+          `no dedicated pool was requested, but the shared tenant namespace "${config.sharedNamespace}" is not ` +
+            `provisioned (missing: ${tenant.missing.join(', ')}) — this org runs on its own worker pool instead. ` +
+            `Shared mode becomes available once ${tenant.owner} has run.`,
         );
       }
     }

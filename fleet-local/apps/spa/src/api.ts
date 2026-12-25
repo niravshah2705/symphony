@@ -21,7 +21,12 @@ import type {
   WorkspaceCapabilities,
 } from './types';
 
-import { apiUrl, authHeaders, isHosted, requestCredentials } from './transport';
+// `.ts` because apps/spa/src/api.ts is the one module the committed control-plane harness imports
+// under Node (`apps/control-plane/.qoder/skills/run-fleet-control-plane/driver.mts` drives the real
+// `watchOnboard` → `readSSE` against frames this server produced), and Node's type-stripping does not
+// resolve an extensionless specifier. Same convention src/copilot/context/*.ts already follows for the
+// suites that run under `node --test`. Vite and tsc take either form; only Node needs the extension.
+import { apiUrl, authHeaders, isHosted, requestCredentials } from './transport.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -50,11 +55,59 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   return send(url, init, true);
 }
 
+// One place that turns a failed response into the sentence a panel prints. Every red line on
+// every tab comes through here (`Harness.tsx`, `Shell.tsx`, `OnboardingWizard.tsx` all render
+// `err.message`), which is the only reason this function can fix them all at once.
+//
+// It exists because the failure mode is deployment skew, not a bad input: deploy-spa republishes
+// /fleet-embed/ on any SPA change while the fleet-bff image rebuilds only on its own path filter,
+// so a new bundle can dial an old control plane. That answered `{"error":"not found"}`, and the
+// panel printed it verbatim — valid JSON, so the browser showed the bytes and an operator had
+// nothing to act on. Prefer the server's own `message`, then name the two cases the client can
+// recognise on its own, and never let an HTML error page (a proxy 502, an oauth2 sign-in form)
+// fill the panel with markup.
+export function friendlyError(status: number, text: string, url: string): string {
+  const trimmed = text.trim();
+  let body: Record<string, unknown> | null = null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+    } catch {
+      body = null;
+    }
+  }
+  const say = (fallback: string): string => {
+    const message = typeof body?.message === 'string' ? body.message.trim() : '';
+    if (message) return message;
+    const error = typeof body?.error === 'string' ? body.error.trim() : '';
+    if (error) return error;
+    if (trimmed) return trimmed.length > 200 ? trimmed.slice(0, 200) + '…' : trimmed;
+    return fallback;
+  };
+
+  const path = url.split('?')[0] ?? url;
+  const isApi = path.startsWith('/api');
+  if (status === 401) {
+    return isApi
+      ? 'Your session expired, or this deployment does not recognise you. Reload and sign in again.'
+      : say('Not authenticated.');
+  }
+  if (status === 404 && isApi) {
+    const detail = say('');
+    return [
+      `The fleet control plane is older than this page — it has no ${path}.`,
+      detail && detail !== 'not found' ? `(${detail})` : 'A stale build is the usual cause: rebuild fleet-bff (fleet-local/scripts/50-bff-spa.sh).',
+    ].join(' ');
+  }
+  return say(status >= 500 ? 'The fleet control plane failed this request.' : `Request failed (${status}).`);
+}
+
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await request(url, init);
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new ApiError(res.status, text || res.statusText);
+    throw new ApiError(res.status, friendlyError(res.status, text, url));
   }
   return (await res.json()) as T;
 }
@@ -76,7 +129,7 @@ export async function postSSE(
   });
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => '');
-    throw new ApiError(res.status, text || res.statusText);
+    throw new ApiError(res.status, friendlyError(res.status, text, url));
   }
   await readSSE(res.body, onEvent);
 }
@@ -94,7 +147,7 @@ export async function getSSE(
   });
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => '');
-    throw new ApiError(res.status, text || res.statusText);
+    throw new ApiError(res.status, friendlyError(res.status, text, url));
   }
   await readSSE(res.body, onEvent);
 }
@@ -133,19 +186,17 @@ export const api = {
   logout: () => json<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   listOrgs: () => json<{ orgs: Org[] }>('/api/orgs'),
   // No slug: the server mints the uuid that names every cluster object for this org.
-  // `agentIds` is omitted — not sent empty — when everything is ticked, so the row stores
-  // the whole-catalog restriction and a model added to the catalog later still reaches it.
-  // `setup` is the simplified create ask; the server DERIVES the catalog row from it and
-  // persists the resulting config in the same write (mutually exclusive with agentIds).
-  createOrg: (name: string, dedicatedPool = false, agentIds?: string[], setup?: HarnessSetupAnswer) =>
+  // `setup` is the whole create ask — one harness, the plugins/MCP servers to bind, whether
+  // the runner may pause for approvals, and the system prompt. The server DERIVES the catalog
+  // row from it and persists the resulting OrgOnboardConfig in the same write, so the Harness
+  // tab is the same field afterwards rather than a second source of truth. Which pool the
+  // tenant lands on is no longer a question the form asks; the server answers it from what the
+  // cluster has provisioned and says so in `setupNotes`.
+  createOrg: (name: string, setup: HarnessSetupAnswer) =>
     json<{ org: OrgRow; setupNotes?: string[] }>('/api/orgs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        dedicatedPool,
-        ...(setup !== undefined ? { setup } : agentIds && agentIds.length > 0 ? { agents: agentIds } : {}),
-      }),
+      body: JSON.stringify({ name, setup }),
     }),
   // Owner-only. Disable is a pure status write, so nothing in the cluster moves and
   // re-enabling needs no re-onboarding.
@@ -156,9 +207,9 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
   getOnboard: (orgId: string) => json<{ states: States }>(`/api/orgs/${orgId}/onboard`),
-  // The New-org form's data: the live catalog collapsed into rows + the feature axes the
-  // server-side derivation understands. No org needed — this is what retires the old
-  // static AGENT_CHOICES list.
+  // The New-org form's data: the live catalog rows, the plugin and system-prompt catalogs, and
+  // which plugin boxes start ticked. No org needed, and no static list in this bundle to keep in
+  // sync with the deployment's FLEET_MODELS.
   getCreateOptions: () => json<CreateOptions>('/api/onboard/create-options'),
   // The Harness tab's dropdown data plus the org's saved config.
   getOnboardCatalog: (orgId: string) => json<OnboardCatalog>(`/api/orgs/${orgId}/onboard/catalog`),

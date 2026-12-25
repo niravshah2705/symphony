@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { collectSecureToken, type Provider } from './Credentials';
+import { PluginPicker, SystemMessagePicker, systemDraftOf } from './Pickers';
 import type { OnboardCatalog, OnboardHarness, Org, OrgOnboardConfig } from '../types';
 
 // The onboarding configuration form, shared by the Harness tab and the wizard. Every
@@ -36,9 +37,6 @@ export function HarnessConfigForm({
   const selectedIds = value.agentIds && value.agentIds.length > 0 ? new Set(value.agentIds) : new Set(allRows.map((r) => r.id));
   const selectedRows = allRows.filter((r) => selectedIds.has(r.id));
   const allSelected = selectedIds.size === allRows.length;
-
-  const allPluginIds = catalog.plugins.map((p) => p.id);
-  const pluginSet = new Set(value.pluginIds ?? allPluginIds);
 
   const [harnessPick, setHarnessPick] = useState('');
   const [modelPick, setModelPick] = useState('');
@@ -91,38 +89,12 @@ export function HarnessConfigForm({
     setModelPick('');
   }
 
-  function togglePlugin(id: string, on: boolean) {
-    const next = new Set(pluginSet);
-    if (on) next.add(id);
-    else next.delete(id);
-    // Everything on stores undefined (the pre-feature render), not a full id list.
-    onChange({ ...value, pluginIds: next.size === allPluginIds.length ? undefined : [...next] });
+  function togglePlugin(next: string[] | undefined) {
+    onChange({ ...value, pluginIds: next });
   }
 
-  const presets = catalog.systemPresets;
-  const presetId = value.systemMessagePreset ?? 'default';
-  const activePreset = presets.find((p) => p.id === presetId) ?? presets[0];
-  const systemText = value.systemMessage ?? presets[0]?.text ?? '';
-
-  function pickPreset(id: string) {
-    const p = presets.find((x) => x.id === id);
-    if (!p) return;
-    onChange({
-      ...value,
-      systemMessagePreset: p.id,
-      // The default preset IS the renderer's default — dropping the field keeps the
-      // document byte-identical rather than pinning today's wording in.
-      systemMessage: id === 'default' ? undefined : p.text,
-    });
-  }
-
-  function editSystem(text: string) {
-    const matched = presets.find((p) => p.text === text);
-    onChange({
-      ...value,
-      systemMessage: text === presets[0]?.text ? undefined : text,
-      systemMessagePreset: matched?.id ?? '',
-    });
+  function editSystem(next: { systemMessage?: string; systemMessagePreset?: string }) {
+    onChange({ ...value, ...next });
   }
 
   async function addByok(provider: Provider) {
@@ -192,12 +164,7 @@ export function HarnessConfigForm({
       <div>
         <strong>Plugins</strong>
         <div className="muted small">MCP servers bound on the templates. Declining one removes both the server and every reference to it.</div>
-        {catalog.plugins.map((p) => (
-          <label className="muted small" key={p.id} title={p.note} style={{ display: 'block', marginTop: 4 }}>
-            <input type="checkbox" checked={pluginSet.has(p.id)} disabled={disabled} onChange={(e) => togglePlugin(p.id, e.target.checked)} />{' '}
-            {p.label}
-          </label>
-        ))}
+        <PluginPicker plugins={catalog.plugins} value={value.pluginIds} onChange={togglePlugin} disabled={disabled} />
       </div>
 
       <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
@@ -234,20 +201,12 @@ export function HarnessConfigForm({
       <div>
         <strong>System message</strong>
         <div className="muted small">Replaces the coding templates’ prompt. The decision subagent keeps its own.</div>
-        <select value={presetId} disabled={disabled} onChange={(e) => pickPreset(e.target.value)} style={{ marginTop: 4, minWidth: 280 }}>
-          {presets.map((p) => (
-            <option key={p.id} value={p.id}>{p.label}</option>
-          ))}
-          {presetId === '' ? <option value="">Custom</option> : null}
-        </select>
-        <textarea
-          rows={4}
-          style={{ width: '100%', marginTop: 6, fontFamily: 'ui-monospace, monospace' }}
-          value={systemText}
+        <SystemMessagePicker
+          presets={catalog.systemPresets}
+          value={systemDraftOf(value)}
+          onChange={editSystem}
           disabled={disabled}
-          onChange={(e) => editSystem(e.target.value)}
         />
-        {activePreset ? <div className="muted small">{presetId === '' ? 'Custom text — applied verbatim.' : 'Editing flips this to custom.'}</div> : null}
       </div>
 
       {byokProviders.length > 0 ? (

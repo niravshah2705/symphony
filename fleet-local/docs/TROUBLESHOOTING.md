@@ -1504,8 +1504,11 @@ prints the whole set; `test/naming-scripts.test.ts` fails if it ever disagrees w
 onboarding `namespace` step reporting `failed` with the same sentence, is not a bug:
 `tenant-common`/`pool-common`/`sa-common` and their substrate credential gate are cluster
 infrastructure from `scripts/setup/s07b-shared-tenant.sh`, and shared-mode onboarding
-deliberately provisions nothing. Run that step; or create the org with the Dedicated worker
-pool checkbox. The step **refuses to repair** a namespace that exists but lost its
+deliberately provisions nothing. Run that step. The create dialog stopped asking which pool a tenant
+runs on, so in the one-harness form a 409 with this sentence means the caller **asked** to be shared
+(`{"dedicatedPool": false}` — a script that wants the shared pool and must hear when it is absent);
+an unasked create falls back to a dedicated pool on its own and says so in `setupNotes`. The step
+**refuses to repair** a namespace that exists but lost its
 `ate.dev/api-access` label — creating the missing piece would make a tenant the owner of
 something its neighbours are running on.
 
@@ -1613,7 +1616,7 @@ never `failed`, so a real failure still reads as a failure.
 dropdown offers only those two, and the **Create Agent** step reports them under *skipped*. Nothing
 failed — there is no error row.
 
-**Cause:** the create dialog's agent checkboxes. `orgs.agent_ids` is a **restriction** on
+**Cause:** the org's agent restriction. `orgs.agent_ids` is a **restriction** on
 `FLEET_MODELS`, and everything downstream reads the org through
 `selectCatalog(config.modelCatalog, org.agent_ids)`: the workflow step renders a row's ModelConfig,
 AgentTemplate, Agent, BYO Harness **and** its EgressPolicy only when that row is in the org's
@@ -1633,20 +1636,24 @@ kubectl -n flexprice exec -i flexprice-postgresql-0 -- env PGPASSWORD="$(kubectl
   "select name, agent_ids, array_length(agent_ids,1) as n from orgs order by created_at"
 ```
 
-`{}` (zero rows) is **not** "nothing selected" — it is the whole catalog, which is what an
-all-ticked create stores and what every org predating this feature already holds. That is why
-"tick everything" is the safe default: a model added to `FLEET_MODELS` afterwards still reaches
-those orgs. The empty selection cannot be submitted — the SPA blocks it, because an empty list means
-unrestricted server-side, the opposite of the intent.
+`{}` (zero rows) is **not** "nothing selected" — it is the whole catalog, which is what a create that
+sends no `setup` stores — that is the API/script path (`scripts/tenant-onboarding.py`, an operator's
+curl), not the dialog — and what every org predating the feature already holds. That is why
+"everything" is the safe default for those orgs: a model added to `FLEET_MODELS` afterwards still
+reaches them. The New-organisation dialog no longer offers a row list at all — one harness × model
+plus the plugin ticks derive exactly **one** row (`{agentIds: [<derived>]`), which is why a fresh org
+now shows `n = 1` here and *skipped* for the rest of the catalog. An explicitly empty selection is still
+unsubmittable, because an empty list means unrestricted server-side — the opposite of the intent.
 
 **Why the LiteLLM allow-list still looks too wide:** `key.ts` and `project.ts` mint the team and key
 against the **full** catalog by design. A declined model is unreachable because no Agent exists for
 it, and granting one back later then costs no LiteLLM round-trip.
 
 **Two drift guards, both loud:** a create that names an id the cluster does not have is a `400`
-listing both the unknown ids and the valid ones (this is how a stale UI list is caught —
-`apps/spa/src/agentChoices.ts` is fixed values and must track `deploy/bff/configmap.yaml`
-`FLEET_MODELS` plus `BYO_CATALOG_ENTRIES`). And `apps/control-plane/test/catalog-scripts.test.ts`
+listing both the unknown ids and the valid ones (the dialog cannot produce that mistake any more:
+`GET /api/onboard/create-options` hands it `selectCatalog()`'s live rows, so a stale fixed list is no
+longer a thing to track — the 400 is for `scripts/tenant-onboarding.py` and an operator's curl).
+And `apps/control-plane/test/catalog-scripts.test.ts`
 asserts `scripts/fixes/_catalog.sh` — the bash mirror of the same rules — produces the values
 document `tenant-values.ts` renders, because a sync script that read `FLEET_MODELS` alone would
 re-provision exactly the agents this selection removed.
@@ -2657,3 +2664,95 @@ added only to `values-base.yaml` could never reach an existing release. That is 
 file's config can read green while the running proxy holds something else entirely — see
 `test_the_bridge_reapplies_base_before_the_patch` and the corrected comment on
 `test_the_list_lives_in_the_base_only`.
+
+## T-32 `scripts/50-bff-spa.sh` repointed the production Deployment at `fleet-bff:local`
+
+**Symptom:** the local rebuild loop ran clean — image built, `kind load`ed, `deployment.apps/fleet-bff
+restarted` — then died on `error: timed out waiting for the condition` while `kubectl --context
+kind-flexprice-local -n fleet-system get pods` still showed the **14-hour-old** pod. The kind
+deployment had not rolled at all.
+
+**Cause (verified live):** the script had no context of its own. Every `kubectl` it runs inherited
+`kubectl config current-context`, and that session was on
+`gke_adlc-9e72f_asia-south1-a_substrate-multitenant` — the cluster was parked earlier the same day
+(`gcloud container node-pools list` → 0 items, `kubectl get nodes` → no resources, every
+`kube-system` DaemonSet at DESIRED 0). So it built the local image, loaded it into kind, and then
+applied `fleet-local/deploy/bff/{configmap,rbac,deployment}.yaml` **to production**:
+
+| Object | What the apply did |
+|---|---|
+| `deploy/fleet-bff` | `spec.containers` replaced → `image: fleet-bff:local`, replacing terraform-fleet's `asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet/fleet-bff@sha256:5dc0c60…`. Un-pullable on GKE; the replacement pods sit Pending on `no nodes available to schedule pods`, which is why nothing looked broken. |
+| `cm/fleet-bff-config` | **no value changed** — all 35 keys the file declares already matched production byte-for-byte, and the ten Terraform-overlay keys (`PUBLIC_ORIGIN`, `LITELLM_URL`, `FLEET_ALLOWED_ORIGINS`, …) are absent from the file, so client-side apply preserved them. `configured` was the `last-applied-configuration` annotation being written. |
+| `sa`, `clusterrolebinding`, `svc` | same shape as terraform-fleet's; no selector or rule moved. |
+| `secret/fleet-bff-env` | `FLEET_USAGE_GATE_TOKEN` **minted** (the key was empty). Inert: on GKE the reader side is `litellm-usage-gate`, which no root creates yet (`deploy/gcp/terraform-litellm/values/litellm/base.yaml` says so and gives the one-line mint), so the gate reads "not configured" either way. |
+
+Nothing served traffic before or after, because the cluster has no nodes — this is a **latent**
+breakage that surfaces on the next un-park, not an outage.
+
+**Fix — name the target, then refuse the wrong one.** `CTX=${KCTX:-${KUBE_CONTEXT:-kind-flexprice-local}}`
+(the `scripts/30-litellm.sh` idiom from T-31), `KIND_CLUSTER` derived from it so the load node and
+the rollout cannot diverge, and every `kubectl` carrying `--context "$CTX"`. The guard is a hard
+refusal rather than a warning because the script's assumptions cannot be made hosted-safe at all: it
+publishes a mutable local tag, mints a token into `fleet-bff-env`, and writes
+`FLEET_DATABASE_URL=…flexprice-postgresql.flexprice.svc.cluster.local`. The hosted path is
+`deploy/gcp/terraform-fleet` — CI `deploy.yml` → **reconcile fleet control plane (gke)**.
+
+`apps/control-plane/test/deploy-script-context.test.ts` pins it, and it is deliberately **not** the
+T-31 walker: this script hides every call behind `if kubectl …; then`, `PW=$(kubectl … | base64 -d)`
+and `… | kubectl apply -f -`, so a first-token rule found 0 of its 15 cluster calls and passed
+vacuously. The test cuts each statement at `; | &`, peels `$(…`/assignment/keywords, and asserts both
+that it sees ≥14 calls (the canary) and that each carries a context flag. It also asserts the
+`kind-*)` refusal precedes `docker build` — a four-minute build that ends in "no" teaches nothing.
+
+**Restore, when this cluster comes back:** either dispatch `fleet_reconcile` (rebuilds, pushes,
+re-applies the root — the durable answer), or point the one field back at the last-good digest:
+
+```bash
+kubectl --context gke_adlc-9e72f_asia-south1-a_substrate-multitenant -n fleet-system \
+  set image deploy/fleet-bff \
+  bff=asia-south1-docker.pkg.dev/adlc-9e72f/ai-fleet/fleet-bff@sha256:5dc0c603aef8127676b9565a29085e2f82fb829ce1d451d55f1b4df6f591865f
+kubectl --context gke_adlc-9e72f_asia-south1-a_substrate-multitenant -n fleet-system \
+  get deploy fleet-bff -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'   # must not be fleet-bff:local
+```
+
+**Two general lessons from the shape of it:** (1) `bash scripts/50-bff-spa.sh | tail -35` reports
+`tail`'s exit status, so `set -euo pipefail` inside the script protected nothing — a rebuild loop you
+check by exit code must not be piped. (2) A cluster with no nodes turns every misdirected apply into
+a `Pending` pod instead of an incident, which is why "the script printed no error" is not evidence it
+touched the right cluster; `kubectl config current-context` before a write is.
+
+**Related:** T-31 (the same gap in `30-litellm.sh`, and the reason `KCTX` exists), T-15.20 (the empty
+`FLEXPRICE_API_KEY` the Secret block self-heals).
+
+## T-33 The Fleet page prints raw JSON: `{"error":"not found"}`
+
+**Symptom:** the fleet app renders a red panel reading `{"error":"not found"}` under a tab strip, with
+no mention of a route. Nothing in the cluster is down and `/healthz` is fine.
+
+**Cause:** the page and the API came from different builds. `SPA_ROOT` makes one Deployment serve both,
+and `http/spa.ts` answers any unmatched `/api*` with that body — so a bundle newer than the image it was
+loaded next to turns every new route into a bare 404. Concretely, the SPA on `platform.archagentix.com`
+(Firebase) called `/api/onboard/create-options` while the cluster's `fleet-bff:local` image predated it:
+`grep -c create-options apps/control-plane/dist/routes/orgs.js` returned **0**. Because `Harness.tsx`
+printed `err.message` verbatim, the panel showed the payload rather than a diagnosis.
+
+**Fix:** the skew now describes itself, in three places, and a rebuild is the actual remedy
+(`bash scripts/50-bff-spa.sh`, or `scripts/fixes/rebuild-bff.sh` for code-only):
+
+- `http/spa.ts` keeps the `error: 'not found'` **code** (existing assertions match on it) and adds a
+  `message` naming the method, the path, `FLEET_API_VERSION` and the rebuild script.
+- `api.ts`'s `friendlyError(status, text, url)` is the one place a response becomes a sentence: it
+  prefers `body.message` over `body.error`, maps `401` to "your session expired" and `404` on an api
+  path to "older than this page", and caps a non-JSON body at 200 chars so an HTML error page cannot
+  fill the panel. Every red panel prints `err.message`, so this covers them all.
+- `Shell.tsx` no longer swallows a failed `getCreateOptions()` into a whole-catalog default; it shows
+  the reason and disables Create. A missing `plugins` array in the payload is itself treated as skew.
+
+**Verify:** `curl -s …/healthz` → `{"ok":true,"apiVersion":2}`. Compare that integer with the one the 404
+body echoed: the plane whose number is lower is the one to rebuild. A route that exists but is gated
+answers `401 {"error":"unauthenticated"}` — **401 means registered**, which is how the live check
+distinguished a stale image from an outage. `FLEET_API_VERSION` (`packages/shared`) bumps by one whenever
+the create-options payload or the `POST /api/orgs` body changes shape.
+
+**Related:** T-32 (how a stale `fleet-bff:local` gets built in the first place — and how it once reached
+the wrong cluster), T-23 (the model list the same dialog now derives instead of duplicating).
