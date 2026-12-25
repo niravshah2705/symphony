@@ -12,7 +12,8 @@ It is a server, so it is driven over HTTP. Two committed harnesses live in this 
   drive it with `curl`. **`session.mts`** prints a valid session cookie for it, and
   **`lease-holder.mts`** holds one org's onboarding lease from a second process.
 - **`driver.mts`** boots the same `authPlugin` + `orgRoutes` scopes in-process and asserts the
-  watch/lease behavior frame by frame — 23 checks, ~30 s, exit code 0 on pass. Use it when you need
+  watch/lease behavior frame by frame, and the org/create contract over the same socket
+  — 37 checks, ~30 s, exit code 0 on pass. Use it when you need
   assertions, not a socket.
 
 ## Prerequisites
@@ -178,7 +179,7 @@ node --disable-warning=ExperimentalWarning driver.mts --docker --down
 ```
 
 `--docker` starts (or reuses) `fleet-run-smoke` on `127.0.0.1:55432`; `--down` removes it at the end.
-Its output is one `PASS`/`FAIL` line per check plus `23/23 checks passed`, and it exits non-zero if
+Its output is one `PASS`/`FAIL` line per check plus `37/37 checks passed`, and it exits non-zero if
 any check fails. Drop `--down` to keep the database for follow-up pokes. Point it elsewhere with
 `SMOKE_PG_PORT` / `SMOKE_PORT` / `FLEET_DATABASE_URL`. It also imports `apps/spa/src/api.ts` and
 drives its `watchOnboard` → `readSSE` against the frames this server produced.

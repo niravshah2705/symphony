@@ -72,7 +72,7 @@ export function OffboardWizard({
         setStates(states);
         if (autoStart && status !== 'deleted') void run();
       })
-      .catch((err) => !cancelled && setError(String(err)));
+      .catch((err) => !cancelled && setError(err instanceof Error ? err.message : String(err)));
     return () => {
       cancelled = true;
       abort.current?.abort();

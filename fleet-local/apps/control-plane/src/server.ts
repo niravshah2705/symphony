@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { FLEET_API_VERSION } from '@fleet-local/shared';
 import { config } from './config.ts';
 import authPlugin from './auth/plugin.ts';
 import { authRoutes } from './routes/auth.ts';
@@ -31,7 +32,10 @@ async function build() {
   // SPA is served from an origin other than this API's. Registered before /healthz so the
   // unauthenticated probe still sits ahead of the auth-guarded routes.
   registerCors(app);
-  app.get('/healthz', async () => ({ ok: true }));
+  // ok + the org/create contract version. The panel's own sentence comes from http/spa.ts, which
+  // echoes this same number in the 404 body; /healthz is how you tell which side is stale without
+  // reading a single log — curl one endpoint and compare it to the number in the error.
+  app.get('/healthz', async () => ({ ok: true, apiVersion: FLEET_API_VERSION }));
   // The wallet gate the LiteLLM proxy dials. Registered before the browser block for the
   // reason the deleted /internal routes were: a machine caller must never be answered with
   // index.html and a 200. With the edge gone there is one process and no role gate to put it

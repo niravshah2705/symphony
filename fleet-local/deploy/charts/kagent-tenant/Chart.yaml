@@ -3,7 +3,12 @@ name: kagent-tenant
 description: Per-tenant kagent execution surface (ModelConfig, Harness, AgentTemplate, Agent) for an Agent Substrate install.
 type: application
 version: 0.1.0
-appVersion: "1.0.0"
+# The kagent release this chart renders against, not a chart version of its own: 1.1.0 is
+# what fleet-local installs (scripts/setup/s07-kagent.sh) and what terraform-kagent pins.
+# Nothing reads it — no template interpolates .Chart.AppVersion and no test parses it — but a
+# tenant chart that advertises 1.0.0 next to a 1.1.0 controller is the kind of stale claim an
+# operator reads as a supported version skew. `kagent-infra.test.js` now cross-pins it.
+appVersion: "1.1.0"
 keywords:
   - kagent
   - substrate

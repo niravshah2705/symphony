@@ -4,8 +4,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
+  A2UI_TOOLS_MCP,
   DEFAULT_MODEL_CATALOG,
   QODER_CATALOG_ENTRY,
+  WEBFETCH_MCP,
   deriveCatalogSelection,
   type ByoRuntime,
   type ModelCatalogEntry,
@@ -95,7 +97,11 @@ const helmAvailable = spawnSync('helm', ['version'], { encoding: 'utf8' }).statu
 const chartPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'deploy', 'charts', 'kagent-tenant');
 
 test('helm template renders the kubectl-applyable object set for a derived row', { skip: !helmAvailable }, async () => {
-  const derived = deriveCatalogSelection(catalog, { runtime: 'qoder', model: 'qwen3.8-flash', features: ['a2ui'] });
+  const derived = deriveCatalogSelection(catalog, {
+    runtime: 'qoder',
+    model: 'qwen3.8-flash',
+    pluginIds: [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name],
+  });
   assert.equal(derived.rowId, 'qoder-a2ui');
   const values = valuesFor(dedicated, [derived.rowId]);
   const out = await renderTenantManifests({
@@ -124,7 +130,11 @@ test('helm template renders the kubectl-applyable object set for a derived row',
 });
 
 test('a derived single-row config renders exactly one model triple in the values document', () => {
-  const derived = deriveCatalogSelection(catalog, { runtime: 'qoder', model: 'qwen3.8-flash', features: ['a2ui'] });
+  const derived = deriveCatalogSelection(catalog, {
+    runtime: 'qoder',
+    model: 'qwen3.8-flash',
+    pluginIds: [WEBFETCH_MCP.name, A2UI_TOOLS_MCP.name],
+  });
   const values = valuesFor(dedicated, [derived.rowId]) as unknown as Record<string, { name?: string }[]>;
   assert.equal(values.models.length, 1);
   assert.equal(values.agents.length, 1);

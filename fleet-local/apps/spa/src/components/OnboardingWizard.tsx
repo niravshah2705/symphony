@@ -64,7 +64,7 @@ export function OnboardingWizard({ org }: { org: Org }) {
         setWatching(true);
         api
           .watchOnboard(org.id, (event, data) => (!cancelled ? apply(event, data) : undefined), controller.signal)
-          .catch((err) => !cancelled && !controller.signal.aborted && setError(String(err)))
+          .catch((err) => !cancelled && !controller.signal.aborted && setError(err instanceof Error ? err.message : String(err)))
           .finally(() => {
             if (!cancelled) {
               setRunning(false);
@@ -72,7 +72,7 @@ export function OnboardingWizard({ org }: { org: Org }) {
             }
           });
       })
-      .catch((err) => !cancelled && setError(String(err)));
+      .catch((err) => !cancelled && setError(err instanceof Error ? err.message : String(err)));
     return () => {
       cancelled = true;
       abort.current?.abort();

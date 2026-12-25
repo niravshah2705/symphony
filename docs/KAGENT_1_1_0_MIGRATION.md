@@ -353,6 +353,19 @@ with `no worker has room for the actor` **on 1.1.0 before any rollback**, and th
    install whose ConfigMap has ever been hand-patched needs the same `--force-conflicts` (§2), and
    Terraform's helm release does not expose that flag under the same name.
 
+   **Later the same day (2026-12-24): the values half of that gap is closed.** `values/kagent/base.yaml`
+   now pins `config.sandboxes.guestImage` to the same `sandbox-guest@sha256:fd736fb7…` digest kind runs,
+   `kagent-tenant/Chart.yaml` says `appVersion: "1.1.0"`, and `kagent-infra.test.js` cross-pins both
+   against the local files so the next bump cannot land on one plane only. What remains is the apply:
+   until `kagent_reconcile` (or the manual sequence in §4) re-renders `cm/kagent-controller`, the live
+   release still prints `guestImage: ""` and the §1 row stays "apply pending". Prove it from the
+   ConfigMap, not from pod status:
+
+   ```bash
+   kubectl --context gke_adlc-9e72f_asia-south1-a_substrate-multitenant -n kagent \
+     get cm kagent-controller -o jsonpath='{.data.controller\.yaml}' | grep guestImage
+   ```
+
 ```bash
 # The GKE half, when you choose to run it — plan first, and expect exactly two version moves
 cd deploy/gcp/terraform-kagent

@@ -145,9 +145,11 @@ boot. Confirm the DB rather than the BFF when the retries also fail:
 The 409 names what is missing and who owns it, and on this deployment the owner is
 Terraform, not a script: `shared_tenancy_enabled = true` (plus
 `shared_tenant_worker_image`, read off the live pool) in
-`deploy/gcp/terraform-substrate-gke`. Until that apply lands, the SPA keeps the
-*Dedicated worker pool* box ticked and disabled, and the org gets its own namespace
-— which is the isolated path anyway. Two follow-ups worth knowing:
+`deploy/gcp/terraform-substrate-gke`. Until that apply lands, the org the SPA creates is
+*dedicated* — the form asks no pool question, so `POST /api/orgs` derives it from the probe and
+notes the fallback in the create response — which is the isolated path anyway. Passing
+`dedicatedPool: false` explicitly is the caller that wants the 409 instead. Two follow-ups worth
+knowing:
 
 * `helm get values substrate -n ate-system -o json` answers `release: not found`
   here, because `ate-setup` installs static manifests. The gate is the key

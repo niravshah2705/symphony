@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { isEmbedded } from '../embed/mode';
-import type { CreateOptions, HarnessFeature, Org, OrgStatus, SharedTenantStatus, TenantMode, User } from '../types';
+import type { CreateOptions, Org, OrgStatus, SharedTenantStatus, TenantMode, User } from '../types';
 import { OnboardingWizard } from './OnboardingWizard';
 import { OffboardWizard } from './OffboardWizard';
 import { Workspace } from '../copilot/Workspace';
@@ -10,6 +10,7 @@ import { FleetChat } from '../copilot/chat/FleetChat';
 import { Costs } from './Costs';
 import { Credentials } from './Credentials';
 import { Harness } from './Harness';
+import { PluginPicker, SystemMessagePicker, type SystemMessageDraft } from './Pickers';
 
 type Tab = 'onboard' | 'harness' | 'chat' | 'costs' | 'credentials' | 'offboard';
 
@@ -57,18 +58,19 @@ export function Shell({
   const [tab, setTab] = useState<Tab>('onboard');
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
-  // An unprovisioned shared tenant leaves a dedicated pool as the only runnable choice, so the
-  // form starts there instead of offering a mode whose create route answers 409.
-  const sharedReady = sharedTenant?.available ?? true;
-  const [dedicatedPool, setDedicatedPool] = useState(!sharedReady);
-  // The simplified create ask: harness × model × features, with the SERVER deriving which
-  // catalog row that is (qoder + a2ui → qoder-a2ui) — no more picking among the mapping
-  // twins. `wholeCatalog` preserves the old "create everything" behavior for parity.
+  // The whole create ask: one harness × model, the MCP servers to bind, whether the runner
+  // may pause for approvals, and the system prompt. Which pool the tenant lands on is not a
+  // question — the server answers it from what the cluster has provisioned and reports the
+  // answer in the notes below. The server DERIVES the catalog row from these answers (qoder +
+  // a2ui-tools → qoder-a2ui), so nobody has to choose among the mapping twins, and what it
+  // stores is the same OrgOnboardConfig the Harness tab edits afterwards.
   const [options, setOptions] = useState<CreateOptions | null>(null);
+  const [optionsError, setOptionsError] = useState('');
   const [runtime, setRuntime] = useState('');
   const [model, setModel] = useState('');
-  const [features, setFeatures] = useState<Set<HarnessFeature>>(new Set());
-  const [wholeCatalog, setWholeCatalog] = useState(false);
+  const [plugins, setPlugins] = useState<string[]>([]);
+  const [hitl, setHitl] = useState(false);
+  const [systemDraft, setSystemDraft] = useState<SystemMessageDraft>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -77,22 +79,28 @@ export function Shell({
   const [busy, setBusy] = useState(false);
 
   // The options are deployment configuration (FLEET_MODELS + image-gated BYO rows), read
-  // once. If the fetch fails the form still creates a whole-catalog org — a dead dropdown
-  // is no reason to block onboarding.
+  // once. A failure here used to fall back to "create the whole catalog", which turned a
+  // dead dropdown into an org nobody asked for; now it blocks the form and says why, because
+  // the only real cause is a control plane older than this bundle.
   useEffect(() => {
     let cancelled = false;
     api
       .getCreateOptions()
       .then((o) => {
         if (cancelled) return;
+        if (!o.plugins || o.plugins.length === 0) {
+          setOptionsError('This fleet control plane predates the plugin picker — rebuild fleet-bff (fleet-local/scripts/50-bff-spa.sh).');
+          return;
+        }
         setOptions(o);
+        setPlugins(o.defaultPluginIds ?? []);
         const settled = o.rows.filter((r) => !r.experimental);
         const pool = settled.length > 0 ? settled : o.rows;
         setRuntime(pool[0]?.runtime ?? '');
         setModel(pool.find((r) => r.runtime === (pool[0]?.runtime ?? ''))?.model ?? '');
       })
-      .catch(() => {
-        if (!cancelled) setWholeCatalog(true);
+      .catch((err) => {
+        if (!cancelled) setOptionsError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       cancelled = true;
@@ -112,39 +120,39 @@ export function Shell({
     ? [...new Map(options.rows.filter((r) => r.runtime === runtime).map((r) => [r.model, r.label])).entries()]
     : [];
   const candidates = options?.rows.filter((r) => r.runtime === runtime && r.model === model) ?? [];
-  // A feature is offered only when some row for the chosen pair could carry it — an
-  // always-on checkbox that can never be satisfied is how the old row list confused people.
-  const featureOffered = (id: HarnessFeature): boolean =>
-    id === 'memory' ||
-    (id === 'a2ui'
-      ? candidates.some((r) => r.surfaces === 'a2ui')
-      : id === 'decision'
-        ? candidates.some((r) => r.decisionHook)
-        : candidates.some((r) => r.hitl !== null));
+  // Absent from an older BFF, and treated as "available" — the create route now falls back to a
+  // dedicated pool on its own, so this is only the sentence explaining what the org got.
+  const sharedReady = sharedTenant?.available ?? true;
+  // Approval pausing is a promise the runner makes, not a server the tenant dials, so it is
+  // offered only when some row for the chosen pair can carry it — a checkbox that can never be
+  // satisfied is what made the old feature list confusing.
+  const hitlOffered = candidates.some((r) => r.hitl !== null);
+
+  function resetForm() {
+    setName('');
+    setHitl(false);
+    setSystemDraft({});
+    setPlugins(options?.defaultPluginIds ?? []);
+  }
 
   async function createOrg(e: FormEvent) {
     e.preventDefault();
     setError('');
     setNotice('');
-    const askSetup = !wholeCatalog && options !== null;
-    if (askSetup && (!runtime || !model)) {
-      setError('Pick a harness and model, or tick "provision the whole catalog".');
+    if (!runtime || !model) {
+      setError('Pick a harness and a model.');
       return;
     }
     try {
-      // `|| !sharedReady` so what is sent matches the ticked box even if the state lagged the
-      // capability read: a shared-mode POST against an unprovisioned tenant is a 409 the user
-      // cannot act on.
-      const { org, setupNotes } = await api.createOrg(
-        name.trim(),
-        dedicatedPool || !sharedReady,
-        undefined,
-        askSetup ? { runtime, model, features: [...features] } : undefined,
-      );
+      const { org, setupNotes } = await api.createOrg(name.trim(), {
+        runtime,
+        model,
+        pluginIds: plugins,
+        ...(hitl && hitlOffered ? { hitl: true } : {}),
+        ...(systemDraft.systemMessage !== undefined ? { systemMessage: systemDraft.systemMessage } : {}),
+      });
       setCreating(false);
-      setName('');
-      setDedicatedPool(!sharedReady);
-      setFeatures(new Set());
+      resetForm();
       if (setupNotes && setupNotes.length > 0) setNotice(setupNotes.join(' '));
       await onRefresh();
       setActiveOrgId(org.id);
@@ -264,16 +272,11 @@ export function Shell({
       {creating ? (
         <form className="card inline-form" onSubmit={createOrg}>
           <input placeholder="Organisation name" value={name} onChange={(e) => setName(e.target.value)} required />
-          <label className="muted small" title={sharedReady ? undefined : sharedTenant?.missing.join(', ')}>
-            <input
-              type="checkbox"
-              checked={dedicatedPool || !sharedReady}
-              disabled={!sharedReady}
-              onChange={(e) => setDedicatedPool(e.target.checked)}
-            />{' '}
-            Dedicated worker pool{sharedReady ? '' : ' — required on this cluster'}
-          </label>
-          {options && !wholeCatalog ? (
+          {optionsError ? (
+            <span className="error small">{optionsError}</span>
+          ) : !options ? (
+            <span className="muted small">Loading harness options…</span>
+          ) : (
             <>
               <div className="agent-choices">
                 <label className="muted small">
@@ -286,69 +289,43 @@ export function Shell({
                 </label>
                 <label className="muted small">
                   Model:{' '}
-                  <select value={model} onChange={(e) => { setModel(e.target.value); setFeatures(new Set()); }}>
+                  <select value={model} onChange={(e) => setModel(e.target.value)}>
                     <option value="">—</option>
                     {models.map(([m, label]) => (
                       <option key={m} value={m}>{label}</option>
                     ))}
                   </select>
                 </label>
+                {model && candidates.some((r) => r.experimental) ? (
+                  <span className="muted small">This pair is experimental; the derived row may change.</span>
+                ) : null}
               </div>
               <div className="agent-choices">
-                <span className="muted small">Features:</span>
-                {options.features.map((f) => (
-                  <label className="muted small" key={f.id} title={featureOffered(f.id) ? f.note : `No ${runtime} × ${model || '—'} row provides this.`}>
-                    <input
-                      type="checkbox"
-                      disabled={!featureOffered(f.id) || !model}
-                      checked={features.has(f.id)}
-                      onChange={(e) =>
-                        setFeatures((prev) => {
-                          const next = new Set(prev);
-                          if (e.target.checked) next.add(f.id);
-                          else next.delete(f.id);
-                          return next;
-                        })
-                      }
-                    />{' '}
-                    {f.label}
-                  </label>
-                ))}
+                <span className="small">Plugins &amp; MCP servers</span>
+                <PluginPicker plugins={options.plugins} value={plugins} onChange={(next) => setPlugins(next ?? options.plugins.map((p) => p.id))} />
+                <label className="muted small" title={hitlOffered ? 'The runner parks each turn for an approval before a tool call leaves the workspace.' : `No ${runtime} × ${model || '—'} row can pause for approvals.`}>
+                  <input type="checkbox" disabled={!hitlOffered} checked={hitl} onChange={(e) => setHitl(e.target.checked)} />{' '}
+                  Ask before tool calls
+                </label>
               </div>
-              <label className="muted small">
-                <input type="checkbox" checked={wholeCatalog} onChange={(e) => setWholeCatalog(e.target.checked)} />{' '}
-                Advanced: provision the whole catalog instead of one derived harness
-              </label>
-              {model && candidates.some((r) => r.experimental) ? (
-                <span className="muted small">This pair is experimental; the derived row may change.</span>
-              ) : null}
+              <div className="agent-choices">
+                <span className="small">System prompt</span>
+                <SystemMessagePicker presets={options.systemPresets} value={systemDraft} onChange={setSystemDraft} />
+              </div>
             </>
-          ) : (
-            <label className="muted small">
-              <input
-                type="checkbox"
-                checked={wholeCatalog || !options}
-                disabled={!options}
-                onChange={(e) => setWholeCatalog(e.target.checked)}
-              />{' '}
-              {options
-                ? 'Provision the whole catalog (create every harness row)'
-                : 'Loading harness options… creating the whole catalog'}
-            </label>
           )}
-          <button className="primary" type="submit">
+          <button className="primary" type="submit" disabled={!!optionsError || !options}>
             Create
           </button>
           <span className="muted small">
-            {!sharedReady
-              ? `No shared tenant on this cluster (${sharedTenant?.missing.join(', ') || 'unknown'}). Orgs get their own namespace and pool; cluster setup provisions the shared one via ${sharedTenant?.owner}.`
-              : dedicatedPool
-                ? 'Own namespace and actor pool: isolated from every other org, slower to start.'
-                : 'Runs in the shared namespace on the shared actor pool: starts fastest, capacity is shared.'}
+            {options
+              ? 'One harness, the servers it can dial and the prompt it runs with. The server picks which catalog row that is and which pool has room; change either later on the Harness tab and re-run onboarding.'
+              : ''}
           </span>
-          {!wholeCatalog && options ? (
+          {!sharedReady && sharedTenant ? (
             <span className="muted small">
-              The server picks which harness configuration matches your answers. Change it later on the Harness tab, then re-run onboarding.
+              No shared tenant on this cluster ({sharedTenant.missing.join(', ') || 'unknown'}), so new orgs get their own namespace and
+              worker pool; cluster setup provisions the shared one via {sharedTenant.owner}.
             </span>
           ) : null}
           {error ? <span className="error">{error}</span> : null}

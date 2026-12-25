@@ -27,6 +27,33 @@ pool" checkbox. Details: SETUP-ENVIRONMENT.md "Tenant naming: three modes"; the 
 found on the way: TROUBLESHOOTING.md T-21. Existing orgs (`org-aaa`, `org-apple`,
 `org-final`) were deliberately left on legacy names — no backfill, detection covers them.
 
+**2026-12-24: the create dialog is one harness answer** — supersedes the "name plus an optional
+Dedicated worker pool checkbox" sentence above. `Shell.tsx` now asks for a name, one harness × model,
+which plugin/MCP servers to bind, whether the runner may pause for approvals, and the system prompt;
+`deriveCatalogSelection` turns that into exactly one `FLEET_MODELS` row and an ordinary
+`OrgOnboardConfig`, so the Harness tab is the fine-tuning surface rather than the only place those
+fields exist. The pool is no longer a question: `POST /api/orgs` derives it (`dedicatedPool` from an
+API caller, else the `sharedTenantStatus()` probe) and reports a fallback in `setupNotes`. Deployment
+skew stopped presenting as a mystery: `http/spa.ts` answers an unmatched `/api` route with a `message`
+naming the rebuild, `/healthz` carries `apiVersion`, and `api.ts`'s `friendlyError` is the one place a
+failed response becomes the sentence every panel prints. kagent 1.1.0 parity closed on the values
+side: `kagent-tenant` appVersion 1.1.0 and the `sandbox-guest` digest pinned on both planes,
+cross-checked by `deploy/gcp/kagent-infra.test.js` (the GKE apply is still open). Details:
+SETUP-ENVIRONMENT.md "Tenant naming: three modes", KAGENT_LOCAL_TO_GKE.md §1. `apps/spa/src/agentChoices.ts`
+is gone: `GET /api/onboard/create-options` renders `config.modelCatalog`, so the dialog has no fixed
+list to track `FLEET_MODELS` and the create-time 400 that guarded that drift is now only for the
+`agents` callers (scripts, curl). One live side effect to clear: the local rebuild loop ran while the
+session's `current-context` was the hosted one and pointed production `deploy/fleet-bff` at
+`fleet-bff:local` — inert only because that cluster is parked. TROUBLESHOOTING **T-32** has the
+verified scope (ConfigMap/rbac/service unchanged, one minted gate token) and the two restore commands;
+`50-bff-spa.sh` now refuses a non-kind context and `deploy-script-context.test.ts` holds it.
+One derivation defect the live round trip caught: the shrinking row search emitted a note for every
+requirement its *search prefix* gave up, so an org that landed on `claude-hitl` was told it
+auto-approves tool calls. The notes now describe the row the tenant actually gets
+(`harness-derive.test.ts` pins it). Verified end to end on kind: create → `onboard/preview` →
+`apply --dry-run=server` renders 10 documents the 1.1.0 CRDs accept, and that document is
+byte-identical to the same config saved afterwards from the Harness tab.
+
 ## State snapshot (current)
 
 - NetworkPolicy `kagent -n kagent get networkpolicy kagent-controller-ingress`
