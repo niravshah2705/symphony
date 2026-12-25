@@ -165,6 +165,22 @@ test('the chart pins are the versions fleet-local installs', () => {
   assert.doesNotMatch(job, /vars\.KAGENT_CHART/);
 });
 
+test('what 1.1.0 adds is pinned on both planes, not only the one that was upgraded first', () => {
+  // kind moved to 1.1.0 before GKE, and the two things that decide whether the release is
+  // actually the same capability on both clusters are text in two other files: the tenant chart's
+  // appVersion, and the sandbox guest image the 1.1.0 SandboxTemplate compiler needs. Neither is
+  // read by the chart, so neither drift fails a plan — it fails a runtime that cannot prepare a
+  // workspace (docs/KAGENT_LOCAL_TO_GKE.md §1).
+  const tenantChart = YAML.parse(read('fleet-local', 'deploy', 'charts', 'kagent-tenant', 'Chart.yaml'));
+  const kindValues = YAML.parse(read('fleet-local', 'deploy', 'kagent', 'values-base.yaml'));
+  const guest = (v) => (v.config && v.config.sandboxes && v.config.sandboxes.guestImage) || '';
+
+  assert.equal(tenantChart.appVersion, tfDefault('chart_version'), 'kagent-tenant advertises a different kagent than this root installs');
+  assert.match(guest(kindValues), /^ghcr\.io\/kagent-dev\/kagent\/sandbox-guest@sha256:[0-9a-f]{64}$/, 'fleet-local pins a tag rather than a digest');
+  assert.ok(guest(baseYaml), 'GKE ships the chart default (""), so every SandboxTemplate stays unprepared');
+  assert.equal(guest(baseYaml), guest(kindValues), 'the sandbox guest moved on one plane only');
+});
+
 test('the release posture is the fleet default, with one documented exception', () => {
   const helmCode = code(helmTf);
   for (const line of ['create_namespace  = false', 'atomic            = true', 'cleanup_on_fail   = true', 'wait              = true']) {

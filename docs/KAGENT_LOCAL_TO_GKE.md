@@ -36,14 +36,17 @@ could be green with the platform entirely absent, because each of those consumer
 | oauth2-proxy subchart | enabled, with `40-kagent-fix.sh` re-asserting headers | `oauth2-proxy.enabled: false` | ❌ recorded |
 | WorkerPool | `kagent-default`, gvisor | `kagent-default`, gvisor, `substrate-worker-pool` | ✅ name/class |
 | Worker image | `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0` | `ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0` | ❌ §3 |
-| Sandbox guest | `config.sandboxes.guestImage` digest-pinned in `deploy/kagent/values-base.yaml` — the chart ships it empty and compile rejects an empty or tag-pinned guest | unset in `values/kagent/base.yaml`, so the release renders `guestImage: ""` and **no SandboxTemplate can prepare on GKE** | ❌ recorded |
+| Sandbox guest | `config.sandboxes.guestImage` digest-pinned in `deploy/kagent/values-base.yaml` — the chart ships it empty and compile rejects an empty or tag-pinned guest | the same digest pinned in `values/kagent/base.yaml` (2026-12-24); `kagent-infra.test.js` fails a move on one plane only. The **live** release still renders `guestImage: ""` until the next apply | ✅ values, apply pending |
 | Database | substrate's bundled `postgres.ate-system.svc`, database `atepg`, schema `kagent` | `fleet-postgres.shared-stores.svc`, database `kagent` | ❌ §2 |
 | Login auth | podcert client certificates | passwords in the DSN | ❌ §2 |
 | NetworkPolicies | `kagent-controller.yaml` (admits kagent + fleet-system + ate-system/atenet-egress on 8083) and `postgres-kagent.yaml` | none — §4 | ❌ recorded |
 | RemoteMCPServer label | `s07:137` re-asserts after every install | `kagent_reconcile` re-asserts after every apply | ✅ mechanism |
 
-The three "same" rows are what the two clusters agree on *by construction*, and the CI job's chart
+The rows that read ✅ are what the two clusters agree on *by construction*, and the CI job's chart
 pin plus `kagent-infra.test.js` are what stop them from agreeing only on the day this was written.
+One of them is qualified: the sandbox guest now matches in the **values**, and a live GKE release
+still renders `guestImage: ""` until the next apply (§5 of
+[`KAGENT_1_1_0_MIGRATION.md`](./KAGENT_1_1_0_MIGRATION.md)).
 
 **What 1.1.0 bought, and which part of it is actually used** (the in-place upgrade itself, with its
 snapshot and rollback gates and the 2026-12-24 live result, is

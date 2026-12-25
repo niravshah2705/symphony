@@ -75,6 +75,22 @@ config:
     allowHttp: false
     allowPrivateNetworks: false
 
+  sandboxes:
+    # The 1.1.0 feature this bump exists for. A SandboxTemplate compiles to a workload plus
+    # a guest, and the compiler REJECTS either one that is not digest-pinned ("sandbox
+    # workload and guest images must be pinned by sha256 digest") — with the chart's default
+    # `""` here, every SandboxTemplate the fleet renders (kagent-sandbox-git, and the Git
+    # workspace a resumed actor needs) stays permanently unprepared, which is the gap
+    # docs/KAGENT_LOCAL_TO_GKE.md §1 recorded as "works on kind, not on GKE".
+    #
+    # Pinned in this file rather than patched into the live ConfigMap for the reason kind
+    # learned the hard way (fleet-local/deploy/kagent/values-base.yaml:21-29): the next
+    # `terraform apply` re-renders cm/kagent-controller from these values and a hand-patch
+    # reverts to `""` with nothing failing. Digest, never a tag. Same index digest as kind
+    # runs, i.e. the sandbox-guest that ships with controller:1.1.0 — `kagent-infra.test.js`
+    # fails if one plane moves without the other.
+    guestImage: ghcr.io/kagent-dev/kagent/sandbox-guest@sha256:fd736fb766ca9f3cd13084353743fb49050881e464fe3f80aa715fdab6a6a769
+
 providers:
   # The chart generates one default ModelConfig from this entry. It is a placeholder:
   # every real call goes to LiteLLM through a per-tenant ModelConfig, exactly as
